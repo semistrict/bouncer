@@ -2,8 +2,13 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, createFileRoute, useNavigate } from "@tanstack/react-router";
 import {
   ArrowLeft,
+  Bot,
   CheckCircle2,
   Clock,
+  Copy,
+  KeyRound,
+  Plus,
+  RefreshCw,
   Trash2,
   UserPlus,
   XCircle,
@@ -27,11 +32,14 @@ import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
+  createAppOAuthClientFn,
   deleteAppFn,
+  deleteAppOAuthClientFn,
   getAppDetailFn,
   getMeFn,
   inviteMemberFn,
   removeMemberFn,
+  rotateAppOAuthClientSecretFn,
   setMemberStatusFn,
   updateAppFn,
 } from "@/lib/server-fns";
@@ -64,6 +72,28 @@ function AppDetailPage() {
 
   const [name, setName] = useState("");
   const [allowRememberMe, setAllowRememberMe] = useState(true);
+
+  // Static OAuth Client creation state
+  const [newClientName, setNewClientName] = useState("");
+  const [newClientId, setNewClientId] = useState("");
+  const [newClientType, setNewClientType] = useState<"public" | "confidential">("confidential");
+  const [grantAuthCode, setGrantAuthCode] = useState(false);
+  const [grantRefreshToken, setGrantRefreshToken] = useState(false);
+  const [grantClientCreds, setGrantClientCreds] = useState(true);
+  const [newRedirectUris, setNewRedirectUris] = useState("");
+  const [newScopes, setNewScopes] = useState("");
+  const [newAllowedResources, setNewAllowedResources] = useState("");
+  const [newClientOrgId, setNewClientOrgId] = useState("");
+  const [newClientRole, setNewClientRole] = useState("member");
+  const [newClientPermissions, setNewClientPermissions] = useState("");
+  const [newAgentName, setNewAgentName] = useState("");
+  const [newAgentKind, setNewAgentKind] = useState("");
+  const [revealedSecret, setRevealedSecret] = useState<{
+    clientId: string;
+    clientSecret: string;
+    label: string;
+  } | null>(null);
+  const [copiedSecret, setCopiedSecret] = useState(false);
 
   const app = detailQuery.data?.app;
   useEffect(() => {
@@ -140,6 +170,85 @@ function AppDetailPage() {
     },
   });
 
+  const createClientMutation = useMutation({
+    mutationFn: () => {
+      const grantTypes: string[] = [];
+      if (grantAuthCode) grantTypes.push("authorization_code");
+      if (grantRefreshToken) grantTypes.push("refresh_token");
+      if (newClientType === "confidential" && grantClientCreds) {
+        grantTypes.push("client_credentials");
+      }
+      return createAppOAuthClientFn({
+        data: {
+          appId,
+          clientName: newClientName,
+          clientId: newClientId.trim() || undefined,
+          clientType: newClientType,
+          orgId: newClientOrgId || null,
+          grantTypes,
+          redirectUris: newRedirectUris
+            .split(/[\n,]+/)
+            .map((s) => s.trim())
+            .filter(Boolean),
+          scopes: newScopes,
+          allowedResources: newAllowedResources
+            .split(/[\n,]+/)
+            .map((s) => s.trim())
+            .filter(Boolean),
+          role: newClientRole.trim() || "member",
+          permissions: newClientPermissions
+            .split(/[\s,]+/)
+            .map((s) => s.trim())
+            .filter(Boolean),
+          agentName: newAgentName.trim() || null,
+          agentKind: newAgentKind.trim() || null,
+        },
+      });
+    },
+    onSuccess: async (res) => {
+      setNewClientName("");
+      setNewClientId("");
+      setNewRedirectUris("");
+      setNewScopes("");
+      setNewAllowedResources("");
+      setNewClientPermissions("");
+      setNewAgentName("");
+      setNewAgentKind("");
+      if (res.clientSecret) {
+        setCopiedSecret(false);
+        setRevealedSecret({
+          clientId: res.clientId,
+          clientSecret: res.clientSecret,
+          label: `Created ${res.clientName}`,
+        });
+      }
+      await queryClient.invalidateQueries({ queryKey: ["app-detail", appId] });
+    },
+  });
+
+  const rotateClientSecretMutation = useMutation({
+    mutationFn: (clientId: string) =>
+      rotateAppOAuthClientSecretFn({ data: { appId, clientId } }),
+    onSuccess: async (res) => {
+      if (res.clientSecret) {
+        setCopiedSecret(false);
+        setRevealedSecret({
+          clientId: res.clientId,
+          clientSecret: res.clientSecret,
+          label: "Rotated client secret",
+        });
+      }
+      await queryClient.invalidateQueries({ queryKey: ["app-detail", appId] });
+    },
+  });
+
+  const deleteClientMutation = useMutation({
+    mutationFn: (clientId: string) => deleteAppOAuthClientFn({ data: { appId, clientId } }),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["app-detail", appId] });
+    },
+  });
+
   if (detailQuery.isPending) {
     return (
       <div className="min-h-screen bg-background">
@@ -172,7 +281,8 @@ function AppDetailPage() {
     );
   }
 
-  const { members } = detailQuery.data;
+  const { members, orgs, oauthClients } = detailQuery.data;
+  const orgNameById = new Map(orgs.map((o) => [o.id, o.name]));
   const waitlistedCount = members.filter((m) => m.status === "waitlisted").length;
   const approvedCount = members.filter((m) => m.status === "approved").length;
   const deniedCount = members.filter((m) => m.status === "denied").length;
@@ -222,6 +332,14 @@ function AppDetailPage() {
               {waitlistedCount > 0 && (
                 <Badge variant="warning" className="ml-2 px-1.5 py-0 text-[10px]">
                   {waitlistedCount}
+                </Badge>
+              )}
+            </TabsTrigger>
+            <TabsTrigger value="clients" data-testid="app-tab-clients">
+              OAuth Clients
+              {oauthClients.length > 0 && (
+                <Badge variant="outline" className="ml-2 px-1.5 py-0 text-[10px]">
+                  {oauthClients.length}
                 </Badge>
               )}
             </TabsTrigger>
@@ -391,6 +509,378 @@ function AppDetailPage() {
                           onClick={() => removeMutation.mutate(member.id)}
                           disabled={removeMutation.isPending}
                           title="Remove"
+                        >
+                          <Trash2 className="size-3.5 text-muted-foreground" />
+                        </Button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </CardContent>
+            </Card>
+          </TabsContent>
+
+          <TabsContent value="clients" className="space-y-4">
+            {revealedSecret && (
+              <Card className="brutal-card-accent" data-testid="oauth-client-secret-banner">
+                <CardHeader className="pb-3">
+                  <CardTitle className="text-base flex items-center gap-2">
+                    <KeyRound className="size-4" />
+                    {revealedSecret.label} — copy secret now
+                  </CardTitle>
+                  <CardDescription>
+                    This client secret is shown only once. Store it securely in your runtime or
+                    agent configuration.
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-2.5">
+                  <div className="rounded-md border-2 border-border bg-muted px-3 py-2 text-xs font-mono space-y-1 break-all">
+                    <div>
+                      <span className="text-muted-foreground">client_id: </span>
+                      <span data-testid="revealed-client-id">{revealedSecret.clientId}</span>
+                    </div>
+                    <div>
+                      <span className="text-muted-foreground">client_secret: </span>
+                      <span data-testid="revealed-client-secret">
+                        {revealedSecret.clientSecret}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={async () => {
+                        await navigator.clipboard?.writeText(revealedSecret.clientSecret);
+                        setCopiedSecret(true);
+                      }}
+                    >
+                      <Copy className="size-3.5" />
+                      {copiedSecret ? "Copied" : "Copy secret"}
+                    </Button>
+                    <Button size="sm" variant="ghost" onClick={() => setRevealedSecret(null)}>
+                      Dismiss
+                    </Button>
+                  </div>
+                </CardContent>
+              </Card>
+            )}
+
+            <Card>
+              <CardHeader className="pb-4">
+                <CardTitle className="text-base">Register static OAuth 2.1 / Agent client</CardTitle>
+                <CardDescription>
+                  Create a public PKCE client or a confidential client with{" "}
+                  <code className="font-mono">client_credentials</code> for headless agents calling
+                  MCP servers.
+                </CardDescription>
+              </CardHeader>
+              <CardContent>
+                <form
+                  className="space-y-4"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    createClientMutation.mutate();
+                  }}
+                >
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1.5">
+                      <Label htmlFor="oauth-client-name">Client name</Label>
+                      <Input
+                        id="oauth-client-name"
+                        data-testid="oauth-client-name-input"
+                        placeholder="Pi Durable Agent"
+                        value={newClientName}
+                        onChange={(e) => setNewClientName(e.target.value)}
+                        required
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label htmlFor="oauth-client-id">Custom client_id (optional)</Label>
+                      <Input
+                        id="oauth-client-id"
+                        data-testid="oauth-client-id-input"
+                        placeholder="Auto-generated cli_..."
+                        value={newClientId}
+                        onChange={(e) => setNewClientId(e.target.value)}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <Label>Client type</Label>
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={newClientType === "confidential" ? "default" : "outline"}
+                        data-testid="oauth-client-type-confidential"
+                        onClick={() => {
+                          setNewClientType("confidential");
+                          setGrantClientCreds(true);
+                        }}
+                      >
+                        <Bot className="size-3.5" />
+                        Confidential / Agent (client_secret)
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={newClientType === "public" ? "default" : "outline"}
+                        data-testid="oauth-client-type-public"
+                        onClick={() => {
+                          setNewClientType("public");
+                          setGrantClientCreds(false);
+                          setGrantAuthCode(true);
+                          setGrantRefreshToken(true);
+                        }}
+                      >
+                        <KeyRound className="size-3.5" />
+                        Public PKCE (no secret)
+                      </Button>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <Label>Grant types</Label>
+                    <div className="flex flex-wrap gap-4">
+                      {newClientType === "confidential" && (
+                        <div className="flex items-center gap-2">
+                          <Checkbox
+                            id="grant-cc"
+                            checked={grantClientCreds}
+                            onCheckedChange={(v) => setGrantClientCreds(v === true)}
+                          />
+                          <Label htmlFor="grant-cc" className="text-xs font-mono cursor-pointer">
+                            client_credentials
+                          </Label>
+                        </div>
+                      )}
+                      <div className="flex items-center gap-2">
+                        <Checkbox
+                          id="grant-ac"
+                          checked={grantAuthCode}
+                          onCheckedChange={(v) => setGrantAuthCode(v === true)}
+                        />
+                        <Label htmlFor="grant-ac" className="text-xs font-mono cursor-pointer">
+                          authorization_code
+                        </Label>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <Checkbox
+                          id="grant-rt"
+                          checked={grantRefreshToken}
+                          onCheckedChange={(v) => setGrantRefreshToken(v === true)}
+                        />
+                        <Label htmlFor="grant-rt" className="text-xs font-mono cursor-pointer">
+                          refresh_token
+                        </Label>
+                      </div>
+                    </div>
+                  </div>
+
+                  {grantAuthCode && (
+                    <div className="space-y-1.5">
+                      <Label htmlFor="oauth-redirect-uris">
+                        Redirect URIs (comma or newline separated)
+                      </Label>
+                      <Input
+                        id="oauth-redirect-uris"
+                        data-testid="oauth-client-redirect-uris-input"
+                        placeholder="https://client.example.com/callback, http://127.0.0.1/callback"
+                        value={newRedirectUris}
+                        onChange={(e) => setNewRedirectUris(e.target.value)}
+                        required={grantAuthCode}
+                      />
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1.5">
+                      <Label htmlFor="oauth-scopes">Scopes (space-separated, optional)</Label>
+                      <Input
+                        id="oauth-scopes"
+                        data-testid="oauth-client-scopes-input"
+                        placeholder="mcp:read mcp:write"
+                        value={newScopes}
+                        onChange={(e) => setNewScopes(e.target.value)}
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label htmlFor="oauth-resources">
+                        Allowed resources (optional, comma-separated)
+                      </Label>
+                      <Input
+                        id="oauth-resources"
+                        placeholder={`${app!.origin}/mcp`}
+                        value={newAllowedResources}
+                        onChange={(e) => setNewAllowedResources(e.target.value)}
+                      />
+                    </div>
+                  </div>
+
+                  {orgs.length > 0 && (
+                    <div className="space-y-1.5">
+                      <Label htmlFor="oauth-org-id">Organization scope (optional)</Label>
+                      <select
+                        id="oauth-org-id"
+                        value={newClientOrgId}
+                        onChange={(e) => setNewClientOrgId(e.target.value)}
+                        className="flex h-9 w-full rounded-md border-2 border-border bg-background px-3 py-1 text-sm"
+                      >
+                        <option value="">App-wide (no fixed org)</option>
+                        {orgs.map((o) => (
+                          <option key={o.id} value={o.id}>
+                            {o.name} ({o.id})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  {newClientType === "confidential" && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="space-y-1.5">
+                        <Label htmlFor="oauth-agent-name">Agent name (optional)</Label>
+                        <Input
+                          id="oauth-agent-name"
+                          data-testid="oauth-client-agent-name-input"
+                          placeholder="Pi Durable"
+                          value={newAgentName}
+                          onChange={(e) => setNewAgentName(e.target.value)}
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label htmlFor="oauth-agent-kind">Agent kind (optional)</Label>
+                        <Input
+                          id="oauth-agent-kind"
+                          data-testid="oauth-client-agent-kind-input"
+                          placeholder="pi-durable"
+                          value={newAgentKind}
+                          onChange={(e) => setNewAgentKind(e.target.value)}
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label htmlFor="oauth-agent-role">Token role</Label>
+                        <Input
+                          id="oauth-agent-role"
+                          placeholder="member"
+                          value={newClientRole}
+                          onChange={(e) => setNewClientRole(e.target.value)}
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label htmlFor="oauth-agent-perms">
+                          Extra permissions (space/comma separated)
+                        </Label>
+                        <Input
+                          id="oauth-agent-perms"
+                          placeholder="mcp:tools:run projects:read"
+                          value={newClientPermissions}
+                          onChange={(e) => setNewClientPermissions(e.target.value)}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {createClientMutation.error && (
+                    <Alert variant="destructive">
+                      {createClientMutation.error instanceof Error
+                        ? createClientMutation.error.message
+                        : "Failed to create OAuth client"}
+                    </Alert>
+                  )}
+
+                  <Button
+                    type="submit"
+                    disabled={createClientMutation.isPending}
+                    data-testid="create-oauth-client-button"
+                  >
+                    <Plus className="size-4" />
+                    {createClientMutation.isPending ? "Creating…" : "Create OAuth Client"}
+                  </Button>
+                </form>
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader className="pb-3">
+                <CardTitle className="text-base">
+                  Registered static clients ({oauthClients.length})
+                </CardTitle>
+                <CardDescription>
+                  Pre-registered public PKCE and confidential agent clients for {app!.origin}.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="divide-y">
+                {oauthClients.length === 0 ? (
+                  <div className="py-8 text-center text-sm text-muted-foreground">
+                    No static OAuth clients registered for this app yet.
+                  </div>
+                ) : (
+                  oauthClients.map((client) => (
+                    <div
+                      key={client.clientId}
+                      className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 py-3 first:pt-0 last:pb-0"
+                      data-testid={`oauth-client-row-${client.clientId}`}
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-semibold text-sm">{client.clientName}</span>
+                          <Badge
+                            variant={client.clientType === "confidential" ? "secondary" : "outline"}
+                          >
+                            {client.clientType}
+                          </Badge>
+                          {client.agentKind && (
+                            <Badge variant="outline" className="font-mono text-[11px]">
+                              {client.agentKind}
+                            </Badge>
+                          )}
+                          {client.orgId && (
+                            <Badge variant="outline" className="text-[11px]">
+                              org: {orgNameById.get(client.orgId) || client.orgId}
+                            </Badge>
+                          )}
+                        </div>
+                        <div className="text-xs font-mono text-muted-foreground break-all">
+                          client_id: {client.clientId}
+                          {client.clientSecretPrefix ? ` · secret: ${client.clientSecretPrefix}…` : ""}
+                        </div>
+                        <div className="flex flex-wrap gap-1.5 pt-0.5">
+                          {client.grantTypes.map((g) => (
+                            <Badge key={g} variant="outline" className="font-mono text-[10px]">
+                              {g}
+                            </Badge>
+                          ))}
+                          {client.scopes.map((s) => (
+                            <Badge key={s} variant="secondary" className="font-mono text-[10px]">
+                              scope:{s}
+                            </Badge>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {client.clientType === "confidential" && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => rotateClientSecretMutation.mutate(client.clientId)}
+                            disabled={rotateClientSecretMutation.isPending}
+                            data-testid={`rotate-client-secret-${client.clientId}`}
+                          >
+                            <RefreshCw className="size-3.5" />
+                            Rotate secret
+                          </Button>
+                        )}
+                        <Button
+                          size="icon"
+                          variant="ghost"
+                          onClick={() => deleteClientMutation.mutate(client.clientId)}
+                          disabled={deleteClientMutation.isPending}
+                          title="Delete client"
+                          data-testid={`delete-oauth-client-${client.clientId}`}
                         >
                           <Trash2 className="size-3.5 text-muted-foreground" />
                         </Button>

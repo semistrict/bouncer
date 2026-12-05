@@ -1,13 +1,15 @@
-import { verifyIdTokenWithJwks } from "./jwt";
+import { verifyAccessTokenWithJwks, verifyIdTokenWithJwks } from "./jwt";
 import { generatePkcePair, generateRandomString } from "./pkce";
 import { type ComputedBouncerPolicy, computeBouncerPolicy } from "./policy";
 import {
   type AddOrgMemberParams,
   type AuthorizationUrlResult,
+  type BouncerAccessTokenClaims,
   type BouncerAuthResult,
   type BouncerClientConfig,
   BouncerError,
   type BouncerIdTokenClaims,
+  type BouncerOAuthClient,
   type BouncerOrgInvitation,
   type BouncerOrgMember,
   type BouncerOrgRolesList,
@@ -19,6 +21,7 @@ import {
   type CreateLogoutUrlOptions,
   type CreateOrgInvitationParams,
   type CreateOrgParams,
+  type CreateStaticClientParams,
   DEFAULT_BOUNCER_ISSUER,
   type DeviceAuthorizationResponse,
   type ExchangeCodeParams,
@@ -32,8 +35,10 @@ import {
   type TokenResponse,
   type UpdateOrgMemberParams,
   type UpdateOrgParams,
+  type UpdateStaticClientParams,
   type UpsertOrgRoleParams,
   type UserInfoResponse,
+  type VerifyAccessTokenOptions,
 } from "./types";
 
 function normalizeOrigin(input: string): string {
@@ -469,6 +474,40 @@ export class BouncerClient {
     }
   }
 
+  /**
+   * Verifies an ES256 JWT access token (`typ: "at+jwt"`) issued by Bouncer for an RFC 8707
+   * `resource` or `client_credentials` grant via cached JWKS.
+   * Defaults `audience` to this client's `origin` when neither `audience` nor `resource` is passed.
+   */
+  async verifyAccessToken(
+    accessToken: string,
+    options: VerifyAccessTokenOptions = {},
+  ): Promise<BouncerAccessTokenClaims> {
+    const expectedAudience = options.audience ?? options.resource ?? this.origin;
+    const jwks = await this.getJwks(false);
+    try {
+      return await verifyAccessTokenWithJwks(accessToken, jwks, {
+        issuer: this.issuer,
+        audience: expectedAudience,
+        requiredScopes: options.requiredScopes,
+        clockSkewSec: options.clockSkewSec,
+        nowSec: options.nowSec,
+      });
+    } catch (err) {
+      if (err instanceof BouncerError && err.code === "unknown_kid") {
+        const refreshed = await this.getJwks(true);
+        return verifyAccessTokenWithJwks(accessToken, refreshed, {
+          issuer: this.issuer,
+          audience: expectedAudience,
+          requiredScopes: options.requiredScopes,
+          clockSkewSec: options.clockSkewSec,
+          nowSec: options.nowSec,
+        });
+      }
+      throw err;
+    }
+  }
+
   async getUserInfo(accessToken: string): Promise<UserInfoResponse> {
     const res = await this.fetchImpl(`${this.issuer}/oauth/userinfo`, {
       headers: {
@@ -718,6 +757,62 @@ export class BouncerClient {
       accessToken,
       "DELETE",
       `/api/v1/orgs/${encodeURIComponent(orgId)}/invitations/${encodeURIComponent(invitationId)}`,
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Static OAuth 2.1 / Agent Clients API (Bearer accessToken)
+  // -------------------------------------------------------------------------
+
+  /** Lists pre-registered static OAuth clients for this app (or scoped to an org). */
+  async listClients(accessToken: string, orgId?: string): Promise<BouncerOAuthClient[]> {
+    const path = orgId
+      ? `/api/v1/orgs/${encodeURIComponent(orgId)}/clients`
+      : "/api/v1/clients";
+    const res = await this.apiJson<{ data: BouncerOAuthClient[] }>(accessToken, "GET", path);
+    return res.data;
+  }
+
+  /** Creates a pre-registered static OAuth client (public PKCE or confidential/agent). */
+  async createClient(
+    accessToken: string,
+    params: CreateStaticClientParams,
+  ): Promise<BouncerOAuthClient> {
+    return this.apiJson<BouncerOAuthClient>(accessToken, "POST", "/api/v1/clients", params);
+  }
+
+  /** Fetches a pre-registered static OAuth client by `client_id`. */
+  async getClient(accessToken: string, clientId: string): Promise<BouncerOAuthClient> {
+    return this.apiJson<BouncerOAuthClient>(
+      accessToken,
+      "GET",
+      `/api/v1/clients/${encodeURIComponent(clientId)}`,
+    );
+  }
+
+  /** Updates a static OAuth client (pass `rotate_secret: true` to rotate a confidential secret). */
+  async updateClient(
+    accessToken: string,
+    clientId: string,
+    params: UpdateStaticClientParams,
+  ): Promise<BouncerOAuthClient> {
+    return this.apiJson<BouncerOAuthClient>(
+      accessToken,
+      "PATCH",
+      `/api/v1/clients/${encodeURIComponent(clientId)}`,
+      params,
+    );
+  }
+
+  /** Permanently deletes a static OAuth client. */
+  async deleteClient(
+    accessToken: string,
+    clientId: string,
+  ): Promise<{ deleted: true; client_id: string }> {
+    return this.apiJson<{ deleted: true; client_id: string }>(
+      accessToken,
+      "DELETE",
+      `/api/v1/clients/${encodeURIComponent(clientId)}`,
     );
   }
 

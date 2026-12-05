@@ -62,6 +62,7 @@ export const refreshTokens = sqliteTable(
     policyHash: text("policy_hash").notNull().default(""),
     configId: text("config_id"),
     adminHash: text("admin_hash"),
+    resource: text("resource"),
     scope: text("scope").notNull(),
     expiresAt: integer("expires_at").notNull(),
     revokedAt: integer("revoked_at"),

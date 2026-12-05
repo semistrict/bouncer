@@ -36,6 +36,13 @@
       "when": 1796309289813,
       "tag": "0004_brave_stardust",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1796440448951,
+      "tag": "0005_windy_santa_claus",
+      "breakpoints": true
     }
   ]
 }

@@ -1,6 +1,11 @@
 import { createServer } from "node:http";
 import { type APIRequestContext, type Page, expect, test } from "@playwright/test";
-import { BouncerClient, BouncerError } from "../packages/client/src";
+import {
+  BouncerClient,
+  BouncerError,
+  generatePkcePair,
+  verifyAccessToken,
+} from "../packages/client/src";
 
 const BASE = "http://localhost:3000";
 const SUPERADMIN = "ramon@echophase.com";
@@ -88,8 +93,40 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     expect(disc.grant_types_supported).toEqual([
       "authorization_code",
       "refresh_token",
+      "client_credentials",
       "urn:ietf:params:oauth:grant-type:device_code",
     ]);
+    expect(disc.registration_endpoint).toBe(`${BASE}/oauth/register`);
+    expect(disc.token_endpoint_auth_methods_supported).toEqual([
+      "none",
+      "client_secret_basic",
+      "client_secret_post",
+    ]);
+    expect(disc.client_id_metadata_document_supported).toBe(true);
+
+    // RFC 8414 OAuth Authorization Server Metadata
+    const rfc8414Res = await request.get(`${BASE}/.well-known/oauth-authorization-server`);
+    expect(rfc8414Res.ok()).toBeTruthy();
+    const rfc8414 = (await rfc8414Res.json()) as Record<string, unknown>;
+    expect(rfc8414.issuer).toBe(BASE);
+    expect(rfc8414.authorization_endpoint).toBe(`${BASE}/oauth/authorize`);
+    expect(rfc8414.token_endpoint).toBe(`${BASE}/oauth/token`);
+    expect(rfc8414.registration_endpoint).toBe(`${BASE}/oauth/register`);
+    expect(rfc8414.jwks_uri).toBe(`${BASE}/.well-known/jwks.json`);
+    expect(rfc8414.revocation_endpoint).toBe(`${BASE}/oauth/revoke`);
+    expect(rfc8414.grant_types_supported).toEqual([
+      "authorization_code",
+      "refresh_token",
+      "client_credentials",
+      "urn:ietf:params:oauth:grant-type:device_code",
+    ]);
+    expect(rfc8414.code_challenge_methods_supported).toEqual(["S256"]);
+    expect(rfc8414.token_endpoint_auth_methods_supported).toEqual([
+      "none",
+      "client_secret_basic",
+      "client_secret_post",
+    ]);
+    expect(rfc8414.client_id_metadata_document_supported).toBe(true);
 
     const jwksRes = await request.get(`${BASE}/.well-known/jwks.json`);
     expect(jwksRes.ok()).toBeTruthy();
@@ -1873,5 +1910,351 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     } finally {
       rpServer.close();
     }
+  });
+
+  test("15. OAuth 2.1 for MCP: DCR, CIMD SSRF guard, RFC 8707 JWT access tokens, Org Picker, Static Clients API/UI & client_credentials", async ({
+    page,
+    request,
+  }) => {
+    const uniq = Date.now();
+    const adminEmail = `mcp-admin-${uniq}@example.com`;
+    const mcpServerOrigin = `https://flamingo-${uniq}.example.com`;
+    const mcpResource = `${mcpServerOrigin}/mcp`;
+
+    // 1. Validate DCR error handling & custom scheme / loopback redirect URIs
+    const badDcrRes = await request.post(`${BASE}/oauth/register`, {
+      data: {
+        client_name: "Bad Client",
+        redirect_uris: ["http://evil.example.com/cb"],
+      },
+    });
+    expect(badDcrRes.status()).toBe(400);
+    expect((await badDcrRes.json()).error).toBe("invalid_redirect_uri");
+
+    const ccDcrRes = await request.post(`${BASE}/oauth/register`, {
+      data: {
+        client_name: "No CC via DCR",
+        grant_types: ["client_credentials"],
+      },
+    });
+    expect(ccDcrRes.status()).toBe(400);
+    expect((await ccDcrRes.json()).error).toBe("invalid_client_metadata");
+
+    // Register a public MCP client (like Claude Code / Cursor) via RFC 7591
+    const dcrRes = await request.post(`${BASE}/oauth/register`, {
+      data: {
+        client_name: "Claude Code MCP",
+        redirect_uris: ["http://127.0.0.1/mcp-callback", "cursor://anysphere.cursor/oauth"],
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+        token_endpoint_auth_method: "none",
+        scope: "openid offline_access mcp:read mcp:write",
+      },
+    });
+    expect(dcrRes.status()).toBe(201);
+    const dcrClient = (await dcrRes.json()) as {
+      client_id: string;
+      client_name: string;
+      redirect_uris: string[];
+      token_endpoint_auth_method: string;
+      client_id_issued_at: number;
+    };
+    expect(dcrClient.client_id).toMatch(/^dcr_/);
+    expect(dcrClient.client_name).toBe("Claude Code MCP");
+    expect(dcrClient.token_endpoint_auth_method).toBe("none");
+    expect(typeof dcrClient.client_id_issued_at).toBe("number");
+
+    // 2. Verify CIMD SSRF protection rejects loopback / private / cloud metadata hosts
+    const ssrfPkce = await generatePkcePair();
+    await page.goto(
+      `${BASE}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(
+        "https://169.254.169.254/latest/meta-data",
+      )}&redirect_uri=${encodeURIComponent(
+        "http://127.0.0.1:43210/cb",
+      )}&code_challenge=${encodeURIComponent(ssrfPkce.codeChallenge)}&code_challenge_method=S256`,
+    );
+    await expect(page.getByTestId("authorize-invalid")).toBeVisible();
+    await expect(page.getByTestId("authorize-invalid")).toContainText("blocked");
+
+    // 3. Establish the app (`mcpServerOrigin`) via normal BouncerClient web OIDC login & create 2 orgs
+    const webClient = new BouncerClient({
+      issuer: BASE,
+      origin: mcpServerOrigin,
+      redirectUri: `${mcpServerOrigin}/auth/callback`,
+      admins: [adminEmail],
+      orgs: true,
+      roles: {
+        admin: ["org:manage", "mcp:admin", "mcp:read", "mcp:write"],
+        member: ["mcp:read"],
+      },
+      offlineAccess: true,
+    });
+
+    await signInWithMagicLink(page, request, adminEmail, true);
+
+    // Intercept redirect to fake https origin so browser doesn't make external request
+    let webCallbackUrl = "";
+    await page.route(`${mcpServerOrigin}/**`, async (route) => {
+      webCallbackUrl = route.request().url();
+      await route.fulfill({ status: 200, contentType: "text/html", body: "<html>ok</html>" });
+    });
+
+    const webAuth = await webClient.createAuthorizationUrl();
+    await page.goto(webAuth.url);
+    await expect(page.getByTestId("authorize-continue-button")).toBeVisible();
+    await page.getByTestId("authorize-continue-button").click();
+    await page.waitForURL((u) => u.origin === mcpServerOrigin);
+
+    const webCode = new URL(webCallbackUrl).searchParams.get("code")!;
+    expect(webCode).toBeTruthy();
+    const webTokens = await webClient.exchangeCode({
+      code: webCode,
+      codeVerifier: webAuth.codeVerifier,
+    });
+    const webPairwiseSub = webTokens.user.sub;
+
+    // Create 2 organizations inside the app using the web access token
+    const org1 = await webClient.createOrg(webTokens.accessToken, { name: "Flamingo Alpha" });
+    const org2 = await webClient.createOrg(webTokens.accessToken, { name: "Flamingo Beta" });
+
+    // 4. Interactive MCP OAuth 2.1 flow with DCR client + RFC 8252 ephemeral port + RFC 8707 resource + Org Picker!
+    const mcpPkce = await generatePkcePair();
+    const mcpCallback = createServer((req, res) => {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end("mcp callback ok");
+    });
+    await new Promise<void>((resolve) => mcpCallback.listen(0, "127.0.0.1", resolve));
+    const mcpPort = (mcpCallback.address() as { port: number }).port;
+    const mcpRedirectUri = `http://127.0.0.1:${mcpPort}/mcp-callback`;
+
+    try {
+      const mcpAuthUrl = new URL(`${BASE}/oauth/authorize`);
+      mcpAuthUrl.searchParams.set("response_type", "code");
+      mcpAuthUrl.searchParams.set("client_id", dcrClient.client_id);
+      mcpAuthUrl.searchParams.set("redirect_uri", mcpRedirectUri);
+      mcpAuthUrl.searchParams.set("scope", "openid offline_access mcp:read mcp:write");
+      mcpAuthUrl.searchParams.set("state", "mcp_state_1");
+      mcpAuthUrl.searchParams.set("code_challenge", mcpPkce.codeChallenge);
+      mcpAuthUrl.searchParams.set("code_challenge_method", "S256");
+      mcpAuthUrl.searchParams.set("resource", mcpResource);
+
+      await page.goto(mcpAuthUrl.toString());
+
+      // Consent UI must display client name, target resource, requested scopes, and Org Picker!
+      await expect(page.getByTestId("authorize-hostname")).toContainText("Claude Code MCP");
+      await expect(page.getByTestId("authorize-resource")).toContainText(mcpResource);
+      await expect(page.getByTestId("authorize-scope-mcp:read")).toBeVisible();
+      await expect(page.getByTestId("authorize-scope-mcp:write")).toBeVisible();
+      await expect(page.getByTestId("org-picker")).toBeVisible();
+
+      // Choose the second organization ("Flamingo Beta")
+      await page.getByTestId(`org-option-${org2.id}`).click();
+      await page.getByTestId("authorize-continue-button").click();
+
+      await page.waitForURL((u) => u.origin === `http://127.0.0.1:${mcpPort}`);
+      const cbUrl = new URL(page.url());
+      expect(cbUrl.searchParams.get("state")).toBe("mcp_state_1");
+      const mcpCode = cbUrl.searchParams.get("code")!;
+      expect(mcpCode).toBeTruthy();
+
+      // Exchange code at /oauth/token with PKCE + resource
+      const mcpTokenRes = await request.post(`${BASE}/oauth/token`, {
+        form: {
+          grant_type: "authorization_code",
+          code: mcpCode,
+          redirect_uri: mcpRedirectUri,
+          client_id: dcrClient.client_id,
+          code_verifier: mcpPkce.codeVerifier,
+          resource: mcpResource,
+        },
+      });
+      expect(mcpTokenRes.status()).toBe(200);
+      const mcpTokens = (await mcpTokenRes.json()) as {
+        access_token: string;
+        token_type: string;
+        expires_in: number;
+        scope: string;
+        id_token?: string;
+        refresh_token?: string;
+      };
+      expect(mcpTokens.token_type).toBe("Bearer");
+      expect(mcpTokens.refresh_token).toBeTruthy();
+
+      // Verify ES256 JWT access token (`typ: "at+jwt"`) via @bouncer/client `verifyAccessToken`!
+      const verifiedUserAt = await verifyAccessToken(mcpTokens.access_token, {
+        issuer: BASE,
+        resource: mcpResource,
+        requiredScopes: ["mcp:read", "mcp:write"],
+      });
+      expect(verifiedUserAt.iss).toBe(BASE);
+      expect(verifiedUserAt.aud).toBe(mcpResource);
+      // Pairwise sub MUST match the user's web OIDC sub for Flamingo!
+      expect(verifiedUserAt.sub).toBe(webPairwiseSub);
+      expect(verifiedUserAt.client_id).toBe(dcrClient.client_id);
+      expect(verifiedUserAt.actor_type).toBe("user");
+      expect(verifiedUserAt.org_id).toBe(org2.id);
+      expect(verifiedUserAt.org_name).toBe("Flamingo Beta");
+      expect(verifiedUserAt.role).toBe("admin");
+      expect(verifiedUserAt.permissions).toContain("mcp:admin");
+
+      // Also verify refresh token preserves RFC 8707 `resource` & mints a new ES256 JWT access token
+      const refreshedRes = await request.post(`${BASE}/oauth/token`, {
+        form: {
+          grant_type: "refresh_token",
+          refresh_token: mcpTokens.refresh_token!,
+          client_id: dcrClient.client_id,
+        },
+      });
+      expect(refreshedRes.status()).toBe(200);
+      const refreshedTokens = (await refreshedRes.json()) as { access_token: string };
+      const verifiedRefreshed = await webClient.verifyAccessToken(refreshedTokens.access_token, {
+        resource: mcpResource,
+        requiredScopes: ["mcp:read"],
+      });
+      expect(verifiedRefreshed.sub).toBe(webPairwiseSub);
+      expect(verifiedRefreshed.org_id).toBe(org2.id);
+      expect(verifiedRefreshed.actor_type).toBe("user");
+    } finally {
+      mcpCallback.close();
+    }
+
+    // 5. Static OAuth Clients REST API + `client_credentials` (Basic & Post) + Secret Rotation
+    const createdAgent = await webClient.createClient(webTokens.accessToken, {
+      client_name: "Pi Durable Runtime",
+      client_type: "confidential",
+      org_id: org1.id,
+      grant_types: ["client_credentials"],
+      scopes: ["mcp:read", "mcp:write"],
+      allowed_resources: [mcpResource],
+      role: "admin",
+      permissions: ["agent:run"],
+      agent_name: "Pi Durable",
+      agent_kind: "pi-durable",
+    });
+    expect(createdAgent.client_id).toMatch(/^cli_/);
+    expect(createdAgent.client_secret).toMatch(/^bcs_/);
+    expect(createdAgent.org_id).toBe(org1.id);
+
+    // List org-scoped clients via /api/v1/orgs/:orgId/clients
+    const orgClients = await webClient.listClients(webTokens.accessToken, org1.id);
+    expect(orgClients.some((c) => c.client_id === createdAgent.client_id)).toBe(true);
+    // Secret must never be echoed back on GET/list
+    expect(orgClients.find((c) => c.client_id === createdAgent.client_id)?.client_secret).toBeUndefined();
+
+    // 5a. client_credentials via HTTP Authorization: Basic (`client_secret_basic`)
+    const basicHeader = `Basic ${Buffer.from(
+      `${createdAgent.client_id}:${createdAgent.client_secret}`,
+    ).toString("base64")}`;
+    const ccBasicRes = await request.post(`${BASE}/oauth/token`, {
+      headers: { Authorization: basicHeader },
+      form: {
+        grant_type: "client_credentials",
+        resource: mcpResource,
+        scope: "mcp:read",
+      },
+    });
+    expect(ccBasicRes.status()).toBe(200);
+    const ccBasicBody = (await ccBasicRes.json()) as {
+      access_token: string;
+      token_type: string;
+      scope: string;
+      id_token?: string;
+    };
+    expect(ccBasicBody.token_type).toBe("Bearer");
+    expect(ccBasicBody.scope).toBe("mcp:read");
+    expect(ccBasicBody.id_token).toBeUndefined();
+
+    const verifiedAgentBasic = await webClient.verifyAccessToken(ccBasicBody.access_token, {
+      resource: mcpResource,
+      requiredScopes: ["mcp:read"],
+    });
+    expect(verifiedAgentBasic.actor_type).toBe("agent");
+    expect(verifiedAgentBasic.sub).toBe(`agt_${createdAgent.client_id}`);
+    expect(verifiedAgentBasic.client_id).toBe(createdAgent.client_id);
+    expect(verifiedAgentBasic.aud).toBe(mcpResource);
+    expect(verifiedAgentBasic.org_id).toBe(org1.id);
+    expect(verifiedAgentBasic.org_name).toBe("Flamingo Alpha");
+    expect(verifiedAgentBasic.agent_name).toBe("Pi Durable");
+    expect(verifiedAgentBasic.agent_kind).toBe("pi-durable");
+    expect(verifiedAgentBasic.permissions).toContain("agent:run");
+
+    // 5b. client_credentials via form body (`client_secret_post`)
+    const ccPostRes = await request.post(`${BASE}/oauth/token`, {
+      form: {
+        grant_type: "client_credentials",
+        client_id: createdAgent.client_id,
+        client_secret: createdAgent.client_secret!,
+        resource: mcpResource,
+      },
+    });
+    expect(ccPostRes.status()).toBe(200);
+    const ccPostBody = (await ccPostRes.json()) as { access_token: string; scope: string };
+    expect(ccPostBody.scope).toBe("mcp:read mcp:write");
+
+    // 5c. Reject disallowed cross-origin resource & bad secret
+    const badResTarget = await request.post(`${BASE}/oauth/token`, {
+      headers: { Authorization: basicHeader },
+      form: {
+        grant_type: "client_credentials",
+        resource: "https://other-victim.example.com/mcp",
+      },
+    });
+    expect(badResTarget.status()).toBe(400);
+    expect((await badResTarget.json()).error).toBe("invalid_target");
+
+    const badSecretRes = await request.post(`${BASE}/oauth/token`, {
+      form: {
+        grant_type: "client_credentials",
+        client_id: createdAgent.client_id,
+        client_secret: "bcs_wrong_secret",
+        resource: mcpResource,
+      },
+    });
+    expect(badSecretRes.status()).toBe(401);
+    expect((await badSecretRes.json()).error).toBe("invalid_client");
+
+    // 5d. Rotate secret via PATCH /api/v1/clients/:clientId -> old secret fails, new secret succeeds
+    const rotated = await webClient.updateClient(webTokens.accessToken, createdAgent.client_id, {
+      rotate_secret: true,
+    });
+    expect(rotated.client_secret).toMatch(/^bcs_/);
+    expect(rotated.client_secret).not.toBe(createdAgent.client_secret);
+
+    const oldSecretAfterRotate = await request.post(`${BASE}/oauth/token`, {
+      headers: { Authorization: basicHeader },
+      form: { grant_type: "client_credentials", resource: mcpResource },
+    });
+    expect(oldSecretAfterRotate.status()).toBe(401);
+
+    const newSecretAfterRotate = await request.post(`${BASE}/oauth/token`, {
+      form: {
+        grant_type: "client_credentials",
+        client_id: createdAgent.client_id,
+        client_secret: rotated.client_secret!,
+        resource: mcpResource,
+      },
+    });
+    expect(newSecretAfterRotate.status()).toBe(200);
+
+    // 6. Verify Console UI `/apps/$appId` OAuth Clients tab can list, create, and delete clients
+    await page.goto("/");
+    await page.getByRole("link", { name: new RegExp(`flamingo-${uniq}\\.example\\.com`) }).click();
+    await page.getByTestId("app-tab-clients").click();
+    await expect(page.getByTestId(`oauth-client-row-${createdAgent.client_id}`)).toBeVisible();
+
+    await page.getByTestId("oauth-client-name-input").fill("UI Created Agent");
+    await page.getByTestId("oauth-client-agent-name-input").fill("Console Bot");
+    await page.getByTestId("oauth-client-agent-kind-input").fill("console-bot");
+    await page.getByTestId("create-oauth-client-button").click();
+
+    await expect(page.getByTestId("oauth-client-secret-banner")).toBeVisible();
+    const uiClientId = (await page.getByTestId("revealed-client-id").textContent())!.trim();
+    const uiClientSecret = (await page.getByTestId("revealed-client-secret").textContent())!.trim();
+    expect(uiClientId).toMatch(/^cli_/);
+    expect(uiClientSecret).toMatch(/^bcs_/);
+
+    // Delete via UI
+    await page.getByTestId(`delete-oauth-client-${uiClientId}`).click();
+    await expect(page.getByTestId(`oauth-client-row-${uiClientId}`)).not.toBeVisible();
   });
 });

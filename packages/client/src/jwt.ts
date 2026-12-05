@@ -1,9 +1,13 @@
 import { base64UrlDecode, decodeBase64UrlJson } from "./pkce";
 import {
+  type BouncerAccessTokenClaims,
   BouncerError,
   type BouncerIdTokenClaims,
+  DEFAULT_BOUNCER_ISSUER,
   type JwksDocument,
   type PublicJwk,
+  type StandaloneVerifyAccessTokenOptions,
+  type VerifyAccessTokenOptions,
 } from "./types";
 
 const encoder = new TextEncoder();
@@ -138,4 +142,205 @@ export async function verifyIdTokenWithJwks(
   }
 
   return payload;
+}
+
+export interface VerifyAccessTokenWithJwksOptions extends VerifyAccessTokenOptions {
+  issuer: string;
+}
+
+function normalizeExpectedAudiences(
+  options: Pick<VerifyAccessTokenOptions, "audience" | "resource">,
+): string[] {
+  const raw = options.audience ?? options.resource;
+  if (!raw) return [];
+  const list = Array.isArray(raw) ? raw : [raw];
+  return list.map((s) => s.trim()).filter(Boolean);
+}
+
+/**
+ * Verifies an ES256 JWT access token (`typ: "at+jwt"`) issued by Bouncer against a JWKS document.
+ * Enforces `alg === "ES256"`, `typ === "at+jwt"`, cryptographic signature, `iss`, `aud` / `resource`,
+ * `exp`, `iat`, `sub`, `client_id`, and any `requiredScopes`.
+ */
+export async function verifyAccessTokenWithJwks(
+  accessToken: string,
+  jwks: JwksDocument,
+  options: VerifyAccessTokenWithJwksOptions,
+): Promise<BouncerAccessTokenClaims> {
+  const parts = accessToken.split(".");
+  if (parts.length !== 3) {
+    throw new BouncerError("invalid_token", "Malformed JWT access token: expected 3 segments");
+  }
+
+  const [headerB64, payloadB64, sigB64] = parts;
+  let header: { alg?: string; typ?: string; kid?: string };
+  let payload: BouncerAccessTokenClaims;
+  try {
+    header = decodeBase64UrlJson<{ alg?: string; typ?: string; kid?: string }>(headerB64);
+    payload = decodeBase64UrlJson<BouncerAccessTokenClaims>(payloadB64);
+  } catch {
+    throw new BouncerError("invalid_token", "Malformed JWT access token encoding");
+  }
+
+  if (header.alg !== "ES256") {
+    throw new BouncerError("invalid_token", `Unsupported JWT algorithm: ${header.alg ?? "none"}`);
+  }
+
+  const normalizedTyp = typeof header.typ === "string" ? header.typ.toLowerCase() : "";
+  if (normalizedTyp !== "at+jwt" && normalizedTyp !== "application/at+jwt") {
+    throw new BouncerError(
+      "invalid_token",
+      `Invalid access token typ "${header.typ ?? ""}" (expected "at+jwt")`,
+    );
+  }
+
+  const jwk: PublicJwk | undefined = header.kid
+    ? jwks.keys.find((k) => k.kid === header.kid)
+    : jwks.keys[0];
+
+  if (!jwk) {
+    throw new BouncerError("unknown_kid", `Signing key "${header.kid ?? ""}" not found in JWKS`);
+  }
+
+  const key = await crypto.subtle.importKey(
+    "jwk",
+    jwk,
+    { name: "ECDSA", namedCurve: "P-256" },
+    false,
+    ["verify"],
+  );
+
+  const sigBytes = base64UrlDecode(sigB64);
+  const verified = await crypto.subtle.verify(
+    { name: "ECDSA", hash: "SHA-256" },
+    key,
+    sigBytes.buffer as ArrayBuffer,
+    encoder.encode(`${headerB64}.${payloadB64}`),
+  );
+
+  if (!verified) {
+    throw new BouncerError("invalid_signature", "Access token signature verification failed");
+  }
+
+  const normalizedIssuer = options.issuer.replace(/\/+$/, "");
+  if (payload.iss !== normalizedIssuer) {
+    throw new BouncerError(
+      "invalid_issuer",
+      `Access token issuer mismatch: expected "${normalizedIssuer}", got "${payload.iss}"`,
+    );
+  }
+
+  const expectedAudiences = normalizeExpectedAudiences(options);
+  if (expectedAudiences.length === 0) {
+    throw new BouncerError(
+      "invalid_config",
+      "verifyAccessToken requires an expected audience or resource URI",
+    );
+  }
+
+  const tokenAudiences = Array.isArray(payload.aud)
+    ? payload.aud
+    : typeof payload.aud === "string"
+      ? [payload.aud]
+      : [];
+  const audMatch = expectedAudiences.some((expected) => tokenAudiences.includes(expected));
+  if (!audMatch) {
+    throw new BouncerError(
+      "invalid_audience",
+      `Access token audience mismatch: expected one of [${expectedAudiences.join(", ")}]`,
+    );
+  }
+
+  if (typeof payload.sub !== "string" || !payload.sub) {
+    throw new BouncerError("invalid_token", "Access token is missing sub claim");
+  }
+  if (typeof payload.client_id !== "string" || !payload.client_id) {
+    throw new BouncerError("invalid_token", "Access token is missing client_id claim");
+  }
+
+  const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
+  const skew = options.clockSkewSec ?? 60;
+
+  if (typeof payload.exp !== "number" || payload.exp + skew < nowSec) {
+    throw new BouncerError("token_expired", "Access token has expired");
+  }
+  if (typeof payload.iat === "number" && payload.iat - skew > nowSec) {
+    throw new BouncerError("invalid_token", "Access token issued in the future");
+  }
+
+  if (options.requiredScopes && options.requiredScopes.length > 0) {
+    const granted = new Set(
+      typeof payload.scope === "string" ? payload.scope.split(/\s+/).filter(Boolean) : [],
+    );
+    const missing = options.requiredScopes.filter((s) => !granted.has(s));
+    if (missing.length > 0) {
+      throw new BouncerError(
+        "insufficient_scope",
+        `Access token is missing required scope(s): ${missing.join(", ")}`,
+        403,
+      );
+    }
+  }
+
+  return payload;
+}
+
+const standaloneJwksCache = new Map<string, { doc: JwksDocument; fetchedAt: number }>();
+
+async function fetchJwksForIssuer(
+  issuer: string,
+  fetchImpl: typeof fetch,
+  ttlMs: number,
+  forceRefresh: boolean,
+): Promise<JwksDocument> {
+  const normalized = issuer.replace(/\/+$/, "");
+  const now = Date.now();
+  const cached = standaloneJwksCache.get(normalized);
+  if (!forceRefresh && cached && now - cached.fetchedAt < ttlMs) {
+    return cached.doc;
+  }
+  const res = await fetchImpl(`${normalized}/.well-known/jwks.json`, {
+    headers: { Accept: "application/json" },
+  });
+  if (!res.ok) {
+    throw new BouncerError("jwks_failed", `Failed to fetch JWKS (${res.status})`, res.status);
+  }
+  const doc = (await res.json()) as JwksDocument;
+  standaloneJwksCache.set(normalized, { doc, fetchedAt: now });
+  return doc;
+}
+
+/**
+ * Standalone helper for RFC 9728 Protected Resources (e.g. MCP servers) to verify Bouncer
+ * ES256 JWT access tokens (`typ: "at+jwt"`) directly against Bouncer's JWKS endpoint with caching.
+ */
+export async function verifyAccessToken(
+  accessToken: string,
+  options: StandaloneVerifyAccessTokenOptions,
+): Promise<BouncerAccessTokenClaims> {
+  const issuer = (options.issuer ?? DEFAULT_BOUNCER_ISSUER).replace(/\/+$/, "");
+  if (options.jwks) {
+    return verifyAccessTokenWithJwks(accessToken, options.jwks, {
+      ...options,
+      issuer,
+    });
+  }
+  const fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
+  const ttlMs = options.jwksCacheTtlMs ?? 5 * 60 * 1000;
+  const jwks = await fetchJwksForIssuer(issuer, fetchImpl, ttlMs, false);
+  try {
+    return await verifyAccessTokenWithJwks(accessToken, jwks, {
+      ...options,
+      issuer,
+    });
+  } catch (err) {
+    if (err instanceof BouncerError && err.code === "unknown_kid") {
+      const refreshed = await fetchJwksForIssuer(issuer, fetchImpl, ttlMs, true);
+      return verifyAccessTokenWithJwks(accessToken, refreshed, {
+        ...options,
+        issuer,
+      });
+    }
+    throw err;
+  }
 }

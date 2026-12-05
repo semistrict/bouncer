@@ -1,5 +1,11 @@
 export { BouncerClient } from "./server";
-export { verifyIdTokenWithJwks } from "./jwt";
+export {
+  verifyAccessToken,
+  verifyAccessTokenWithJwks,
+  verifyIdTokenWithJwks,
+  type VerifyAccessTokenWithJwksOptions,
+  type VerifyIdTokenOptions,
+} from "./jwt";
 export {
   base64UrlDecode,
   base64UrlEncode,
@@ -20,10 +26,12 @@ export {
   DEFAULT_BOUNCER_ISSUER,
   type AddOrgMemberParams,
   type AuthorizationUrlResult,
+  type BouncerAccessTokenClaims,
   type BouncerAuthResult,
   type BouncerClientConfig,
   type BouncerIdTokenClaims,
   type BouncerMetadata,
+  type BouncerOAuthClient,
   type BouncerOrgInvitation,
   type BouncerOrgMember,
   type BouncerOrgMembershipSummary,
@@ -37,6 +45,7 @@ export {
   type CreateLogoutUrlOptions,
   type CreateOrgInvitationParams,
   type CreateOrgParams,
+  type CreateStaticClientParams,
   type DeviceAuthorizationResponse,
   type ExchangeCodeParams,
   type JwksDocument,
@@ -47,10 +56,13 @@ export {
   type PollDeviceLoginParams,
   type PublicJwk,
   type RefreshTokenParams,
+  type StandaloneVerifyAccessTokenOptions,
   type StartDeviceLoginOptions,
   type TokenResponse,
   type UpdateOrgMemberParams,
   type UpdateOrgParams,
+  type UpdateStaticClientParams,
   type UpsertOrgRoleParams,
   type UserInfoResponse,
+  type VerifyAccessTokenOptions,
 } from "./types";

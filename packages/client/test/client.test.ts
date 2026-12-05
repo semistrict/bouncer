@@ -6,6 +6,8 @@ import {
   computeBouncerPolicy,
   hashAdminEmail,
   hashAllowedDomain,
+  verifyAccessToken,
+  verifyAccessTokenWithJwks,
   verifyIdTokenWithJwks,
 } from "../src";
 
@@ -31,9 +33,14 @@ async function generateTestKeyPair() {
   };
 }
 
-async function signJwt(payload: Record<string, unknown>, privateKey: CryptoKey, kid = "test-key-1") {
+async function signJwt(
+  payload: Record<string, unknown>,
+  privateKey: CryptoKey,
+  kid = "test-key-1",
+  typ = "JWT",
+) {
   const enc = new TextEncoder();
-  const h = base64UrlEncode(enc.encode(JSON.stringify({ alg: "ES256", typ: "JWT", kid })));
+  const h = base64UrlEncode(enc.encode(JSON.stringify({ alg: "ES256", typ, kid })));
   const p = base64UrlEncode(enc.encode(JSON.stringify(payload)));
   const sig = await crypto.subtle.sign(
     { name: "ECDSA", hash: "SHA-256" },
@@ -659,5 +666,150 @@ describe("@bouncer/client", () => {
     expect(parsedLogout.searchParams.get("post_logout_redirect_uri")).toBe(
       "https://browsish.semistrict.com/",
     );
+  });
+
+  it("verifies ES256 at+jwt access tokens for user & agent actors, enforces resource/audience, typ, and requiredScopes", async () => {
+    const { publicJwk, privateKey } = await generateTestKeyPair();
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    const userAccessToken = await signJwt(
+      {
+        iss: "https://bouncer.test",
+        sub: "usr_pairwise_flamingo_1",
+        aud: "https://flamingo.semistrict.com/mcp",
+        client_id: "dcr_claude_code",
+        scope: "openid offline_access mcp:read mcp:write",
+        iat: nowSec,
+        exp: nowSec + 3600,
+        jti: "at_user_1",
+        actor_type: "user",
+        role: "admin",
+        roles: ["admin"],
+        permissions: ["org:manage", "mcp:tools"],
+        org_id: "org_acme_1234",
+        org_name: "Acme Corp",
+        name: "Ada Lovelace",
+        preferred_username: "ada",
+      },
+      privateKey,
+      "test-key-1",
+      "at+jwt",
+    );
+
+    const agentAccessToken = await signJwt(
+      {
+        iss: "https://bouncer.test",
+        sub: "agt_cli_pi_durable",
+        aud: "https://flamingo.semistrict.com/mcp",
+        client_id: "cli_pi_durable",
+        scope: "mcp:read",
+        iat: nowSec,
+        exp: nowSec + 3600,
+        jti: "at_agent_1",
+        actor_type: "agent",
+        role: "member",
+        roles: ["member"],
+        permissions: ["mcp:read"],
+        org_id: "org_acme_1234",
+        org_name: "Acme Corp",
+        name: "Pi Durable",
+        agent_name: "Pi Durable",
+        agent_kind: "pi-durable",
+      },
+      privateKey,
+      "test-key-1",
+      "at+jwt",
+    );
+
+    // ID token (typ: "JWT") MUST be rejected by verifyAccessToken to prevent token confusion
+    const idToken = await signJwt(
+      {
+        iss: "https://bouncer.test",
+        sub: "usr_pairwise_flamingo_1",
+        aud: "https://flamingo.semistrict.com/mcp",
+        client_id: "https://flamingo.semistrict.com",
+        scope: "openid mcp:read",
+        iat: nowSec,
+        exp: nowSec + 3600,
+        role: "admin",
+      },
+      privateKey,
+      "test-key-1",
+      "JWT",
+    );
+
+    let jwksCalls = 0;
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://bouncer.test/.well-known/jwks.json") {
+        jwksCalls++;
+        return new Response(JSON.stringify({ keys: [publicJwk] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+
+    // 1. Direct JWKS verification
+    const userClaims = await verifyAccessTokenWithJwks(
+      userAccessToken,
+      { keys: [publicJwk] },
+      {
+        issuer: "https://bouncer.test",
+        resource: "https://flamingo.semistrict.com/mcp",
+        requiredScopes: ["mcp:read", "mcp:write"],
+      },
+    );
+    expect(userClaims.sub).toBe("usr_pairwise_flamingo_1");
+    expect(userClaims.actor_type).toBe("user");
+    expect(userClaims.org_id).toBe("org_acme_1234");
+    expect(userClaims.preferred_username).toBe("ada");
+
+    // 2. BouncerClient.verifyAccessToken
+    const client = new BouncerClient({
+      issuer: "https://bouncer.test",
+      origin: "https://flamingo.semistrict.com",
+      fetch: mockFetch,
+    });
+    const agentClaims = await client.verifyAccessToken(agentAccessToken, {
+      resource: "https://flamingo.semistrict.com/mcp",
+      requiredScopes: ["mcp:read"],
+    });
+    expect(agentClaims.sub).toBe("agt_cli_pi_durable");
+    expect(agentClaims.actor_type).toBe("agent");
+    expect(agentClaims.agent_kind).toBe("pi-durable");
+    expect(jwksCalls).toBe(1);
+
+    // 3. Standalone verifyAccessToken helper
+    const standaloneClaims = await verifyAccessToken(userAccessToken, {
+      issuer: "https://bouncer.test",
+      audience: "https://flamingo.semistrict.com/mcp",
+      requiredScopes: ["mcp:read"],
+      fetch: mockFetch,
+    });
+    expect(standaloneClaims.client_id).toBe("dcr_claude_code");
+
+    // 4. Rejects missing required scope
+    await expect(
+      client.verifyAccessToken(agentAccessToken, {
+        resource: "https://flamingo.semistrict.com/mcp",
+        requiredScopes: ["mcp:read", "mcp:write"],
+      }),
+    ).rejects.toThrow(/missing required scope/);
+
+    // 5. Rejects mismatched resource / audience
+    await expect(
+      client.verifyAccessToken(userAccessToken, {
+        resource: "https://other.semistrict.com/mcp",
+      }),
+    ).rejects.toThrow(/audience mismatch/);
+
+    // 6. Rejects ID token (typ: "JWT")
+    await expect(
+      client.verifyAccessToken(idToken, {
+        resource: "https://flamingo.semistrict.com/mcp",
+      }),
+    ).rejects.toThrow(/at\+jwt/);
   });
 });

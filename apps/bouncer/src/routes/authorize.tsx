@@ -10,8 +10,11 @@ import {
   Clock,
   EyeOff,
   Globe,
+  KeyRound,
   Loader2,
+  Server,
   ShieldAlert,
+  ShieldCheck,
   User,
   UserCheck,
   XCircle,
@@ -59,6 +62,7 @@ const authorizeSearchSchema = z.object({
   bouncer_policy: z.string().optional(),
   config_id: z.string().optional(),
   organization_id: z.string().optional(),
+  resource: z.string().optional(),
 });
 
 export const Route = createFileRoute("/authorize")({
@@ -100,6 +104,7 @@ function AuthorizePage() {
     if (search.bouncer_policy) params.set("bouncer_policy", search.bouncer_policy);
     if (search.config_id) params.set("config_id", search.config_id);
     if (search.organization_id) params.set("organization_id", search.organization_id);
+    if (search.resource) params.set("resource", search.resource);
     return `/authorize?${params.toString()}`;
   }, [search]);
 
@@ -208,11 +213,29 @@ function AuthorizePage() {
   const offlineAccess = (ctx?.valid ? ctx.effectiveScope : "").split(/\s+/).includes("offline_access");
   const targetUrl = ctx?.valid ? search.redirect_uri || ctx.client.origin : "";
   const hostInfo = useMemo(() => parseHostDisplay(targetUrl), [targetUrl]);
+  const resourceHostInfo = useMemo(
+    () => (ctx?.valid && ctx.resource ? parseHostDisplay(ctx.resource) : null),
+    [ctx],
+  );
+  const isOAuthClient = Boolean(ctx?.valid && (ctx.client.clientKind !== "origin" || ctx.resource));
   const showSeparateDisplayName =
     Boolean(ctx?.valid) &&
     Boolean(ctx?.valid && ctx.client.displayName) &&
     ctx?.valid &&
-    ctx.client.displayName.toLowerCase() !== hostInfo.fullHostname.toLowerCase();
+    (ctx.client.clientKind !== "origin" ||
+      ctx.client.displayName.toLowerCase() !== hostInfo.fullHostname.toLowerCase());
+  const privacyRecipientLabel = resourceHostInfo
+    ? resourceHostInfo.fullHostname
+    : ctx?.valid && ctx.client.clientKind !== "origin"
+      ? ctx.client.displayName
+      : hostInfo.fullHostname;
+  const customOrResourceScopes = useMemo(() => {
+    if (!ctx?.valid) return [];
+    const list = ctx.scopes ?? [];
+    if (ctx.resource || ctx.client.clientKind !== "origin") return list;
+    const hasCustom = list.some((s) => s !== "openid" && s !== "offline_access");
+    return hasCustom ? list : [];
+  }, [ctx]);
 
   return (
     <div className="relative min-h-screen flex flex-col items-center justify-center px-4 py-10 sm:py-12">
@@ -312,6 +335,24 @@ function AuthorizePage() {
                   <EyeOff className="size-3" />
                   Anonymous ID
                 </Badge>
+                {ctx.client.clientKind === "dynamic" && (
+                  <Badge variant="outline" className="gap-1" data-testid="client-kind-badge">
+                    <KeyRound className="size-3" />
+                    Dynamic OAuth Client
+                  </Badge>
+                )}
+                {ctx.client.clientKind === "cimd" && (
+                  <Badge variant="outline" className="gap-1" data-testid="client-kind-badge">
+                    <ShieldCheck className="size-3" />
+                    Verified Client Metadata
+                  </Badge>
+                )}
+                {ctx.client.clientKind === "static" && (
+                  <Badge variant="outline" className="gap-1" data-testid="client-kind-badge">
+                    <KeyRound className="size-3" />
+                    Registered Client
+                  </Badge>
+                )}
                 {ctx.client.accessMode === "waitlist" && (
                   <Badge variant="warning" className="gap-1" data-testid="waitlist-badge">
                     <Clock className="size-3" />
@@ -348,19 +389,73 @@ function AuthorizePage() {
                 )}
               </div>
 
-              <div className="space-y-1.5 min-w-0">
+              <div className="space-y-2 min-w-0">
                 <CardTitle
                   className="text-lg leading-snug break-words"
                   data-testid="authorize-hostname"
                 >
-                  Continue to{" "}
+                  {isOAuthClient ? "Authorize " : "Continue to "}
                   <span className="break-all">
                     {showSeparateDisplayName ? ctx.client.displayName : hostInfo.fullHostname}
                   </span>
                 </CardTitle>
-                <div className="rounded-md border border-border/70 bg-muted/60 px-2.5 py-1.5">
+
+                {ctx.resource && (
+                  <div
+                    className="rounded-md border-2 border-border bg-card px-3 py-2 space-y-1"
+                    data-testid="authorize-resource"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                      <span className="inline-flex items-center gap-1.5">
+                        <Server className="size-3.5" />
+                        Target resource
+                      </span>
+                      {ctx.resourceVerified && (
+                        <Badge
+                          variant="success"
+                          className="text-[10px] px-1.5 py-0"
+                          data-testid="authorize-resource-verified"
+                        >
+                          Verified
+                        </Badge>
+                      )}
+                    </div>
+                    <HostUrlDisplay url={ctx.resource} testId="authorize-resource-url" />
+                  </div>
+                )}
+
+                <div className="rounded-md border border-border/70 bg-muted/60 px-2.5 py-1.5 space-y-0.5">
+                  {ctx.resource && (
+                    <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                      Redirect callback
+                    </div>
+                  )}
                   <HostUrlDisplay url={targetUrl} testId="authorize-full-url" />
                 </div>
+
+                {customOrResourceScopes.length > 0 && (
+                  <div
+                    className="rounded-md border border-border/70 bg-card px-2.5 py-2 space-y-1.5"
+                    data-testid="authorize-scopes"
+                  >
+                    <div className="text-[11px] font-semibold text-muted-foreground">
+                      Requested scopes
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {customOrResourceScopes.map((scope) => (
+                        <Badge
+                          key={scope}
+                          variant="outline"
+                          className="font-mono text-[11px]"
+                          data-testid={`authorize-scope-${scope}`}
+                        >
+                          {scope}
+                        </Badge>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 {hostInfo.isPrivatePublicSuffix && hostInfo.publicSuffix && (
                   <p className="text-[11px] text-muted-foreground leading-snug">
                     Hosted on a shared public-suffix domain (
@@ -374,7 +469,7 @@ function AuthorizePage() {
                 <EyeOff className="size-4 shrink-0 mt-0.5 text-muted-foreground" />
                 <span className="min-w-0 break-words">
                   Your <strong>email address will NOT be shared</strong> —{" "}
-                  <span className="font-mono break-all">{hostInfo.fullHostname}</span>{" "}
+                  <span className="font-mono break-all">{privacyRecipientLabel}</span>{" "}
                   {ctx.client.requestName && ctx.client.requestUsername
                     ? "receives your first & last name, your chosen username, and an anonymous, app-specific ID"
                     : ctx.client.requestName

@@ -153,10 +153,11 @@ export async function generateSigningKeyPair(): Promise<{
 export async function signEs256Jwt(
   payload: Record<string, unknown>,
   privateJwk: PrivateJwk,
+  typ = "JWT",
 ): Promise<string> {
   const header = {
     alg: "ES256",
-    typ: "JWT",
+    typ,
     kid: privateJwk.kid,
   };
   const headerB64 = base64UrlEncode(encoder.encode(JSON.stringify(header)));

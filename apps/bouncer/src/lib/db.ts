@@ -194,3 +194,27 @@ export async function ensureOriginConfigApp(cfgRec: AppConfigRecord): Promise<Ap
     ownerUserId: superadmin.id,
   });
 }
+
+/**
+ * Resolves the canonical AppDO for an RFC 8707 resource origin (e.g. `https://flamingo.semistrict.com`),
+ * preferring an existing config-backed app (`policyHash = ""`) or creating a default open app so
+ * orgs, waitlist, roles, and pairwise `sub` are shared seamlessly with web OIDC logins.
+ */
+export async function ensureResourceApp(resourceOrigin: string): Promise<AppRecord> {
+  const registry = getRegistryStub();
+  const existing = await registry.findPreferredAppByOrigin(resourceOrigin);
+  if (existing) {
+    return existing;
+  }
+  const superadmin = await ensureSuperadminUser();
+  const hostname = new URL(resourceOrigin).hostname;
+  return registry.ensureApp({
+    origin: resourceOrigin,
+    policyHash: "",
+    adminHashes: [],
+    name: hostname,
+    accessMode: "open",
+    allowRememberMe: true,
+    ownerUserId: superadmin.id,
+  });
+}

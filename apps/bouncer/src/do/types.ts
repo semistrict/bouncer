@@ -168,6 +168,7 @@ export interface RefreshTokenRecord {
   policyHash: string;
   configId: string | null;
   adminHash: string | null;
+  resource?: string | null;
   scope: string;
   expiresAt: number;
   createdAt: number;
@@ -196,6 +197,7 @@ export interface AuthCodeRecord {
   policyHash: string;
   configId: string | null;
   adminHash: string | null;
+  resource?: string | null;
   userId: string;
   redirectUri: string;
   scope: string;
@@ -216,6 +218,7 @@ export interface AccessTokenRecord {
   policyHash: string;
   configId: string | null;
   adminHash: string | null;
+  resource?: string | null;
   userId: string;
   scope: string;
   expiresAt: number;
@@ -232,6 +235,7 @@ export interface DeviceCodeRecord {
   policyHash: string;
   configId: string | null;
   adminHash: string | null;
+  resource?: string | null;
   requestAdminHashes: string[];
   scope: string;
   status: string;
@@ -239,6 +243,37 @@ export interface DeviceCodeRecord {
   authTime: number | null;
   expiresAt: number;
   createdAt: number;
+}
+
+export type OAuthClientRegistrationType = "dynamic" | "static";
+export type OAuthClientType = "public" | "confidential";
+export type TokenEndpointAuthMethod = "none" | "client_secret_basic" | "client_secret_post";
+
+export interface OAuthClientRecord {
+  clientId: string;
+  registrationType: OAuthClientRegistrationType;
+  appId: string | null;
+  orgId: string | null;
+  clientName: string;
+  clientType: OAuthClientType;
+  tokenEndpointAuthMethod: TokenEndpointAuthMethod;
+  clientSecretHash: string | null;
+  clientSecretPrefix: string | null;
+  redirectUris: string[];
+  grantTypes: string[];
+  responseTypes: string[];
+  scopes: string[];
+  allowedResources: string[];
+  role: string;
+  roles: string[];
+  permissions: string[];
+  agentName: string | null;
+  agentKind: string | null;
+  metadata: MetadataMap;
+  createdByUserId: string | null;
+  revokedAt: number | null;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface DevOutboxRecord {

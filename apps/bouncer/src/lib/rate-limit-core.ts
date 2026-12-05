@@ -14,6 +14,7 @@ export const RATE_LIMITS = {
   oauthUserInfoIp: { max: 300, windowMs: RATE_LIMIT_WINDOW_MS },
   oauthRevokeIp: { max: 120, windowMs: RATE_LIMIT_WINDOW_MS },
   oauthLogoutIp: { max: 120, windowMs: RATE_LIMIT_WINDOW_MS },
+  oauthRegisterIp: { max: 40, windowMs: CONFIG_CREATE_WINDOW_MS },
 
   // Severe limits on creating NEW server-side configurations (1-hour windows)
   configCreateIp: { max: 10, windowMs: CONFIG_CREATE_WINDOW_MS },

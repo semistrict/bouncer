@@ -20,6 +20,7 @@ export interface OidcDiscoveryDocument {
   issuer: string;
   authorization_endpoint: string;
   token_endpoint: string;
+  registration_endpoint?: string;
   device_authorization_endpoint?: string;
   userinfo_endpoint: string;
   jwks_uri: string;
@@ -32,6 +33,7 @@ export interface OidcDiscoveryDocument {
   scopes_supported: string[];
   token_endpoint_auth_methods_supported: string[];
   code_challenge_methods_supported: string[];
+  client_id_metadata_document_supported?: boolean;
   claims_supported: string[];
 }
 
@@ -73,6 +75,137 @@ export interface BouncerIdTokenClaims {
   /** Individual salted admin hash (legacy `bouncer_policy` mode). */
   admin_hash?: string;
   [key: string]: unknown;
+}
+
+/**
+ * Verified claims from an ES256 JWT access token (`typ: "at+jwt"`) issued by Bouncer
+ * for an RFC 8707 `resource` or `client_credentials` grant.
+ */
+export interface BouncerAccessTokenClaims {
+  iss: string;
+  /** Pairwise user ID (`usr_...`) for users, or stable agent ID (`agt_...`) for `client_credentials`. */
+  sub: string;
+  /** RFC 8707 target resource URI / audience (e.g. `"https://flamingo.semistrict.com/mcp"`). */
+  aud: string | string[];
+  /** OAuth 2.1 `client_id` that obtained this token. */
+  client_id: string;
+  /** Space-separated granted scope string. */
+  scope: string;
+  exp: number;
+  iat: number;
+  jti?: string;
+  /** Whether the token represents a human user or a headless `client_credentials` agent. */
+  actor_type: "user" | "agent";
+  /** Primary role slug. */
+  role: string;
+  /** All assigned role slugs. */
+  roles?: string[];
+  /** Flattened permission slugs resolved from roles + client permissions. */
+  permissions?: string[];
+  /** Active organization ID, if scoped to an organization. */
+  org_id?: string;
+  /** Active organization display name, if scoped to an organization. */
+  org_name?: string;
+  /** Display name (user full name or agent display name). */
+  name?: string;
+  given_name?: string;
+  family_name?: string;
+  /** Per-app username (for users) or agent handle. */
+  preferred_username?: string;
+  /** Optional agent display name (for `actor_type === "agent"`). */
+  agent_name?: string;
+  /** Optional agent kind / runtime (e.g. `"pi-durable"`). */
+  agent_kind?: string;
+  waitlisted?: boolean;
+  [key: string]: unknown;
+}
+
+export interface VerifyAccessTokenOptions {
+  /** Expected audience (`aud`) or list of accepted audiences. */
+  audience?: string | string[];
+  /** Alias for `audience` (RFC 8707 resource URI, e.g. `"https://flamingo.semistrict.com/mcp"`). */
+  resource?: string | string[];
+  /** Optional scopes that MUST all be present in the token's `scope` claim. */
+  requiredScopes?: string[];
+  /** Clock skew tolerance in seconds (default `60`). */
+  clockSkewSec?: number;
+  /** Optional current Unix timestamp in seconds (for deterministic tests). */
+  nowSec?: number;
+}
+
+export interface StandaloneVerifyAccessTokenOptions extends VerifyAccessTokenOptions {
+  /** Expected Bouncer issuer URL (defaults to `https://bouncer.semistrict.com`). */
+  issuer?: string;
+  /** Optional pre-fetched JWKS document (skips network fetch if provided). */
+  jwks?: JwksDocument;
+  /** Optional custom `fetch` implementation. */
+  fetch?: typeof fetch;
+  /** In-memory JWKS cache TTL in milliseconds (default 300000 = 5 minutes). */
+  jwksCacheTtlMs?: number;
+}
+
+export interface BouncerOAuthClient {
+  object: "oauth_client";
+  client_id: string;
+  registration_type: "static" | "dynamic";
+  app_id: string | null;
+  org_id: string | null;
+  client_name: string;
+  client_type: "public" | "confidential";
+  token_endpoint_auth_method: "none" | "client_secret_basic" | "client_secret_post";
+  client_secret_prefix: string | null;
+  /** Present only once upon creation or secret rotation for confidential clients. */
+  client_secret?: string;
+  redirect_uris: string[];
+  grant_types: string[];
+  response_types: string[];
+  scopes: string[];
+  scope: string;
+  allowed_resources: string[];
+  role: string;
+  roles: string[];
+  permissions: string[];
+  agent_name: string | null;
+  agent_kind: string | null;
+  metadata: BouncerMetadata;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface CreateStaticClientParams {
+  client_id?: string;
+  client_name: string;
+  client_type?: "public" | "confidential";
+  token_endpoint_auth_method?: "none" | "client_secret_basic" | "client_secret_post";
+  org_id?: string | null;
+  redirect_uris?: string[];
+  grant_types?: string[];
+  scopes?: string[];
+  scope?: string;
+  allowed_resources?: string[];
+  role?: string;
+  roles?: string[];
+  permissions?: string[];
+  agent_name?: string | null;
+  agent_kind?: string | null;
+  metadata?: BouncerMetadata;
+}
+
+export interface UpdateStaticClientParams {
+  client_name?: string;
+  org_id?: string | null;
+  redirect_uris?: string[];
+  grant_types?: string[];
+  scopes?: string[];
+  scope?: string;
+  allowed_resources?: string[];
+  role?: string;
+  roles?: string[];
+  permissions?: string[];
+  agent_name?: string | null;
+  agent_kind?: string | null;
+  metadata?: BouncerMetadata;
+  rotate_secret?: boolean;
 }
 
 export interface BouncerUser {

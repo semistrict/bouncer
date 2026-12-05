@@ -20,8 +20,13 @@ import {
   type DeviceCodeRecord,
   type LoginTransferRecord,
   type MagicChallengeRecord,
+  type MetadataMap,
+  type OAuthClientRecord,
+  type OAuthClientRegistrationType,
+  type OAuthClientType,
   type SigningKeyRecord,
   type StoredAppConfigPayload,
+  type TokenEndpointAuthMethod,
   type UserProfileRecord,
 } from "./types";
 
@@ -85,8 +90,79 @@ function toAppConfigRecord(row: typeof schema.appConfigs.$inferSelect): AppConfi
       defaultRole: parsed.defaultRole || "member",
       multipleRoles: Boolean(parsed.multipleRoles),
       roles: parsed.roles && typeof parsed.roles === "object" ? parsed.roles : {},
+      requestName: Boolean(parsed.requestName),
+      requestUsername: Boolean(parsed.requestUsername),
+      minAge: typeof parsed.minAge === "number" ? parsed.minAge : null,
     },
     createdAt: row.createdAt,
+  };
+}
+
+function parseStringArray(raw: string | null | undefined, fallback: string[] = []): string[] {
+  if (!raw) return [...fallback];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((v): v is string => typeof v === "string")
+      : [...fallback];
+  } catch {
+    return [...fallback];
+  }
+}
+
+function parseMetadataMap(raw: string | null | undefined): MetadataMap {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: MetadataMap = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (v === null || typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+        out[k] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function toOAuthClientRecord(row: typeof schema.oauthClients.$inferSelect): OAuthClientRecord {
+  return {
+    clientId: row.clientId,
+    registrationType:
+      row.registrationType === "static"
+        ? ("static" as OAuthClientRegistrationType)
+        : ("dynamic" as OAuthClientRegistrationType),
+    appId: row.appId ?? null,
+    orgId: row.orgId ?? null,
+    clientName: row.clientName,
+    clientType:
+      row.clientType === "confidential"
+        ? ("confidential" as OAuthClientType)
+        : ("public" as OAuthClientType),
+    tokenEndpointAuthMethod:
+      row.tokenEndpointAuthMethod === "client_secret_basic" ||
+      row.tokenEndpointAuthMethod === "client_secret_post"
+        ? (row.tokenEndpointAuthMethod as TokenEndpointAuthMethod)
+        : ("none" as TokenEndpointAuthMethod),
+    clientSecretHash: row.clientSecretHash ?? null,
+    clientSecretPrefix: row.clientSecretPrefix ?? null,
+    redirectUris: parseStringArray(row.redirectUrisJson, []),
+    grantTypes: parseStringArray(row.grantTypesJson, ["authorization_code", "refresh_token"]),
+    responseTypes: parseStringArray(row.responseTypesJson, ["code"]),
+    scopes: parseStringArray(row.scopesJson, []),
+    allowedResources: parseStringArray(row.allowedResourcesJson, []),
+    role: row.role || "member",
+    roles: parseStringArray(row.rolesJson, [row.role || "member"]),
+    permissions: parseStringArray(row.permissionsJson, []),
+    agentName: row.agentName ?? null,
+    agentKind: row.agentKind ?? null,
+    metadata: parseMetadataMap(row.metadataJson),
+    createdByUserId: row.createdByUserId ?? null,
+    revokedAt: row.revokedAt ?? null,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
   };
 }
 
@@ -493,6 +569,25 @@ export class RegistryDO extends DurableObject<Env> {
     return row ? toAppRecord(row) : null;
   }
 
+  async findPreferredAppByOrigin(origin: string): Promise<AppRecord | null> {
+    const canonical = this.db
+      .select()
+      .from(schema.appsIndex)
+      .where(and(eq(schema.appsIndex.origin, origin), eq(schema.appsIndex.policyHash, "")))
+      .limit(1)
+      .get();
+    if (canonical) return toAppRecord(canonical);
+
+    const latest = this.db
+      .select()
+      .from(schema.appsIndex)
+      .where(eq(schema.appsIndex.origin, origin))
+      .orderBy(desc(schema.appsIndex.updatedAt))
+      .limit(1)
+      .get();
+    return latest ? toAppRecord(latest) : null;
+  }
+
   async listApps(): Promise<AppRecord[]> {
     const rows = this.db
       .select()
@@ -614,6 +709,7 @@ export class RegistryDO extends DurableObject<Env> {
     await this.env.APP_DO.getByName(appId).destroy();
     this.db.delete(schema.appsIndex).where(eq(schema.appsIndex.id, appId)).run();
     this.db.delete(schema.pendingInvites).where(eq(schema.pendingInvites.appId, appId)).run();
+    this.db.delete(schema.oauthClients).where(eq(schema.oauthClients.appId, appId)).run();
   }
 
   // --- Session Index (routes tokenHash -> UserDO) ---
@@ -892,6 +988,7 @@ export class RegistryDO extends DurableObject<Env> {
         policyHash: input.policyHash,
         configId: input.configId ?? null,
         adminHash: input.adminHash ?? null,
+        resource: input.resource ?? null,
         userId: input.userId,
         redirectUri: input.redirectUri,
         scope: input.scope,
@@ -919,6 +1016,7 @@ export class RegistryDO extends DurableObject<Env> {
       orgId: row.orgId ?? null,
       configId: row.configId ?? null,
       adminHash: row.adminHash ?? null,
+      resource: row.resource ?? null,
       rememberMe: row.rememberMe === 1,
     };
   }
@@ -953,6 +1051,7 @@ export class RegistryDO extends DurableObject<Env> {
         policyHash: input.policyHash,
         configId: input.configId ?? null,
         adminHash: input.adminHash ?? null,
+        resource: input.resource ?? null,
         userId: input.userId,
         scope: input.scope,
         expiresAt: input.expiresAt,
@@ -977,7 +1076,13 @@ export class RegistryDO extends DurableObject<Env> {
       .limit(1)
       .get();
     return row
-      ? { ...row, orgId: row.orgId ?? null, configId: row.configId ?? null, adminHash: row.adminHash ?? null }
+      ? {
+          ...row,
+          orgId: row.orgId ?? null,
+          configId: row.configId ?? null,
+          adminHash: row.adminHash ?? null,
+          resource: row.resource ?? null,
+        }
       : null;
   }
 
@@ -1008,6 +1113,7 @@ export class RegistryDO extends DurableObject<Env> {
         policyHash: input.policyHash,
         configId: input.configId ?? null,
         adminHash: input.adminHash ?? null,
+        resource: input.resource ?? null,
         requestAdminHashesJson: JSON.stringify(input.requestAdminHashes ?? []),
         scope: input.scope,
         status: input.status,
@@ -1032,6 +1138,7 @@ export class RegistryDO extends DurableObject<Env> {
           orgId: row.orgId ?? null,
           configId: row.configId ?? null,
           adminHash: row.adminHash ?? null,
+          resource: row.resource ?? null,
           requestAdminHashes: JSON.parse(row.requestAdminHashesJson || "[]") as string[],
         }
       : null;
@@ -1050,6 +1157,7 @@ export class RegistryDO extends DurableObject<Env> {
           orgId: row.orgId ?? null,
           configId: row.configId ?? null,
           adminHash: row.adminHash ?? null,
+          resource: row.resource ?? null,
           requestAdminHashes: JSON.parse(row.requestAdminHashesJson || "[]") as string[],
         }
       : null;
@@ -1259,6 +1367,7 @@ export class RegistryDO extends DurableObject<Env> {
       .delete(schema.pendingOrgMemberships)
       .where(eq(schema.pendingOrgMemberships.orgId, orgId))
       .run();
+    this.db.delete(schema.oauthClients).where(eq(schema.oauthClients.orgId, orgId)).run();
   }
 
   async registerInvitationIndex(input: {
@@ -1317,5 +1426,178 @@ export class RegistryDO extends DurableObject<Env> {
         ),
       )
       .run();
+  }
+
+  // --- OAuth 2.1 Clients (Dynamic RFC 7591 & Pre-Registered Static Clients) ---
+
+  async createOAuthClient(input: OAuthClientRecord): Promise<{ ok: true; record: OAuthClientRecord } | { ok: false; conflict: true }> {
+    const existing = this.db
+      .select({ clientId: schema.oauthClients.clientId })
+      .from(schema.oauthClients)
+      .where(eq(schema.oauthClients.clientId, input.clientId))
+      .limit(1)
+      .get();
+    if (existing) {
+      return { ok: false, conflict: true };
+    }
+
+    this.db
+      .insert(schema.oauthClients)
+      .values({
+        clientId: input.clientId,
+        registrationType: input.registrationType,
+        appId: input.appId,
+        orgId: input.orgId,
+        clientName: input.clientName,
+        clientType: input.clientType,
+        tokenEndpointAuthMethod: input.tokenEndpointAuthMethod,
+        clientSecretHash: input.clientSecretHash,
+        clientSecretPrefix: input.clientSecretPrefix,
+        redirectUrisJson: JSON.stringify(input.redirectUris),
+        grantTypesJson: JSON.stringify(input.grantTypes),
+        responseTypesJson: JSON.stringify(input.responseTypes),
+        scopesJson: JSON.stringify(input.scopes),
+        allowedResourcesJson: JSON.stringify(input.allowedResources),
+        role: input.role,
+        rolesJson: JSON.stringify(input.roles),
+        permissionsJson: JSON.stringify(input.permissions),
+        agentName: input.agentName,
+        agentKind: input.agentKind,
+        metadataJson: JSON.stringify(input.metadata),
+        createdByUserId: input.createdByUserId,
+        revokedAt: input.revokedAt,
+        createdAt: input.createdAt,
+        updatedAt: input.updatedAt,
+      })
+      .run();
+
+    return { ok: true, record: input };
+  }
+
+  async getOAuthClient(clientId: string): Promise<OAuthClientRecord | null> {
+    const row = this.db
+      .select()
+      .from(schema.oauthClients)
+      .where(eq(schema.oauthClients.clientId, clientId))
+      .limit(1)
+      .get();
+    return row ? toOAuthClientRecord(row) : null;
+  }
+
+  async listOAuthClients(filter: {
+    appId?: string;
+    orgId?: string;
+    registrationType?: OAuthClientRegistrationType;
+  }): Promise<OAuthClientRecord[]> {
+    const conditions = [isNull(schema.oauthClients.revokedAt)];
+    if (filter.appId) conditions.push(eq(schema.oauthClients.appId, filter.appId));
+    if (filter.orgId) conditions.push(eq(schema.oauthClients.orgId, filter.orgId));
+    if (filter.registrationType) {
+      conditions.push(eq(schema.oauthClients.registrationType, filter.registrationType));
+    }
+
+    const rows = this.db
+      .select()
+      .from(schema.oauthClients)
+      .where(and(...conditions))
+      .orderBy(desc(schema.oauthClients.createdAt))
+      .limit(200)
+      .all();
+
+    return rows.map(toOAuthClientRecord);
+  }
+
+  async updateOAuthClient(
+    clientId: string,
+    patch: Partial<{
+      clientName: string;
+      orgId: string | null;
+      clientType: OAuthClientType;
+      tokenEndpointAuthMethod: TokenEndpointAuthMethod;
+      clientSecretHash: string | null;
+      clientSecretPrefix: string | null;
+      redirectUris: string[];
+      grantTypes: string[];
+      responseTypes: string[];
+      scopes: string[];
+      allowedResources: string[];
+      role: string;
+      roles: string[];
+      permissions: string[];
+      agentName: string | null;
+      agentKind: string | null;
+      metadata: MetadataMap;
+    }>,
+  ): Promise<OAuthClientRecord | null> {
+    const existing = this.db
+      .select()
+      .from(schema.oauthClients)
+      .where(and(eq(schema.oauthClients.clientId, clientId), isNull(schema.oauthClients.revokedAt)))
+      .limit(1)
+      .get();
+    if (!existing) return null;
+
+    const now = Date.now();
+    this.db
+      .update(schema.oauthClients)
+      .set({
+        ...(patch.clientName !== undefined ? { clientName: patch.clientName } : {}),
+        ...(patch.orgId !== undefined ? { orgId: patch.orgId } : {}),
+        ...(patch.clientType !== undefined ? { clientType: patch.clientType } : {}),
+        ...(patch.tokenEndpointAuthMethod !== undefined
+          ? { tokenEndpointAuthMethod: patch.tokenEndpointAuthMethod }
+          : {}),
+        ...(patch.clientSecretHash !== undefined
+          ? { clientSecretHash: patch.clientSecretHash }
+          : {}),
+        ...(patch.clientSecretPrefix !== undefined
+          ? { clientSecretPrefix: patch.clientSecretPrefix }
+          : {}),
+        ...(patch.redirectUris !== undefined
+          ? { redirectUrisJson: JSON.stringify(patch.redirectUris) }
+          : {}),
+        ...(patch.grantTypes !== undefined
+          ? { grantTypesJson: JSON.stringify(patch.grantTypes) }
+          : {}),
+        ...(patch.responseTypes !== undefined
+          ? { responseTypesJson: JSON.stringify(patch.responseTypes) }
+          : {}),
+        ...(patch.scopes !== undefined ? { scopesJson: JSON.stringify(patch.scopes) } : {}),
+        ...(patch.allowedResources !== undefined
+          ? { allowedResourcesJson: JSON.stringify(patch.allowedResources) }
+          : {}),
+        ...(patch.role !== undefined ? { role: patch.role } : {}),
+        ...(patch.roles !== undefined ? { rolesJson: JSON.stringify(patch.roles) } : {}),
+        ...(patch.permissions !== undefined
+          ? { permissionsJson: JSON.stringify(patch.permissions) }
+          : {}),
+        ...(patch.agentName !== undefined ? { agentName: patch.agentName } : {}),
+        ...(patch.agentKind !== undefined ? { agentKind: patch.agentKind } : {}),
+        ...(patch.metadata !== undefined ? { metadataJson: JSON.stringify(patch.metadata) } : {}),
+        updatedAt: now,
+      })
+      .where(eq(schema.oauthClients.clientId, clientId))
+      .run();
+
+    const updated = this.db
+      .select()
+      .from(schema.oauthClients)
+      .where(eq(schema.oauthClients.clientId, clientId))
+      .limit(1)
+      .get();
+    return updated ? toOAuthClientRecord(updated) : null;
+  }
+
+  async deleteOAuthClient(clientId: string): Promise<boolean> {
+    const existing = this.db
+      .select({ clientId: schema.oauthClients.clientId })
+      .from(schema.oauthClients)
+      .where(eq(schema.oauthClients.clientId, clientId))
+      .limit(1)
+      .get();
+    if (!existing) return false;
+
+    this.db.delete(schema.oauthClients).where(eq(schema.oauthClients.clientId, clientId)).run();
+    return true;
   }
 }

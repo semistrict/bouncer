@@ -2,6 +2,7 @@ import type {
   AccessDecision,
   AppConfigRecord,
   AppRecord,
+  OAuthClientRecord,
   StoredAppConfigPayload,
   UserProfileRecord,
 } from "@/do";
@@ -11,6 +12,7 @@ import { getAppConfigByIdCached } from "./config-store";
 import {
   computePairwiseSub,
   randomBytes,
+  randomId,
   randomToken,
   sha256Base64Url,
   signEs256Jwt,
@@ -19,14 +21,29 @@ import {
 import {
   ensureOriginConfigApp,
   ensureOriginPolicyApp,
+  ensureResourceApp,
   ensureSigningKey,
   getAppStub,
   getIssuer,
   getMembershipStub,
+  getOrgStub,
   getRegistryStub,
   getUserStub,
   isSuperadminEmail,
 } from "./db";
+import {
+  type ExtractedClientAuth,
+  OAuthClientError,
+  authenticateRegisteredClient,
+  fetchClientMetadataDocument,
+  fetchProtectedResourceMetadata,
+  isCimdClientId,
+  isValidOAuthRedirectUri,
+  normalizeResourceUri,
+  parseScopeList,
+  redirectUriMatchesRegistered,
+  resourceMatchesAllowed,
+} from "./oauth-clients";
 import {
   type ComputedPolicy,
   computePolicy,
@@ -48,8 +65,11 @@ export const ORG_ID_PATTERN = /^org_[a-zA-Z0-9_-]{8,64}$/;
 
 export type OriginApp = AppRecord;
 
+export type OAuthClientKind = "origin" | "cimd" | "dynamic" | "static";
+
 export interface ResolvedOriginClient {
   clientId: string;
+  clientKind: OAuthClientKind;
   origin: string;
   hostname: string;
   displayName: string;
@@ -57,6 +77,13 @@ export interface ResolvedOriginClient {
   configId: string | null;
   config: StoredAppConfigPayload | null;
   app: OriginApp;
+  resource: string | null;
+  resourceOrigin: string | null;
+  resourceVerified: boolean;
+  grantTypes: string[];
+  allowedScopes: string[];
+  pinnedOrgId: string | null;
+  registeredClient?: OAuthClientRecord | null;
 }
 
 export interface OidcAuthorizeRequest {
@@ -74,6 +101,7 @@ export interface OidcAuthorizeRequest {
   bouncerPolicy: string | null;
   configId?: string | null;
   organizationId?: string | null;
+  resource?: string | null;
 }
 
 export interface TokenResponsePayload {
@@ -81,7 +109,7 @@ export interface TokenResponsePayload {
   token_type: "Bearer";
   expires_in: number;
   scope: string;
-  id_token: string;
+  id_token?: string;
   refresh_token?: string;
 }
 
@@ -133,11 +161,52 @@ export function isValidRedirectUri(uri: string): boolean {
   }
 }
 
-export function normalizeScopes(requestedScope: string | null | undefined): string {
-  const parts = (requestedScope || "openid").split(/\s+/).filter(Boolean);
+export function normalizeScopes(
+  requestedScope: string | null | undefined,
+  options?: {
+    preserveExact?: boolean;
+    allowedScopes?: string[];
+    defaultScope?: string;
+  },
+): string {
+  const defaultScope = options?.defaultScope ?? "openid";
+  if (!requestedScope || !requestedScope.trim()) {
+    return defaultScope;
+  }
+
+  let parsed: string[];
+  try {
+    parsed = parseScopeList(requestedScope);
+  } catch (err) {
+    if (err instanceof OAuthClientError) {
+      throw new OAuthError(err.errorCode, err.errorDescription, err.status);
+    }
+    throw err;
+  }
+
+  if (parsed.length === 0) {
+    return defaultScope;
+  }
+
+  if (options?.allowedScopes && options.allowedScopes.length > 0) {
+    const allowSet = new Set(["openid", "offline_access", ...options.allowedScopes]);
+    for (const s of parsed) {
+      if (!allowSet.has(s)) {
+        throw new OAuthError(
+          "invalid_scope",
+          `Requested scope "${s}" is not permitted for this client`,
+        );
+      }
+    }
+  }
+
+  if (options?.preserveExact) {
+    return parsed.join(" ");
+  }
+
   const out = new Set<string>(["openid"]);
-  if (parts.includes("offline_access")) {
-    out.add("offline_access");
+  for (const s of parsed) {
+    out.add(s);
   }
   return Array.from(out).join(" ");
 }
@@ -246,89 +315,371 @@ export async function evaluateUserAgainstStoredConfig(
   };
 }
 
+async function loadAppWithVerifiedResourcePolicy(
+  resourceOrigin: string,
+  resourceUri?: string | null,
+  expectedIssuer?: string,
+): Promise<{
+  app: OriginApp;
+  configId: string | null;
+  config: StoredAppConfigPayload | null;
+  policy: ComputedPolicy;
+  resourceVerified: boolean;
+}> {
+  const app = await ensureResourceApp(resourceOrigin);
+
+  // Never blindly trust unauthenticated POST /oauth/config rows for an MCP `resource` flow.
+  // Instead, discover origin-authoritative metadata over HTTPS via RFC 9728
+  // `/.well-known/oauth-protected-resource` (or `/.well-known/bouncer.json`) with SSRF protection.
+  const prm = resourceUri
+    ? await fetchProtectedResourceMetadata(resourceUri, { expectedIssuer })
+    : null;
+
+  if (prm?.bouncer) {
+    if (prm.bouncer.configId) {
+      const cfgRec = await getAppConfigByIdCached(prm.bouncer.configId);
+      if (cfgRec && cfgRec.origin === resourceOrigin) {
+        const policy = await storedConfigToComputedPolicy(resourceOrigin, cfgRec.config);
+        return {
+          app,
+          configId: cfgRec.id,
+          config: cfgRec.config,
+          policy,
+          resourceVerified: true,
+        };
+      }
+    }
+
+    const verifiedCfg: StoredAppConfigPayload = {
+      waitlist: prm.bouncer.waitlist ?? false,
+      waitlistMode: prm.bouncer.waitlistMode ?? "bouncer",
+      admins: [],
+      allowedDomains: [],
+      orgs: prm.bouncer.orgs ?? app.policyConfig.orgs,
+      defaultRole: prm.bouncer.defaultRole ?? app.policyConfig.defaultRole ?? "member",
+      multipleRoles: prm.bouncer.multipleRoles ?? app.policyConfig.multipleRoles,
+      roles: prm.bouncer.roles ?? app.policyConfig.roles,
+      requestName: prm.bouncer.requestName ?? false,
+      requestUsername: prm.bouncer.requestUsername ?? false,
+      minAge: prm.bouncer.minAge ?? null,
+    };
+    const policy = await storedConfigToComputedPolicy(resourceOrigin, verifiedCfg);
+    return {
+      app,
+      configId: null,
+      config: verifiedCfg,
+      policy,
+      resourceVerified: true,
+    };
+  }
+
+  // Fallback when origin has no `bouncer` well-known block (e.g. loopback dev or basic MCP resource):
+  // never trust unverified caller-posted `admins` or `waitlist` from `activeConfigId`.
+  const safePolicy = await computePolicy({
+    waitlist: false,
+    adminHashes: [],
+    allowedDomainHashes: [],
+    waitlistMode: "bouncer",
+    orgs: app.policyConfig.orgs,
+    defaultRole: app.policyConfig.defaultRole,
+    multipleRoles: app.policyConfig.multipleRoles,
+    roles: app.policyConfig.roles,
+  });
+  return {
+    app,
+    configId: null,
+    config: null,
+    policy: safePolicy,
+    resourceVerified: Boolean(prm),
+  };
+}
+
 export async function resolveOidcClient(
   clientId: string,
   redirectUri: string,
   encodedPolicy: string | null,
   configId?: string | null,
+  rawResource?: string | null,
+  request?: Request,
 ): Promise<ResolvedOriginClient> {
-  if (!clientId) {
+  if (!clientId || !clientId.trim()) {
     throw new OAuthError("invalid_request", "Missing client_id");
   }
-  const originInfo = parseOriginClientId(clientId);
-  if (!originInfo) {
-    throw new OAuthError(
-      "invalid_client",
-      "client_id must be a valid origin URL (e.g. https://myapp.com or http://127.0.0.1).",
-    );
-  }
-  if (!redirectUri || !isValidRedirectUri(redirectUri)) {
-    throw new OAuthError("invalid_request", "Invalid or missing redirect_uri");
-  }
+  const trimmedClientId = clientId.trim();
+  const expectedIssuer = getIssuer(request);
 
-  const parsedRedirect = new URL(redirectUri);
-  // RFC 8252: for loopback clients (`http://127.0.0.1` or `http://localhost` with no port),
-  // allow any ephemeral port on the exact same loopback hostname.
-  const redirectMatches = originInfo.isLoopbackNoPort
-    ? parsedRedirect.protocol === "http:" && parsedRedirect.hostname === originInfo.hostname
-    : parsedRedirect.origin === originInfo.origin;
-
-  if (!redirectMatches) {
-    throw new OAuthError(
-      "invalid_request",
-      "redirect_uri must have the exact same origin as client_id.",
-    );
-  }
-
-  if (configId) {
-    const cfgRec = await getAppConfigByIdCached(configId);
-    if (!cfgRec || cfgRec.origin !== originInfo.origin) {
+  let resource: string | null = null;
+  let resourceOrigin: string | null = null;
+  if (rawResource && rawResource.trim()) {
+    const normalized = normalizeResourceUri(rawResource);
+    if (!normalized) {
       throw new OAuthError(
-        "invalid_request",
-        "Unknown or mismatched config_id for this client_id",
+        "invalid_target",
+        "Invalid RFC 8707 resource parameter (must be an https:// or loopback http:// URI without fragment)",
       );
     }
-    const [policy, app] = await Promise.all([
-      storedConfigToComputedPolicy(originInfo.origin, cfgRec.config),
-      ensureOriginConfigApp(cfgRec),
-    ]);
+    resource = normalized;
+    resourceOrigin = new URL(normalized).origin;
+  }
+
+  // 1. Origin-based client (Bouncer zero-registration OIDC mode)
+  const originInfo = parseOriginClientId(trimmedClientId);
+  if (originInfo) {
+    if (!redirectUri || !isValidRedirectUri(redirectUri)) {
+      throw new OAuthError("invalid_request", "Invalid or missing redirect_uri");
+    }
+
+    const parsedRedirect = new URL(redirectUri);
+    // RFC 8252: for loopback clients (`http://127.0.0.1` or `http://localhost` with no port),
+    // allow any ephemeral port on the exact same loopback hostname.
+    const redirectMatches = originInfo.isLoopbackNoPort
+      ? parsedRedirect.protocol === "http:" && parsedRedirect.hostname === originInfo.hostname
+      : parsedRedirect.origin === originInfo.origin;
+
+    if (!redirectMatches) {
+      throw new OAuthError(
+        "invalid_request",
+        "redirect_uri must have the exact same origin as client_id.",
+      );
+    }
+
+    if (resourceOrigin && resourceOrigin !== originInfo.origin) {
+      const target = await loadAppWithVerifiedResourcePolicy(
+        resourceOrigin,
+        resource,
+        expectedIssuer,
+      );
+      return {
+        clientId: originInfo.origin,
+        clientKind: "origin",
+        origin: originInfo.origin,
+        hostname: originInfo.hostname,
+        displayName: originInfo.hostname,
+        policy: target.policy,
+        configId: target.configId,
+        config: target.config,
+        app: target.app,
+        resource,
+        resourceOrigin,
+        resourceVerified: target.resourceVerified,
+        grantTypes: ["authorization_code", "refresh_token"],
+        allowedScopes: [],
+        pinnedOrgId: null,
+      };
+    }
+
+    if (configId) {
+      const cfgRec = await getAppConfigByIdCached(configId);
+      if (!cfgRec || cfgRec.origin !== originInfo.origin) {
+        throw new OAuthError(
+          "invalid_request",
+          "Unknown or mismatched config_id for this client_id",
+        );
+      }
+      const [policy, app] = await Promise.all([
+        storedConfigToComputedPolicy(originInfo.origin, cfgRec.config),
+        ensureOriginConfigApp(cfgRec),
+      ]);
+      return {
+        clientId: originInfo.origin,
+        clientKind: "origin",
+        origin: originInfo.origin,
+        hostname: originInfo.hostname,
+        displayName: app.name || originInfo.hostname,
+        policy,
+        configId: cfgRec.id,
+        config: cfgRec.config,
+        app,
+        resource,
+        resourceOrigin,
+        resourceVerified: false,
+        grantTypes: ["authorization_code", "refresh_token"],
+        allowedScopes: [],
+        pinnedOrgId: null,
+      };
+    }
+
+    let policy: ComputedPolicy;
+    try {
+      policy = await parseAndVerifyEncodedPolicy(encodedPolicy);
+    } catch (err) {
+      throw new OAuthError(
+        "invalid_request",
+        err instanceof Error ? err.message : "Invalid bouncer_policy",
+      );
+    }
+
+    const app = await ensureOriginPolicyApp(originInfo.origin, policy);
+
     return {
       clientId: originInfo.origin,
+      clientKind: "origin",
       origin: originInfo.origin,
       hostname: originInfo.hostname,
       displayName: app.name || originInfo.hostname,
       policy,
-      configId: cfgRec.id,
-      config: cfgRec.config,
+      configId: null,
+      config: null,
       app,
+      resource,
+      resourceOrigin,
+      resourceVerified: false,
+      grantTypes: ["authorization_code", "refresh_token"],
+      allowedScopes: [],
+      pinnedOrgId: null,
     };
   }
 
-  let policy: ComputedPolicy;
-  try {
-    policy = await parseAndVerifyEncodedPolicy(encodedPolicy);
-  } catch (err) {
+  // 2. Client ID Metadata Document (CIMD — https:// URL with non-root path)
+  if (isCimdClientId(trimmedClientId)) {
+    let cimd;
+    try {
+      cimd = await fetchClientMetadataDocument(trimmedClientId);
+    } catch (err) {
+      if (err instanceof OAuthClientError) {
+        throw new OAuthError(err.errorCode, err.errorDescription, err.status);
+      }
+      throw new OAuthError(
+        "invalid_client",
+        err instanceof Error ? err.message : "Failed to validate client metadata document",
+      );
+    }
+
+    if (!cimd.grantTypes.includes("authorization_code")) {
+      throw new OAuthError(
+        "unauthorized_client",
+        "Client metadata document does not allow authorization_code grant",
+      );
+    }
+    if (!redirectUri || !isValidOAuthRedirectUri(redirectUri)) {
+      throw new OAuthError("invalid_request", "Invalid or missing redirect_uri");
+    }
+    if (!redirectUriMatchesRegistered(redirectUri, cimd.redirectUris)) {
+      throw new OAuthError(
+        "invalid_request",
+        "redirect_uri is not in the client metadata document redirect_uris allowlist",
+      );
+    }
+
+    const cimdOrigin = new URL(trimmedClientId).origin;
+    const targetOrigin = resourceOrigin ?? cimdOrigin;
+    const target = await loadAppWithVerifiedResourcePolicy(
+      targetOrigin,
+      resource,
+      expectedIssuer,
+    );
+
+    return {
+      clientId: trimmedClientId,
+      clientKind: "cimd",
+      origin: cimdOrigin,
+      hostname: new URL(trimmedClientId).hostname,
+      displayName: cimd.clientName,
+      policy: target.policy,
+      configId: target.configId,
+      config: target.config,
+      app: target.app,
+      resource,
+      resourceOrigin,
+      resourceVerified: target.resourceVerified,
+      grantTypes: cimd.grantTypes,
+      allowedScopes: cimd.scopes,
+      pinnedOrgId: null,
+    };
+  }
+
+  // 3. Registered OAuth Client (RFC 7591 Dynamic Client or Pre-Registered Static Client)
+  const registered = await getRegistryStub().getOAuthClient(trimmedClientId);
+  if (!registered || registered.revokedAt !== null) {
+    throw new OAuthError(
+      "invalid_client",
+      "Unknown client_id. Pass an origin URL, a Client ID Metadata Document URL, or a registered client_id.",
+    );
+  }
+  if (!registered.grantTypes.includes("authorization_code")) {
+    throw new OAuthError(
+      "unauthorized_client",
+      "This OAuth client is not authorized for authorization_code grant",
+    );
+  }
+  if (!redirectUri || !isValidOAuthRedirectUri(redirectUri)) {
+    throw new OAuthError("invalid_request", "Invalid or missing redirect_uri");
+  }
+  if (!redirectUriMatchesRegistered(redirectUri, registered.redirectUris)) {
     throw new OAuthError(
       "invalid_request",
-      err instanceof Error ? err.message : "Invalid bouncer_policy",
+      "redirect_uri does not match any registered redirect_uris for this client",
+    );
+  }
+  if (resource && !resourceMatchesAllowed(resource, registered.allowedResources)) {
+    throw new OAuthError(
+      "invalid_target",
+      "Requested resource is not permitted for this OAuth client",
     );
   }
 
-  const app = await ensureOriginPolicyApp(originInfo.origin, policy);
+  let target: {
+    app: OriginApp;
+    configId: string | null;
+    config: StoredAppConfigPayload | null;
+    policy: ComputedPolicy;
+    resourceVerified: boolean;
+  };
+  if (resourceOrigin) {
+    target = await loadAppWithVerifiedResourcePolicy(resourceOrigin, resource, expectedIssuer);
+  } else if (registered.appId) {
+    const app = await getAppStub(registered.appId).getConfig();
+    if (!app) {
+      throw new OAuthError("invalid_client", "Associated app for this client no longer exists");
+    }
+    const safePolicy = await computePolicy({
+      waitlist: app.accessMode === "waitlist",
+      adminHashes: app.adminHashes,
+      allowedDomainHashes: app.policyConfig.allowedDomainHashes,
+      waitlistMode: app.policyConfig.waitlistMode,
+      orgs: app.policyConfig.orgs,
+      defaultRole: app.policyConfig.defaultRole,
+      multipleRoles: app.policyConfig.multipleRoles,
+      roles: app.policyConfig.roles,
+    });
+    target = { app, configId: null, config: null, policy: safePolicy, resourceVerified: false };
+  } else {
+    // DCR client without an RFC 8707 resource: bind to a neutral open app bucket
+    const openPolicy = await computePolicy({ waitlist: false, adminHashes: [] });
+    const app = await ensureOriginPolicyApp("https://mcp.bouncer.local", openPolicy);
+    target = { app, configId: null, config: null, policy: openPolicy, resourceVerified: false };
+  }
+
+  const parsedRedir = new URL(redirectUri);
+  const displayHost =
+    parsedRedir.protocol === "https:" || parsedRedir.protocol === "http:"
+      ? parsedRedir.hostname
+      : parsedRedir.protocol.replace(/:$/, "");
 
   return {
-    clientId: originInfo.origin,
-    origin: originInfo.origin,
-    hostname: originInfo.hostname,
-    displayName: app.name || originInfo.hostname,
-    policy,
-    configId: null,
-    config: null,
-    app,
+    clientId: registered.clientId,
+    clientKind: registered.registrationType === "static" ? "static" : "dynamic",
+    origin: target.app.origin,
+    hostname: displayHost,
+    displayName: registered.clientName,
+    policy: target.policy,
+    configId: target.configId,
+    config: target.config,
+    app: target.app,
+    resource,
+    resourceOrigin,
+    resourceVerified: target.resourceVerified,
+    grantTypes: registered.grantTypes,
+    allowedScopes: registered.scopes,
+    pinnedOrgId: registered.orgId,
+    registeredClient: registered,
   };
 }
 
-export function validateAuthorizeRequest(params: OidcAuthorizeRequest): {
+export function validateAuthorizeRequest(
+  params: OidcAuthorizeRequest,
+  client?: ResolvedOriginClient,
+): {
   effectiveScope: string;
 } {
   if (params.responseType !== "code") {
@@ -346,7 +697,20 @@ export function validateAuthorizeRequest(params: OidcAuthorizeRequest): {
       "Invalid organization_id format (expected a Bouncer org_... ID)",
     );
   }
-  return { effectiveScope: normalizeScopes(params.scope) };
+  const preserveExact = Boolean(
+    params.resource || (client && client.clientKind !== "origin"),
+  );
+  const defaultScope =
+    client && client.allowedScopes.length > 0 && preserveExact
+      ? client.allowedScopes.join(" ")
+      : "openid";
+  return {
+    effectiveScope: normalizeScopes(params.scope, {
+      preserveExact,
+      allowedScopes: client?.allowedScopes,
+      defaultScope,
+    }),
+  };
 }
 
 export type AppAccessDecision = AccessDecision;
@@ -378,6 +742,7 @@ export async function issueAuthorizationCode(params: {
   orgId?: string | null;
   configId?: string | null;
   adminHash?: string | null;
+  resource?: string | null;
   redirectUri: string;
   scope: string;
   nonce: string | null;
@@ -398,6 +763,7 @@ export async function issueAuthorizationCode(params: {
     policyHash: params.client.policy.policyHash,
     configId: params.configId ?? params.client.configId ?? null,
     adminHash: params.adminHash ?? null,
+    resource: params.resource ?? params.client.resource ?? null,
     userId: params.user.id,
     redirectUri: params.redirectUri,
     scope: params.scope,
@@ -445,6 +811,9 @@ async function mintTokens(params: {
   configId?: string | null;
   storedConfig?: StoredAppConfigPayload | null;
   adminHash?: string | null;
+  resource?: string | null;
+  allowRefreshToken?: boolean;
+  issueRefreshForResource?: boolean;
   userId: string;
   userEmail: string;
   userProfile?: UserProfileRecord | null;
@@ -474,6 +843,8 @@ async function mintTokens(params: {
   const exp = iat + ID_TOKEN_TTL_SEC;
 
   const claimedAdminHash = params.adminHash ?? null;
+  const normalizedResource = params.resource ? normalizeResourceUri(params.resource) : null;
+  const resourceOrigin = normalizedResource ? new URL(normalizedResource).origin : null;
 
   // Enforce age requirement on every token issuance (never exposes raw DOB)
   const requiredMinAge = activeCfg?.minAge ?? null;
@@ -503,10 +874,10 @@ async function mintTokens(params: {
   }
   const requestUsername = Boolean(activeCfg?.requestUsername);
   let resolvedUsername: string | null = null;
-  if (requestUsername) {
+  if (requestUsername || normalizedResource) {
     const mem = await getMembershipStub(params.appId, params.userEmail).get();
     resolvedUsername = mem?.username?.trim() || null;
-    if (!resolvedUsername) {
+    if (requestUsername && !resolvedUsername) {
       throw new OAuthError(
         "interaction_required",
         "Username selection is required — please sign in again",
@@ -549,7 +920,11 @@ async function mintTokens(params: {
     }
   }
 
-  const sub = await computePairwiseSub(signingKey.pairwiseSecret, params.clientId, params.userId);
+  // Pairwise subject: scoped to the RFC 8707 resource origin when present (so MCP tokens
+  // and web OIDC logins for the same resource server share the exact same `usr_...` sub),
+  // otherwise scoped to app origin / client_id.
+  const subjectScope = resourceOrigin ?? app?.origin ?? params.clientId;
+  const sub = await computePairwiseSub(signingKey.pairwiseSecret, subjectScope, params.userId);
   const effectiveRolesMap = activeCfg ? activeCfg.roles : (app?.policyConfig.roles ?? {});
 
   let effectiveRole: string;
@@ -606,50 +981,98 @@ async function mintTokens(params: {
     effectivePermissions = resolvePermissionsForRoles(effectiveRoles, effectiveRolesMap);
   }
 
-  const idTokenPayload: Record<string, unknown> = {
-    iss: issuer,
-    sub,
-    aud: params.clientId,
-    iat,
-    exp,
-    auth_time: params.authTime,
-    role: effectiveRole,
-    roles: effectiveRoles,
-    permissions: effectivePermissions,
-    policy_hash: params.policyHash,
-  };
-  if (params.configId) {
-    idTokenPayload.config_id = params.configId;
-  }
-  if (claimedAdminHash) {
-    idTokenPayload.admin_hash = claimedAdminHash;
-  }
-  if (isWaitlisted) {
-    idTokenPayload.waitlisted = true;
-  }
-  if (resolvedOrgId) {
-    idTokenPayload.org_id = resolvedOrgId;
-    idTokenPayload.org_name = resolvedOrgName;
-  }
-  if (requestName && userProfile?.firstName && userProfile?.lastName) {
-    idTokenPayload.given_name = userProfile.firstName;
-    idTokenPayload.family_name = userProfile.lastName;
-    idTokenPayload.name = `${userProfile.firstName} ${userProfile.lastName}`;
-  }
-  if (requestUsername && resolvedUsername) {
-    idTokenPayload.preferred_username = resolvedUsername;
-  }
-  if (requiredMinAge) {
-    idTokenPayload.age_verified = true;
-    idTokenPayload.min_age_verified = requiredMinAge;
-  }
-  if (params.nonce) {
-    idTokenPayload.nonce = params.nonce;
+  const scopes = new Set(params.scope.split(/\s+/).filter(Boolean));
+
+  let idToken: string | undefined;
+  if (scopes.has("openid")) {
+    const idTokenPayload: Record<string, unknown> = {
+      iss: issuer,
+      sub,
+      aud: params.clientId,
+      iat,
+      exp,
+      auth_time: params.authTime,
+      role: effectiveRole,
+      roles: effectiveRoles,
+      permissions: effectivePermissions,
+      policy_hash: params.policyHash,
+    };
+    if (params.configId) {
+      idTokenPayload.config_id = params.configId;
+    }
+    if (claimedAdminHash) {
+      idTokenPayload.admin_hash = claimedAdminHash;
+    }
+    if (isWaitlisted) {
+      idTokenPayload.waitlisted = true;
+    }
+    if (resolvedOrgId) {
+      idTokenPayload.org_id = resolvedOrgId;
+      idTokenPayload.org_name = resolvedOrgName;
+    }
+    if (requestName && userProfile?.firstName && userProfile?.lastName) {
+      idTokenPayload.given_name = userProfile.firstName;
+      idTokenPayload.family_name = userProfile.lastName;
+      idTokenPayload.name = `${userProfile.firstName} ${userProfile.lastName}`;
+    }
+    if (requestUsername && resolvedUsername) {
+      idTokenPayload.preferred_username = resolvedUsername;
+    }
+    if (requiredMinAge) {
+      idTokenPayload.age_verified = true;
+      idTokenPayload.min_age_verified = requiredMinAge;
+    }
+    if (params.nonce) {
+      idTokenPayload.nonce = params.nonce;
+    }
+
+    idToken = await signEs256Jwt(idTokenPayload, signingKey.privateJwk, "JWT");
   }
 
-  const idToken = await signEs256Jwt(idTokenPayload, signingKey.privateJwk);
+  let rawAccessToken: string;
+  if (normalizedResource) {
+    const accessTokenPayload: Record<string, unknown> = {
+      iss: issuer,
+      sub,
+      aud: normalizedResource,
+      client_id: params.clientId,
+      scope: params.scope,
+      iat,
+      exp: iat + ACCESS_TOKEN_TTL_SEC,
+      jti: randomId("at_", 12),
+      actor_type: "user",
+      role: effectiveRole,
+      roles: effectiveRoles,
+      permissions: effectivePermissions,
+    };
+    if (isWaitlisted) {
+      accessTokenPayload.waitlisted = true;
+    }
+    if (resolvedOrgId) {
+      accessTokenPayload.org_id = resolvedOrgId;
+      accessTokenPayload.org_name = resolvedOrgName;
+    }
+    const resolvedFullName =
+      userProfile?.firstName && userProfile?.lastName
+        ? `${userProfile.firstName} ${userProfile.lastName}`
+        : userProfile?.name && !userProfile.name.includes("@")
+          ? userProfile.name
+          : null;
+    if (resolvedFullName) {
+      accessTokenPayload.name = resolvedFullName;
+    }
+    if (requestName && userProfile?.firstName && userProfile?.lastName) {
+      accessTokenPayload.given_name = userProfile.firstName;
+      accessTokenPayload.family_name = userProfile.lastName;
+    }
+    if (resolvedUsername) {
+      accessTokenPayload.preferred_username = resolvedUsername;
+    }
+    rawAccessToken = await signEs256Jwt(accessTokenPayload, signingKey.privateJwk, "at+jwt");
+  } else {
+    rawAccessToken = randomToken(32);
+  }
 
-  const rawAccessToken = randomToken(32);
   const accessTokenHash = await sha256Base64Url(rawAccessToken);
   const accessExpiresAt = now + ACCESS_TOKEN_TTL_SEC * 1000;
 
@@ -661,6 +1084,7 @@ async function mintTokens(params: {
     policyHash: params.policyHash,
     configId: params.configId ?? null,
     adminHash: claimedAdminHash,
+    resource: normalizedResource,
     userId: params.userId,
     scope: params.scope,
     expiresAt: accessExpiresAt,
@@ -668,9 +1092,13 @@ async function mintTokens(params: {
     createdAt: now,
   });
 
-  const scopes = new Set(params.scope.split(/\s+/));
+  const canIssueRefresh = params.allowRefreshToken ?? true;
+  const shouldIssueRefresh =
+    canIssueRefresh &&
+    (scopes.has("offline_access") ||
+      Boolean(normalizedResource && params.issueRefreshForResource));
   let rawRefreshToken: string | undefined;
-  if (scopes.has("offline_access")) {
+  if (shouldIssueRefresh) {
     rawRefreshToken = randomToken(36);
     const refreshHash = await sha256Base64Url(rawRefreshToken);
     const refreshExpiresAt = now + REFRESH_TOKEN_TTL_MS;
@@ -684,6 +1112,7 @@ async function mintTokens(params: {
         policyHash: params.policyHash,
         configId: params.configId ?? null,
         adminHash: claimedAdminHash,
+        resource: normalizedResource,
         scope: params.scope,
         expiresAt: refreshExpiresAt,
         createdAt: now,
@@ -703,7 +1132,7 @@ async function mintTokens(params: {
     token_type: "Bearer",
     expires_in: ACCESS_TOKEN_TTL_SEC,
     scope: params.scope,
-    id_token: idToken,
+    ...(idToken ? { id_token: idToken } : {}),
     ...(rawRefreshToken ? { refresh_token: rawRefreshToken } : {}),
   };
 }
@@ -714,6 +1143,8 @@ export async function exchangeAuthorizationCode(params: {
   redirectUri: string;
   clientId: string | null;
   codeVerifier: string | null;
+  resource?: string | null;
+  clientAuth?: ExtractedClientAuth;
 }): Promise<TokenResponsePayload> {
   const registry = getRegistryStub();
   const now = Date.now();
@@ -736,6 +1167,56 @@ export async function exchangeAuthorizationCode(params: {
     throw new OAuthError("invalid_grant", "redirect_uri does not match authorization code");
   }
 
+  const registered = await registry.getOAuthClient(codeRow.clientId);
+  if (registered) {
+    try {
+      await authenticateRegisteredClient(
+        registered,
+        params.clientAuth ?? { clientId: params.clientId, clientSecret: null, authMethod: "none" },
+      );
+    } catch (err) {
+      if (err instanceof OAuthClientError) {
+        throw new OAuthError(err.errorCode, err.errorDescription, err.status);
+      }
+      throw err;
+    }
+  } else if (isCimdClientId(codeRow.clientId)) {
+    // Re-verify CIMD client (cached) on token exchange per MCP spec
+    try {
+      await fetchClientMetadataDocument(codeRow.clientId);
+    } catch (err) {
+      if (err instanceof OAuthClientError) {
+        throw new OAuthError(err.errorCode, err.errorDescription, err.status);
+      }
+      throw new OAuthError("invalid_client", "Failed to validate client metadata document", 401);
+    }
+  }
+
+  let effectiveResource = codeRow.resource ?? null;
+  if (params.resource && params.resource.trim()) {
+    const normalized = normalizeResourceUri(params.resource);
+    if (!normalized) {
+      throw new OAuthError("invalid_target", "Invalid resource URI");
+    }
+    if (codeRow.resource && codeRow.resource !== normalized) {
+      throw new OAuthError(
+        "invalid_target",
+        "Requested resource does not match the authorization request",
+      );
+    }
+    if (!codeRow.resource) {
+      const originInfo = parseOriginClientId(codeRow.clientId);
+      if (originInfo && new URL(normalized).origin === originInfo.origin) {
+        effectiveResource = normalized;
+      } else {
+        throw new OAuthError(
+          "invalid_target",
+          "resource parameter must be requested during authorization",
+        );
+      }
+    }
+  }
+
   if (!codeRow.codeChallenge || !params.codeVerifier) {
     throw new OAuthError("invalid_grant", "PKCE code_verifier is required");
   }
@@ -754,6 +1235,11 @@ export async function exchangeAuthorizationCode(params: {
     throw new OAuthError("invalid_grant", "User not found");
   }
 
+  const allowRefreshToken = registered ? registered.grantTypes.includes("refresh_token") : true;
+  const issueRefreshForResource = registered
+    ? registered.grantTypes.includes("refresh_token")
+    : isCimdClientId(codeRow.clientId);
+
   return mintTokens({
     request: params.request,
     clientId: codeRow.clientId,
@@ -762,6 +1248,9 @@ export async function exchangeAuthorizationCode(params: {
     policyHash: codeRow.policyHash,
     configId: codeRow.configId,
     adminHash: codeRow.adminHash,
+    resource: effectiveResource,
+    allowRefreshToken,
+    issueRefreshForResource,
     userId: user.id,
     userEmail: user.email,
     userProfile: user,
@@ -777,6 +1266,8 @@ export async function exchangeRefreshToken(params: {
   clientId: string | null;
   organizationId?: string | null;
   configId?: string | null;
+  resource?: string | null;
+  clientAuth?: ExtractedClientAuth;
 }): Promise<TokenResponsePayload> {
   if (params.organizationId && !ORG_ID_PATTERN.test(params.organizationId.trim())) {
     throw new OAuthError(
@@ -787,6 +1278,25 @@ export async function exchangeRefreshToken(params: {
   const registry = getRegistryStub();
   const now = Date.now();
   const tokenHash = await sha256Base64Url(params.refreshToken);
+
+  // If caller identified a registered client, authenticate BEFORE consuming the refresh token
+  let registered = params.clientId ? await registry.getOAuthClient(params.clientId) : null;
+  if (registered) {
+    if (!registered.grantTypes.includes("refresh_token")) {
+      throw new OAuthError("unauthorized_client", "Client is not authorized for refresh_token grant");
+    }
+    try {
+      await authenticateRegisteredClient(
+        registered,
+        params.clientAuth ?? { clientId: params.clientId, clientSecret: null, authMethod: "none" },
+      );
+    } catch (err) {
+      if (err instanceof OAuthClientError) {
+        throw new OAuthError(err.errorCode, err.errorDescription, err.status);
+      }
+      throw err;
+    }
+  }
 
   const userId = await registry.lookupRefreshTokenUser(tokenHash);
   if (!userId) {
@@ -800,6 +1310,29 @@ export async function exchangeRefreshToken(params: {
   }
   await registry.markRefreshTokenRevoked(tokenHash);
 
+  if (!registered) {
+    registered = await registry.getOAuthClient(consumed.record.clientId);
+    if (registered) {
+      if (!registered.grantTypes.includes("refresh_token")) {
+        throw new OAuthError(
+          "unauthorized_client",
+          "Client is not authorized for refresh_token grant",
+        );
+      }
+      try {
+        await authenticateRegisteredClient(
+          registered,
+          params.clientAuth ?? { clientId: params.clientId, clientSecret: null, authMethod: "none" },
+        );
+      } catch (err) {
+        if (err instanceof OAuthClientError) {
+          throw new OAuthError(err.errorCode, err.errorDescription, err.status);
+        }
+        throw err;
+      }
+    }
+  }
+
   const [userProfile, app] = await Promise.all([
     userStub.getProfile(),
     getAppStub(consumed.record.appId).getConfig(),
@@ -809,6 +1342,34 @@ export async function exchangeRefreshToken(params: {
     throw new OAuthError("invalid_grant", "Account or app no longer exists");
   }
 
+  let effectiveResource = consumed.record.resource ?? null;
+  if (params.resource && params.resource.trim()) {
+    const normalized = normalizeResourceUri(params.resource);
+    if (!normalized) {
+      throw new OAuthError("invalid_target", "Invalid resource URI");
+    }
+    if (consumed.record.resource && consumed.record.resource !== normalized) {
+      throw new OAuthError(
+        "invalid_target",
+        "Requested resource does not match the refresh token resource",
+      );
+    }
+    if (!consumed.record.resource) {
+      if (new URL(normalized).origin === app.origin) {
+        effectiveResource = normalized;
+      } else {
+        throw new OAuthError(
+          "invalid_target",
+          "Requested resource origin does not match refresh token app origin",
+        );
+      }
+    }
+  }
+
+  const issueRefreshForResource = registered
+    ? registered.grantTypes.includes("refresh_token")
+    : isCimdClientId(consumed.record.clientId);
+
   // Server-stored config_id flow: seamlessly upgrade/re-evaluate against the client's current config_id!
   const targetConfigId =
     params.configId && params.configId.trim()
@@ -817,7 +1378,7 @@ export async function exchangeRefreshToken(params: {
 
   if (targetConfigId) {
     const cfgRec = await getAppConfigByIdCached(targetConfigId);
-    if (!cfgRec || cfgRec.origin !== consumed.record.clientId) {
+    if (!cfgRec || cfgRec.origin !== app.origin) {
       throw new OAuthError("invalid_grant", "Unknown or mismatched config_id");
     }
 
@@ -875,6 +1436,9 @@ export async function exchangeRefreshToken(params: {
       configId: cfgRec.id,
       storedConfig: cfgRec.config,
       adminHash: null,
+      resource: effectiveResource,
+      allowRefreshToken: true,
+      issueRefreshForResource,
       userId: userProfile.id,
       userEmail: userProfile.email,
       userProfile,
@@ -930,12 +1494,205 @@ export async function exchangeRefreshToken(params: {
     orgId: targetOrgId,
     policyHash: consumed.record.policyHash,
     adminHash: carriedAdminHash,
+    resource: effectiveResource,
+    allowRefreshToken: true,
+    issueRefreshForResource,
     userId: userProfile.id,
     userEmail: userProfile.email,
     scope: consumed.record.scope,
     authTime: Math.floor(now / 1000),
     waitlisted: passthroughWaitlisted,
   });
+}
+
+// --- OAuth 2.1 Client Credentials Grant (Confidential / Agent Clients) ---
+
+function slugifyAgentHandle(name: string): string {
+  const slug = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64);
+  return slug || "agent";
+}
+
+export async function exchangeClientCredentials(params: {
+  request: Request;
+  clientAuth: ExtractedClientAuth;
+  scope?: string | null;
+  resource?: string | null;
+}): Promise<TokenResponsePayload> {
+  if (!params.clientAuth.clientId) {
+    throw new OAuthError("invalid_client", "Missing client_id for client_credentials grant", 401);
+  }
+
+  const registry = getRegistryStub();
+  const client = await registry.getOAuthClient(params.clientAuth.clientId);
+  if (!client) {
+    throw new OAuthError("invalid_client", "Unknown OAuth client", 401);
+  }
+
+  try {
+    await authenticateRegisteredClient(client, params.clientAuth);
+  } catch (err) {
+    if (err instanceof OAuthClientError) {
+      throw new OAuthError(err.errorCode, err.errorDescription, err.status);
+    }
+    throw err;
+  }
+
+  if (client.registrationType !== "static" || !client.grantTypes.includes("client_credentials")) {
+    throw new OAuthError(
+      "unauthorized_client",
+      "This client is not authorized to use the client_credentials grant",
+      400,
+    );
+  }
+
+  if (!client.appId) {
+    throw new OAuthError("invalid_client", "Static client is not associated with an app", 401);
+  }
+
+  const [signingKey, app] = await Promise.all([
+    ensureSigningKey(),
+    getAppStub(client.appId).getConfig(),
+  ]);
+  if (!app) {
+    throw new OAuthError("invalid_client", "Associated app no longer exists", 401);
+  }
+
+  let audience: string;
+  if (params.resource && params.resource.trim()) {
+    const normalized = normalizeResourceUri(params.resource);
+    if (!normalized) {
+      throw new OAuthError("invalid_target", "Invalid RFC 8707 resource URI");
+    }
+    if (client.allowedResources.length > 0) {
+      if (!resourceMatchesAllowed(normalized, client.allowedResources)) {
+        throw new OAuthError(
+          "invalid_target",
+          "Requested resource is not in this client's allowed_resources",
+        );
+      }
+    } else if (new URL(normalized).origin !== app.origin) {
+      throw new OAuthError(
+        "invalid_target",
+        "Requested resource origin does not match this client's app origin",
+      );
+    }
+    audience = normalized;
+  } else {
+    audience = client.allowedResources[0] ?? app.origin;
+  }
+
+  let grantedScopes: string[];
+  if (params.scope && params.scope.trim()) {
+    try {
+      grantedScopes = parseScopeList(params.scope);
+    } catch (err) {
+      if (err instanceof OAuthClientError) {
+        throw new OAuthError(err.errorCode, err.errorDescription, err.status);
+      }
+      throw err;
+    }
+    if (client.scopes.length > 0) {
+      const allowedSet = new Set(client.scopes);
+      for (const s of grantedScopes) {
+        if (!allowedSet.has(s)) {
+          throw new OAuthError(
+            "invalid_scope",
+            `Requested scope "${s}" is not permitted for this client`,
+          );
+        }
+      }
+    }
+  } else {
+    grantedScopes = [...client.scopes];
+  }
+  const grantedScopeString = grantedScopes.join(" ");
+
+  const activeCfgRec = app.activeConfigId ? await getAppConfigByIdCached(app.activeConfigId) : null;
+  const envRolesMap = activeCfgRec ? activeCfgRec.config.roles : app.policyConfig.roles;
+
+  let resolvedOrgId: string | null = null;
+  let resolvedOrgName: string | null = null;
+  let orgCustomRoles: Record<string, string[]> = {};
+  if (client.orgId) {
+    const orgStub = getOrgStub(client.orgId);
+    const [org, customRoles] = await Promise.all([
+      orgStub.getConfig(),
+      orgStub.getCustomRolesMap(),
+    ]);
+    if (!org || org.appId !== app.id) {
+      throw new OAuthError(
+        "access_denied",
+        "Organization associated with this client no longer exists",
+        403,
+      );
+    }
+    resolvedOrgId = org.id;
+    resolvedOrgName = org.name;
+    orgCustomRoles = customRoles;
+  }
+
+  const effectiveRoles = client.roles.length > 0 ? [...client.roles] : [client.role || "member"];
+  const effectiveRole = effectiveRoles[0] || "member";
+  const effectivePermissions = Array.from(
+    new Set([
+      ...resolvePermissionsForRoles(effectiveRoles, envRolesMap, orgCustomRoles),
+      ...client.permissions,
+    ]),
+  ).sort();
+
+  const issuer = getIssuer(params.request);
+  const iat = Math.floor(Date.now() / 1000);
+  const exp = iat + ACCESS_TOKEN_TTL_SEC;
+  const agentSub = client.clientId.startsWith("agt_") ? client.clientId : `agt_${client.clientId}`;
+  const displayName = client.agentName || client.clientName;
+  const preferredUsername =
+    typeof client.metadata.preferred_username === "string" &&
+    client.metadata.preferred_username.trim()
+      ? client.metadata.preferred_username.trim()
+      : client.agentName
+        ? slugifyAgentHandle(client.agentName)
+        : client.clientId;
+
+  const accessTokenPayload: Record<string, unknown> = {
+    iss: issuer,
+    sub: agentSub,
+    aud: audience,
+    client_id: client.clientId,
+    scope: grantedScopeString,
+    iat,
+    exp,
+    jti: randomId("at_", 12),
+    actor_type: "agent",
+    role: effectiveRole,
+    roles: effectiveRoles,
+    permissions: effectivePermissions,
+    name: displayName,
+    preferred_username: preferredUsername,
+  };
+  if (resolvedOrgId) {
+    accessTokenPayload.org_id = resolvedOrgId;
+    accessTokenPayload.org_name = resolvedOrgName;
+  }
+  if (client.agentName) {
+    accessTokenPayload.agent_name = client.agentName;
+  }
+  if (client.agentKind) {
+    accessTokenPayload.agent_kind = client.agentKind;
+  }
+
+  const jwt = await signEs256Jwt(accessTokenPayload, signingKey.privateJwk, "at+jwt");
+
+  return {
+    access_token: jwt,
+    token_type: "Bearer",
+    expires_in: ACCESS_TOKEN_TTL_SEC,
+    scope: grantedScopeString,
+  };
 }
 
 // --- RFC 8628 Device Authorization Grant (for CLIs & headless devices) ---
@@ -963,6 +1720,7 @@ export async function startDeviceAuthorization(params: {
   scope?: string | null;
   encodedPolicy?: string | null;
   configId?: string | null;
+  resource?: string | null;
 }): Promise<{
   device_code: string;
   user_code: string;
@@ -971,41 +1729,92 @@ export async function startDeviceAuthorization(params: {
   expires_in: number;
   interval: number;
 }> {
-  const originInfo = parseOriginClientId(params.clientId);
-  if (!originInfo) {
-    throw new OAuthError(
-      "invalid_client",
-      "client_id must be a valid origin URL (e.g. https://mycli.example.com or http://127.0.0.1).",
-    );
+  let resource: string | null = null;
+  let resourceOrigin: string | null = null;
+  if (params.resource && params.resource.trim()) {
+    resource = normalizeResourceUri(params.resource);
+    if (!resource) {
+      throw new OAuthError("invalid_target", "Invalid RFC 8707 resource URI");
+    }
+    resourceOrigin = new URL(resource).origin;
   }
 
+  const originInfo = parseOriginClientId(params.clientId);
   let policy: ComputedPolicy;
   let app: OriginApp;
   let resolvedConfigId: string | null = null;
+  let effectiveClientId: string;
 
-  if (params.configId) {
-    const cfgRec = await getAppConfigByIdCached(params.configId);
-    if (!cfgRec || cfgRec.origin !== originInfo.origin) {
-      throw new OAuthError("invalid_request", "Unknown or mismatched config_id for this client_id");
+  if (originInfo) {
+    effectiveClientId = originInfo.origin;
+    if (resourceOrigin && resourceOrigin !== originInfo.origin) {
+      const target = await loadAppWithVerifiedResourcePolicy(
+        resourceOrigin,
+        resource,
+        getIssuer(params.request),
+      );
+      policy = target.policy;
+      app = target.app;
+      resolvedConfigId = target.configId;
+    } else if (params.configId) {
+      const cfgRec = await getAppConfigByIdCached(params.configId);
+      if (!cfgRec || cfgRec.origin !== originInfo.origin) {
+        throw new OAuthError(
+          "invalid_request",
+          "Unknown or mismatched config_id for this client_id",
+        );
+      }
+      resolvedConfigId = cfgRec.id;
+      [policy, app] = await Promise.all([
+        storedConfigToComputedPolicy(originInfo.origin, cfgRec.config),
+        ensureOriginConfigApp(cfgRec),
+      ]);
+    } else {
+      try {
+        policy = await parseAndVerifyEncodedPolicy(params.encodedPolicy);
+      } catch (err) {
+        throw new OAuthError(
+          "invalid_request",
+          err instanceof Error ? err.message : "Invalid bouncer_policy",
+        );
+      }
+      app = await ensureOriginPolicyApp(originInfo.origin, policy);
     }
-    resolvedConfigId = cfgRec.id;
-    [policy, app] = await Promise.all([
-      storedConfigToComputedPolicy(originInfo.origin, cfgRec.config),
-      ensureOriginConfigApp(cfgRec),
-    ]);
   } else {
-    try {
-      policy = await parseAndVerifyEncodedPolicy(params.encodedPolicy);
-    } catch (err) {
+    const registered = await getRegistryStub().getOAuthClient(params.clientId.trim());
+    if (
+      !registered ||
+      registered.revokedAt !== null ||
+      !registered.grantTypes.includes("urn:ietf:params:oauth:grant-type:device_code")
+    ) {
       throw new OAuthError(
-        "invalid_request",
-        err instanceof Error ? err.message : "Invalid bouncer_policy",
+        "invalid_client",
+        "client_id must be a valid origin URL or a registered client authorized for device_code.",
       );
     }
-    app = await ensureOriginPolicyApp(originInfo.origin, policy);
+    if (resource && !resourceMatchesAllowed(resource, registered.allowedResources)) {
+      throw new OAuthError("invalid_target", "Requested resource is not permitted for this client");
+    }
+    effectiveClientId = registered.clientId;
+    const targetOrigin =
+      resourceOrigin ??
+      (registered.appId ? (await getAppStub(registered.appId).getConfig())?.origin : null);
+    if (!targetOrigin) {
+      throw new OAuthError("invalid_client", "Client app not found");
+    }
+    const target = await loadAppWithVerifiedResourcePolicy(
+      targetOrigin,
+      resource,
+      getIssuer(params.request),
+    );
+    policy = target.policy;
+    app = target.app;
+    resolvedConfigId = target.configId;
   }
 
-  const scope = normalizeScopes(params.scope || "openid offline_access");
+  const scope = normalizeScopes(params.scope || "openid offline_access", {
+    preserveExact: Boolean(resource),
+  });
   const rawDeviceCode = randomToken(32);
   const deviceCodeHash = await sha256Base64Url(rawDeviceCode);
   const userCode = generateUserCode();
@@ -1014,12 +1823,13 @@ export async function startDeviceAuthorization(params: {
   await getRegistryStub().createDeviceCode({
     deviceCodeHash,
     userCode,
-    clientId: originInfo.origin,
+    clientId: effectiveClientId,
     appId: app.id,
     orgId: null,
     policyHash: policy.policyHash,
     configId: resolvedConfigId,
     adminHash: null,
+    resource,
     requestAdminHashes: policy.policy.admin_hashes,
     scope,
     status: "pending",
@@ -1095,6 +1905,7 @@ export async function exchangeDeviceCode(params: {
     policyHash: row.policyHash,
     configId: row.configId,
     adminHash: row.adminHash,
+    resource: row.resource ?? null,
     userId: user.id,
     userEmail: user.email,
     userProfile: user,
@@ -1183,7 +1994,8 @@ export async function resolveUserInfoFromAccessToken(rawAccessToken: string): Pr
     }
   }
 
-  const sub = await computePairwiseSub(signingKey.pairwiseSecret, row.clientId, row.userId);
+  const subjectScope = row.resource ? new URL(row.resource).origin : app.origin;
+  const sub = await computePairwiseSub(signingKey.pairwiseSecret, subjectScope, row.userId);
   const rolesMap = cfgRec ? cfgRec.config.roles : app.policyConfig.roles;
 
   if (isWaitlisted) {
@@ -1269,6 +2081,7 @@ export function buildDiscoveryDocument(issuer: string): Record<string, unknown> 
     issuer,
     authorization_endpoint: `${issuer}/oauth/authorize`,
     token_endpoint: `${issuer}/oauth/token`,
+    registration_endpoint: `${issuer}/oauth/register`,
     config_endpoint: `${issuer}/oauth/config`,
     device_authorization_endpoint: `${issuer}/oauth/device_authorization`,
     userinfo_endpoint: `${issuer}/oauth/userinfo`,
@@ -1279,19 +2092,29 @@ export function buildDiscoveryDocument(issuer: string): Record<string, unknown> 
     grant_types_supported: [
       "authorization_code",
       "refresh_token",
+      "client_credentials",
       "urn:ietf:params:oauth:grant-type:device_code",
     ],
     subject_types_supported: ["pairwise"],
     id_token_signing_alg_values_supported: ["ES256"],
     scopes_supported: ["openid", "offline_access"],
-    token_endpoint_auth_methods_supported: ["none"],
+    token_endpoint_auth_methods_supported: [
+      "none",
+      "client_secret_basic",
+      "client_secret_post",
+    ],
     code_challenge_methods_supported: ["S256"],
+    client_id_metadata_document_supported: true,
     claims_supported: [
       "sub",
       "iss",
       "aud",
       "exp",
       "iat",
+      "jti",
+      "client_id",
+      "scope",
+      "actor_type",
       "auth_time",
       "nonce",
       "role",
@@ -1304,6 +2127,8 @@ export function buildDiscoveryDocument(issuer: string): Record<string, unknown> 
       "family_name",
       "name",
       "preferred_username",
+      "agent_name",
+      "agent_kind",
       "age_verified",
       "min_age_verified",
       "policy_hash",

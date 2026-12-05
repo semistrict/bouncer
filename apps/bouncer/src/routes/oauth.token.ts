@@ -1,8 +1,10 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { OAuthClientError, extractClientAuth } from "@/lib/oauth-clients";
 import {
   CORS_HEADERS,
   OAuthError,
   exchangeAuthorizationCode,
+  exchangeClientCredentials,
   exchangeDeviceCode,
   exchangeRefreshToken,
   jsonResponse,
@@ -40,14 +42,22 @@ export const Route = createFileRoute("/oauth/token")({
     handlers: {
       OPTIONS: async () => new Response(null, { status: 204, headers: CORS_HEADERS }),
       POST: async ({ request }) => {
+        let usedBasicAuth = false;
         try {
           await enforceIpRateLimit(request, "oauth-token", RATE_LIMITS.oauthTokenIp);
 
           const body = await parseTokenBody(request);
+          const clientAuth = extractClientAuth(request, body);
+          usedBasicAuth = clientAuth.authMethod === "client_secret_basic";
           const grantType = body.grant_type;
 
-          if (body.client_id) {
-            await enforceOriginRateLimit(request, body.client_id, "token", RATE_LIMITS.originToken);
+          if (clientAuth.clientId) {
+            await enforceOriginRateLimit(
+              request,
+              clientAuth.clientId,
+              "token",
+              RATE_LIMITS.originToken,
+            );
           }
 
           if (grantType === "authorization_code") {
@@ -64,8 +74,10 @@ export const Route = createFileRoute("/oauth/token")({
               request,
               code: body.code,
               redirectUri: body.redirect_uri,
-              clientId: body.client_id ?? null,
+              clientId: clientAuth.clientId,
               codeVerifier: body.code_verifier ?? null,
+              resource: body.resource ?? null,
+              clientAuth,
             });
             return jsonResponse(tokens, { headers: CORS_HEADERS });
           }
@@ -77,9 +89,21 @@ export const Route = createFileRoute("/oauth/token")({
             const tokens = await exchangeRefreshToken({
               request,
               refreshToken: body.refresh_token,
-              clientId: body.client_id ?? null,
+              clientId: clientAuth.clientId,
               organizationId: body.organization_id ?? null,
               configId: body.config_id ?? null,
+              resource: body.resource ?? null,
+              clientAuth,
+            });
+            return jsonResponse(tokens, { headers: CORS_HEADERS });
+          }
+
+          if (grantType === "client_credentials") {
+            const tokens = await exchangeClientCredentials({
+              request,
+              clientAuth,
+              scope: body.scope ?? null,
+              resource: body.resource ?? null,
             });
             return jsonResponse(tokens, { headers: CORS_HEADERS });
           }
@@ -91,23 +115,27 @@ export const Route = createFileRoute("/oauth/token")({
             const tokens = await exchangeDeviceCode({
               request,
               deviceCode: body.device_code,
-              clientId: body.client_id ?? null,
+              clientId: clientAuth.clientId,
             });
             return jsonResponse(tokens, { headers: CORS_HEADERS });
           }
 
           throw new OAuthError(
             "unsupported_grant_type",
-            "Supported grant types: authorization_code, refresh_token, urn:ietf:params:oauth:grant-type:device_code",
+            "Supported grant types: authorization_code, refresh_token, client_credentials, urn:ietf:params:oauth:grant-type:device_code",
           );
         } catch (err) {
           if (err instanceof RateLimitError) {
             return rateLimitJsonResponse(err, CORS_HEADERS);
           }
-          if (err instanceof OAuthError) {
+          if (err instanceof OAuthClientError || err instanceof OAuthError) {
+            const headers: Record<string, string> = { ...CORS_HEADERS };
+            if (err.status === 401 && usedBasicAuth) {
+              headers["WWW-Authenticate"] = 'Basic realm="bouncer"';
+            }
             return jsonResponse(
               { error: err.errorCode, error_description: err.errorDescription },
-              { status: err.status, headers: CORS_HEADERS },
+              { status: err.status, headers },
             );
           }
           return jsonResponse(

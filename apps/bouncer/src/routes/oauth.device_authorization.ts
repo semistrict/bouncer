@@ -52,6 +52,7 @@ export const Route = createFileRoute("/oauth/device_authorization")({
             scope: body.scope ?? "openid offline_access",
             encodedPolicy: body.bouncer_policy ?? null,
             configId: body.config_id ?? null,
+            resource: body.resource ?? null,
           });
           return jsonResponse(result, { headers: CORS_HEADERS });
         } catch (err) {

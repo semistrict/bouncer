@@ -44,6 +44,11 @@ import {
 import { sha256Base64Url } from "./crypto";
 import { getAppConfigByIdCached } from "./config-store";
 import { sendWaitlistApprovedEmail } from "./email";
+import {
+  OAuthClientError,
+  createStaticOAuthClient,
+  updateStaticOAuthClient,
+} from "./oauth-clients";
 import { listUserOrgsInApp, provisionAutoJoinOrgs } from "./orgs";
 import { checkUsernameAvailability, claimAndPersistAppUsername } from "./username-store";
 import {
@@ -400,7 +405,7 @@ const authorizeInputSchema = z.object({
   client_id: z.string().default(""),
   redirect_uri: z.string().default(""),
   response_type: z.string().default("code"),
-  scope: z.string().default("openid"),
+  scope: z.string().default(""),
   state: z.string().optional(),
   nonce: z.string().optional(),
   code_challenge: z.string().optional(),
@@ -411,6 +416,7 @@ const authorizeInputSchema = z.object({
   bouncer_policy: z.string().optional(),
   config_id: z.string().optional(),
   organization_id: z.string().optional(),
+  resource: z.string().optional(),
   first_name: z.string().optional(),
   last_name: z.string().optional(),
   username: z.string().optional(),
@@ -424,7 +430,7 @@ function toOidcAuthorizeRequest(
     clientId: data.client_id,
     redirectUri: data.redirect_uri,
     responseType: data.response_type || "code",
-    scope: data.scope || "openid",
+    scope: data.scope || "",
     state: data.state ?? null,
     nonce: data.nonce ?? null,
     codeChallenge: data.code_challenge ?? null,
@@ -435,6 +441,7 @@ function toOidcAuthorizeRequest(
     bouncerPolicy: data.bouncer_policy ?? null,
     configId: data.config_id ?? null,
     organizationId: data.organization_id ?? null,
+    resource: data.resource ?? null,
   };
 }
 
@@ -469,8 +476,10 @@ export const getAuthorizeContextFn = createServerFn({ method: "POST" })
         params.redirectUri,
         params.bouncerPolicy,
         params.configId,
+        params.resource,
+        request,
       );
-      const validated = validateAuthorizeRequest(params);
+      const validated = validateAuthorizeRequest(params, client);
       effectiveScope = validated.effectiveScope;
     } catch (err) {
       if (err instanceof RateLimitError) {
@@ -512,8 +521,9 @@ export const getAuthorizeContextFn = createServerFn({ method: "POST" })
       roles: string[];
     }> = [];
     let requestedOrgBlocked = false;
+    const effectiveRequestedOrgId = params.organizationId ?? client.pinnedOrgId ?? null;
     const orgsEnabled = client.config ? client.config.orgs : client.app.policyConfig.orgs;
-    if (activeUser && (orgsEnabled || params.organizationId)) {
+    if (activeUser && (orgsEnabled || Boolean(client.resource) || Boolean(effectiveRequestedOrgId))) {
       const canProvisionOrgs =
         (client.config ? !client.config.waitlist : client.app.accessMode !== "waitlist") ||
         (await isUserPolicyAdmin(client.app, activeUser)) ||
@@ -533,7 +543,7 @@ export const getAuthorizeContextFn = createServerFn({ method: "POST" })
           role: s.membership.role,
           roles: s.membership.roles,
         }));
-        if (params.organizationId && !userOrgs.some((o) => o.id === params.organizationId)) {
+        if (effectiveRequestedOrgId && !userOrgs.some((o) => o.id === effectiveRequestedOrgId)) {
           requestedOrgBlocked = true;
         }
       }
@@ -557,6 +567,7 @@ export const getAuthorizeContextFn = createServerFn({ method: "POST" })
       client: {
         appId: client.app.id,
         clientId: client.clientId,
+        clientKind: client.clientKind,
         origin: client.origin,
         displayName: client.displayName,
         accessMode: client.config
@@ -566,14 +577,18 @@ export const getAuthorizeContextFn = createServerFn({ method: "POST" })
           : client.app.accessMode,
         allowRememberMe: client.app.allowRememberMe,
         policyHash: client.policy.policyHash,
-        orgsEnabled,
+        orgsEnabled: orgsEnabled || userOrgs.length > 0,
         requestName,
         requestUsername,
         minAge,
       },
+      resource: client.resource,
+      resourceOrigin: client.resourceOrigin,
+      resourceVerified: client.resourceVerified,
       effectiveScope,
+      scopes: effectiveScope.split(/\s+/).filter(Boolean),
       forceReauth,
-      requestedOrgId: params.organizationId ?? null,
+      requestedOrgId: effectiveRequestedOrgId,
       requestedOrgBlocked,
       userOrgs,
       currentUser: activeUser
@@ -644,8 +659,10 @@ export const approveAuthorizeFn = createServerFn({ method: "POST" })
       params.redirectUri,
       params.bouncerPolicy,
       params.configId,
+      params.resource,
+      request,
     );
-    const { effectiveScope } = validateAuthorizeRequest(params);
+    const { effectiveScope } = validateAuthorizeRequest(params, client);
 
     const requestName = Boolean(client.config?.requestName);
     const requiredMinAge = client.config?.minAge ?? null;
@@ -768,6 +785,52 @@ export const approveAuthorizeFn = createServerFn({ method: "POST" })
           };
         }
       }
+    } else if (client.config) {
+      // Origin-verified RFC 9728 Protected Resource Metadata inline bouncer config
+      const decision = await evaluateUserAgainstStoredConfig(
+        client.app,
+        client.config,
+        current.user.email,
+      );
+      passthroughWaitlisted = decision.passthroughWaitlisted;
+      if (!decision.allowed && !passthroughWaitlisted) {
+        const blockedStatus: "waitlisted" | "denied" =
+          decision.status === "denied" ? "denied" : "waitlisted";
+        return {
+          status: blockedStatus,
+          appName: client.displayName,
+          cancelUrl: buildRedirectUrl(params.redirectUri, {
+            error: "access_denied",
+            error_description:
+              blockedStatus === "waitlisted"
+                ? "User is on the waitlist pending admin approval"
+                : "Access denied by app admin",
+            state: params.state,
+          }),
+        };
+      }
+    } else if (client.clientKind !== "origin" || client.resource) {
+      // Non-origin OAuth 2.1 / MCP client or cross-origin resource flow without verified config:
+      // evaluate existing membership status without mutating AppDO adminHashes.
+      const decision = await evaluateAppAccess(client.app, current.user);
+      passthroughWaitlisted =
+        decision.status === "waitlisted" && client.app.policyConfig.waitlistMode === "app";
+      if (!decision.allowed && !passthroughWaitlisted) {
+        const blockedStatus: "waitlisted" | "denied" =
+          decision.status === "denied" ? "denied" : "waitlisted";
+        return {
+          status: blockedStatus,
+          appName: client.displayName,
+          cancelUrl: buildRedirectUrl(params.redirectUri, {
+            error: "access_denied",
+            error_description:
+              blockedStatus === "waitlisted"
+                ? "User is on the waitlist pending admin approval"
+                : "Access denied by app admin",
+            state: params.state,
+          }),
+        };
+      }
     } else {
       const requestAdminHashes = client.policy.policy.admin_hashes;
       const [requestAdminMatched, isStoredAppAdmin] = await Promise.all([
@@ -813,12 +876,17 @@ export const approveAuthorizeFn = createServerFn({ method: "POST" })
     }
 
     let selectedOrgId: string | null = null;
+    const effectiveRequestedOrgId = params.organizationId ?? client.pinnedOrgId ?? null;
     const orgsEnabled = client.config ? client.config.orgs : client.app.policyConfig.orgs;
-    if (!passthroughWaitlisted && allowOrgSelection && (orgsEnabled || params.organizationId)) {
+    if (
+      !passthroughWaitlisted &&
+      allowOrgSelection &&
+      (orgsEnabled || Boolean(client.resource) || Boolean(effectiveRequestedOrgId))
+    ) {
       await provisionAutoJoinOrgs(client.app, current.user);
       const summaries = await listUserOrgsInApp(client.app, current.user.id, true);
-      if (params.organizationId) {
-        const match = summaries.find((s) => s.org.id === params.organizationId);
+      if (effectiveRequestedOrgId) {
+        const match = summaries.find((s) => s.org.id === effectiveRequestedOrgId);
         if (!match) {
           throw new Error("You are not an active member of the requested organization.");
         }
@@ -848,6 +916,7 @@ export const approveAuthorizeFn = createServerFn({ method: "POST" })
       orgId: selectedOrgId,
       configId: client.configId,
       adminHash: requestAdminHash,
+      resource: client.resource,
       redirectUri: params.redirectUri,
       scope: effectiveScope,
       nonce: params.nonce,
@@ -1235,7 +1304,11 @@ export const getAppDetailFn = createServerFn({ method: "GET" })
   .validator(z.object({ appId: z.string().min(1) }))
   .handler(async ({ data }) => {
     const { app, request } = await requireAppAdmin(data.appId);
-    const members = await getAppStub(app.id).listMembers();
+    const [members, orgs, oauthClients] = await Promise.all([
+      getAppStub(app.id).listMembers(),
+      getAppStub(app.id).listOrgRefs(),
+      getRegistryStub().listOAuthClients({ appId: app.id, registrationType: "static" }),
+    ]);
 
     return {
       issuer: getIssuer(request),
@@ -1261,7 +1334,137 @@ export const getAppDetailFn = createServerFn({ method: "GET" })
         createdAt: m.createdAt,
         updatedAt: m.updatedAt,
       })),
+      orgs: orgs.map((o) => ({
+        id: o.orgId,
+        name: o.name,
+        slug: o.slug,
+      })),
+      oauthClients: oauthClients.map((c) => ({
+        clientId: c.clientId,
+        clientName: c.clientName,
+        clientType: c.clientType,
+        tokenEndpointAuthMethod: c.tokenEndpointAuthMethod,
+        clientSecretPrefix: c.clientSecretPrefix,
+        orgId: c.orgId,
+        redirectUris: c.redirectUris,
+        grantTypes: c.grantTypes,
+        scopes: c.scopes,
+        allowedResources: c.allowedResources,
+        role: c.role,
+        roles: c.roles,
+        permissions: c.permissions,
+        agentName: c.agentName,
+        agentKind: c.agentKind,
+        createdAt: c.createdAt,
+        updatedAt: c.updatedAt,
+      })),
     };
+  });
+
+export const createAppOAuthClientFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      appId: z.string().min(1),
+      clientId: z.string().optional(),
+      clientName: z.string().trim().min(1).max(120),
+      clientType: z.enum(["public", "confidential"]).default("public"),
+      orgId: z.string().nullable().optional(),
+      redirectUris: z.array(z.string()).default([]),
+      grantTypes: z.array(z.string()).default([]),
+      scopes: z.string().default(""),
+      allowedResources: z.array(z.string()).default([]),
+      role: z.string().optional(),
+      permissions: z.array(z.string()).default([]),
+      agentName: z.string().nullable().optional(),
+      agentKind: z.string().nullable().optional(),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { app, user } = await requireAppAdmin(data.appId);
+    const orgId = data.orgId?.trim() || null;
+    if (orgId) {
+      const org = await getOrgStub(orgId).getConfig();
+      if (!org || org.appId !== app.id) {
+        throw new Error("Selected organization does not belong to this app");
+      }
+    }
+    try {
+      const { client, clientSecret } = await createStaticOAuthClient({
+        appId: app.id,
+        orgId,
+        createdByUserId: user.id,
+        clientId: data.clientId?.trim() || undefined,
+        clientName: data.clientName,
+        clientType: data.clientType,
+        redirectUris: data.redirectUris,
+        grantTypes: data.grantTypes.length > 0 ? data.grantTypes : undefined,
+        scopes: data.scopes,
+        allowedResources: data.allowedResources,
+        role: data.role?.trim() || undefined,
+        permissions: data.permissions,
+        agentName: data.agentName?.trim() || null,
+        agentKind: data.agentKind?.trim() || null,
+      });
+      return {
+        ok: true,
+        clientId: client.clientId,
+        clientName: client.clientName,
+        clientType: client.clientType,
+        clientSecret,
+      };
+    } catch (err) {
+      if (err instanceof OAuthClientError) {
+        throw new Error(err.errorDescription);
+      }
+      throw err;
+    }
+  });
+
+export const rotateAppOAuthClientSecretFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      appId: z.string().min(1),
+      clientId: z.string().min(1),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { app } = await requireAppAdmin(data.appId);
+    const existing = await getRegistryStub().getOAuthClient(data.clientId);
+    if (!existing || existing.registrationType !== "static" || existing.appId !== app.id) {
+      throw new Error("OAuth client not found");
+    }
+    try {
+      const { client, clientSecret } = await updateStaticOAuthClient(existing, {
+        rotateSecret: true,
+      });
+      return {
+        ok: true,
+        clientId: client.clientId,
+        clientSecret,
+      };
+    } catch (err) {
+      if (err instanceof OAuthClientError) {
+        throw new Error(err.errorDescription);
+      }
+      throw err;
+    }
+  });
+
+export const deleteAppOAuthClientFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      appId: z.string().min(1),
+      clientId: z.string().min(1),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { app } = await requireAppAdmin(data.appId);
+    const existing = await getRegistryStub().getOAuthClient(data.clientId);
+    if (!existing || existing.registrationType !== "static" || existing.appId !== app.id) {
+      throw new Error("OAuth client not found");
+    }
+    await getRegistryStub().deleteOAuthClient(existing.clientId);
+    return { ok: true };
   });
 
 export const updateAppFn = createServerFn({ method: "POST" })

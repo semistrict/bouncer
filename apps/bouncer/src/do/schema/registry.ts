@@ -116,6 +116,7 @@ export const authCodes = sqliteTable(
     policyHash: text("policy_hash").notNull().default(""),
     configId: text("config_id"),
     adminHash: text("admin_hash"),
+    resource: text("resource"),
     userId: text("user_id").notNull(),
     redirectUri: text("redirect_uri").notNull(),
     scope: text("scope").notNull(),
@@ -140,6 +141,7 @@ export const accessTokens = sqliteTable(
     policyHash: text("policy_hash").notNull().default(""),
     configId: text("config_id"),
     adminHash: text("admin_hash"),
+    resource: text("resource"),
     userId: text("user_id").notNull(),
     scope: text("scope").notNull(),
     expiresAt: integer("expires_at").notNull(),
@@ -160,6 +162,7 @@ export const deviceCodes = sqliteTable(
     policyHash: text("policy_hash").notNull().default(""),
     configId: text("config_id"),
     adminHash: text("admin_hash"),
+    resource: text("resource"),
     scope: text("scope").notNull(),
     requestAdminHashesJson: text("request_admin_hashes_json").notNull().default("[]"),
     status: text("status").notNull().default("pending"),
@@ -266,5 +269,43 @@ export const pendingOrgMemberships = sqliteTable(
   (table) => [
     uniqueIndex("idx_pending_org_email_org").on(table.email, table.orgId),
     index("idx_pending_org_email").on(table.email),
+  ],
+);
+
+/**
+ * Dynamically registered (RFC 7591) and pre-registered static OAuth 2.1 / MCP clients.
+ */
+export const oauthClients = sqliteTable(
+  "oauth_clients",
+  {
+    clientId: text("client_id").primaryKey(),
+    registrationType: text("registration_type").notNull(), // 'dynamic' | 'static'
+    appId: text("app_id"),
+    orgId: text("org_id"),
+    clientName: text("client_name").notNull(),
+    clientType: text("client_type").notNull().default("public"), // 'public' | 'confidential'
+    tokenEndpointAuthMethod: text("token_endpoint_auth_method").notNull().default("none"),
+    clientSecretHash: text("client_secret_hash"),
+    clientSecretPrefix: text("client_secret_prefix"),
+    redirectUrisJson: text("redirect_uris_json").notNull().default("[]"),
+    grantTypesJson: text("grant_types_json").notNull().default('["authorization_code","refresh_token"]'),
+    responseTypesJson: text("response_types_json").notNull().default('["code"]'),
+    scopesJson: text("scopes_json").notNull().default("[]"),
+    allowedResourcesJson: text("allowed_resources_json").notNull().default("[]"),
+    role: text("role").notNull().default("member"),
+    rolesJson: text("roles_json").notNull().default('["member"]'),
+    permissionsJson: text("permissions_json").notNull().default("[]"),
+    agentName: text("agent_name"),
+    agentKind: text("agent_kind"),
+    metadataJson: text("metadata_json").notNull().default("{}"),
+    createdByUserId: text("created_by_user_id"),
+    revokedAt: integer("revoked_at"),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (table) => [
+    index("idx_oauth_clients_app").on(table.appId),
+    index("idx_oauth_clients_org").on(table.orgId),
+    index("idx_oauth_clients_type").on(table.registrationType),
   ],
 );
