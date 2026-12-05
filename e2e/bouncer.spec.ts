@@ -14,8 +14,8 @@ import {
   signAppAuthToken,
   verifyAccessToken,
 } from "../packages/client/src";
+import { BASE } from "./base-url";
 
-const BASE = "http://localhost:3000";
 const SUPERADMIN = "ramon@echophase.com";
 
 interface DevEmail {
@@ -1750,7 +1750,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     const userEmail = `logout-${Date.now()}@example.com`;
     const receivedPaths: string[] = [];
 
-    // Spin up a real local RP server on 127.0.0.1 (distinct origin from localhost:3000!)
+    // Spin up a real local RP server on 127.0.0.1 (distinct origin from localhost!)
     // so Chromium follows real 302/303 redirects and sends real Origin: null on Referrer-Policy: no-referrer POSTs.
     const rpServer = createServer((req, res) => {
       const reqUrl = req.url || "/";
@@ -1936,7 +1936,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     }
   });
 
-  test("15. OAuth 2.1 for MCP: DCR, CIMD SSRF guard, RFC 8707 JWT access tokens, Org Picker, Static Clients API/UI & client_credentials", async ({
+  test("15. OAuth 2.1 for MCP: DCR, CIMD SSRF guard, RFC 8707 opaque access tokens, Org Picker, Static Clients API/UI & client_credentials", async ({
     page,
     request,
   }) => {
@@ -2103,8 +2103,10 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       };
       expect(mcpTokens.token_type).toBe("Bearer");
       expect(mcpTokens.refresh_token).toBeTruthy();
+      // The resource publishes no format preference, so the token is opaque, not a ~4.6KB JWT
+      expect(mcpTokens.access_token).toMatch(/^bat_[A-Za-z0-9_-]{43}$/);
 
-      // Verify ML-DSA-65 JWT access token (`typ: "at+jwt"`) via @bouncer/client `verifyAccessToken`!
+      // @bouncer/client `verifyAccessToken` introspects opaque tokens
       const verifiedUserAt = await verifyAccessToken(mcpTokens.access_token, {
         issuer: BASE,
         resource: mcpResource,
@@ -2121,12 +2123,14 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       expect(verifiedUserAt.role).toBe("admin");
       expect(verifiedUserAt.permissions).toContain("mcp:admin");
 
-      // Also verify refresh token preserves RFC 8707 `resource` & mints a new ML-DSA-65 JWT access token
+      // Also verify refresh token preserves RFC 8707 `resource` & mints a new opaque access token
+      // A requester-chosen config_id must not rewrite the policy of a third-party resource grant
       const refreshedRes = await request.post(`${BASE}/oauth/token`, {
         form: {
           grant_type: "refresh_token",
           refresh_token: mcpTokens.refresh_token!,
           client_id: dcrClient.client_id,
+          config_id: await webClient.getConfigId(),
         },
       });
       expect(refreshedRes.status()).toBe(200);
@@ -2136,6 +2140,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
         requiredScopes: ["mcp:read"],
       });
       expect(verifiedRefreshed.sub).toBe(webPairwiseSub);
+      expect(verifiedRefreshed.config_id).toBeUndefined();
       expect(verifiedRefreshed.org_id).toBe(org2.id);
       expect(verifiedRefreshed.actor_type).toBe("user");
     } finally {
@@ -2187,6 +2192,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     expect(ccBasicBody.token_type).toBe("Bearer");
     expect(ccBasicBody.scope).toBe("mcp:read");
     expect(ccBasicBody.id_token).toBeUndefined();
+    expect(ccBasicBody.access_token).toMatch(/^bat_[A-Za-z0-9_-]{43}$/);
 
     const verifiedAgentBasic = await webClient.verifyAccessToken(ccBasicBody.access_token, {
       resource: mcpResource,
@@ -2492,7 +2498,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     }
   });
 
-  test("17. admin_hash for configured admins in ID tokens, RFC 8707 at+jwt access tokens, and userinfo, bound to the owner's config (config_id and bouncer_policy device grants)", async ({
+  test("17. admin_hash for configured admins in ID tokens, RFC 8707 access tokens, and userinfo, bound to the owner's config (config_id and bouncer_policy device grants)", async ({
     page,
     request,
   }) => {
@@ -2569,11 +2575,20 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     });
     const policyIdClaims = await policyClient.verifyIdToken(policyTokens.id_token);
     expect(policyIdClaims.admin_hash).toBe(policyAdminHash);
-    const policyAtClaims = await policyClient.verifyAccessToken(policyTokens.access_token, {
+    // The server carries admin_hash and policy_hash in the access token...
+    const policyAtClaims = await policyClient.introspectToken(policyTokens.access_token, {
       resource: policyResource,
     });
-    expect(policyAtClaims.admin_hash).toBe(policyAdminHash);
-    expect(policyAtClaims.policy_hash).toBe(policy.policyHash);
+    expect(policyAtClaims).toMatchObject({
+      active: true,
+      admin_hash: policyAdminHash,
+      policy_hash: policy.policyHash,
+    });
+    // ...but whoever started the grant chose that policy (policy_hash leaves out admins), so a
+    // same-origin token without this client's config_id is refused.
+    await expect(
+      policyClient.verifyAccessToken(policyTokens.access_token, { resource: policyResource }),
+    ).rejects.toMatchObject({ code: "config_mismatch" });
     expect((await policyClient.getUserInfo(policyTokens.access_token)).admin_hash).toBe(
       policyAdminHash,
     );
@@ -2598,5 +2613,241 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     await expect(
       ownerClient.verifyIdToken(cfgTokens.id_token, { expectedConfigId: ownerConfigId }),
     ).rejects.toMatchObject({ code: "config_mismatch" });
+  });
+
+  test("18. Opaque access tokens: default format, KV-cached introspection, audience binding, revocation & JWT opt-out", async ({
+    page,
+    request,
+  }) => {
+    const uniq = Date.now();
+    const adminEmail = `opaque-admin-${uniq}@example.com`;
+
+    // A local resource server whose RFC 9728 metadata picks the access token format.
+    let accessTokenFormat: "opaque" | "jwt" | undefined;
+    let mcpResource = "";
+    const resourceServer = createServer((req, res) => {
+      if (req.url === "/.well-known/oauth-protected-resource/mcp") {
+        res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+        res.end(
+          JSON.stringify({
+            resource: mcpResource,
+            authorization_servers: [BASE],
+            bouncer: accessTokenFormat ? { access_token_format: accessTokenFormat } : {},
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end("ok");
+    });
+    await new Promise<void>((resolve) => resourceServer.listen(0, "127.0.0.1", resolve));
+    const origin = `http://127.0.0.1:${(resourceServer.address() as { port: number }).port}`;
+    mcpResource = `${origin}/mcp`;
+
+    const introspect = async (token: string, resource: string) => {
+      const res = await request.post(`${BASE}/oauth/introspect`, { form: { token, resource } });
+      expect(res.status()).toBe(200);
+      return (await res.json()) as Record<string, unknown>;
+    };
+
+    const client = new BouncerClient({
+      issuer: BASE,
+      origin,
+      redirectUri: `${origin}/callback`,
+      admins: [adminEmail],
+      roles: { admin: ["mcp:read", "mcp:write"], member: ["mcp:read"] },
+    });
+
+    try {
+      // 1. Discovery advertises the introspection endpoint
+      const discovery = await (await request.get(`${BASE}/.well-known/openid-configuration`)).json();
+      expect(discovery.introspection_endpoint).toBe(`${BASE}/oauth/introspect`);
+      expect(discovery.introspection_endpoint_auth_methods_supported).toEqual(["none"]);
+
+      // 2. Web OIDC access tokens are short opaque strings that introspect for the client's origin
+      await signInWithMagicLink(page, request, adminEmail, true);
+      const webAuth = await client.createAuthorizationUrl();
+      await page.goto(webAuth.url);
+      await page.getByTestId("authorize-continue-button").click();
+      await page.waitForURL((u) => u.origin === origin);
+      const webTokens = await client.exchangeCode({
+        code: new URL(page.url()).searchParams.get("code")!,
+        codeVerifier: webAuth.codeVerifier,
+      });
+      expect(webTokens.accessToken).toMatch(/^bat_[A-Za-z0-9_-]{43}$/);
+
+      const webIntrospection = await introspect(webTokens.accessToken, origin);
+      expect(webIntrospection).toMatchObject({
+        active: true,
+        token_type: "Bearer",
+        iss: BASE,
+        sub: webTokens.user.sub,
+        aud: origin,
+        client_id: origin,
+        actor_type: "user",
+        role: "admin",
+        roles: ["admin"],
+        permissions: ["mcp:read", "mcp:write"],
+        config_id: webAuth.configId,
+      });
+      // Audience binding: another resource server learns nothing from this token
+      expect(await introspect(webTokens.accessToken, "https://other.example.com")).toEqual({
+        active: false,
+      });
+      expect(await introspect(`bat_${"A".repeat(43)}`, origin)).toEqual({ active: false });
+
+      // KV serves known tokens without touching RegistryDO; only cache misses are rate limited.
+      // With a limit of 1 per IP, repeated hits all pass while a second miss is refused.
+      const limitedHeaders = {
+        "cf-connecting-ip": `203.0.113.${(uniq % 200) + 10}`,
+        "x-bouncer-enforce-ratelimit": "1",
+        "x-bouncer-test-limit": "1",
+      };
+      for (let i = 0; i < 3; i++) {
+        const hit = await request.post(`${BASE}/oauth/introspect`, {
+          headers: limitedHeaders,
+          form: { token: webTokens.accessToken, resource: origin },
+        });
+        expect(hit.status()).toBe(200);
+        expect((await hit.json()).active).toBe(true);
+      }
+      const missStatuses: number[] = [];
+      for (let i = 0; i < 2; i++) {
+        const miss = await request.post(`${BASE}/oauth/introspect`, {
+          headers: limitedHeaders,
+          form: { token: `bat_miss${uniq}${i}`, resource: origin },
+        });
+        missStatuses.push(miss.status());
+      }
+      expect(missStatuses).toEqual([200, 429]);
+
+      const missingResource = await request.post(`${BASE}/oauth/introspect`, {
+        form: { token: webTokens.accessToken },
+      });
+      expect(missingResource.status()).toBe(400);
+      expect((await missingResource.json()).error).toBe("invalid_request");
+
+      // 2b. Tokens issued to this origin carry roles from the requested config_id, which anyone
+      // can register, so verifyAccessToken accepts them only under the client's own config.
+      expect((await client.verifyAccessToken(webTokens.accessToken)).config_id).toBe(webAuth.configId);
+      const otherConfigClient = new BouncerClient({
+        issuer: BASE,
+        origin,
+        redirectUri: `${origin}/callback`,
+        admins: [adminEmail],
+        roles: { admin: ["everything:delete"] },
+      });
+      const otherAuth = await otherConfigClient.createAuthorizationUrl();
+      expect(otherAuth.configId).not.toBe(webAuth.configId);
+      await page.goto(otherAuth.url);
+      await page.getByTestId("authorize-continue-button").click();
+      await page.waitForURL((u) => u.origin === origin);
+      const otherTokens = await otherConfigClient.exchangeCode({
+        code: new URL(page.url()).searchParams.get("code")!,
+        codeVerifier: otherAuth.codeVerifier,
+      });
+      expect(await introspect(otherTokens.accessToken, origin)).toMatchObject({
+        active: true,
+        config_id: otherAuth.configId,
+        permissions: ["everything:delete"],
+      });
+      const configErr = await client.verifyAccessToken(otherTokens.accessToken).catch((e: unknown) => e);
+      expect(configErr).toBeInstanceOf(BouncerError);
+      expect((configErr as BouncerError).code).toBe("config_mismatch");
+
+      // 3. Agent tokens default to opaque when the resource server states no preference
+      const agent = await client.createClient(webTokens.accessToken, {
+        client_name: "Opaque Agent",
+        client_type: "confidential",
+        grant_types: ["client_credentials"],
+        scopes: ["mcp:read"],
+        allowed_resources: [mcpResource],
+        agent_name: "Opaque Bot",
+      });
+      const agentToken = async () =>
+        client.getClientCredentialsToken({
+          clientId: agent.client_id,
+          clientSecret: agent.client_secret!,
+          resource: mcpResource,
+        });
+
+      // An app's agent can never hold tokens for another tenant's resource, even if listed
+      const crossTenantAgent = await client.createClient(webTokens.accessToken, {
+        client_name: "Cross-tenant Agent",
+        client_type: "confidential",
+        grant_types: ["client_credentials"],
+        scopes: ["mcp:read"],
+        allowed_resources: ["https://other-tenant.example.com/mcp"],
+      });
+      for (const resource of ["https://other-tenant.example.com/mcp", undefined]) {
+        const crossRes = await request.post(`${BASE}/oauth/token`, {
+          form: {
+            grant_type: "client_credentials",
+            client_id: crossTenantAgent.client_id,
+            client_secret: crossTenantAgent.client_secret!,
+            ...(resource ? { resource } : {}),
+          },
+        });
+        expect(crossRes.status()).toBe(400);
+        expect((await crossRes.json()).error).toBe("invalid_target");
+      }
+
+      const opaqueAgent = await agentToken();
+      expect(opaqueAgent.accessToken).toMatch(/^bat_[A-Za-z0-9_-]{43}$/);
+      expect(opaqueAgent.claims).toMatchObject({
+        sub: `agt_${agent.client_id}`,
+        aud: mcpResource,
+        client_id: agent.client_id,
+        actor_type: "agent",
+        scope: "mcp:read",
+        agent_name: "Opaque Bot",
+      });
+      // Agent tokens have no user: /oauth/userinfo refuses them
+      const agentUserInfo = await request.get(`${BASE}/oauth/userinfo`, {
+        headers: { Authorization: `Bearer ${opaqueAgent.accessToken}` },
+      });
+      expect(agentUserInfo.status()).toBe(401);
+
+      // 4. Revocation takes effect for introspection and verifyAccessToken
+      const revokeRes = await request.post(`${BASE}/oauth/revoke`, {
+        form: { token: opaqueAgent.accessToken },
+      });
+      expect(revokeRes.status()).toBe(200);
+      expect(await introspect(opaqueAgent.accessToken, mcpResource)).toEqual({ active: false });
+      const revokedErr = await client
+        .verifyAccessToken(opaqueAgent.accessToken, { resource: mcpResource })
+        .catch((e: unknown) => e);
+      expect(revokedErr).toBeInstanceOf(BouncerError);
+      expect((revokedErr as BouncerError).code).toBe("invalid_token");
+      // Revoking again is harmless (and rewrites the cache tombstone)
+      expect(
+        (await request.post(`${BASE}/oauth/revoke`, { form: { token: opaqueAgent.accessToken } })).status(),
+      ).toBe(200);
+
+      // Revoking the web token also stops it introspecting
+      await request.post(`${BASE}/oauth/revoke`, { form: { token: webTokens.accessToken } });
+      expect(await introspect(webTokens.accessToken, origin)).toEqual({ active: false });
+
+      // 5. A resource server that opts out gets ML-DSA-65 at+jwt tokens, which still introspect
+      accessTokenFormat = "jwt";
+      const jwtAgent = await agentToken();
+      expect(jwtAgent.accessToken.split(".")).toHaveLength(3);
+      const jwtHeader = JSON.parse(
+        Buffer.from(jwtAgent.accessToken.split(".")[0], "base64url").toString("utf8"),
+      ) as { typ: string; alg: string };
+      expect(jwtHeader).toEqual(expect.objectContaining({ typ: "at+jwt", alg: "ML-DSA-65" }));
+      expect(jwtAgent.claims?.sub).toBe(`agt_${agent.client_id}`);
+      expect(await introspect(jwtAgent.accessToken, mcpResource)).toMatchObject({
+        active: true,
+        sub: `agt_${agent.client_id}`,
+        jti: jwtAgent.claims?.jti,
+      });
+
+      // 6. Explicit opaque works too
+      accessTokenFormat = "opaque";
+      expect((await agentToken()).accessToken).toMatch(/^bat_/);
+    } finally {
+      resourceServer.close();
+    }
   });
 });

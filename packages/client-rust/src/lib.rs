@@ -1708,7 +1708,88 @@ impl BouncerClient {
         self.verify_id_token_with_config(id_token, None).await
     }
 
+    /// Verifies a Bouncer access token issued for `options.resource` / `options.audience`:
+    /// ML-DSA-65 `at+jwt` tokens offline against cached JWKS, opaque `bat_...` tokens by
+    /// introspection. A token an origin client obtained for its own origin must also carry this
+    /// client's `config_id` (whatever `options.expected_config_id` says), since its roles come
+    /// from the config named in the authorization request, which anyone can choose.
     pub async fn verify_access_token(
+        &self,
+        access_token: &str,
+        options: &VerifyAccessTokenOptions,
+    ) -> Result<AccessTokenClaims, BouncerError> {
+        let claims = if is_jwt(access_token) {
+            self.verify_jwt_access_token(access_token, options).await?
+        } else {
+            self.verify_opaque_access_token(access_token, options)
+                .await?
+        };
+        if is_same_origin_client_token(&claims) {
+            check_access_token_config_id(&claims, &self.config_id().await?)?;
+        }
+        Ok(claims)
+    }
+
+    /// Asks Bouncer (`POST /oauth/introspect`, RFC 7662) whether `token` is active for
+    /// `resource`: your RFC 8707 resource URI, or your origin for tokens issued without one.
+    /// Returns the claims when active, `None` otherwise. Works for opaque and JWT access tokens;
+    /// a revoked token stops being active within about a minute.
+    pub async fn introspect(
+        &self,
+        token: &str,
+        resource: &str,
+    ) -> Result<Option<AccessTokenClaims>, BouncerError> {
+        let res = self
+            .http
+            .post(format!("{}/oauth/introspect", self.issuer))
+            .form(&[("token", token), ("resource", resource)])
+            .header("Accept", "application/json")
+            .send()
+            .await?;
+        let status = res.status();
+        let text = res.text().await?;
+        if !status.is_success() {
+            let err: OAuthErrorBody = serde_json::from_str(&text).unwrap_or(OAuthErrorBody {
+                error: "introspection_failed".into(),
+                error_description: text,
+            });
+            return Err(BouncerError::api(
+                if err.error.is_empty() {
+                    "introspection_failed".into()
+                } else {
+                    err.error
+                },
+                err.error_description,
+                Some(status.as_u16()),
+            ));
+        }
+        introspection_claims(serde_json::from_str(&text)?)
+    }
+
+    async fn verify_opaque_access_token(
+        &self,
+        access_token: &str,
+        options: &VerifyAccessTokenOptions,
+    ) -> Result<AccessTokenClaims, BouncerError> {
+        for resource in expected_audiences(options)? {
+            if let Some(claims) = self.introspect(access_token, &resource).await? {
+                let per_resource = VerifyAccessTokenOptions {
+                    audience: vec![resource],
+                    resource: None,
+                    ..options.clone()
+                };
+                check_access_token_claims(&claims, &self.issuer, &per_resource)?;
+                return Ok(claims);
+            }
+        }
+        Err(BouncerError::api(
+            "invalid_token",
+            "Access token is not active: unknown, expired, revoked, or issued for another resource",
+            Some(401),
+        ))
+    }
+
+    async fn verify_jwt_access_token(
         &self,
         access_token: &str,
         options: &VerifyAccessTokenOptions,
@@ -2166,6 +2247,94 @@ fn verify_mldsa65_access_token(
         ));
     }
     let claims: AccessTokenClaims = serde_json::from_slice(&payload_bytes)?;
+    check_access_token_claims(&claims, expected_issuer, options)?;
+    Ok(claims)
+}
+
+/// `raw`'s origin as Bouncer writes it (lowercase host, no default port), if it is an http(s) URL.
+fn canonical_origin(raw: &str) -> Option<String> {
+    let url = Url::parse(raw).ok()?;
+    if url.scheme() != "https" && url.scheme() != "http" {
+        return None;
+    }
+    Some(url.origin().ascii_serialization())
+}
+
+/// Whether an origin client (`client_id` is an exact origin) obtained this token for an audience
+/// on that same origin. Its roles then come from whatever config the authorization request
+/// named, so they are trustworthy only under the app's own config.
+fn is_same_origin_client_token(claims: &AccessTokenClaims) -> bool {
+    let Some(client_origin) = canonical_origin(&claims.client_id) else {
+        return false;
+    };
+    if client_origin != claims.client_id {
+        return false;
+    }
+    let auds: Vec<&str> = match &claims.aud {
+        serde_json::Value::String(s) => vec![s.as_str()],
+        serde_json::Value::Array(arr) => arr.iter().filter_map(|v| v.as_str()).collect(),
+        _ => Vec::new(),
+    };
+    auds.iter()
+        .any(|aud| canonical_origin(aud).as_deref() == Some(client_origin.as_str()))
+}
+
+/// Whether `token` is a JWT rather than an opaque `bat_...` token (base64url has no `.`).
+fn is_jwt(token: &str) -> bool {
+    token.matches('.').count() == 2
+}
+
+/// Claims of an RFC 7662 introspection response: `Some` only for a literal `"active": true`.
+fn introspection_claims(
+    body: serde_json::Value,
+) -> Result<Option<AccessTokenClaims>, BouncerError> {
+    if body.get("active") != Some(&serde_json::Value::Bool(true)) {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::from_value(body)?))
+}
+
+fn expected_audiences(options: &VerifyAccessTokenOptions) -> Result<Vec<String>, BouncerError> {
+    let mut auds = options.audience.clone();
+    if let Some(ref res) = options.resource {
+        if !res.trim().is_empty() {
+            auds.push(res.trim().to_string());
+        }
+    }
+    if auds.is_empty() {
+        return Err(BouncerError::api(
+            "invalid_config",
+            "verify_access_token requires audience or resource",
+            None,
+        ));
+    }
+    Ok(auds)
+}
+
+fn check_access_token_config_id(
+    claims: &AccessTokenClaims,
+    expected: &str,
+) -> Result<(), BouncerError> {
+    if claims.config_id.as_deref() != Some(expected) {
+        return Err(BouncerError::api(
+            "config_mismatch",
+            format!(
+                "Access token config_id mismatch: expected {expected:?}, got {:?}",
+                claims.config_id.as_deref().unwrap_or("")
+            ),
+            None,
+        ));
+    }
+    Ok(())
+}
+
+/// The checks every access token's claims must pass, whether they came from a verified JWT
+/// payload or an introspection response.
+fn check_access_token_claims(
+    claims: &AccessTokenClaims,
+    expected_issuer: &str,
+    options: &VerifyAccessTokenOptions,
+) -> Result<(), BouncerError> {
     if claims.iss != expected_issuer.trim_end_matches('/') {
         return Err(BouncerError::api(
             "invalid_issuer",
@@ -2174,19 +2343,7 @@ fn verify_mldsa65_access_token(
         ));
     }
 
-    let mut expected_auds = options.audience.clone();
-    if let Some(ref res) = options.resource {
-        if !res.trim().is_empty() {
-            expected_auds.push(res.trim().to_string());
-        }
-    }
-    if expected_auds.is_empty() {
-        return Err(BouncerError::api(
-            "invalid_config",
-            "verify_access_token requires audience or resource",
-            None,
-        ));
-    }
+    let expected_auds = expected_audiences(options)?;
     let aud_ok = expected_auds.iter().any(|want| match &claims.aud {
         serde_json::Value::String(s) => s == want,
         serde_json::Value::Array(arr) => arr.iter().any(|v| v.as_str() == Some(want.as_str())),
@@ -2207,16 +2364,7 @@ fn verify_mldsa65_access_token(
         ));
     }
     if let Some(want_cfg) = options.expected_config_id.as_deref() {
-        if claims.config_id.as_deref() != Some(want_cfg) {
-            return Err(BouncerError::api(
-                "config_mismatch",
-                format!(
-                    "Access token config_id mismatch: expected {want_cfg:?}, got {:?}",
-                    claims.config_id.as_deref().unwrap_or("")
-                ),
-                None,
-            ));
-        }
+        check_access_token_config_id(claims, want_cfg)?;
     }
     if let (Some(allowed), Some(hash)) = (&options.expected_admin_hashes, &claims.admin_hash) {
         if !hash.is_empty() && !allowed.contains(hash) {
@@ -2261,7 +2409,7 @@ fn verify_mldsa65_access_token(
         }
     }
 
-    Ok(claims)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2596,5 +2744,134 @@ mod tests {
             Some("id.jwt.hint")
         );
         assert_eq!(pairs.get("state").map(String::as_str), Some("bye_rs"));
+    }
+
+    fn opaque_claims(overrides: serde_json::Value) -> serde_json::Value {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let mut body = serde_json::json!({
+            "active": true,
+            "token_type": "Bearer",
+            "iss": DEFAULT_ISSUER,
+            "sub": "usr_1",
+            "aud": "https://app.example/mcp",
+            "client_id": "https://app.example",
+            "scope": "openid mcp:read",
+            "iat": now,
+            "exp": now + 3600,
+            "config_id": "cfg_own_12345678",
+        });
+        for (k, v) in overrides.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        body
+    }
+
+    fn api_code(err: BouncerError) -> String {
+        match err {
+            BouncerError::Api { code, .. } => code,
+            other => panic!("expected an API error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn introspection_results_pass_the_jwt_claim_checks() {
+        assert!(is_jwt("aGVhZGVy.cGF5bG9hZA.c2ln"));
+        assert!(!is_jwt("bat_q2VQ8vY0m6dJrFj3s9zN1xKpLwT4uHcB7eGiOaRyS5k"));
+
+        let options = VerifyAccessTokenOptions {
+            audience: vec!["https://app.example/mcp".into()],
+            resource: None,
+            required_scopes: vec!["mcp:read".into()],
+            ..Default::default()
+        };
+        let claims = introspection_claims(opaque_claims(serde_json::json!({})))
+            .unwrap()
+            .expect("active");
+        check_access_token_claims(&claims, DEFAULT_ISSUER, &options).unwrap();
+        check_access_token_config_id(&claims, "cfg_own_12345678").unwrap();
+
+        // Only a literal `active: true` yields claims
+        assert!(
+            introspection_claims(serde_json::json!({"active": false}))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            introspection_claims(opaque_claims(serde_json::json!({"active": "true"})))
+                .unwrap()
+                .is_none()
+        );
+
+        for (overrides, code) in [
+            (
+                serde_json::json!({"iss": "https://evil.test"}),
+                "invalid_issuer",
+            ),
+            (
+                serde_json::json!({"aud": "https://other.example/mcp"}),
+                "invalid_audience",
+            ),
+            (serde_json::json!({"exp": 1000}), "token_expired"),
+            (serde_json::json!({"scope": "openid"}), "insufficient_scope"),
+        ] {
+            let claims = introspection_claims(opaque_claims(overrides))
+                .unwrap()
+                .unwrap();
+            let err = check_access_token_claims(&claims, DEFAULT_ISSUER, &options).unwrap_err();
+            assert_eq!(api_code(err), code);
+        }
+
+        // The binding options apply to introspected claims as they do to a JWT payload
+        let bound = VerifyAccessTokenOptions {
+            expected_config_id: Some("cfg_other_1234".into()),
+            ..options.clone()
+        };
+        let err = check_access_token_claims(&claims, DEFAULT_ISSUER, &bound).unwrap_err();
+        assert_eq!(api_code(err), "config_mismatch");
+        let admins = VerifyAccessTokenOptions {
+            expected_admin_hashes: Some(vec!["not-this-admin".into()]),
+            ..options.clone()
+        };
+        let with_admin = introspection_claims(opaque_claims(
+            serde_json::json!({"admin_hash": "someone-else"}),
+        ))
+        .unwrap()
+        .unwrap();
+        let err = check_access_token_claims(&with_admin, DEFAULT_ISSUER, &admins).unwrap_err();
+        assert_eq!(api_code(err), "policy_mismatch");
+
+        // Same-origin binding follows the token's own claims
+        assert!(is_same_origin_client_token(&claims));
+        let agent = introspection_claims(opaque_claims(
+            serde_json::json!({"client_id": "cli_agent"}),
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(!is_same_origin_client_token(&agent));
+        let cross = introspection_claims(opaque_claims(
+            serde_json::json!({"client_id": "https://other.example"}),
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(!is_same_origin_client_token(&cross));
+        let upper_aud = introspection_claims(opaque_claims(
+            serde_json::json!({"aud": "https://APP.example:443/mcp"}),
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(is_same_origin_client_token(&upper_aud));
+
+        let forged = introspection_claims(opaque_claims(
+            serde_json::json!({"config_id": "cfg_attacker_123"}),
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            api_code(check_access_token_config_id(&forged, "cfg_own_12345678").unwrap_err()),
+            "config_mismatch"
+        );
     }
 }

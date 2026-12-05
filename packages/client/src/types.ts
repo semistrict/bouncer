@@ -83,8 +83,9 @@ export interface BouncerIdTokenClaims {
 }
 
 /**
- * Verified claims from a Post-Quantum ML-DSA-65 JWT access token (`typ: "at+jwt"`) issued by Bouncer
- * for an RFC 8707 `resource` or `client_credentials` grant.
+ * Verified claims of a Bouncer access token issued for an RFC 8707 `resource` or a
+ * `client_credentials` grant: the payload of an ML-DSA-65 `at+jwt`, or the introspection result
+ * of an opaque `bat_...` token.
  */
 export interface BouncerAccessTokenClaims {
   iss: string;
@@ -161,6 +162,31 @@ export interface TokenBindingOptions {
   expectedAdminHashes?: string[];
 }
 
+/** Wire format of access tokens Bouncer mints for your resource server. */
+export type AccessTokenFormat = "opaque" | "jwt";
+
+/** RFC 7662 response from `POST /oauth/introspect`. Inactive tokens reveal nothing else. */
+export type BouncerIntrospectionResponse =
+  | ({ active: true; token_type: "Bearer" } & BouncerAccessTokenClaims)
+  | { active: false };
+
+export interface IntrospectTokenOptions {
+  /** Bouncer issuer URL (defaults to `https://bouncer.semistrict.com`). */
+  issuer?: string;
+  /**
+   * The audience the token must be issued for: your RFC 8707 resource URI (e.g.
+   * `"https://myapp.com/mcp"`), or your origin for tokens issued without a resource.
+   */
+  resource: string;
+  /** Custom `fetch` (default: the global `fetch`, resolved at call time). */
+  fetch?: typeof fetch;
+}
+
+/**
+ * Tokens an origin client obtained for its own origin carry roles from a requester-chosen config:
+ * `BouncerClient.verifyAccessToken` always binds those to its own config_id, and the standalone
+ * `verifyAccessToken` refuses them unless `expectedConfigId` is given.
+ */
 export interface VerifyAccessTokenOptions extends TokenBindingOptions {
   /** Expected audience (`aud`) or list of accepted audiences. */
   audience?: string | string[];
@@ -179,7 +205,7 @@ export interface StandaloneVerifyAccessTokenOptions extends VerifyAccessTokenOpt
   issuer?: string;
   /** Optional pre-fetched JWKS document (skips network fetch if provided). */
   jwks?: JwksDocument;
-  /** Custom `fetch` (default: the global `fetch`, resolved at call time). */
+  /** Custom `fetch` for JWKS and introspection (default: the global `fetch`, resolved at call time). */
   fetch?: typeof fetch;
   /** In-memory JWKS cache TTL in milliseconds (default 300000 = 5 minutes). */
   jwksCacheTtlMs?: number;
@@ -463,6 +489,14 @@ export interface BouncerClientConfig {
    * `age_verified: true` and `min_age_verified`.
    */
   minAge?: number;
+  /**
+   * Format of the access tokens Bouncer mints for this origin as an RFC 8707 resource server
+   * (MCP and `client_credentials` tokens), published as `bouncer.access_token_format` by
+   * `getProtectedResourceMetadata()` and `getWellKnownBouncerJson()`. Default `"opaque"`: short
+   * `bat_...` strings that `verifyAccessToken` introspects. `"jwt"` opts out to ML-DSA-65
+   * `at+jwt` tokens (~4.6KB) verified offline.
+   */
+  accessTokenFormat?: AccessTokenFormat;
   /** Request rotating 30-day refresh tokens (`offline_access` scope) by default. */
   offlineAccess?: boolean;
   /** @internal Override issuer URL (defaults to `https://bouncer.semistrict.com`). */

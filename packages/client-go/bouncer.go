@@ -48,15 +48,15 @@ type Options struct {
 	Admins         []string
 	AllowedDomains []string
 	// WaitlistMode: "bouncer" (default, Bouncer shows waitlist UI) or "app" (returns waitlisted user to app).
-	WaitlistMode  string
-	Orgs          bool
-	DefaultRole   string
-	MultipleRoles bool
+	WaitlistMode    string
+	Orgs            bool
+	DefaultRole     string
+	MultipleRoles   bool
 	Roles           map[string][]string
 	RequestName     bool
 	RequestUsername bool
 	MinAge          int
-	OfflineAccess bool
+	OfflineAccess   bool
 	// Issuer defaults to https://bouncer.semistrict.com
 	Issuer       string
 	HTTPClient   *http.Client
@@ -110,7 +110,8 @@ type OriginVerificationResult struct {
 	} `json:"keys"`
 }
 
-// AccessTokenClaims holds verified claims from a Post-Quantum ML-DSA-65 `at+jwt` access token.
+// AccessTokenClaims holds verified claims of a Bouncer access token: the payload of an
+// ML-DSA-65 `at+jwt`, or the introspection result of an opaque `bat_...` token.
 type AccessTokenClaims struct {
 	Iss               string   `json:"iss"`
 	Sub               string   `json:"sub"`
@@ -139,6 +140,14 @@ type AccessTokenClaims struct {
 	// Whoever starts a login chooses that config, so trust Role only after ExpectedConfigID, and
 	// AdminHash only after ExpectedConfigID or ExpectedAdminHashes.
 	AdminHash string `json:"admin_hash,omitempty"`
+}
+
+// IntrospectionResult is the RFC 7662 response of POST /oauth/introspect. When Active is
+// false, no claims are set.
+type IntrospectionResult struct {
+	Active    bool   `json:"active"`
+	TokenType string `json:"token_type,omitempty"`
+	AccessTokenClaims
 }
 
 type VerifyAccessTokenOptions struct {
@@ -198,12 +207,12 @@ type ComputedPolicy struct {
 }
 
 type User struct {
-	Sub         string   `json:"sub"`
-	Role        string   `json:"role"`
-	Roles       []string `json:"roles"`
-	Permissions []string `json:"permissions"`
-	IsAdmin     bool     `json:"is_admin"`
-	Waitlisted  bool     `json:"waitlisted"`
+	Sub            string   `json:"sub"`
+	Role           string   `json:"role"`
+	Roles          []string `json:"roles"`
+	Permissions    []string `json:"permissions"`
+	IsAdmin        bool     `json:"is_admin"`
+	Waitlisted     bool     `json:"waitlisted"`
 	OrgID          string   `json:"org_id,omitempty"`
 	OrgName        string   `json:"org_name,omitempty"`
 	FirstName      string   `json:"given_name,omitempty"`
@@ -215,20 +224,20 @@ type User struct {
 }
 
 type IDTokenClaims struct {
-	Iss            string   `json:"iss"`
-	Sub            string   `json:"sub"`
-	Aud            any      `json:"aud"`
-	Exp            int64    `json:"exp"`
-	Iat            int64    `json:"iat"`
-	AuthTime       int64    `json:"auth_time,omitempty"`
-	Nonce          string   `json:"nonce,omitempty"`
-	Role           string   `json:"role"`
-	Roles          []string `json:"roles,omitempty"`
-	Permissions    []string `json:"permissions,omitempty"`
-	Waitlisted     bool     `json:"waitlisted,omitempty"`
-	OrgID          string   `json:"org_id,omitempty"`
-	OrgName        string   `json:"org_name,omitempty"`
-	GivenName      string   `json:"given_name,omitempty"`
+	Iss               string   `json:"iss"`
+	Sub               string   `json:"sub"`
+	Aud               any      `json:"aud"`
+	Exp               int64    `json:"exp"`
+	Iat               int64    `json:"iat"`
+	AuthTime          int64    `json:"auth_time,omitempty"`
+	Nonce             string   `json:"nonce,omitempty"`
+	Role              string   `json:"role"`
+	Roles             []string `json:"roles,omitempty"`
+	Permissions       []string `json:"permissions,omitempty"`
+	Waitlisted        bool     `json:"waitlisted,omitempty"`
+	OrgID             string   `json:"org_id,omitempty"`
+	OrgName           string   `json:"org_name,omitempty"`
+	GivenName         string   `json:"given_name,omitempty"`
 	FamilyName        string   `json:"family_name,omitempty"`
 	Name              string   `json:"name,omitempty"`
 	PreferredUsername string   `json:"preferred_username,omitempty"`
@@ -291,13 +300,13 @@ type DeviceAuth struct {
 }
 
 type UserInfo struct {
-	Sub            string   `json:"sub"`
-	Role           string   `json:"role"`
-	Roles          []string `json:"roles"`
-	Permissions    []string `json:"permissions"`
-	Waitlisted     bool     `json:"waitlisted"`
-	OrgID          string   `json:"org_id,omitempty"`
-	OrgName        string   `json:"org_name,omitempty"`
+	Sub               string   `json:"sub"`
+	Role              string   `json:"role"`
+	Roles             []string `json:"roles"`
+	Permissions       []string `json:"permissions"`
+	Waitlisted        bool     `json:"waitlisted"`
+	OrgID             string   `json:"org_id,omitempty"`
+	OrgName           string   `json:"org_name,omitempty"`
 	GivenName         string   `json:"given_name,omitempty"`
 	FamilyName        string   `json:"family_name,omitempty"`
 	Name              string   `json:"name,omitempty"`
@@ -305,8 +314,8 @@ type UserInfo struct {
 	AgeVerified       bool     `json:"age_verified,omitempty"`
 	MinAgeVerified    int      `json:"min_age_verified,omitempty"`
 	ConfigID          string   `json:"config_id,omitempty"`
-	PolicyHash  string   `json:"policy_hash,omitempty"`
-	AdminHash   string   `json:"admin_hash,omitempty"`
+	PolicyHash        string   `json:"policy_hash,omitempty"`
+	AdminHash         string   `json:"admin_hash,omitempty"`
 }
 
 type RoleSlugRef struct {
@@ -465,15 +474,15 @@ type oauthErrorResponse struct {
 }
 
 type Client struct {
-	Origin         string
-	RedirectURI    string
-	Waitlist       bool
-	Admins         []string
-	AllowedDomains []string
-	WaitlistMode   string
-	Orgs           bool
-	DefaultRole    string
-	MultipleRoles  bool
+	Origin          string
+	RedirectURI     string
+	Waitlist        bool
+	Admins          []string
+	AllowedDomains  []string
+	WaitlistMode    string
+	Orgs            bool
+	DefaultRole     string
+	MultipleRoles   bool
 	Roles           map[string][]string
 	RequestName     bool
 	RequestUsername bool
@@ -673,25 +682,25 @@ func New(opts Options) (*Client, error) {
 	}
 
 	return &Client{
-		Origin:         origin,
-		RedirectURI:    opts.RedirectURI,
-		Waitlist:       opts.Waitlist,
-		Admins:         admins,
-		AllowedDomains: append([]string(nil), opts.AllowedDomains...),
-		WaitlistMode:   opts.WaitlistMode,
-		Orgs:           opts.Orgs,
-		DefaultRole:    opts.DefaultRole,
-		MultipleRoles:  opts.MultipleRoles,
-		Roles:          opts.Roles,
+		Origin:          origin,
+		RedirectURI:     opts.RedirectURI,
+		Waitlist:        opts.Waitlist,
+		Admins:          admins,
+		AllowedDomains:  append([]string(nil), opts.AllowedDomains...),
+		WaitlistMode:    opts.WaitlistMode,
+		Orgs:            opts.Orgs,
+		DefaultRole:     opts.DefaultRole,
+		MultipleRoles:   opts.MultipleRoles,
+		Roles:           opts.Roles,
 		RequestName:     opts.RequestName,
 		RequestUsername: opts.RequestUsername,
 		MinAge:          opts.MinAge,
-		OfflineAccess:  opts.OfflineAccess,
-		Issuer:         issuer,
-		OriginKey:      opts.OriginKey,
-		policy:         pol,
-		httpClient:     httpClient,
-		jwksCacheTTL:   ttl,
+		OfflineAccess:   opts.OfflineAccess,
+		Issuer:          issuer,
+		OriginKey:       opts.OriginKey,
+		policy:          pol,
+		httpClient:      httpClient,
+		jwksCacheTTL:    ttl,
 	}, nil
 }
 
@@ -1578,8 +1587,128 @@ func (c *Client) VerifyIDToken(ctx context.Context, idToken string) (*IDTokenCla
 	return c.verifyIDTokenWithConfig(ctx, idToken, "")
 }
 
-// VerifyAccessToken verifies a Post-Quantum ML-DSA-65 `at+jwt` access token against cached JWKS.
+// Introspect asks Bouncer (POST /oauth/introspect, RFC 7662) whether token is active for
+// resource: your RFC 8707 resource URI, or your origin for tokens issued without one. Works for
+// opaque and JWT access tokens; a revoked token stops being active within about a minute.
+func (c *Client) Introspect(ctx context.Context, token, resource string) (*IntrospectionResult, error) {
+	form := url.Values{}
+	form.Set("token", token)
+	form.Set("resource", resource)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Issuer+"/oauth/introspect", strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+
+	res, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		return nil, err
+	}
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		var oe oauthErrorResponse
+		_ = json.Unmarshal(body, &oe)
+		code := oe.Error
+		if code == "" {
+			code = "introspection_failed"
+		}
+		return nil, &Error{Code: code, Description: oe.ErrorDescription, StatusCode: res.StatusCode}
+	}
+	var out IntrospectionResult
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// canonicalOrigin returns raw's origin as Bouncer writes it (lowercase scheme and host, no
+// default port), or false if raw is not an absolute http(s) URL.
+func canonicalOrigin(raw string) (string, bool) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port := u.Port(); port != "" && !(scheme == "https" && port == "443") && !(scheme == "http" && port == "80") {
+		host += ":" + port
+	}
+	return scheme + "://" + host, true
+}
+
+// isSameOriginClientToken reports whether an origin client (client_id is an exact origin)
+// obtained this token for an audience on that same origin. Its roles then come from whatever
+// config_id the authorization request named, so they are trustworthy only under the app's own
+// config. Tokens for another origin's resource carry the policy that resource publishes.
+func isSameOriginClientToken(claims *AccessTokenClaims) bool {
+	clientOrigin, ok := canonicalOrigin(claims.ClientID)
+	if !ok || clientOrigin != claims.ClientID {
+		return false
+	}
+	var auds []string
+	switch v := claims.Aud.(type) {
+	case string:
+		auds = []string{v}
+	case []any:
+		for _, a := range v {
+			if s, ok := a.(string); ok {
+				auds = append(auds, s)
+			}
+		}
+	}
+	for _, aud := range auds {
+		if o, ok := canonicalOrigin(aud); ok && o == clientOrigin {
+			return true
+		}
+	}
+	return false
+}
+
+// isJWT reports whether token is a JWT rather than an opaque `bat_...` token (base64url has no '.').
+func isJWT(token string) bool {
+	return strings.Count(token, ".") == 2
+}
+
+// VerifyAccessToken verifies a Bouncer access token issued for opts.Resource / opts.Audience:
+// ML-DSA-65 `at+jwt` tokens offline against cached JWKS, opaque tokens by introspection.
+// A token an origin client obtained for its own origin must also carry this client's config_id
+// (whatever opts.ExpectedConfigID says), since its roles come from the config_id named in the
+// authorization request, which anyone can choose.
 func (c *Client) VerifyAccessToken(ctx context.Context, accessToken string, opts VerifyAccessTokenOptions) (*AccessTokenClaims, error) {
+	var claims *AccessTokenClaims
+	var err error
+	if isJWT(accessToken) {
+		claims, err = c.verifyJWTAccessToken(ctx, accessToken, opts)
+	} else {
+		claims, err = c.verifyOpaqueAccessToken(ctx, accessToken, opts)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if isSameOriginClientToken(claims) {
+		configID, err := c.ConfigID(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if claims.ConfigID != configID {
+			return nil, &Error{
+				Code:        "config_mismatch",
+				Description: fmt.Sprintf("Access token config_id mismatch: expected %q, got %q (refresh to pick up a new config)", configID, claims.ConfigID),
+			}
+		}
+	}
+	return claims, nil
+}
+
+func (c *Client) verifyJWTAccessToken(ctx context.Context, accessToken string, opts VerifyAccessTokenOptions) (*AccessTokenClaims, error) {
 	doc, err := c.getJWKS(ctx, false)
 	if err != nil {
 		return nil, err
@@ -1597,6 +1726,32 @@ func (c *Client) VerifyAccessToken(ctx context.Context, accessToken string, opts
 		return nil, err
 	}
 	return claims, nil
+}
+
+func (c *Client) verifyOpaqueAccessToken(ctx context.Context, accessToken string, opts VerifyAccessTokenOptions) (*AccessTokenClaims, error) {
+	audiences, err := expectedAudiences(opts)
+	if err != nil {
+		return nil, err
+	}
+	for _, resource := range audiences {
+		res, err := c.Introspect(ctx, accessToken, resource)
+		if err != nil {
+			return nil, err
+		}
+		if res.Active {
+			perResource := opts
+			perResource.Audience, perResource.Resource = nil, resource
+			if err := checkAccessTokenClaims(&res.AccessTokenClaims, c.Issuer, perResource, time.Now()); err != nil {
+				return nil, err
+			}
+			return &res.AccessTokenClaims, nil
+		}
+	}
+	return nil, &Error{
+		Code:        "invalid_token",
+		Description: "Access token is not active: unknown, expired, revoked, or issued for another resource",
+		StatusCode:  401,
+	}
 }
 
 func (c *Client) verifyIDTokenWithConfig(ctx context.Context, idToken, expectedConfigID string) (*IDTokenClaims, error) {
@@ -1869,17 +2024,22 @@ func verifyMLDSA65AccessToken(
 	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
 		return nil, &Error{Code: "invalid_token", Description: "Invalid access token payload JSON"}
 	}
+	if err := checkAccessTokenClaims(&claims, expectedIssuer, opts, now); err != nil {
+		return nil, err
+	}
+	return &claims, nil
+}
 
+// checkAccessTokenClaims applies the checks every access token's claims must pass, whether they
+// came from a verified JWT payload or an introspection response.
+func checkAccessTokenClaims(claims *AccessTokenClaims, expectedIssuer string, opts VerifyAccessTokenOptions, now time.Time) error {
 	if claims.Iss != strings.TrimRight(expectedIssuer, "/") {
-		return nil, &Error{Code: "invalid_issuer", Description: "Access token issuer mismatch"}
+		return &Error{Code: "invalid_issuer", Description: "Access token issuer mismatch"}
 	}
 
-	expectedAuds := append([]string(nil), opts.Audience...)
-	if opts.Resource != "" {
-		expectedAuds = append(expectedAuds, opts.Resource)
-	}
-	if len(expectedAuds) == 0 {
-		return nil, &Error{Code: "invalid_config", Description: "VerifyAccessToken requires Audience or Resource"}
+	expectedAuds, err := expectedAudiences(opts)
+	if err != nil {
+		return err
 	}
 	audOK := false
 	for _, want := range expectedAuds {
@@ -1889,47 +2049,59 @@ func verifyMLDSA65AccessToken(
 		}
 	}
 	if !audOK {
-		return nil, &Error{Code: "invalid_audience", Description: "Access token audience mismatch"}
+		return &Error{Code: "invalid_audience", Description: "Access token audience mismatch"}
 	}
 	if claims.Sub == "" || claims.ClientID == "" {
-		return nil, &Error{Code: "invalid_token", Description: "Access token missing sub or client_id"}
+		return &Error{Code: "invalid_token", Description: "Access token missing sub or client_id"}
 	}
 	if opts.ExpectedConfigID != "" && claims.ConfigID != opts.ExpectedConfigID {
-		return nil, &Error{
+		return &Error{
 			Code:        "config_mismatch",
 			Description: fmt.Sprintf("Access token config_id mismatch: expected %q, got %q", opts.ExpectedConfigID, claims.ConfigID),
 		}
 	}
 	if opts.ExpectedAdminHashes != nil && claims.AdminHash != "" && !slices.Contains(opts.ExpectedAdminHashes, claims.AdminHash) {
-		return nil, &Error{Code: "policy_mismatch", Description: "Access token admin_hash is not in this client's configured admins list"}
+		return &Error{Code: "policy_mismatch", Description: "Access token admin_hash is not in this client's configured admins list"}
 	}
 
 	nowSec := now.Unix()
 	const skew = 60
 	if claims.Exp+skew < nowSec {
-		return nil, &Error{Code: "token_expired", Description: "Access token has expired"}
+		return &Error{Code: "token_expired", Description: "Access token has expired"}
 	}
 	if claims.Iat > 0 && claims.Iat-skew > nowSec {
-		return nil, &Error{Code: "invalid_token", Description: "Access token issued in the future"}
+		return &Error{Code: "invalid_token", Description: "Access token issued in the future"}
 	}
 
-	if len(opts.RequiredScopes) > 0 {
-		granted := make(map[string]struct{})
-		for _, s := range strings.Fields(claims.Scope) {
-			granted[s] = struct{}{}
-		}
-		for _, reqScope := range opts.RequiredScopes {
-			if _, ok := granted[reqScope]; !ok {
-				return nil, &Error{
-					Code:        "insufficient_scope",
-					Description: "Access token is missing required scope: " + reqScope,
-					StatusCode:  403,
-				}
+	return checkRequiredScopes(claims.Scope, opts.RequiredScopes)
+}
+
+func expectedAudiences(opts VerifyAccessTokenOptions) ([]string, error) {
+	auds := append([]string(nil), opts.Audience...)
+	if opts.Resource != "" {
+		auds = append(auds, opts.Resource)
+	}
+	if len(auds) == 0 {
+		return nil, &Error{Code: "invalid_config", Description: "VerifyAccessToken requires Audience or Resource"}
+	}
+	return auds, nil
+}
+
+func checkRequiredScopes(scope string, required []string) error {
+	granted := make(map[string]struct{})
+	for _, s := range strings.Fields(scope) {
+		granted[s] = struct{}{}
+	}
+	for _, reqScope := range required {
+		if _, ok := granted[reqScope]; !ok {
+			return &Error{
+				Code:        "insufficient_scope",
+				Description: "Access token is missing required scope: " + reqScope,
+				StatusCode:  403,
 			}
 		}
 	}
-
-	return &claims, nil
+	return nil
 }
 
 func audienceMatches(aud any, expected string) bool {

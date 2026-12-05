@@ -13,6 +13,8 @@ export const RATE_LIMITS = {
   oauthDeviceIp: { max: 60, windowMs: RATE_LIMIT_WINDOW_MS },
   oauthUserInfoIp: { max: 300, windowMs: RATE_LIMIT_WINDOW_MS },
   oauthRevokeIp: { max: 120, windowMs: RATE_LIMIT_WINDOW_MS },
+  // Introspection KV misses (unknown or not-yet-propagated tokens) fall through to RegistryDO
+  oauthIntrospectMissIp: { max: 600, windowMs: RATE_LIMIT_WINDOW_MS },
   oauthLogoutIp: { max: 120, windowMs: RATE_LIMIT_WINDOW_MS },
   oauthRegisterIp: { max: 40, windowMs: CONFIG_CREATE_WINDOW_MS },
 

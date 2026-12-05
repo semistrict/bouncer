@@ -3,8 +3,8 @@ import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:f
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { expect, test } from "@playwright/test";
+import { BASE } from "./base-url";
 
-const BASE = "http://localhost:3000";
 const REGISTRY = `${BASE}/npm/`;
 const FIXTURE = resolve(import.meta.dirname, "fixtures/npm-consumer");
 const readJson = (path: string) => JSON.parse(readFileSync(resolve(import.meta.dirname, path), "utf8"));

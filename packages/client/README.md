@@ -68,9 +68,11 @@ const metadata = await bouncer.getProtectedResourceMetadata({
   scopesSupported: ["mcp:read"],
 });
 
-// Verify an incoming at+jwt and map it to a user (or agent).
-// Anyone can start a login for your client_id with a config of their own, so before trusting a
-// user token's role or permissions also pass expectedConfigId: await bouncer.getConfigId().
+// Verify an incoming access token and map it to a user (or agent). Tokens are opaque
+// (`bat_...`, ~47 chars) by default and are introspected at Bouncer; JWTs are verified offline.
+// Anyone can start a login for your client_id with a config of their own, so tokens issued to
+// your own origin are accepted only under your config_id (checked automatically here); for
+// tokens issued to other clients pass expectedConfigId before trusting role or permissions.
 // To treat a user as one of your listed admins, require claims.admin_hash to be one of
 // hashAdminEmail(origin, email) for your admins (expectedAdminHashes alone allows no hash).
 const claims = await bouncer.verifyAccessToken(token, {
@@ -86,6 +88,8 @@ const { accessToken } = await bouncer.getClientCredentialsToken({
   resource: "https://myapp.com/mcp",
 });
 ```
+
+Access tokens for your resource are opaque unless you opt out with `new BouncerClient({ ..., accessTokenFormat: "jwt" })`, which publishes `bouncer.access_token_format: "jwt"` in the metadata above. Opaque tokens are checked with `POST /oauth/introspect` (`introspectToken`), which Bouncer answers from a KV cache: a revoked token stops being active within about a minute. ID tokens are always ML-DSA-65 JWTs (~4.6KB); verify them once at sign-in and don't store them in cookies.
 
 ## Other OIDC providers
 

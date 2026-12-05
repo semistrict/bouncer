@@ -74,7 +74,7 @@ function DocsGoPage() {
 
       <CodeCard
         title="Go CLI & Refresh Token example"
-        description="Supports web OAuth (AuthorizationURL + ExchangeCode), LoginCLI(), LoginDevice(), Refresh(), Revoke(), LogoutURL(), and Logout()."
+        description="Supports web OAuth (AuthorizationURL + ExchangeCode), LoginCLI(), LoginDevice(), Refresh(), Revoke(), LogoutURL(), Logout(), and, for resource servers, VerifyAccessToken() (opaque tokens via Introspect(), at+jwt offline)."
         code={GO_SNIPPET}
       />
     </div>

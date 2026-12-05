@@ -69,6 +69,7 @@ Follow these steps to add Bouncer authentication to a project:
 - Device Authorization: \`POST ${base}/oauth/device_authorization\`
 - Device Verification UI: \`${base}/device\`
 - UserInfo: \`GET ${base}/oauth/userinfo\`
+- Token Introspection (RFC 7662, for resource servers): \`POST ${base}/oauth/introspect\`
 - Revocation: \`POST ${base}/oauth/revoke\`
 - End Session / Logout (RP-Initiated Logout): \`GET / POST ${base}/oauth/logout\`
 - Organizations & RBAC REST API (Bearer \`access_token\`): \`${base}/api/v1/orgs\` (\`/:orgId\`, \`/members\`, \`/roles\`, \`/invitations\`)
@@ -81,6 +82,7 @@ Follow these steps to add Bouncer authentication to a project:
 - Updating \`admins\`, \`allowedDomains\`, or \`roles\` never splits your app bucket or breaks existing tokens — \`refresh()\` sends your new \`config_id\` and seamlessly re-evaluates access.
 - Bouncer never sends user email addresses to apps; \`sub\` is pairwise per \`origin\` (\`usr_...\`), member listings return pairwise \`user_sub\`, and invitation listings return masked \`invited_hint\` (e.g. \`a***@acme.com\`).
 - SDK methods (\`exchangeCode\`, \`refresh\`, \`pollDeviceLogin\`) verify the Post-Quantum ML-DSA-65 JWKS signature, \`iss\`, \`aud\`, \`exp\`, and \`config_id\` automatically before returning.
+- Access tokens are opaque by default (~47-character \`bat_...\` strings, not ~4.6KB ML-DSA JWTs). Resource servers check them with \`POST ${base}/oauth/introspect\` (\`token\` + their own \`resource\`), or \`bouncer.verifyAccessToken()\`. A resource server can opt out to \`at+jwt\` with \`bouncer.access_token_format: "jwt"\` in its RFC 9728 metadata (\`accessTokenFormat: "jwt"\` in \`BouncerClient\`). ID tokens are always ML-DSA-65 JWTs: verify once at sign-in, never store them in cookies.
 - Refresh tokens are single-use and rotate on every \`refresh\` call; pass \`organization_id\` to switch active org context; revoking, denying, or deactivating (\`status: "inactive"\`) a user immediately fails subsequent refreshes with \`access_denied\`.
 `;
 }
@@ -438,7 +440,7 @@ When verifying \`id_token\` manually:
 ### 6. UserInfo, Revocation & RP-Initiated Logout (End Session)
 
 - \`GET ${base}/oauth/userinfo\` with \`Authorization: Bearer <access_token>\` -> \`{ "sub": "usr_...", "role": "...", "roles": [...], "permissions": [...], "waitlisted": boolean, "org_id"?: "org_...", "org_name"?: "...", "policy_hash": "..." }\`
-- \`POST ${base}/oauth/revoke\` with \`token=<access_token or refresh_token>\` -> \`200 OK\`
+- \`POST ${base}/oauth/revoke\` with \`token=<access_token or refresh_token>\` -> \`200 OK\`. A revoked access token stops introspecting as active within about a minute.
 - \`GET\` or \`POST ${base}/oauth/logout\` (advertised as \`end_session_endpoint\` in \`/.well-known/openid-configuration\`):
   - Revokes Bouncer's browser session (\`bouncer_session\` cookie) and clears the cookie (\`Max-Age=0\`).
   - Optionally revokes any \`refresh_token\`, \`access_token\`, or \`token\` passed in the request (prefer revoking tokens server-side via \`POST /oauth/revoke\` or passing them in a \`POST /oauth/logout\` body rather than query strings).
@@ -446,5 +448,24 @@ When verifying \`id_token\` manually:
   - Echoes optional \`state\` back as a query parameter on \`post_logout_redirect_uri\` and redirects with \`302\` (\`GET\`) or \`303\` (\`POST\`).
   - Works cleanly for both cross-origin \`GET\` redirects and \`POST\` form/fetch requests, including browsers sending \`Origin: null\` from pages with \`Referrer-Policy: no-referrer\`.
   - When \`post_logout_redirect_uri\` is omitted, browser navigations redirect to \`${base}/login?logged_out=1\`, and JSON/CORS API requests receive \`200 { "logged_out": true, "session_cleared": true, "session_revoked": boolean, "tokens_revoked": number }\`.
+
+### 7. Access Tokens for Resource Servers (MCP) & Introspection
+
+Access tokens are opaque (\`bat_\` + 43 base64url characters) unless the resource server opts out. To check one, the resource server calls:
+
+\`\`\`
+POST ${base}/oauth/introspect
+Content-Type: application/x-www-form-urlencoded
+
+token=<access_token>&resource=<your RFC 8707 resource URI, or your origin for tokens issued without a resource>
+\`\`\`
+
+- Active: \`200 { "active": true, "token_type": "Bearer", "iss", "sub", "aud", "client_id", "scope", "exp", "iat", "jti", "actor_type": "user" | "agent", "role", "roles", "permissions", "org_id"?, "org_name"?, "config_id"?, "admin_hash"?, "waitlisted"?, "name"?, "preferred_username"?, "agent_name"?, "agent_kind"? }\`
+- Anything else (unknown, expired, revoked, or minted for a different \`resource\`): \`200 { "active": false }\`. Missing \`token\` or \`resource\`: \`400 invalid_request\`.
+- No caller credential is required: a token is active only for the exact audience it was minted for (string equality, as for a JWT \`aud\`). Anyone holding a token who knows its audience can read its claims, as with \`/oauth/userinfo\`.
+- Tokens issued to your own origin as the client (\`client_id\` equal to your origin) carry roles from the \`config_id\` in the authorization request, which anyone can choose: accept them only when \`config_id\` equals your own (as for ID tokens). \`BouncerClient.verifyAccessToken\` and the Go and Rust clients enforce this; the standalone TypeScript \`verifyAccessToken\` refuses such tokens unless you pass \`expectedConfigId\`.
+- Claims are fixed at mint time (like a JWT); role and org changes apply on the next refresh.
+- Results are served from a globally replicated edge cache. Revocation (\`POST /oauth/revoke\`) takes effect for introspection within about a minute.
+- Opt out to ML-DSA-65 \`at+jwt\` tokens by publishing \`"bouncer": { "access_token_format": "jwt" }\` in \`/.well-known/oauth-protected-resource\`. JWT access tokens can also be introspected, but offline JWT verification cannot see revocation.
 `;
 }

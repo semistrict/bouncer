@@ -417,6 +417,9 @@ func TestPostQuantumOriginAuthAndAccessToken(t *testing.T) {
 		switch r.URL.Path {
 		case "/.well-known/jwks.json":
 			_ = json.NewEncoder(w).Encode(jwksDoc{Keys: []jwkKey{pubJWK(priv, "k1")}})
+		case "/oauth/config":
+			// This client's own config: same-origin tokens must carry it.
+			_, _ = w.Write([]byte(`{"config_id":"cfg_own"}`))
 		case "/api/v1/origin/verify":
 			if strings.HasPrefix(r.Header.Get("Authorization"), PQAuthScheme+" ") {
 				sawPQAuth = true
@@ -544,5 +547,179 @@ func TestPostQuantumOriginAuthAndAccessToken(t *testing.T) {
 	}
 	if ownerClaims.ConfigID != "cfg_own" || ownerClaims.PolicyHash != "ph_own" || ownerClaims.AdminHash != ownAdminHashes[0] {
 		t.Fatalf("unexpected owner claims: %+v", ownerClaims)
+	}
+}
+
+func TestOpaqueAccessTokenIntrospection(t *testing.T) {
+	const opaque = "bat_q2VQ8vY0m6dJrFj3s9zN1xKpLwT4uHcB7eGiOaRyS5k"
+	var srvURL string
+	var resources []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/oauth/introspect" || r.Method != http.MethodPost {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		if err := r.ParseForm(); err != nil {
+			t.Fatal(err)
+		}
+		resource := r.PostForm.Get("resource")
+		resources = append(resources, resource)
+		w.Header().Set("Content-Type", "application/json")
+		if r.PostForm.Get("token") != opaque || resource != "https://app.example/mcp" {
+			_, _ = w.Write([]byte(`{"active":false}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"active": true, "token_type": "Bearer", "iss": srvURL, "sub": "usr_1",
+			"aud": "https://app.example/mcp", "client_id": "dcr_1", "scope": "openid mcp:read",
+			"iat": time.Now().Unix(), "exp": time.Now().Unix() + 3600, "actor_type": "user", "role": "admin",
+			"roles": []string{"admin"}, "permissions": []string{"mcp:read"}, "org_id": "org_12345678",
+		})
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	client, err := New(Options{Issuer: srv.URL, Origin: "https://app.example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+
+	claims, err := client.VerifyAccessToken(ctx, opaque, VerifyAccessTokenOptions{
+		Audience:       []string{"https://app.example"},
+		Resource:       "https://app.example/mcp",
+		RequiredScopes: []string{"mcp:read"},
+	})
+	if err != nil {
+		t.Fatalf("VerifyAccessToken(opaque) failed: %v", err)
+	}
+	if claims.Sub != "usr_1" || claims.OrgID != "org_12345678" || claims.ActorType != "user" {
+		t.Fatalf("unexpected claims: %+v", claims)
+	}
+	if strings.Join(resources, ",") != "https://app.example,https://app.example/mcp" {
+		t.Fatalf("expected one introspection per audience until active, got %v", resources)
+	}
+
+	_, err = client.VerifyAccessToken(ctx, opaque, VerifyAccessTokenOptions{
+		Resource:       "https://app.example/mcp",
+		RequiredScopes: []string{"mcp:write"},
+	})
+	var scopeErr *Error
+	if !errors.As(err, &scopeErr) || scopeErr.Code != "insufficient_scope" {
+		t.Fatalf("expected insufficient_scope, got %v", err)
+	}
+
+	_, err = client.VerifyAccessToken(ctx, opaque, VerifyAccessTokenOptions{Resource: "https://other.example/mcp"})
+	var inactiveErr *Error
+	if !errors.As(err, &inactiveErr) || inactiveErr.Code != "invalid_token" || inactiveErr.StatusCode != 401 {
+		t.Fatalf("expected invalid_token for a foreign resource, got %v", err)
+	}
+
+	if strings.Count(opaque, ".") != 0 {
+		t.Fatal("opaque test token must not look like a JWT")
+	}
+
+	res, err := client.Introspect(ctx, "bat_unknown", "https://app.example/mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Active || res.Sub != "" {
+		t.Fatalf("expected an empty inactive result, got %+v", res)
+	}
+}
+
+func TestOpaqueAccessTokenClaimChecksAndConfigBinding(t *testing.T) {
+	const opaque = "bat_q2VQ8vY0m6dJrFj3s9zN1xKpLwT4uHcB7eGiOaRyS5k"
+	const origin = "https://app.example"
+	var srvURL string
+	var body map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/oauth/config":
+			_, _ = w.Write([]byte(`{"config_id":"cfg_own_12345678"}`))
+		case "/oauth/introspect":
+			_ = json.NewEncoder(w).Encode(body)
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	client, err := New(Options{Issuer: srv.URL, Origin: origin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	base := func(overrides map[string]any) map[string]any {
+		out := map[string]any{
+			"active": true, "iss": srvURL, "sub": "usr_1", "aud": origin, "client_id": origin,
+			"scope": "openid", "iat": now, "exp": now + 3600, "config_id": "cfg_own_12345678",
+		}
+		for k, v := range overrides {
+			out[k] = v
+		}
+		return out
+	}
+
+	body = base(nil)
+	if _, err := client.VerifyAccessToken(t.Context(), opaque, VerifyAccessTokenOptions{Resource: origin}); err != nil {
+		t.Fatalf("own-config token rejected: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		body map[string]any
+		code string
+	}{
+		{"foreign config_id", base(map[string]any{"config_id": "cfg_attacker_123"}), "config_mismatch"},
+		{"missing config_id", base(map[string]any{"config_id": nil}), "config_mismatch"},
+		{"wrong issuer", base(map[string]any{"iss": "https://evil.test"}), "invalid_issuer"},
+		{"wrong audience", base(map[string]any{"aud": "https://other.example"}), "invalid_audience"},
+		{"expired", base(map[string]any{"exp": now - 600}), "token_expired"},
+	}
+	for _, tc := range cases {
+		body = tc.body
+		_, err := client.VerifyAccessToken(t.Context(), opaque, VerifyAccessTokenOptions{Resource: origin})
+		var bErr *Error
+		if !errors.As(err, &bErr) || bErr.Code != tc.code {
+			t.Errorf("%s: expected %s, got %v", tc.name, tc.code, err)
+		}
+	}
+
+	// The binding follows the token, not how this client spelled its origin
+	upper, err := New(Options{Issuer: srv.URL, Origin: "https://APP.example:443"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body = base(map[string]any{"config_id": "cfg_attacker_123"})
+	if _, err := upper.VerifyAccessToken(t.Context(), opaque, VerifyAccessTokenOptions{Resource: origin}); err == nil {
+		t.Fatal("foreign config_id accepted by a client configured with a non-canonical origin")
+	}
+
+	// Agent tokens (another client_id) need no config binding
+	body = base(map[string]any{"client_id": "cli_agent", "config_id": nil})
+	if _, err := client.VerifyAccessToken(t.Context(), opaque, VerifyAccessTokenOptions{Resource: origin}); err != nil {
+		t.Fatalf("agent token rejected: %v", err)
+	}
+
+	// The caller's binding options apply to introspected claims, not only to JWTs
+	body = base(map[string]any{"client_id": "cli_agent", "admin_hash": "someone-else"})
+	for _, tc := range []struct {
+		name string
+		opts VerifyAccessTokenOptions
+		code string
+	}{
+		{"ExpectedConfigID", VerifyAccessTokenOptions{Resource: origin, ExpectedConfigID: "cfg_other_1234"}, "config_mismatch"},
+		{"ExpectedAdminHashes", VerifyAccessTokenOptions{Resource: origin, ExpectedAdminHashes: []string{"not-this-admin"}}, "policy_mismatch"},
+	} {
+		_, err := client.VerifyAccessToken(t.Context(), opaque, tc.opts)
+		var bErr *Error
+		if !errors.As(err, &bErr) || bErr.Code != tc.code {
+			t.Errorf("%s: expected %s, got %v", tc.name, tc.code, err)
+		}
 	}
 }

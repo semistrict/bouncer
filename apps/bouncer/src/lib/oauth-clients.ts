@@ -5,7 +5,7 @@ import type {
   TokenEndpointAuthMethod,
 } from "@/do";
 import { randomId, randomToken, sha256Base64Url, timingSafeEqual } from "./crypto";
-import { getEnv, getRegistryStub } from "./db";
+import { getEnv, getRegistryStub, isDevMode } from "./db";
 import {
   ALLOWED_DYNAMIC_GRANT_TYPES,
   ALLOWED_STATIC_GRANT_TYPES,
@@ -111,7 +111,8 @@ export async function fetchProtectedResourceMetadata(
 ): Promise<VerifiedProtectedResourceMetadata | null> {
   const resource = normalizeResourceUri(rawResource);
   if (!resource) return null;
-  if (buildProtectedResourceMetadataUrls(resource).length === 0) return null;
+  const allowLoopbackHttp = isDevMode();
+  if (buildProtectedResourceMetadataUrls(resource, { allowLoopbackHttp }).length === 0) return null;
 
   const cacheKey = `${opts?.expectedIssuer ?? ""}|${resource}`;
   const memHit = getPrmFromIsolate(cacheKey);
@@ -149,6 +150,7 @@ export async function fetchProtectedResourceMetadata(
   const { doc, ttlSec, noStore } = await fetchProtectedResourceMetadataCore(resource, {
     expectedIssuer: opts?.expectedIssuer,
     fetchImpl,
+    allowLoopbackHttp,
   });
 
   if (!noStore && ttlSec > 0 && kv && kvKey) {

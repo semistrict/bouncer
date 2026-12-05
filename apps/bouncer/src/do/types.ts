@@ -211,6 +211,46 @@ export interface AuthCodeRecord {
   consumedAt: number | null;
 }
 
+/**
+ * Wire format of a resource-bound access token, chosen by the resource server in its protected
+ * resource metadata (`bouncer.access_token_format`). Opaque is the default.
+ */
+export type AccessTokenFormat = "opaque" | "jwt";
+
+/**
+ * Claims of an access token, fixed when it is minted. A JWT access token carries them in its
+ * payload; an opaque one resolves to them through `/oauth/introspect`.
+ */
+export interface AccessTokenClaims {
+  iss: string;
+  /** Pairwise user ID (`usr_...`) or agent ID (`agt_...`). */
+  sub: string;
+  /** RFC 8707 resource, or the client_id for tokens issued without one. */
+  aud: string;
+  client_id: string;
+  scope: string;
+  iat: number;
+  exp: number;
+  jti: string;
+  actor_type: "user" | "agent";
+  role: string;
+  roles: string[];
+  permissions: string[];
+  waitlisted?: boolean;
+  org_id?: string;
+  org_name?: string;
+  /** User tokens: the binding claims also carried by the ID token. */
+  policy_hash?: string;
+  config_id?: string;
+  admin_hash?: string;
+  name?: string;
+  given_name?: string;
+  family_name?: string;
+  preferred_username?: string;
+  agent_name?: string;
+  agent_kind?: string;
+}
+
 export interface AccessTokenRecord {
   tokenHash: string;
   clientId: string;
@@ -221,8 +261,11 @@ export interface AccessTokenRecord {
   adminHash: string | null;
   resource?: string | null;
   grantType?: string | null;
+  /** User ID, or the agent `sub` for `client_credentials` tokens. */
   userId: string;
   scope: string;
+  /** Null for tokens minted before claims were recorded; those never introspect as active. */
+  claims: AccessTokenClaims | null;
   expiresAt: number;
   revokedAt: number | null;
   createdAt: number;

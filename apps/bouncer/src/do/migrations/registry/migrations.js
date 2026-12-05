@@ -7,6 +7,7 @@ import m0004 from './0004_brave_stardust.sql';
 import m0005 from './0005_windy_santa_claus.sql';
 import m0006 from './0006_purple_lockjaw.sql';
 import m0007 from './0007_scan_qr_rotating_tokens.sql';
+import m0008 from './0008_access_token_claims.sql';
 
   export default {
     journal,
@@ -18,7 +19,8 @@ m0003,
 m0004,
 m0005,
 m0006,
-m0007
+m0007,
+m0008
     }
   }
   

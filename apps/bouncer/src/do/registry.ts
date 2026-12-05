@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { type SQL, and, desc, eq, gt, isNull, lte, ne, notInArray } from "drizzle-orm";
+import { type SQL, and, desc, eq, gt, inArray, isNull, lte, ne, notInArray, sql } from "drizzle-orm";
 import { type DrizzleSqliteDODatabase, drizzle } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import {
@@ -19,6 +19,7 @@ import type { PolicyRoleConfig } from "@/lib/policy";
 import migrations from "./migrations/registry/migrations.js";
 import * as schema from "./schema/registry";
 import {
+  type AccessTokenClaims,
   type AccessTokenRecord,
   type AppConfigRecord,
   type AppRecord,
@@ -180,6 +181,8 @@ function toOAuthClientRecord(row: typeof schema.oauthClients.$inferSelect): OAut
  * Holds signing keys, global app & user directories, pending invite links,
  * token-to-UserDO routing indexes, and short-lived OAuth/magic-link records.
  */
+const EXPIRED_ACCESS_TOKEN_PRUNE_BATCH = 100;
+
 export class RegistryDO extends DurableObject<Env> {
   private readonly db: DrizzleSqliteDODatabase<typeof schema>;
 
@@ -1080,6 +1083,22 @@ export class RegistryDO extends DurableObject<Env> {
   // --- Access Tokens ---
 
   async createAccessToken(input: AccessTokenRecord): Promise<void> {
+    // Expired rows are dead weight (reads filter them out and their KV copies have expired).
+    // Each insert prunes a bounded batch, which outpaces the insert rate.
+    this.db
+      .delete(schema.accessTokens)
+      .where(
+        inArray(
+          schema.accessTokens.tokenHash,
+          this.db
+            .select({ tokenHash: schema.accessTokens.tokenHash })
+            .from(schema.accessTokens)
+            .where(lte(schema.accessTokens.expiresAt, Date.now()))
+            .limit(EXPIRED_ACCESS_TOKEN_PRUNE_BATCH),
+        ),
+      )
+      .run();
+
     this.db
       .insert(schema.accessTokens)
       .values({
@@ -1094,6 +1113,7 @@ export class RegistryDO extends DurableObject<Env> {
         grantType: input.grantType ?? null,
         userId: input.userId,
         scope: input.scope,
+        claimsJson: input.claims ? JSON.stringify(input.claims) : null,
         expiresAt: input.expiresAt,
         revokedAt: null,
         createdAt: input.createdAt,
@@ -1115,29 +1135,31 @@ export class RegistryDO extends DurableObject<Env> {
       )
       .limit(1)
       .get();
-    return row
-      ? {
-          ...row,
-          orgId: row.orgId ?? null,
-          configId: row.configId ?? null,
-          adminHash: row.adminHash ?? null,
-          resource: row.resource ?? null,
-          grantType: row.grantType ?? null,
-        }
-      : null;
+    if (!row) return null;
+    const { claimsJson, ...rest } = row;
+    return {
+      ...rest,
+      orgId: row.orgId ?? null,
+      configId: row.configId ?? null,
+      adminHash: row.adminHash ?? null,
+      resource: row.resource ?? null,
+      grantType: row.grantType ?? null,
+      claims: claimsJson ? (JSON.parse(claimsJson) as AccessTokenClaims) : null,
+    };
   }
 
-  async revokeAccessToken(tokenHash: string): Promise<void> {
-    this.db
+  /**
+   * Revokes an access token, keeping the first revocation time if it already was. Returns its
+   * expiry, or null when no access token has this hash.
+   */
+  async revokeAccessToken(tokenHash: string): Promise<{ expiresAt: number } | null> {
+    const row = this.db
       .update(schema.accessTokens)
-      .set({ revokedAt: Date.now() })
-      .where(
-        and(
-          eq(schema.accessTokens.tokenHash, tokenHash),
-          isNull(schema.accessTokens.revokedAt),
-        ),
-      )
-      .run();
+      .set({ revokedAt: sql`coalesce(${schema.accessTokens.revokedAt}, ${Date.now()})` })
+      .where(eq(schema.accessTokens.tokenHash, tokenHash))
+      .returning({ expiresAt: schema.accessTokens.expiresAt })
+      .get();
+    return row ?? null;
   }
 
   // --- Device Authorization Codes (RFC 8628) ---

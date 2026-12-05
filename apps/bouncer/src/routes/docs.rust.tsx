@@ -59,7 +59,7 @@ function DocsRustPage() {
 
       <CodeCard
         title="Rust CLI & Refresh Token example"
-        description="Includes authorization_url(), exchange_code(), login_cli(), login_device(), refresh(), revoke(), logout_url(), and logout()."
+        description="Includes authorization_url(), exchange_code(), login_cli(), login_device(), refresh(), revoke(), logout_url(), logout(), and, for resource servers, verify_access_token() (opaque tokens via introspect(), at+jwt offline)."
         code={RUST_SNIPPET}
       />
     </div>

@@ -1,11 +1,13 @@
 import type {
   AccessDecision,
+  AccessTokenClaims,
   AppConfigRecord,
   AppRecord,
   OAuthClientRecord,
   StoredAppConfigPayload,
   UserProfileRecord,
 } from "@/do";
+import { issueAccessToken, resolveAccessTokenFormat, revokeAccessToken } from "./access-tokens";
 import { meetsMinAge } from "./age";
 import { type AuthUser } from "./auth";
 import { getAppConfigByIdCached } from "./config-store";
@@ -1056,77 +1058,64 @@ async function mintTokens(params: {
     idToken = await signJwt(idTokenPayload, signingKey.privateJwk, "JWT");
   }
 
-  let rawAccessToken: string;
-  if (normalizedResource) {
-    const accessTokenPayload: Record<string, unknown> = {
-      iss: issuer,
-      sub,
-      aud: normalizedResource,
-      client_id: params.clientId,
-      scope: params.scope,
-      iat,
-      exp: iat + ACCESS_TOKEN_TTL_SEC,
-      jti: randomId("at_", 12),
-      actor_type: "user",
-      role: effectiveRole,
-      roles: effectiveRoles,
-      permissions: effectivePermissions,
-      policy_hash: params.policyHash,
-    };
-    // Same binding claims as the ID token: the config is chosen by whoever started the
-    // grant, so resource servers bind role/admin_hash to their own config_id.
-    if (params.configId) {
-      accessTokenPayload.config_id = params.configId;
-    }
-    if (claimedAdminHash) {
-      accessTokenPayload.admin_hash = claimedAdminHash;
-    }
-    if (isWaitlisted) {
-      accessTokenPayload.waitlisted = true;
-    }
-    if (resolvedOrgId) {
-      accessTokenPayload.org_id = resolvedOrgId;
-      accessTokenPayload.org_name = resolvedOrgName;
-    }
-    const resolvedFullName =
-      userProfile?.firstName && userProfile?.lastName
-        ? `${userProfile.firstName} ${userProfile.lastName}`
-        : userProfile?.name && !userProfile.name.includes("@")
-          ? userProfile.name
-          : null;
-    if (resolvedFullName) {
-      accessTokenPayload.name = resolvedFullName;
-    }
-    if (requestName && userProfile?.firstName && userProfile?.lastName) {
-      accessTokenPayload.given_name = userProfile.firstName;
-      accessTokenPayload.family_name = userProfile.lastName;
-    }
-    if (resolvedUsername) {
-      accessTokenPayload.preferred_username = resolvedUsername;
-    }
-    rawAccessToken = await signJwt(accessTokenPayload, signingKey.privateJwk, "at+jwt");
-  } else {
-    rawAccessToken = randomToken(32);
-  }
-
-  const accessTokenHash = await sha256Base64Url(rawAccessToken);
-  const accessExpiresAt = now + ACCESS_TOKEN_TTL_SEC * 1000;
-
-  await registry.createAccessToken({
-    tokenHash: accessTokenHash,
-    clientId: params.clientId,
-    appId: params.appId,
-    orgId: resolvedOrgId,
-    policyHash: params.policyHash,
-    configId: params.configId ?? null,
-    adminHash: claimedAdminHash,
-    resource: normalizedResource,
-    grantType: params.grantType ?? "authorization_code",
-    userId: params.userId,
+  // MCP resource tokens have always carried the profile name; web tokens only share it with consent.
+  const consentedFullName =
+    requestName && userProfile?.firstName && userProfile?.lastName
+      ? `${userProfile.firstName} ${userProfile.lastName}`
+      : null;
+  const profileFullName =
+    userProfile?.firstName && userProfile?.lastName
+      ? `${userProfile.firstName} ${userProfile.lastName}`
+      : userProfile?.name && !userProfile.name.includes("@")
+        ? userProfile.name
+        : null;
+  const accessName = normalizedResource ? profileFullName : consentedFullName;
+  const accessClaims: AccessTokenClaims = {
+    iss: issuer,
+    sub,
+    aud: normalizedResource ?? params.clientId,
+    client_id: params.clientId,
     scope: params.scope,
-    expiresAt: accessExpiresAt,
-    revokedAt: null,
-    createdAt: now,
+    iat,
+    exp: iat + ACCESS_TOKEN_TTL_SEC,
+    jti: randomId("at_", 12),
+    actor_type: "user",
+    role: effectiveRole,
+    roles: effectiveRoles,
+    permissions: effectivePermissions,
+    policy_hash: params.policyHash,
+    ...(isWaitlisted ? { waitlisted: true } : {}),
+    ...(resolvedOrgId && resolvedOrgName !== null
+      ? { org_id: resolvedOrgId, org_name: resolvedOrgName }
+      : {}),
+    ...(params.configId ? { config_id: params.configId } : {}),
+    ...(claimedAdminHash ? { admin_hash: claimedAdminHash } : {}),
+    ...(accessName ? { name: accessName } : {}),
+    ...(requestName && userProfile?.firstName && userProfile?.lastName
+      ? { given_name: userProfile.firstName, family_name: userProfile.lastName }
+      : {}),
+    ...(resolvedUsername ? { preferred_username: resolvedUsername } : {}),
+  };
+
+  // Tokens for Bouncer's own APIs (no resource) are always opaque; a resource server picks its format.
+  const rawAccessToken = await issueAccessToken({
+    claims: accessClaims,
+    format: normalizedResource
+      ? await resolveAccessTokenFormat(normalizedResource, issuer)
+      : "opaque",
+    signingJwk: signingKey.privateJwk,
+    grant: {
+      clientId: params.clientId,
+      appId: params.appId,
+      orgId: resolvedOrgId,
+      policyHash: params.policyHash,
+      configId: params.configId ?? null,
+      adminHash: claimedAdminHash,
+      resource: normalizedResource,
+      grantType: params.grantType ?? "authorization_code",
+      userId: params.userId,
+      scope: params.scope,
+    },
   });
 
   const canIssueRefresh = params.allowRefreshToken ?? true;
@@ -1408,11 +1397,16 @@ export async function exchangeRefreshToken(params: {
     ? registered.grantTypes.includes("refresh_token")
     : isCimdClientId(consumed.record.clientId);
 
-  // Server-stored config_id flow: seamlessly upgrade/re-evaluate against the client's current config_id!
+  // Server-stored config_id flow: an origin client refreshing its own app's tokens may move them
+  // to its current config_id (its verifier checks config_id, as for ID tokens). Any other grant
+  // (a resource on another origin, DCR/CIMD/static clients) keeps the policy it was granted under:
+  // a requester-chosen config_id would let the holder rewrite the resource's roles. The override
+  // is ignored rather than rejected because the refresh token has already been consumed.
+  const isOwnAppOriginClient =
+    parseOriginClientId(consumed.record.clientId)?.origin === app.origin;
+  const requestedConfigId = params.configId?.trim() || null;
   const targetConfigId =
-    params.configId && params.configId.trim()
-      ? params.configId.trim()
-      : consumed.record.configId;
+    requestedConfigId && isOwnAppOriginClient ? requestedConfigId : consumed.record.configId;
 
   if (targetConfigId) {
     const cfgRec = await getAppConfigByIdCached(targetConfigId);
@@ -1607,22 +1601,26 @@ export async function exchangeClientCredentials(params: {
     if (!normalized) {
       throw new OAuthError("invalid_target", "Invalid RFC 8707 resource URI");
     }
-    if (client.allowedResources.length > 0) {
-      if (!resourceMatchesAllowed(normalized, client.allowedResources)) {
-        throw new OAuthError(
-          "invalid_target",
-          "Requested resource is not in this client's allowed_resources",
-        );
-      }
-    } else if (new URL(normalized).origin !== app.origin) {
+    if (
+      client.allowedResources.length > 0 &&
+      !resourceMatchesAllowed(normalized, client.allowedResources)
+    ) {
       throw new OAuthError(
         "invalid_target",
-        "Requested resource origin does not match this client's app origin",
+        "Requested resource is not in this client's allowed_resources",
       );
     }
     audience = normalized;
   } else {
     audience = client.allowedResources[0] ?? app.origin;
+  }
+  // The agent's roles, scopes and permissions are granted by its own app, so it may only hold
+  // tokens for that app's resources: another tenant never authorized them.
+  if (new URL(audience).origin !== app.origin) {
+    throw new OAuthError(
+      "invalid_target",
+      "Requested resource origin does not match this client's app origin",
+    );
   }
 
   let grantedScopes: string[];
@@ -1697,7 +1695,7 @@ export async function exchangeClientCredentials(params: {
         ? slugifyAgentHandle(client.agentName)
         : client.clientId;
 
-  const accessTokenPayload: Record<string, unknown> = {
+  const accessClaims: AccessTokenClaims = {
     iss: issuer,
     sub: agentSub,
     aud: audience,
@@ -1712,22 +1710,33 @@ export async function exchangeClientCredentials(params: {
     permissions: effectivePermissions,
     name: displayName,
     preferred_username: preferredUsername,
+    ...(resolvedOrgId && resolvedOrgName !== null
+      ? { org_id: resolvedOrgId, org_name: resolvedOrgName }
+      : {}),
+    ...(client.agentName ? { agent_name: client.agentName } : {}),
+    ...(client.agentKind ? { agent_kind: client.agentKind } : {}),
   };
-  if (resolvedOrgId) {
-    accessTokenPayload.org_id = resolvedOrgId;
-    accessTokenPayload.org_name = resolvedOrgName;
-  }
-  if (client.agentName) {
-    accessTokenPayload.agent_name = client.agentName;
-  }
-  if (client.agentKind) {
-    accessTokenPayload.agent_kind = client.agentKind;
-  }
 
-  const jwt = await signJwt(accessTokenPayload, signingKey.privateJwk, "at+jwt");
+  const accessToken = await issueAccessToken({
+    claims: accessClaims,
+    format: await resolveAccessTokenFormat(audience, issuer),
+    signingJwk: signingKey.privateJwk,
+    grant: {
+      clientId: client.clientId,
+      appId: app.id,
+      orgId: resolvedOrgId,
+      policyHash: "",
+      configId: null,
+      adminHash: null,
+      resource: audience,
+      grantType: "client_credentials",
+      userId: agentSub,
+      scope: grantedScopeString,
+    },
+  });
 
   return {
-    access_token: jwt,
+    access_token: accessToken,
     token_type: "Bearer",
     expires_in: ACCESS_TOKEN_TTL_SEC,
     scope: grantedScopeString,
@@ -1977,7 +1986,8 @@ export async function resolveUserInfoFromAccessToken(rawAccessToken: string): Pr
   const tokenHash = await sha256Base64Url(rawAccessToken);
   const registry = getRegistryStub();
   const row = await registry.getValidAccessToken(tokenHash);
-  if (!row) return null;
+  // Agent (client_credentials) tokens have no user; their claims come from introspection.
+  if (!row || row.grantType === "client_credentials") return null;
 
   const [user, app, signingKey, cfgRec] = await Promise.all([
     getUserStub(row.userId).getProfile(),
@@ -2115,7 +2125,7 @@ export async function revokeToken(rawToken: string): Promise<void> {
   const refreshOwner = await registry.lookupRefreshTokenUser(tokenHash);
 
   const ops: Promise<unknown>[] = [
-    registry.revokeAccessToken(tokenHash),
+    revokeAccessToken(tokenHash),
     registry.markRefreshTokenRevoked(tokenHash),
   ];
   if (refreshOwner) {
@@ -2135,6 +2145,8 @@ export function buildDiscoveryDocument(issuer: string): Record<string, unknown> 
     userinfo_endpoint: `${issuer}/oauth/userinfo`,
     jwks_uri: `${issuer}/.well-known/jwks.json`,
     revocation_endpoint: `${issuer}/oauth/revoke`,
+    introspection_endpoint: `${issuer}/oauth/introspect`,
+    introspection_endpoint_auth_methods_supported: ["none"],
     end_session_endpoint: `${issuer}/oauth/logout`,
     response_types_supported: ["code"],
     grant_types_supported: [

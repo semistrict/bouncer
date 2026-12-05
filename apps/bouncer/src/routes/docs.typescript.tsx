@@ -98,6 +98,13 @@ const CONSTRUCTOR_OPTIONS: OptionRow[] = [
       "Minimum required age in years (1–120). Triggers a private date-of-birth check on Bouncer, blocks underage users, and returns user.ageVerified: true & user.minAgeVerified without ever sharing the raw DOB.",
   },
   {
+    name: "accessTokenFormat",
+    type: '"opaque" | "jwt"',
+    defaultValue: '"opaque"',
+    description:
+      'Format of access tokens Bouncer mints for this origin as a resource server (MCP and client_credentials), published as bouncer.access_token_format by getProtectedResourceMetadata(). "opaque" tokens are ~47-character bat_ strings that verifyAccessToken introspects; "jwt" opts out to ~4.6KB ML-DSA-65 at+jwt tokens verified offline.',
+  },
+  {
     name: "offlineAccess",
     type: "boolean",
     defaultValue: "false",
@@ -192,7 +199,7 @@ const METHODS: OptionRow[] = [
     name: "getClientCredentialsToken({ clientId, clientSecret, resource?, scope?, authMethod? })",
     type: "Promise<{ accessToken, tokenType, expiresIn, scope, claims? }>",
     description:
-      "OAuth client_credentials grant for static confidential clients (agents). With resource, the at+jwt is verified and its claims returned.",
+      "OAuth client_credentials grant for static confidential clients (agents). With resource, the access token (opaque or at+jwt) is verified and its claims returned.",
   },
   {
     name: "verifyIdToken(idToken, { expectedConfigId?, maxAge?, clockSkewSec?, nowSec? })",
@@ -203,7 +210,13 @@ const METHODS: OptionRow[] = [
     name: "verifyAccessToken(accessToken, { resource?, audience?, requiredScopes?, expectedConfigId?, expectedPolicyHash?, expectedAdminHashes? })",
     type: "Promise<BouncerAccessTokenClaims>",
     description:
-      "Verifies an ML-DSA-65 at+jwt access token (e.g. in an MCP server). Pair with claimsToUser(claims). Anyone can start a login for your client_id with a config listing themselves as admin, so before trusting role or permissions on user tokens pass expectedConfigId: await client.getConfigId(). expectedAdminHashes only checks a present admin_hash, so to treat a user as a listed admin also require claims.admin_hash. expectedPolicyHash does not cover admins or allowedDomains.",
+      "Verifies an access token in a resource server (e.g. an MCP server): opaque bat_ tokens by introspection, at+jwt offline via cached JWKS. The token must be issued for resource/audience (default: this origin). Pair with claimsToUser(claims). Anyone can start a login for your client_id with a config listing themselves as admin, so tokens issued to your own origin are checked against your config_id (await client.getConfigId()) automatically; for other clients pass expectedConfigId. expectedAdminHashes only checks a present admin_hash, so to treat a user as a listed admin also require claims.admin_hash. expectedPolicyHash does not cover admins or allowedDomains.",
+  },
+  {
+    name: "introspectToken(token, { resource? })",
+    type: "Promise<BouncerIntrospectionResponse>",
+    description:
+      "RFC 7662 POST /oauth/introspect for resource (default: this origin): { active: true, ...claims } or { active: false }. Answered from Bouncer's KV cache; a revoked token stops being active within about a minute.",
   },
   {
     name: "getProtectedResourceMetadata({ resource, scopesSupported?, includeConfigId?, requirePqAppAuth?, extraKeys? })",

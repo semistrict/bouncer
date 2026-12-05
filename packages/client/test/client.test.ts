@@ -15,7 +15,7 @@ import {
   verifyAppAuthToken,
   verifyIdTokenWithJwks,
 } from "../src/index.js";
-import { generateTestKeyPair, isolatedClient, signJwt } from "./helpers.js";
+import { generateTestKeyPair, isolatedClient, requestUrl, signJwt } from "./helpers.js";
 
 describe("@bouncer/client", () => {
   it("computes deterministic origin-salted admin hashes and canonical policy_hash", async () => {
@@ -978,10 +978,11 @@ describe("@bouncer/client", () => {
       "at+jwt",
     );
 
-    // Unbound verification accepts both: role/admin_hash alone prove nothing.
+    // role/admin_hash alone prove nothing, so an unbound verifier refuses tokens an origin
+    // client obtained for its own origin.
     await expect(
       verifyAccessTokenWithJwks(forgedToken, jwks, { issuer, resource }),
-    ).resolves.toMatchObject({ role: "admin", config_id: "cfg_forged" });
+    ).rejects.toMatchObject({ code: "invalid_config" });
 
     await expect(
       verifyAccessTokenWithJwks(forgedToken, jwks, { issuer, resource, expectedConfigId: "cfg_own" }),
@@ -1013,12 +1014,15 @@ describe("@bouncer/client", () => {
       }),
     ).resolves.toMatchObject({ sub: "usr_owner", admin_hash: ownAdminHashes[0] });
 
-    // BouncerClient.verifyAccessToken forwards the binding options.
+    // BouncerClient.verifyAccessToken forwards the binding options, on top of its own config_id.
     const client = isolatedClient({
       issuer,
       origin,
-      fetch: async () =>
-        new Response(JSON.stringify(jwks), { status: 200, headers: { "Content-Type": "application/json" } }),
+      fetch: async (input) =>
+        new Response(
+          JSON.stringify(requestUrl(input).endsWith("/oauth/config") ? { config_id: "cfg_own" } : jwks),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
     });
     await expect(
       client.verifyAccessToken(forgedToken, { resource, expectedConfigId: "cfg_own" }),

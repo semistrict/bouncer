@@ -1,9 +1,13 @@
+export {
+  introspectToken,
+  isJwtAccessToken,
+  verifyAccessToken,
+} from "./access-token.js";
 export { BouncerClient, createBouncerClientCache } from "./server.js";
 export { claimsToUser } from "./user.js";
 export {
   bouncerJwksUri,
   fetchJwks,
-  verifyAccessToken,
   verifyAccessTokenWithJwks,
   verifyIdToken,
   verifyIdTokenWithJwks,
@@ -40,6 +44,7 @@ export {
 export {
   BouncerError,
   DEFAULT_BOUNCER_ISSUER,
+  type AccessTokenFormat,
   type AddOrgMemberParams,
   type AuthorizationUrlResult,
   type BouncerAccessTokenClaims,
@@ -48,6 +53,7 @@ export {
   type BouncerClientCache,
   type BouncerClientConfig,
   type BouncerIdTokenClaims,
+  type BouncerIntrospectionResponse,
   type BouncerMetadata,
   type BouncerOAuthClient,
   type BouncerOrgInvitation,
@@ -71,6 +77,7 @@ export {
   type DeviceAuthorizationResponse,
   type DeviceLoginPollResult,
   type ExchangeCodeParams,
+  type IntrospectTokenOptions,
   type JwksCacheEntry,
   type JwksDocument,
   type LogoutOptions,

@@ -9,7 +9,6 @@ import {
   type JwksCacheEntry,
   type JwksDocument,
   type PublicJwk,
-  type StandaloneVerifyAccessTokenOptions,
   type TokenBindingOptions,
   type VerifyAccessTokenOptions,
 } from "./types.js";
@@ -86,7 +85,7 @@ function verifyMlDsa65Jws(
 }
 
 /** Strips trailing slashes so `https://idp.example/` and `https://idp.example` compare equal. */
-function normalizeIssuer(issuer: string): string {
+export function normalizeIssuer(issuer: string): string {
   return issuer.replace(/\/+$/, "");
 }
 
@@ -111,7 +110,7 @@ function assertAudience(aud: unknown, expected: string[], label: string): void {
   }
 }
 
-function toAudienceList(raw: string | string[] | undefined): string[] {
+export function toAudienceList(raw: string | string[] | undefined): string[] {
   if (!raw) return [];
   return (Array.isArray(raw) ? raw : [raw]).map((s) => s.trim()).filter(Boolean);
 }
@@ -227,6 +226,12 @@ export async function verifyIdTokenWithJwks(
 
 export interface VerifyAccessTokenWithJwksOptions extends VerifyAccessTokenOptions {
   issuer: string;
+  /**
+   * Resolves the verifying app's own config_id, used for tokens an origin client obtained for
+   * its own origin (see `isSameOriginClientToken`). Without it (or `expectedConfigId`), such
+   * tokens are refused. `BouncerClient.verifyAccessToken` supplies its own.
+   */
+  ownConfigId?: () => Promise<string>;
 }
 
 /**
@@ -263,9 +268,43 @@ export async function verifyAccessTokenWithJwks(
   }
 
   verifyMlDsa65Jws(headerB64, payloadB64, sigB64, header, jwks, "Access token");
+  const claims = assertAccessTokenClaims(payload, options);
+  await assertSameOriginBinding(claims, options);
+  return claims;
+}
 
+/**
+ * Tokens an origin client obtained for its own origin carry roles from a requester-chosen
+ * config_id: accept them only under the app's own config (`ownConfigId`, always checked when
+ * given), or else an explicit `expectedConfigId` (already checked by `assertAccessTokenClaims`).
+ * Without either, fail closed with `invalid_config`; another config fails with `config_mismatch`.
+ */
+export async function assertSameOriginBinding(
+  claims: BouncerAccessTokenClaims,
+  options: Pick<VerifyAccessTokenWithJwksOptions, "expectedConfigId" | "ownConfigId">,
+): Promise<void> {
+  if (!isSameOriginClientToken(claims)) return;
+  if (options.ownConfigId) {
+    assertTokenBinding(claims, { expectedConfigId: await options.ownConfigId() }, "Access token");
+  } else if (options.expectedConfigId === undefined) {
+    throw new BouncerError(
+      "invalid_config",
+      "This token was issued to the origin it is for, so its roles come from a config_id the requester chose: pass expectedConfigId (your config_id) or use BouncerClient.verifyAccessToken",
+    );
+  }
+}
+
+/**
+ * The checks every Bouncer access token's claims must pass, whether they came from a verified
+ * JWT payload or an introspection response: `iss`, `aud` / `resource`, `sub`, `client_id`,
+ * `exp`, `iat`, any `requiredScopes`, and any `expectedConfigId` / `expectedPolicyHash` /
+ * `expectedAdminHashes` binding.
+ */
+export function assertAccessTokenClaims(
+  payload: BouncerAccessTokenClaims,
+  options: VerifyAccessTokenWithJwksOptions,
+): BouncerAccessTokenClaims {
   assertIssuer(payload.iss, options.issuer, "Access token");
-
   const expectedAudiences = toAudienceList(options.audience ?? options.resource);
   if (expectedAudiences.length === 0) {
     throw new BouncerError(
@@ -294,21 +333,45 @@ export async function verifyAccessTokenWithJwks(
     throw new BouncerError("invalid_token", "Access token issued in the future");
   }
 
-  if (options.requiredScopes && options.requiredScopes.length > 0) {
-    const granted = new Set(
-      typeof payload.scope === "string" ? payload.scope.split(/\s+/).filter(Boolean) : [],
-    );
-    const missing = options.requiredScopes.filter((s) => !granted.has(s));
-    if (missing.length > 0) {
-      throw new BouncerError(
-        "insufficient_scope",
-        `Access token is missing required scope(s): ${missing.join(", ")}`,
-        403,
-      );
-    }
-  }
-
+  assertRequiredScopes(payload.scope, options.requiredScopes);
   return payload;
+}
+
+function originOf(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  try {
+    return new URL(value).origin;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether an origin client (`client_id` is an exact origin) obtained this token for an audience
+ * on that same origin. Its roles then come from whatever `config_id` (or `bouncer_policy`) the
+ * authorization request named, so they are trustworthy only under the app's own config. Tokens
+ * for another origin's resource carry the policy that resource publishes, and agent or
+ * registered clients' tokens carry the app's own settings.
+ */
+export function isSameOriginClientToken(claims: BouncerAccessTokenClaims): boolean {
+  const clientOrigin = originOf(claims.client_id);
+  if (!clientOrigin || clientOrigin !== claims.client_id) return false;
+  const audiences = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+  return audiences.some((aud) => originOf(aud) === clientOrigin);
+}
+
+/** Throws `insufficient_scope` (403) unless the space-separated `scope` grants every required scope. */
+export function assertRequiredScopes(scope: unknown, requiredScopes: string[] | undefined): void {
+  if (!requiredScopes || requiredScopes.length === 0) return;
+  const granted = new Set(typeof scope === "string" ? scope.split(/\s+/).filter(Boolean) : []);
+  const missing = requiredScopes.filter((s) => !granted.has(s));
+  if (missing.length > 0) {
+    throw new BouncerError(
+      "insufficient_scope",
+      `Access token is missing required scope(s): ${missing.join(", ")}`,
+      403,
+    );
+  }
 }
 
 export interface FetchJwksOptions {
@@ -375,7 +438,7 @@ export async function verifyWithJwksRefresh<T>(
   }
 }
 
-interface StandaloneJwksOptions {
+export interface StandaloneJwksOptions {
   /** Pre-fetched JWKS document (skips the network). */
   jwks?: JwksDocument;
   /** JWKS URI (default: `<issuer>/.well-known/jwks.json`). */
@@ -386,7 +449,7 @@ interface StandaloneJwksOptions {
   jwksCacheTtlMs?: number;
 }
 
-function standaloneJwksLoader(
+export function standaloneJwksLoader(
   issuer: string,
   options: StandaloneJwksOptions,
 ): (forceRefresh: boolean) => Promise<JwksDocument> {
@@ -420,16 +483,3 @@ export async function verifyIdToken(
   );
 }
 
-/**
- * Standalone helper for RFC 9728 Protected Resources (e.g. MCP servers) to verify Bouncer
- * Post-Quantum ML-DSA-65 JWT access tokens (`typ: "at+jwt"`) against Bouncer's JWKS with caching.
- */
-export async function verifyAccessToken(
-  accessToken: string,
-  options: StandaloneVerifyAccessTokenOptions,
-): Promise<BouncerAccessTokenClaims> {
-  const issuer = normalizeIssuer(options.issuer ?? DEFAULT_BOUNCER_ISSUER);
-  return verifyWithJwksRefresh(standaloneJwksLoader(issuer, options), (jwks) =>
-    verifyAccessTokenWithJwks(accessToken, jwks, { ...options, issuer }),
-  );
-}

@@ -1,4 +1,4 @@
-import type { TokenEndpointAuthMethod } from "@/do";
+import type { AccessTokenFormat, TokenEndpointAuthMethod } from "@/do";
 import { normalizeRoleSlug } from "./policy";
 
 export const ALLOWED_STATIC_GRANT_TYPES = new Set([
@@ -370,6 +370,7 @@ export interface VerifiedResourceBouncerPolicy {
   requestName?: boolean;
   requestUsername?: boolean;
   minAge?: number | null;
+  accessTokenFormat?: AccessTokenFormat;
 }
 
 export interface VerifiedProtectedResourceMetadata {
@@ -558,13 +559,24 @@ export function validateCimdPayload(
   };
 }
 
-export function buildProtectedResourceMetadataUrls(resourceUri: string): string[] {
+/**
+ * RFC 9728 metadata URLs to try for a resource, in order. Only public https hosts are fetched;
+ * `allowLoopbackHttp` (dev mode only) also admits `http://127.0.0.1:<port>`-style resources.
+ */
+export function buildProtectedResourceMetadataUrls(
+  resourceUri: string,
+  opts: { allowLoopbackHttp?: boolean } = {},
+): string[] {
   const normalized = normalizeResourceUri(resourceUri);
   if (!normalized) return [];
   const url = new URL(normalized);
-  if (url.protocol !== "https:") return [];
-  if (url.port && url.port !== "443") return [];
-  if (isBlockedSsrfHostname(url.hostname)) return [];
+  const devLoopback =
+    Boolean(opts.allowLoopbackHttp) && url.protocol === "http:" && isLoopbackHostname(url.hostname);
+  if (!devLoopback) {
+    if (url.protocol !== "https:") return [];
+    if (url.port && url.port !== "443") return [];
+    if (isBlockedSsrfHostname(url.hostname)) return [];
+  }
 
   const urls: string[] = [];
   const trimmedPath = url.pathname.replace(/^\/+|\/+$/g, "");
@@ -681,6 +693,9 @@ export function validateProtectedResourceMetadataPayload(params: {
         ? { requestUsername: bouncerObj.request_username }
         : {}),
       ...(minAge !== undefined ? { minAge } : {}),
+      ...(bouncerObj.access_token_format === "jwt" || bouncerObj.access_token_format === "opaque"
+        ? { accessTokenFormat: bouncerObj.access_token_format }
+        : {}),
     };
   }
 
@@ -775,12 +790,14 @@ export async function fetchClientMetadataDocumentCore(
 
 export async function fetchProtectedResourceMetadataCore(
   rawResource: string,
-  opts: { expectedIssuer?: string; fetchImpl: typeof fetch },
+  opts: { expectedIssuer?: string; fetchImpl: typeof fetch; allowLoopbackHttp?: boolean },
 ): Promise<{ doc: VerifiedProtectedResourceMetadata | null; ttlSec: number; noStore: boolean }> {
   const resource = normalizeResourceUri(rawResource);
   if (!resource) return { doc: null, ttlSec: 0, noStore: true };
 
-  const candidateUrls = buildProtectedResourceMetadataUrls(resource);
+  const candidateUrls = buildProtectedResourceMetadataUrls(resource, {
+    allowLoopbackHttp: opts.allowLoopbackHttp,
+  });
   if (candidateUrls.length === 0) return { doc: null, ttlSec: 0, noStore: true };
 
   const cacheKey = `${opts.expectedIssuer ?? ""}|${resource}`;

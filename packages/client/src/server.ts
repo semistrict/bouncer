@@ -1,3 +1,4 @@
+import { introspectToken, isJwtAccessToken, verifyOpaqueAccessToken } from "./access-token.js";
 import {
   bouncerJwksUri,
   fetchJwks,
@@ -12,6 +13,7 @@ import { type ComputedBouncerPolicy, computeBouncerPolicy } from "./policy.js";
 import { PQ_AUTH_SCHEME, generateOriginKeyPair, signAppAuthToken } from "./pq.js";
 import { claimsToUser } from "./user.js";
 import {
+  type AccessTokenFormat,
   type AddOrgMemberParams,
   type AuthorizationUrlResult,
   type BouncerAccessTokenClaims,
@@ -21,6 +23,7 @@ import {
   type BouncerClientConfig,
   BouncerError,
   type BouncerIdTokenClaims,
+  type BouncerIntrospectionResponse,
   type BouncerOAuthClient,
   type BouncerOrgInvitation,
   type BouncerOrgMember,
@@ -200,6 +203,7 @@ export class BouncerClient {
   readonly requestName: boolean;
   readonly requestUsername: boolean;
   readonly minAge?: number;
+  readonly accessTokenFormat?: AccessTokenFormat;
   readonly offlineAccess: boolean;
   readonly originKey?: BouncerOriginKeyConfig;
 
@@ -240,6 +244,12 @@ export class BouncerClient {
         throw new BouncerError("invalid_config", "minAge must be an integer between 1 and 120");
       }
       this.minAge = config.minAge;
+    }
+    if (config.accessTokenFormat !== undefined) {
+      if (config.accessTokenFormat !== "opaque" && config.accessTokenFormat !== "jwt") {
+        throw new BouncerError("invalid_config", 'accessTokenFormat must be "opaque" or "jwt"');
+      }
+      this.accessTokenFormat = config.accessTokenFormat;
     }
     this.offlineAccess = Boolean(config.offlineAccess);
     this.originKey = config.originKey;
@@ -594,29 +604,48 @@ export class BouncerClient {
   }
 
   /**
-   * Verifies an ML-DSA-65 JWT access token (`typ: "at+jwt"`) issued by Bouncer for an RFC 8707
-   * `resource` or `client_credentials` grant via cached JWKS.
+   * Verifies a Bouncer access token issued for an RFC 8707 `resource` or a `client_credentials`
+   * grant: JWTs (`typ: "at+jwt"`) offline via cached JWKS, opaque `bat_...` tokens by introspection.
    * Defaults `audience` to this client's `origin` when neither `audience` nor `resource` is passed.
+   * Tokens issued to this origin itself must carry this client's `config_id` (refresh after a
+   * config change).
    */
   async verifyAccessToken(
     accessToken: string,
     options: VerifyAccessTokenOptions = {},
   ): Promise<BouncerAccessTokenClaims> {
-    const expectedAudience = options.audience ?? options.resource ?? this.origin;
-    return verifyWithJwksRefresh(
-      (forceRefresh) => this.getJwks(forceRefresh),
-      (jwks) =>
-        verifyAccessTokenWithJwks(accessToken, jwks, {
-          issuer: this.issuer,
-          audience: expectedAudience,
-          requiredScopes: options.requiredScopes,
-          expectedConfigId: options.expectedConfigId,
-          expectedPolicyHash: options.expectedPolicyHash,
-          expectedAdminHashes: options.expectedAdminHashes,
-          clockSkewSec: options.clockSkewSec,
-          nowSec: options.nowSec,
-        }),
-    );
+    const verifyOptions = {
+      ...options,
+      issuer: this.issuer,
+      audience: options.audience ?? options.resource ?? this.origin,
+      resource: undefined,
+      // Same-origin client tokens are accepted only under this client's own config.
+      ownConfigId: () => this.getConfigId(),
+    };
+    return isJwtAccessToken(accessToken)
+      ? verifyWithJwksRefresh(
+          (forceRefresh) => this.getJwks(forceRefresh),
+          (jwks) => verifyAccessTokenWithJwks(accessToken, jwks, verifyOptions),
+        )
+      : verifyOpaqueAccessToken(accessToken, {
+          ...verifyOptions,
+          fetch: (input, init) => this.fetchImpl(input, init),
+        });
+  }
+
+  /**
+   * RFC 7662 introspection of an access token (opaque or JWT) for `resource`, which defaults
+   * to this client's `origin`. Prefer `verifyAccessToken`, which also checks required scopes.
+   */
+  async introspectToken(
+    token: string,
+    options: { resource?: string } = {},
+  ): Promise<BouncerIntrospectionResponse> {
+    return introspectToken(token, {
+      issuer: this.issuer,
+      resource: options.resource ?? this.origin,
+      fetch: (input, init) => this.fetchImpl(input, init),
+    });
   }
 
   async getUserInfo(accessToken: string): Promise<UserInfoResponse> {
@@ -713,6 +742,7 @@ export class BouncerClient {
       ...(this.requestName ? { request_name: true } : {}),
       ...(this.requestUsername ? { request_username: true } : {}),
       ...(this.minAge !== undefined ? { min_age: this.minAge } : {}),
+      ...(this.accessTokenFormat ? { access_token_format: this.accessTokenFormat } : {}),
     };
   }
 
