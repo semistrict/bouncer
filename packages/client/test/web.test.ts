@@ -180,7 +180,7 @@ describe("sign-in routes", () => {
     expect(decodeVerifiedJws(exchange.client_assertion, wellKnown.keys[0].public_key).signed).toBe(true);
 
     expect(callback.status).toBe(302);
-    expect(callback.headers.get("Location")).toBe("/docs?x=1");
+    expect(callback.headers.get("Location")).toBe(`${ORIGIN}/docs?x=1`);
     const stateName = cookiePair(setCookies(login)[0]).split("=")[0];
     expect(setCookies(callback)).toEqual([
       `${stateName}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure`,
@@ -218,10 +218,10 @@ describe("sign-in routes", () => {
     const cookie = { Cookie: cookiePair(setCookies(login)[0]) };
 
     const denied = await handle(client, get(`/auth/callback?error=access_denied&state=${stateOf(login)}`, cookie));
-    expect(denied.headers.get("Location")).toBe("/docs?x=1&bouncer_error=access_denied");
+    expect(denied.headers.get("Location")).toBe(`${ORIGIN}/docs?x=1&bouncer_error=access_denied`);
 
     const failed = await handle(client, get(`/auth/callback?code=c&state=${stateOf(login)}`, cookie));
-    expect(failed.headers.get("Location")).toBe("/docs?x=1&bouncer_error=invalid_grant");
+    expect(failed.headers.get("Location")).toBe(`${ORIGIN}/docs?x=1&bouncer_error=invalid_grant`);
     expect(setCookies(failed)).toHaveLength(1);
   });
 
@@ -229,10 +229,20 @@ describe("sign-in routes", () => {
     const { client } = webApp({ "POST /oauth/token": () => tokens("rt_1") });
     for (const evil of ["//evil.com/x", "https://evil.com/x", "/\\evil.com", "javascript:alert(1)", "https://sub.app.example.com/"]) {
       const { callback } = await signIn(client, evil);
-      expect(callback.headers.get("Location")).toBe("/");
+      expect(callback.headers.get("Location")).toBe(`${ORIGIN}/`);
     }
+    // A path that normalizes to "//evil.com" stays on the origin: landings are absolute URLs
+    const { callback: dotted } = await signIn(client, "/a/..//evil.com/x");
+    expect(dotted.headers.get("Location")).toBe(`${ORIGIN}//evil.com/x`);
     const { callback } = await signIn(client, `${ORIGIN}/a?b=c#d`);
     expect(callback.headers.get("Location")).toBe(`${ORIGIN}/a?b=c#d`);
+  });
+
+  it("drops a return_to too long for the state cookie rather than lose the sign-in", async () => {
+    const { client } = webApp({ "POST /oauth/token": () => tokens("rt_1") });
+    const { login, callback } = await signIn(client, `/${"x".repeat(5000)}`);
+    expect(setCookies(login)[0].length).toBeLessThanOrEqual(4096);
+    expect(callback.headers.get("Location")).toBe(`${ORIGIN}/`);
   });
 });
 
@@ -286,6 +296,19 @@ describe("sessions", () => {
       code: "server_error",
       status: 503,
     });
+  });
+
+  it("does not return claims that expired while a failed refresh was in flight", async () => {
+    const { client } = webApp({
+      "POST /oauth/token": (_req, call) => {
+        if (call === 1) return tokens("rt_1");
+        vi.setSystemTime(NOW + 3_600_000);
+        return json({ error: "server_error" }, 503);
+      },
+    });
+    const { session } = await signIn(client);
+    vi.setSystemTime(NOW + 3_599_000);
+    await expect(client.getSession(get("/", { Cookie: session }))).rejects.toMatchObject({ code: "server_error" });
   });
 
   it("reads without calling Bouncer when refresh is false, until the claims expire", async () => {
@@ -387,6 +410,13 @@ describe("sign-out and org switching", () => {
     expect(fromSibling.status).toBe(403);
     const siblingNavigation = await handle(client, get("/auth/logout", { Cookie: session, "Sec-Fetch-Site": "same-site" }));
     expect(siblingNavigation.status).toBe(403);
+    // A cross-site POST carries no Lax cookie, and is still refused (it would end Bouncer's session)
+    const crossSiteNoCookie = await handle(
+      client,
+      new Request(`${ORIGIN}/auth/logout`, { method: "POST", headers: { Origin: "https://evil.com" } }),
+    );
+    expect(crossSiteNoCookie.status).toBe(403);
+    expect(setCookies(crossSiteNoCookie)).toEqual([]);
     expect(requests.some((r) => r.url === `${ISSUER}/oauth/revoke`)).toBe(false);
   });
 
@@ -407,7 +437,7 @@ describe("sign-out and org switching", () => {
       }),
     );
     expect(res.status).toBe(303);
-    expect(res.headers.get("Location")).toBe("/orgs");
+    expect(res.headers.get("Location")).toBe(`${ORIGIN}/orgs`);
     expect(formOf(requests.filter((r) => r.url === `${ISSUER}/oauth/token`)[1])).toMatchObject({
       grant_type: "refresh_token",
       refresh_token: "rt_1",
@@ -527,6 +557,15 @@ describe("device login proxy", () => {
     expect(setCookies(approved)).toEqual([expect.stringMatching(/^__Host-bouncer_session=bws1\./)]);
 
     expect(await webApp().client.handleRequest(post("/auth/device/start", {}))).toBeNull();
+  });
+
+  it("refuses a cookie-mode poll from another site's page, which would sign this browser in", async () => {
+    const { client, requests } = deviceApp(() => tokens("rt_1"));
+    const deviceToken = await startDevice(client);
+    const res = await handle(client, post("/auth/device/poll", { device_token: deviceToken }, { Origin: "https://evil.com" }));
+    expect(res.status).toBe(403);
+    expect(setCookies(res)).toEqual([]);
+    expect(requests.filter((r) => r.url === `${ISSUER}/oauth/token`)).toEqual([]);
   });
 
   it("answers an unknown or expired device token without calling Bouncer", async () => {

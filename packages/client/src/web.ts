@@ -259,13 +259,16 @@ export class BouncerWeb {
       ...(params.get("login_hint") ? { loginHint: params.get("login_hint")! } : {}),
       ...(params.get("organization_id") ? { organizationId: params.get("organization_id")! } : {}),
     });
-    const exp = nowSec() + STATE_TTL_SEC;
-    const sealed = await this.sealer.seal(
-      "state",
-      { state: auth.state, codeVerifier: auth.codeVerifier, returnTo: this.returnTo(params.get("return_to")) },
-      exp,
-    );
-    return redirect(auth.url, 302, [this.cookie(this.stateCookieName(auth.state), sealed, STATE_TTL_SEC, false)]);
+    const stateCookie = async (returnTo: string) => {
+      const payload = { state: auth.state, codeVerifier: auth.codeVerifier, returnTo };
+      const sealed = await this.sealer.seal("state", payload, nowSec() + STATE_TTL_SEC);
+      return this.cookie(this.stateCookieName(auth.state), sealed, STATE_TTL_SEC, false);
+    };
+    let cookie = await stateCookie(this.returnTo(params.get("return_to")));
+    // A browser drops a cookie over the limit, which would fail the sign-in at the callback:
+    // a return_to too long to carry lands on the default instead.
+    if (cookie.length > MAX_COOKIE_BYTES) cookie = await stateCookie(this.returnTo(null));
+    return redirect(auth.url, 302, [cookie]);
   }
 
   private async callback(request: Request): Promise<Response> {
@@ -308,28 +311,29 @@ export class BouncerWeb {
     return `${this.secure ? "__Host-" : ""}bouncer_state_${id}`;
   }
 
-  /** A safe place to land: a path on the origin, or an https URL on `cookieDomain`. */
+  /**
+   * A safe place to land, as an absolute URL: a path on the origin, or an https URL on
+   * `cookieDomain`. Always absolute, because a normalized path alone can start with `//` (e.g.
+   * `/a/..//evil.com`), which a browser follows to another host.
+   */
   private returnTo(raw: string | null): string {
-    if (raw) {
-      if (raw.startsWith("/") && !raw.startsWith("//") && !raw.startsWith("/\\")) {
-        const url = new URL(raw, this.client.origin);
-        if (url.origin === this.client.origin) return `${url.pathname}${url.search}${url.hash}`;
-      } else {
-        try {
-          const url = new URL(raw);
-          if (url.origin === this.client.origin || this.isCookieDomainOrigin(url.origin)) return url.toString();
-        } catch {
-          // Not a URL: fall through to the default.
-        }
-      }
+    const fallback = new URL(this.afterLoginPath, this.client.origin).toString();
+    if (!raw) return fallback;
+    let url: URL;
+    try {
+      url = raw.startsWith("/") && !raw.startsWith("//") && !raw.startsWith("/\\")
+        ? new URL(raw, this.client.origin)
+        : new URL(raw);
+    } catch {
+      return fallback;
     }
-    return this.afterLoginPath;
+    return url.origin === this.client.origin || this.isCookieDomainOrigin(url.origin) ? url.toString() : fallback;
   }
 
   private withError(returnTo: string, code: string): string {
-    const url = new URL(returnTo, this.client.origin);
+    const url = new URL(returnTo);
     url.searchParams.set(ERROR_QUERY_PARAM, code);
-    return url.origin === this.client.origin ? `${url.pathname}${url.search}${url.hash}` : url.toString();
+    return url.toString();
   }
 
   // -------------------------------------------------------------------------
@@ -402,7 +406,8 @@ export class BouncerWeb {
     const outcome = await this.refreshSession(session);
     if (outcome.status === "ok") return { user: outcome.session.user, setCookie: [await this.sessionCookie(outcome.session)] };
     if (outcome.status === "ended") return { user: null, setCookie: [this.clearSessionCookie()] };
-    if (now < session.claimsExp) return { user: session.user, setCookie: [] };
+    // The refresh may have taken long enough for the claims to expire meanwhile.
+    if (nowSec() < session.claimsExp) return { user: session.user, setCookie: [] };
     throw outcome.error;
   }
 
@@ -456,7 +461,9 @@ export class BouncerWeb {
 
   private async logout(request: Request): Promise<Response> {
     const source = await this.readSession(request, {});
-    if (source?.mode === "cookie" && !this.fromOwnPage(request, request.method === "GET")) {
+    // A browser sign-out clears the cookie and Bouncer's session, so it must come from the
+    // origin's own pages even when no cookie came along (a cross-site POST leaves it out).
+    if (source?.mode !== "token" && !this.fromOwnPage(request, request.method === "GET")) {
       return json({ error: "forbidden" }, 403);
     }
     if (source?.session.refreshToken) {
@@ -493,6 +500,9 @@ export class BouncerWeb {
 
   private async devicePoll(request: Request): Promise<Response> {
     const fields = await readFields(request);
+    // Setting a session cookie from another site's form would sign this browser in as whoever
+    // approved that device code; only token mode (no cookie) may be polled from elsewhere.
+    if (fields.mode !== "token" && !this.fromOwnPage(request, false)) return json({ error: "forbidden" }, 403);
     const device = fields.device_token
       ? await this.sealer.open<DevicePayload>("device", fields.device_token, nowSec())
       : null;
