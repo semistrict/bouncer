@@ -1,18 +1,18 @@
-export { BouncerClient } from "./server";
+export { BouncerClient } from "./server.js";
 export {
   verifyAccessToken,
   verifyAccessTokenWithJwks,
   verifyIdTokenWithJwks,
   type VerifyAccessTokenWithJwksOptions,
   type VerifyIdTokenOptions,
-} from "./jwt";
+} from "./jwt.js";
 export {
   base64UrlDecode,
   base64UrlEncode,
   decodeBase64UrlJson,
   generatePkcePair,
   generateRandomString,
-} from "./pkce";
+} from "./pkce.js";
 export {
   PQ_ALG,
   PQ_AUTH_SCHEME,
@@ -22,7 +22,7 @@ export {
   verifyAppAuthToken,
   type GeneratedOriginKeyPair,
   type SignAppAuthTokenParams,
-} from "./pq";
+} from "./pq.js";
 export {
   computeBouncerPolicy,
   hashAdminEmail,
@@ -30,7 +30,7 @@ export {
   type CanonicalBouncerPolicy,
   type ComputedBouncerPolicy,
   type WaitlistMode,
-} from "./policy";
+} from "./policy.js";
 export {
   BouncerError,
   DEFAULT_BOUNCER_ISSUER,
@@ -78,4 +78,4 @@ export {
   type UpsertOrgRoleParams,
   type UserInfoResponse,
   type VerifyAccessTokenOptions,
-} from "./types";
+} from "./types.js";

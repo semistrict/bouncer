@@ -1,3 +1,4 @@
+import { npmInstallSnippet } from "@/npm/install";
 import { CORS_HEADERS } from "./oidc";
 
 export function markdownTextResponse(body: string): Response {
@@ -88,6 +89,14 @@ export function buildLlmsFullTxt(issuer: string): string {
   const base = issuer.replace(/\/+$/, "");
   return `${buildLlmsTxt(base)}
 ---
+
+## Installing \`@bouncer/client\`
+
+\`@bouncer/client\` is served from Bouncer's own npm registry, not npmjs.org:
+
+\`\`\`sh
+${npmInstallSnippet(base)}
+\`\`\`
 
 ## TypeScript Web Server Quickstart (\`@bouncer/client\`)
 

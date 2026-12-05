@@ -1,0 +1,17 @@
+{
+  "name": "bouncer-npm-consumer-fixture",
+  "private": true,
+  "type": "module",
+  "description": "Stand-alone project that installs @bouncer/client from Bouncer's npm registry exactly as an external app would; `*` resolves to the latest release. Exercised by e2e/npm-registry.spec.ts.",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "start": "node consumer.ts"
+  },
+  "dependencies": {
+    "@bouncer/client": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}

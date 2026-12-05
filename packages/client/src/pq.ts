@@ -1,11 +1,11 @@
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
-import { base64UrlDecode, base64UrlEncode, decodeBase64UrlJson } from "./pkce";
+import { base64UrlDecode, base64UrlEncode, decodeBase64UrlJson } from "./pkce.js";
 import {
   BouncerError,
   type BouncerOriginKeyConfig,
   type BouncerPqPublicKeyEntry,
   DEFAULT_BOUNCER_ISSUER,
-} from "./types";
+} from "./types.js";
 
 export const PQ_AUTH_SCHEME = "Bouncer-PQ";
 export const PQ_ALG = "ML-DSA-65" as const;

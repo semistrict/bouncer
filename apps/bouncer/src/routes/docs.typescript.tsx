@@ -1,5 +1,8 @@
+import { useQuery } from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
 import { CodeCard, OptionList, type OptionRow } from "@/components/DocsContent";
+import { getMeFn } from "@/lib/server-fns";
+import { npmInstallSnippet } from "@/npm/install";
 
 export const Route = createFileRoute("/docs/typescript")({
   component: DocsTypeScriptPage,
@@ -249,15 +252,28 @@ return new Response(null, {
 });`;
 
 function DocsTypeScriptPage() {
+  const meQuery = useQuery({
+    queryKey: ["me"],
+    queryFn: () => getMeFn(),
+  });
+  const issuer = meQuery.data?.issuer || "https://bouncer.semistrict.com";
+
   return (
     <div className="space-y-6" data-testid="options-reference">
       <div className="space-y-2">
         <h1 className="font-display text-3xl tracking-tight">TypeScript SDK</h1>
         <p className="text-sm text-muted-foreground leading-relaxed">
-          Zero dependencies — uses standard Fetch and Web Crypto. Every token-returning method
-          verifies the Post-Quantum ML-DSA-65 signature and policy hash before returning.
+          Uses standard Fetch and Web Crypto plus <code>@noble/post-quantum</code>. Every
+          token-returning method verifies the Post-Quantum ML-DSA-65 signature and policy hash
+          before returning.
         </p>
       </div>
+
+      <CodeCard
+        title="Installing"
+        description="@bouncer/client is served from Bouncer's own npm registry. Map the @bouncer scope to it once per project; dependencies still come from npmjs.org."
+        code={npmInstallSnippet(issuer)}
+      />
 
       <OptionList title="new BouncerClient(options)" rows={CONSTRUCTOR_OPTIONS} />
       <OptionList title="bouncer.createAuthorizationUrl(options)" rows={AUTH_URL_OPTIONS} />

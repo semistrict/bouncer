@@ -14,7 +14,7 @@ import {
   verifyAccessTokenWithJwks,
   verifyAppAuthToken,
   verifyIdTokenWithJwks,
-} from "../src";
+} from "../src/index.js";
 
 async function generateTestKeyPair() {
   const seed = new Uint8Array(32);

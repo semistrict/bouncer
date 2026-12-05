@@ -1,4 +1,4 @@
-import { base64UrlEncode } from "./pkce";
+import { base64UrlEncode } from "./pkce.js";
 
 const encoder = new TextEncoder();
 

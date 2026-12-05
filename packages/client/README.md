@@ -2,6 +2,16 @@
 
 Post-Quantum (`ML-DSA-65` / NIST FIPS 204) TypeScript client for **`https://bouncer.semistrict.com`** using standard `fetch`, Web Crypto, and `@noble/post-quantum`.
 
+## Install
+
+Published to Bouncer's own npm registry. Commit this `.npmrc` line, then add the package:
+
+```sh
+# commit .npmrc so every checkout and CI resolves @bouncer/* here
+printf '\n@bouncer:registry=https://bouncer.semistrict.com/npm/\n' >> .npmrc &&
+  pnpm add @bouncer/client
+```
+
 ## Quickstart
 
 ```ts

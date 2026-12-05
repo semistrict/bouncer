@@ -1,5 +1,5 @@
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
-import { base64UrlDecode, decodeBase64UrlJson } from "./pkce";
+import { base64UrlDecode, decodeBase64UrlJson } from "./pkce.js";
 import {
   type BouncerAccessTokenClaims,
   BouncerError,
@@ -9,7 +9,7 @@ import {
   type PublicJwk,
   type StandaloneVerifyAccessTokenOptions,
   type VerifyAccessTokenOptions,
-} from "./types";
+} from "./types.js";
 
 const encoder = new TextEncoder();
 const ML_DSA_65_ALG = "ML-DSA-65";

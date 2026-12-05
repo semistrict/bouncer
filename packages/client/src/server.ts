@@ -1,7 +1,7 @@
-import { verifyAccessTokenWithJwks, verifyIdTokenWithJwks } from "./jwt";
-import { generatePkcePair, generateRandomString } from "./pkce";
-import { type ComputedBouncerPolicy, computeBouncerPolicy } from "./policy";
-import { PQ_AUTH_SCHEME, generateOriginKeyPair, signAppAuthToken } from "./pq";
+import { verifyAccessTokenWithJwks, verifyIdTokenWithJwks } from "./jwt.js";
+import { generatePkcePair, generateRandomString } from "./pkce.js";
+import { type ComputedBouncerPolicy, computeBouncerPolicy } from "./policy.js";
+import { PQ_AUTH_SCHEME, generateOriginKeyPair, signAppAuthToken } from "./pq.js";
 import {
   type AddOrgMemberParams,
   type AuthorizationUrlResult,
@@ -43,7 +43,7 @@ import {
   type UpsertOrgRoleParams,
   type UserInfoResponse,
   type VerifyAccessTokenOptions,
-} from "./types";
+} from "./types.js";
 
 function normalizeOrigin(input: string): string {
   const trimmed = input.trim();

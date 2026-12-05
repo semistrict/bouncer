@@ -8,6 +8,7 @@
     "preview": "vite preview",
     "deploy": "vite build && wrangler deploy",
     "cf-typegen": "wrangler types",
+    "npm:publish": "node scripts/npm-publish.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "db:generate": "drizzle-kit generate --config=drizzle/registry.config.ts && drizzle-kit generate --config=drizzle/app.config.ts && drizzle-kit generate --config=drizzle/user.config.ts && drizzle-kit generate --config=drizzle/membership.config.ts && drizzle-kit generate --config=drizzle/org.config.ts"
