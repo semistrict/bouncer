@@ -151,13 +151,14 @@ Rotation: deploy with a new seed (the \`kid\` changes with it). Bouncer re-fetch
 
 ## TypeScript Web Server (\`BouncerClient\`)
 
+The SDK serves every route Bouncer needs, so the app hand-rolls no sign-in plumbing:
+
 \`\`\`ts
 import { BouncerClient } from "@bouncer/client";
 
 const bouncer = new BouncerClient({
   origin: "https://myapp.com",
-  originKey: { seed: env.BOUNCER_ORIGIN_SEED },   // bqs_..., a secret
-  redirectUri: "https://myapp.com/auth/callback",
+  originKey: { seed: env.BOUNCER_ORIGIN_SEED },   // bqs_..., the only secret
   name: "My App",                    // optional: shown on Bouncer's sign-in screens
   waitlist: true,                    // optional: require admin approval
   admins: ["alice@example.com"],     // optional: sealed; only Bouncer can read it
@@ -167,59 +168,51 @@ const bouncer = new BouncerClient({
   requestUsername: true,             // optional: per-app unique username (preferred_username)
   minAge: 18,                        // optional: private DOB check (1-120)
   nativeClients: true,               // optional: allow this app's CLIs (loopback + device login)
-  offlineAccess: true,               // optional: rotating 30-day refresh_token
+  web: {                             // optional: the web layer
+    basePath: "/auth",               // default
+    refreshAfterSec: 300,            // default: re-check claims with Bouncer every 5 minutes
+    deviceLogin: true,               // serve /auth/device/start and /auth/device/poll
+    protectedResource: { resource: "https://myapp.com/mcp", scopesSupported: ["mcp:read"] },
+  },
 });
 
-// 0. Every request: serve /.well-known/bouncer.json (Content-Type: application/json, Cache-Control: public, max-age=300)
-export async function wellKnownMiddleware(request: Request) {
-  return bouncer.handleWellKnownRequest(request); // Response for that path, null otherwise
-}
+export default {
+  async fetch(request: Request): Promise<Response> {
+    // /.well-known/bouncer.json, /.well-known/oauth-protected-resource[/mcp], and under /auth:
+    // GET login?return_to=&organization_id=&login_hint=&prompt=login, GET callback,
+    // GET|POST logout, GET session, POST refresh, POST switch-org, POST device/start, POST device/poll
+    const handled = await bouncer.handleRequest(request);
+    if (handled) return handled;
 
-// 1. GET /auth/login
-export async function loginHandler() {
-  const { url, state, codeVerifier } = await bouncer.createAuthorizationUrl();
-  // Store state + codeVerifier in a short-lived HttpOnly; SameSite=Lax cookie
-  return redirect(url, { setCookie: serializeStateCookie({ state, codeVerifier }) });
-}
+    if (new URL(request.url).pathname === "/mcp") {
+      const auth = await bouncer.verifyBearerRequest(request, { resource: "https://myapp.com/mcp" });
+      if (!auth.ok) return auth.response; // 401/403 with an RFC 9728 WWW-Authenticate
+      return mcpHandler(request, auth.user);
+    }
 
-// 2. GET /auth/callback
-export async function callbackHandler(req: Request) {
-  const params = new URL(req.url).searchParams;
-  const saved = readStateCookie(req);
-  if (!saved || params.get("state") !== saved.state) {
-    return new Response("Invalid state", { status: 400 });
-  }
-  const code = params.get("code");
-  if (!code) {
-    return new Response(params.get("error_description") || "Sign-in cancelled", { status: 400 });
-  }
-
-  // Sends PKCE + a signed client assertion, then verifies the ML-DSA-65 id_token (signature, typ, iss, aud, sub, exp)
-  const auth = await bouncer.exchangeCode({ code, codeVerifier: saved.codeVerifier });
-
-  // auth.user => { sub: "usr_...", appRole, isAdmin, role, roles, permissions, waitlisted, orgId?, orgName? }
-  // isAdmin follows appRole (app admin); role is the org role whenever orgId is set.
-  return createAppSession(auth.user, auth.refreshToken);
-}
-
-// 3. Rotate a refresh token (and optionally switch organizations)
-export async function refreshHandler(savedRefreshToken: string, organizationId?: string) {
-  const next = await bouncer.refresh({ refreshToken: savedRefreshToken, organizationId });
-  // Always persist next.refreshToken: the old one is spent
-  return { user: next.user, accessToken: next.accessToken, refreshToken: next.refreshToken };
-}
-
-// 4. Sign out (RP-Initiated Logout)
-export async function logoutHandler(session: { refreshToken?: string; accessToken?: string; idToken?: string }) {
-  const { url } = await bouncer.logout({
-    refreshToken: session.refreshToken,
-    accessToken: session.accessToken,
-    idTokenHint: session.idToken,
-    postLogoutRedirectUri: "https://myapp.com/",
-  });
-  return redirect(url, { setCookie: clearAppSessionCookie() });
-}
+    // Session cookie (or a token-mode Authorization: Bearer session), refreshed with Bouncer
+    // once its claims are refreshAfterSec old
+    const { user, setCookie } = await bouncer.getSession(request);
+    if (!user) return Response.redirect(new URL("/auth/login?return_to=/", request.url), 302);
+    // user => { sub: "usr_...", appRole, isAdmin, role, roles, permissions, waitlisted, orgId?, orgName? }
+    // isAdmin follows appRole (app admin); role is the org role whenever orgId is set.
+    const response = await app(request, user);
+    for (const cookie of setCookie) response.headers.append("Set-Cookie", cookie);
+    return response;
+  },
+};
 \`\`\`
+
+How the web layer works:
+
+- Sessions are sealed with AES-256-GCM under keys derived (HKDF-SHA256) from the origin seed, one per purpose, with the origin as AAD and an expiry inside. They hold the refresh token and the verified user, never raw JWTs. Rotating the seed signs everyone out.
+- The session cookie is \`__Host-bouncer_session\` (\`__Secure-\` with \`web.cookieDomain\`; unprefixed on a loopback http origin): \`HttpOnly; SameSite=Lax; Secure; Path=/\`. Cookie-authenticated POSTs and sign-out must come from the origin's own pages (\`Origin\`, else \`Sec-Fetch-Site\`).
+- Sign-in state lives in a per-sign-in cookie for 10 minutes. A failed sign-in lands on \`return_to\` with \`?bouncer_error=<code>\`. \`return_to\` must be a path on the origin (or an https URL on \`cookieDomain\`).
+- Bouncer refusing a refresh (4xx) ends the session and clears the cookie. Bouncer being unreachable keeps the session until its ID token would have expired.
+- Sign-out revokes the refresh token server-side and redirects once through \`/oauth/logout\`.
+- Token mode, for clients without cookies (extensions, native apps through your backend): \`POST /auth/device/start\` returns \`{ user_code, verification_uri, verification_uri_complete, expires_in, interval, device_token }\` (the device code stays sealed); \`POST /auth/device/poll { device_token, mode: "token" }\` returns \`{ status: "pending", interval, slow_down }\` or \`{ status: "approved", user, session, refresh_at }\`. Send \`Authorization: Bearer <session>\`; before \`refresh_at\`, \`POST /auth/refresh\` with it returns a new one (\`401 { error: "session_ended" }\` once Bouncer refuses).
+
+Lower-level calls, for flows the web layer does not cover: \`createAuthorizationUrl\`, \`exchangeCode\` (PKCE + client assertion, verifies the ML-DSA-65 id_token), \`refresh({ refreshToken, organizationId? })\` (single use: keep the new token), \`logout\`, \`pollDeviceLoginOnce\` (\`{ status: "pending", intervalSec, slowDown }\`).
 
 ---
 

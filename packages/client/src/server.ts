@@ -9,11 +9,11 @@ import {
 import { deepFreeze, setBounded } from "./cache.js";
 import {
   CLIENT_ASSERTION_TYPE,
-  type OriginKeyMaterial,
+  decodeSeed,
   deriveOriginKey,
   signClientAssertionWithKey,
 } from "./origin-key.js";
-import { generatePkcePair, generateRandomString } from "./pkce.js";
+import { base64UrlEncode, generatePkcePair, generateRandomString } from "./pkce.js";
 import {
   type PolicyEncryptionKey,
   findPolicyEncryptionKey,
@@ -21,8 +21,10 @@ import {
   sealPolicy,
 } from "./policy.js";
 import { claimsToUser } from "./user.js";
+import { BouncerWeb } from "./web.js";
 import {
   type AddOrgMemberParams,
+  type BearerRequestResult,
   type AuthorizationUrlResult,
   type BouncerAccessTokenClaims,
   type BouncerAuthResult,
@@ -40,6 +42,7 @@ import {
   type BouncerOriginKeyConfig,
   type BouncerPolicy,
   type BouncerRole,
+  type BouncerSessionResult,
   type BouncerUserOrgEntry,
   type BouncerWellKnownDocument,
   type ClientCredentialsTokenParams,
@@ -53,11 +56,13 @@ import {
   type DeviceAuthorizationResponse,
   type DeviceLoginPollResult,
   type ExchangeCodeParams,
+  type GetSessionOptions,
   type JwksDocument,
   type LogoutOptions,
   type LogoutResult,
   type ManagementRequestOptions,
   type OidcDiscoveryDocument,
+  type OriginKeyMaterial,
   type PollDeviceLoginParams,
   type RefreshTokenParams,
   type StartDeviceLoginOptions,
@@ -68,6 +73,7 @@ import {
   type UpsertOrgRoleParams,
   type UserInfoResponse,
   type VerifyAccessTokenOptions,
+  type VerifyBearerRequestOptions,
 } from "./types.js";
 
 /** Where an app serves its identity document (docs/app-protocol.md). */
@@ -159,7 +165,7 @@ function apiPath(...segments: string[]): string {
 
 /** A fresh, empty cache: pass it as `cache` to keep a client's lookups to itself. */
 export function createBouncerClientCache(): BouncerClientCache {
-  return { discovery: new Map(), jwks: new Map(), appTokens: new Map() };
+  return { discovery: new Map(), jwks: new Map(), appTokens: new Map(), originKeys: new Map(), wellKnown: new Map() };
 }
 
 /** Shared by every client in the isolate that is not given its own `cache`. */
@@ -167,6 +173,8 @@ const defaultClientCache: BouncerClientCache = {
   discovery: new Map(),
   jwks: sharedJwksCache,
   appTokens: new Map(),
+  originKeys: new Map(),
+  wellKnown: new Map(),
 };
 
 /** How long a cached discovery document is reused before it is looked up again. */
@@ -253,10 +261,9 @@ export class BouncerClient {
   private readonly jwksCacheTtlMs: number;
   private readonly originKeyConfig?: BouncerOriginKeyConfig;
   private originKeyMaterial: Promise<OriginKeyMaterial> | null = null;
-  /** The last `bouncer.json`, reused while Bouncer's encryption key keeps this `kid`. */
-  private wellKnown: { encryptionKid: string; document: BouncerWellKnownDocument } | null = null;
   /** The app-token request in flight, shared by this client's concurrent callers. */
   private appTokenRequest: Promise<string> | null = null;
+  private web: BouncerWeb | null = null;
 
   constructor(config: BouncerClientConfig) {
     const { fetch: customFetch, cache, ...plainConfig } = config;
@@ -330,8 +337,23 @@ export class BouncerClient {
         ),
       );
     }
-    this.originKeyMaterial ??= deriveOriginKey(this.originKeyConfig);
+    this.originKeyMaterial ??= this.loadOriginKey(this.originKeyConfig);
     return this.originKeyMaterial;
+  }
+
+  /** Derives the origin key, or reuses the one a client sharing this cache already derived. */
+  private async loadOriginKey(config: BouncerOriginKeyConfig): Promise<OriginKeyMaterial> {
+    const seed = decodeSeed(config.seed);
+    const seedHash = base64UrlEncode(await crypto.subtle.digest("SHA-256", new Uint8Array(seed)));
+    const cacheKey = `${seedHash} ${config.kid?.trim() ?? ""}`;
+    const hit = this.cache.originKeys.get(cacheKey);
+    if (hit) {
+      setBounded(this.cache.originKeys, cacheKey, hit);
+      return hit;
+    }
+    const key = await deriveOriginKey({ seed, kid: config.kid });
+    setBounded(this.cache.originKeys, cacheKey, key);
+    return key;
   }
 
   /** Bouncer's policy encryption key, refetching the JWKS once if the cached one has none. */
@@ -350,21 +372,31 @@ export class BouncerClient {
   /**
    * Builds the document to serve at `https://<origin>/.well-known/bouncer.json`: the origin, its
    * ML-DSA-65 public key, and the policy sealed to Bouncer's JWKS encryption key. The sealed
-   * document is reused until that key's `kid` changes.
+   * document is cached (shared by clients with the same cache, origin, key, and policy) until
+   * that encryption key's `kid` changes.
    */
   async getWellKnownBouncerJson(): Promise<BouncerWellKnownDocument> {
     const [originKey, encryptionKey] = await Promise.all([
       this.originKey("getWellKnownBouncerJson"),
       this.policyEncryptionKey(),
     ]);
-    if (this.wellKnown?.encryptionKid !== encryptionKey.kid) {
-      const policy = await sealPolicy({ origin: this.origin, policy: this.policy, key: encryptionKey });
-      this.wellKnown = {
-        encryptionKid: encryptionKey.kid,
-        document: deepFreeze({ origin: this.origin, keys: [originKey.wellKnownKey], policy }),
-      };
+    const cacheKey = [
+      this.issuer,
+      this.origin,
+      originKey.kid,
+      originKey.wellKnownKey.public_key,
+      encryptionKey.kid,
+      JSON.stringify(this.policy),
+    ].join(" ");
+    const hit = this.cache.wellKnown.get(cacheKey);
+    if (hit) {
+      setBounded(this.cache.wellKnown, cacheKey, hit);
+      return hit;
     }
-    return this.wellKnown.document;
+    const policy = await sealPolicy({ origin: this.origin, policy: this.policy, key: encryptionKey });
+    const document = deepFreeze({ origin: this.origin, keys: [originKey.wellKnownKey], policy });
+    setBounded(this.cache.wellKnown, cacheKey, document);
+    return document;
   }
 
   /**
@@ -574,10 +606,10 @@ export class BouncerClient {
       tokenRes = await this.postTokenEndpoint(body, { signal: params.signal });
     } catch (err) {
       if (err instanceof BouncerError && err.code === "authorization_pending") {
-        return { status: "pending", intervalSec };
+        return { status: "pending", intervalSec, slowDown: false };
       }
       if (err instanceof BouncerError && err.code === "slow_down") {
-        return { status: "pending", intervalSec: intervalSec + 5 };
+        return { status: "pending", intervalSec: intervalSec + 5, slowDown: true };
       }
       throw err;
     }
@@ -776,13 +808,68 @@ export class BouncerClient {
     /** The protected resource URI (e.g. `"https://myapp.com/mcp"`). */
     resource: string;
     scopesSupported?: string[];
+    /** Human-readable name of the resource (RFC 9728 `resource_name`). */
+    resourceName?: string;
   }): Record<string, unknown> {
     return {
       resource: options.resource,
+      ...(options.resourceName ? { resource_name: options.resourceName } : {}),
       authorization_servers: [this.issuer],
       ...(options.scopesSupported?.length ? { scopes_supported: options.scopesSupported } : {}),
       bearer_methods_supported: ["header"],
     };
+  }
+
+  // -------------------------------------------------------------------------
+  // Web layer: sign-in routes, sessions, device-login proxy, bearer verification
+  // -------------------------------------------------------------------------
+
+  /** The web layer, built on first use (it needs the origin key's seed). */
+  private webLayer(operation: string): BouncerWeb {
+    if (!this.originKeyConfig) {
+      throw new BouncerError(
+        "invalid_config",
+        `${operation} needs originKey (the origin's ML-DSA-65 seed), which only the web app holds`,
+      );
+    }
+    this.web ??= new BouncerWeb(this, decodeSeed(this.originKeyConfig.seed), this.plainConfig.web ?? {});
+    return this.web;
+  }
+
+  /**
+   * Serves everything Bouncer needs from the web app, so it hand-rolls none of it:
+   * `/.well-known/bouncer.json`, protected resource metadata (`web.protectedResource`), and the
+   * sign-in, session, and device-login routes under `web.basePath` (see `BouncerWebOptions`).
+   * Returns `null` for any other request, so it sits in front of the app's own routing.
+   */
+  async handleRequest(request: Request): Promise<Response | null> {
+    return this.webLayer("handleRequest").handle(request);
+  }
+
+  /**
+   * The signed-in user of a request (session cookie, or a token-mode `Authorization: Bearer`
+   * session), refreshed with Bouncer once its claims are `web.refreshAfterSec` old. Append
+   * `setCookie` to the response. Pass `refresh: false` for a read that never calls Bouncer
+   * (claims stay trusted until their ID token expires).
+   */
+  async getSession(
+    request: Request,
+    options: GetSessionOptions & { refresh?: boolean } = {},
+  ): Promise<BouncerSessionResult> {
+    return this.webLayer("getSession").getSession(request, options);
+  }
+
+  /**
+   * Verifies a resource server request's `Authorization: Bearer` access token (at+jwt) for
+   * `resource`. Returns the caller, or the `401`/`403` response with an RFC 9728
+   * `WWW-Authenticate` (pointing MCP clients at the protected resource metadata) to return as is.
+   * Waitlisted users are refused.
+   */
+  async verifyBearerRequest(
+    request: Request,
+    options: VerifyBearerRequestOptions,
+  ): Promise<BearerRequestResult> {
+    return this.webLayer("verifyBearerRequest").verifyBearerRequest(request, options);
   }
 
   // -------------------------------------------------------------------------

@@ -11,8 +11,10 @@ import {
 import {
   DEFAULT_DOCS_ISSUER,
   TS_GENERATE_KEY,
+  TS_LOW_LEVEL_SIGN_IN,
   TS_MANAGEMENT,
   TS_SERVER_QUICKSTART,
+  TS_TOKEN_MODE,
 } from "@/lib/docs-snippets";
 import { getMeFn } from "@/lib/server-fns";
 import { npmInstallSnippet } from "@/npm/install";
@@ -38,8 +40,14 @@ const CONSTRUCTOR_OPTIONS: OptionRow[] = [
   {
     name: "redirectUri",
     type: "string",
+    defaultValue: "<origin>/auth/callback",
     description:
-      "Default callback URL: on origin for the web app, http://127.0.0.1:<port>/... or http://localhost:<port>/... for a native client. Not needed for device login.",
+      "Callback URL: on origin for the web app (handleRequest serves its path), http://127.0.0.1:<port>/... or http://localhost:<port>/... for a native client. Not needed for device login.",
+  },
+  {
+    name: "web",
+    type: "BouncerWebOptions",
+    description: "Options of handleRequest and getSession (below).",
   },
   {
     name: "offlineAccess",
@@ -65,6 +73,55 @@ const CONSTRUCTOR_OPTIONS: OptionRow[] = [
     type: "typeof fetch",
     defaultValue: "globalThis.fetch",
     description: "Custom fetch implementation.",
+  },
+];
+
+const WEB_OPTIONS: OptionRow[] = [
+  {
+    name: "basePath",
+    type: "string",
+    defaultValue: '"/auth"',
+    description:
+      "Prefix of the routes: login (?return_to, organization_id, login_hint, prompt=login), callback, logout, session, refresh, switch-org, device/start, device/poll.",
+  },
+  {
+    name: "refreshAfterSec",
+    type: "number",
+    defaultValue: "300",
+    description:
+      "How long verified claims are trusted before getSession refreshes them with Bouncer: revocation, waitlisting and role changes reach the app within this window.",
+  },
+  {
+    name: "sessionMaxAgeSec",
+    type: "number",
+    defaultValue: "2592000",
+    description: "How long an unused session lasts (30 days, the refresh token's lifetime).",
+  },
+  {
+    name: "cookieDomain",
+    type: "string",
+    description:
+      "Share the session cookie with subdomains of this domain (the origin's host or a parent of it) and allow return_to URLs on them.",
+  },
+  {
+    name: "afterLoginPath / afterLogoutPath",
+    type: "string",
+    defaultValue: '"/"',
+    description:
+      "Where sign-in lands without a return_to, and where Bouncer sends the browser after sign-out. A failed sign-in lands on return_to with ?bouncer_error=<code>.",
+  },
+  {
+    name: "deviceLogin",
+    type: "boolean",
+    defaultValue: "false",
+    description:
+      "Serve device/start and device/poll, so a browser, extension or native app signs in through your backend without seeing the device code (needs nativeClients: true).",
+  },
+  {
+    name: "protectedResource",
+    type: "{ resource, scopesSupported?, resourceName? }",
+    description:
+      "Serve RFC 9728 metadata for an MCP server or API at /.well-known/oauth-protected-resource and /.well-known/oauth-protected-resource<path>.",
   },
 ];
 
@@ -100,6 +157,24 @@ const AUTH_URL_OPTIONS: OptionRow[] = [
 ];
 
 const METHODS: OptionRow[] = [
+  {
+    name: "handleRequest(request)",
+    type: "Promise<Response | null>",
+    description:
+      "Serves everything Bouncer needs from the web app: bouncer.json, protected resource metadata, and the sign-in, session and device-login routes under web.basePath; null for other requests. Sessions are sealed (AES-256-GCM, keys derived from the origin seed) and hold the refresh token and verified claims, never raw tokens. Rotating the seed signs everyone out.",
+  },
+  {
+    name: "getSession(request, { refresh?, allowQueryToken? })",
+    type: "Promise<{ user, setCookie }>",
+    description:
+      "The signed-in user (or null) from the session cookie or a token-mode bearer session. Refreshes with Bouncer once claims are refreshAfterSec old; append setCookie to your response. refresh: false never calls Bouncer.",
+  },
+  {
+    name: "verifyBearerRequest(request, { resource, requiredScopes? })",
+    type: "Promise<{ ok: true, user, claims } | { ok: false, response }>",
+    description:
+      "Verifies an MCP or API request's at+jwt. On failure, response is the 401/403 with an RFC 9728 WWW-Authenticate pointing clients at your metadata. Waitlisted users are refused.",
+  },
   {
     name: "handleWellKnownRequest(request)",
     type: "Promise<Response | null>",
@@ -142,7 +217,7 @@ const METHODS: OptionRow[] = [
   },
   {
     name: "pollDeviceLoginOnce({ deviceCode, intervalSec? })",
-    type: 'Promise<{ status: "pending", intervalSec } | { status: "approved", result }>',
+    type: 'Promise<{ status: "pending", intervalSec, slowDown } | { status: "approved", result }>',
     description: "One poll, for apps that proxy device login through their own backend.",
   },
   {
@@ -189,7 +264,7 @@ const METHODS: OptionRow[] = [
       "Verifies an ML-DSA-65 at+jwt access token (e.g. in an MCP server). Pair with claimsToUser(claims).",
   },
   {
-    name: "getProtectedResourceMetadata({ resource, scopesSupported? })",
+    name: "getProtectedResourceMetadata({ resource, scopesSupported?, resourceName? })",
     type: "object",
     description: "The RFC 9728 /.well-known/oauth-protected-resource document naming Bouncer.",
   },
@@ -240,39 +315,19 @@ const HELPERS: OptionRow[] = [
   },
 ];
 
-const REFRESH_SNIPPET = `// Refresh tokens are single use: always store the new one
-const next = await bouncer.refresh({ refreshToken: saved.refreshToken });
-saveTokens({ accessToken: next.accessToken, refreshToken: next.refreshToken!, user: next.user });`;
-
-const LOGOUT_SNIPPET = `const { url } = await bouncer.logout({
-  refreshToken: session.refreshToken,
-  accessToken: session.accessToken,
-  idTokenHint: session.idToken,
-  postLogoutRedirectUri: "https://myapp.com/",
+const RESOURCE_SERVER_SNIPPET = `const bouncer = new BouncerClient({
+  origin: "https://myapp.com",
+  originKey: { seed: env.BOUNCER_ORIGIN_SEED },
+  web: { protectedResource: { resource: "https://myapp.com/mcp", scopesSupported: ["mcp:read"] } },
 });
 
-// Clear your own session cookie, then send the browser through Bouncer's /oauth/logout
-return new Response(null, {
-  status: 302,
-  headers: { Location: url, "Set-Cookie": "app_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0" },
-});`;
-
-const RESOURCE_SERVER_SNIPPET = `import { BouncerClient, claimsToUser } from "@bouncer/client";
-
-const bouncer = new BouncerClient({ origin: "https://myapp.com" });
-
-// Serve at /.well-known/oauth-protected-resource
-const metadata = bouncer.getProtectedResourceMetadata({
-  resource: "https://myapp.com/mcp",
-  scopesSupported: ["mcp:read"],
-});
-
-// Verify an incoming at+jwt and map it to a user (or agent)
-const claims = await bouncer.verifyAccessToken(token, {
+// handleRequest serves /.well-known/oauth-protected-resource[/mcp]; then, on /mcp:
+const auth = await bouncer.verifyBearerRequest(request, {
   resource: "https://myapp.com/mcp",
   requiredScopes: ["mcp:read"],
 });
-const user = claimsToUser(claims);`;
+if (!auth.ok) return auth.response; // 401/403 with WWW-Authenticate: Bearer resource_metadata="..."
+// auth.user (or an agent: auth.claims.actor_type === "agent")`;
 
 function DocsTypeScriptPage() {
   const meQuery = useQuery({
@@ -300,6 +355,7 @@ function DocsTypeScriptPage() {
       <CodeCard title="Web app" code={TS_SERVER_QUICKSTART} />
 
       <OptionList title="new BouncerClient(options)" rows={CONSTRUCTOR_OPTIONS} />
+      <OptionList title="web options (handleRequest, getSession)" rows={WEB_OPTIONS} />
       <PolicyFieldList
         title="Policy options"
         description={
@@ -319,18 +375,18 @@ function DocsTypeScriptPage() {
         code={TS_MANAGEMENT}
       />
       <CodeCard
-        title="Refreshing offline sessions"
-        description="Refresh tokens rotate on every use and re-check waitlist and denied status."
-        code={REFRESH_SNIPPET}
+        title="Extensions and native apps (token mode)"
+        description="The same sealed session, carried as a bearer token instead of a cookie."
+        code={TS_TOKEN_MODE}
       />
       <CodeCard
-        title="Signing out (RP-Initiated Logout)"
-        description="Revoke tokens server-side and redirect through /oauth/logout so Bouncer's remembered session is cleared too."
-        code={LOGOUT_SNIPPET}
+        title="Lower-level sign-in"
+        description="Only for flows handleRequest does not cover; keep the state and verifier where only this browser can present them."
+        code={TS_LOW_LEVEL_SIGN_IN}
       />
       <CodeCard
         title="Resource servers (MCP) and agents"
-        description="Verify Bouncer access tokens for your API without an origin key."
+        description="Bouncer access tokens for your API, with the challenges MCP clients expect."
         code={RESOURCE_SERVER_SNIPPET}
       />
     </div>

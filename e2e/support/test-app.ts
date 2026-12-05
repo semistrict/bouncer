@@ -80,6 +80,32 @@ function send(res: ServerResponse, response: RouteResponse): void {
   res.end(response.body);
 }
 
+/** The Fetch API `Request` for a Node request (headers and body included). */
+async function toFetchRequest(req: IncomingMessage, url: URL): Promise<Request> {
+  const method = req.method ?? "GET";
+  const headers = new Headers();
+  for (const [name, value] of Object.entries(req.headers)) {
+    if (typeof value === "string") headers.set(name, value);
+    else if (Array.isArray(value)) for (const v of value) headers.append(name, v);
+  }
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) chunks.push(chunk as Buffer);
+  const body = chunks.length > 0 ? Buffer.concat(chunks) : undefined;
+  return new Request(url, { method, headers, ...(body && method !== "GET" && method !== "HEAD" ? { body } : {}) });
+}
+
+/** Writes a Fetch API `Response` to a Node response, keeping every `Set-Cookie`. */
+async function sendFetchResponse(res: ServerResponse, response: Response): Promise<void> {
+  const headers: Record<string, string | string[]> = {};
+  response.headers.forEach((value, name) => {
+    if (name !== "set-cookie") headers[name] = value;
+  });
+  const cookies = response.headers.getSetCookie();
+  if (cookies.length > 0) headers["set-cookie"] = cookies;
+  res.writeHead(response.status, headers);
+  res.end(Buffer.from(await response.arrayBuffer()));
+}
+
 /** Starts a server that answers every request with `200 ok` (a native client's loopback listener). */
 export function startLoopbackListener(): Promise<LocalServer> {
   return LocalServer.start(async (_req, res) => send(res, { body: "ok" }));
@@ -113,6 +139,7 @@ export class TestApp {
     let app: TestApp | null = null;
     const server = await LocalServer.start(async (req, res, url) => {
       const method = req.method ?? "GET";
+      if (policy.web) return app!.serveWeb(req, res, url);
       if (url.pathname === "/.well-known/bouncer.json" && app!.documentOverride !== null) {
         return send(res, {
           headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=300" },
@@ -131,11 +158,37 @@ export class TestApp {
     return app;
   }
 
+  /**
+   * An app built only on the SDK's web layer (when its policy has `web` options): everything
+   * Bouncer needs goes through `handleRequest`; `/me` answers `getSession`'s user as JSON, and
+   * `/mcp` checks the bearer token with `verifyBearerRequest` for `<origin>/mcp`.
+   */
+  private async serveWeb(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+    const request = await toFetchRequest(req, url);
+    const handled = await this.client.handleRequest(request);
+    if (handled) return sendFetchResponse(res, handled);
+    if (url.pathname === "/me") {
+      const { user, setCookie } = await this.client.getSession(request);
+      const response = Response.json({ user }, { status: user ? 200 : 401 });
+      for (const cookie of setCookie) response.headers.append("Set-Cookie", cookie);
+      return sendFetchResponse(res, response);
+    }
+    if (url.pathname === "/mcp") {
+      const auth = await this.client.verifyBearerRequest(request, { resource: `${this.origin}/mcp` });
+      return sendFetchResponse(res, auth.ok ? Response.json({ sub: auth.user.sub }) : auth.response);
+    }
+    send(res, { body: "ok" });
+  }
+
   /** A web client for `origin` with a fresh origin key and its document sealed ahead of time. */
   private static async newClient(origin: string, policy: AppPolicyConfig): Promise<BouncerClient> {
     const { seed } = await generateOriginKeyPair();
+    // A protected resource given as a path ("/mcp") is on the app's origin, unknown until it listens.
+    const resource = policy.web?.protectedResource;
+    const web = resource ? { ...policy.web, protectedResource: { ...resource, resource: new URL(resource.resource, origin).toString() } } : policy.web;
     const client = new BouncerClient({
       ...policy,
+      ...(web ? { web } : {}),
       issuer: BASE,
       origin,
       redirectUri: `${origin}/callback`,

@@ -2317,4 +2317,129 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     // A refresh is not a new sign-in: auth_time stays when the user actually authenticated
     expect(webRefreshed.claims.auth_time).toBe(webAuth.claims.auth_time);
   });
+  test("20. SDK web layer: handleRequest sign-in, sealed sessions refreshed with an assertion, sign-out revocation, token-mode device login, and MCP challenges", async ({
+    page,
+    request,
+    local,
+  }) => {
+    const email = `web-layer-${Date.now()}@example.com`;
+    await signInWithMagicLink(page, request, email);
+
+    // Apps whose only Bouncer code is handleRequest, getSession and verifyBearerRequest.
+    // `fresh` re-checks its session with Bouncer on every request (refreshAfterSec: 0).
+    const app = await local.app({
+      name: "Web Layer",
+      nativeClients: true,
+      web: { deviceLogin: true, protectedResource: { resource: "/mcp", scopesSupported: ["openid"] } },
+    });
+    const fresh = await local.app({ name: "Web Layer Fresh", web: { refreshAfterSec: 0 } });
+    const sessionCookie = async (origin: string) =>
+      (await page.context().cookies(origin)).find((c) => c.name === "bouncer_session")?.value;
+    const me = async (origin: string) => {
+      await page.goto(`${origin}/me`);
+      return JSON.parse((await page.locator("body").textContent()) ?? "") as { user: { sub: string } | null };
+    };
+
+    // 20a. /auth/login -> Bouncer -> /callback (code exchanged with a client assertion) -> return_to
+    await page.goto(`${app.origin}/auth/login?return_to=%2Fme`);
+    await expect(page.getByTestId("authorize-card")).toBeVisible();
+    await page.getByTestId("authorize-continue-button").click();
+    await page.waitForURL(`${app.origin}/me`);
+    const signedIn = JSON.parse((await page.locator("body").textContent()) ?? "") as {
+      user: { sub: string; appRole: string; isAdmin: boolean; waitlisted: boolean };
+    };
+    expect(signedIn.user).toMatchObject({ appRole: "member", isAdmin: false, waitlisted: false });
+    expect(signedIn.user.sub).toMatch(/^usr_/);
+    expect(await sessionCookie(app.origin)).toMatch(/^bws1\./);
+    await page.goto(`${app.origin}/auth/session`);
+    expect(JSON.parse((await page.locator("body").textContent()) ?? "")).toEqual({ user: signedIn.user });
+
+    // 20b. Every getSession on `fresh` rotates the refresh token with Bouncer (signed assertion)
+    await page.goto(`${fresh.origin}/auth/login?return_to=%2Fme`);
+    await page.getByTestId("authorize-continue-button").click();
+    await page.waitForURL(`${fresh.origin}/me`);
+    const firstCookie = await sessionCookie(fresh.origin);
+    expect((await me(fresh.origin)).user?.sub).toMatch(/^usr_/);
+    const rotatedCookie = await sessionCookie(fresh.origin);
+    expect(rotatedCookie).toMatch(/^bws1\./);
+    expect(rotatedCookie).not.toBe(firstCookie);
+
+    // 20c. Sign-out revokes the refresh token and goes once through Bouncer's /oauth/logout
+    await page.goto(`${fresh.origin}/auth/logout`);
+    await page.waitForURL(`${fresh.origin}/`);
+    expect(await sessionCookie(fresh.origin)).toBeUndefined();
+    expect((await me(fresh.origin)).user).toBeNull();
+    // The cookie from before sign-out no longer refreshes: its refresh token was revoked
+    await page.context().addCookies([{ name: "bouncer_session", value: rotatedCookie!, url: fresh.origin }]);
+    expect((await me(fresh.origin)).user).toBeNull();
+    await signInWithMagicLink(page, request, email);
+
+    // 20d. Token mode: device login through the app's backend; the device code never leaves it
+    const startRes = await request.post(`${app.origin}/auth/device/start`);
+    expect(startRes.status()).toBe(200);
+    const start = (await startRes.json()) as Record<string, unknown>;
+    expect(Object.keys(start).sort()).toEqual([
+      "device_token",
+      "expires_in",
+      "interval",
+      "user_code",
+      "verification_uri",
+      "verification_uri_complete",
+    ]);
+    const poll = async () =>
+      (await (
+        await request.post(`${app.origin}/auth/device/poll`, {
+          data: { device_token: start.device_token, mode: "token" },
+        })
+      ).json()) as { status: string; session?: string; user?: { sub: string } };
+    expect(await poll()).toEqual({ status: "pending", interval: 5, slow_down: false });
+    await page.goto(start.verification_uri_complete as string);
+    await page.getByTestId("device-approve-button").click();
+    await expect(page.getByTestId("device-approved")).toBeVisible();
+    let approved: Awaited<ReturnType<typeof poll>> = { status: "pending" };
+    await expect
+      .poll(
+        async () => {
+          if (approved.status !== "approved") approved = await poll();
+          return approved.status;
+        },
+        { timeout: 20_000, intervals: [1_000] },
+      )
+      .toBe("approved");
+    expect(approved.user?.sub).toBe(signedIn.user.sub);
+    const bearer = { Authorization: `Bearer ${approved.session}` };
+    const meRes = await request.get(`${app.origin}/me`, { headers: bearer });
+    expect(await meRes.json()).toEqual({ user: approved.user });
+
+    const refreshRes = await request.post(`${app.origin}/auth/refresh`, { headers: bearer });
+    expect(refreshRes.status()).toBe(200);
+    const refreshed = (await refreshRes.json()) as { session: string; user: { sub: string } };
+    expect(refreshed.user.sub).toBe(signedIn.user.sub);
+    expect(refreshed.session).not.toBe(approved.session);
+
+    const logoutRes = await request.post(`${app.origin}/auth/logout`, {
+      headers: { Authorization: `Bearer ${refreshed.session}` },
+    });
+    expect(await logoutRes.json()).toEqual({
+      logged_out: true,
+      logout_url: `${BASE}/oauth/logout?client_id=${encodeURIComponent(app.origin)}&post_logout_redirect_uri=${encodeURIComponent(`${app.origin}/`)}`,
+    });
+    const afterLogout = await request.post(`${app.origin}/auth/refresh`, {
+      headers: { Authorization: `Bearer ${refreshed.session}` },
+    });
+    expect(afterLogout.status()).toBe(401);
+
+    // 20e. MCP: RFC 9728 metadata and the challenge that points clients at it
+    const metadataUrl = `${app.origin}/.well-known/oauth-protected-resource/mcp`;
+    const metadata = await request.get(metadataUrl);
+    expect(await metadata.json()).toEqual({
+      resource: `${app.origin}/mcp`,
+      authorization_servers: [BASE],
+      scopes_supported: ["openid"],
+      bearer_methods_supported: ["header"],
+    });
+    const mcp = await request.get(`${app.origin}/mcp`);
+    expect(mcp.status()).toBe(401);
+    expect(mcp.headers()["www-authenticate"]).toBe(`Bearer resource_metadata="${metadataUrl}"`);
+  });
 });

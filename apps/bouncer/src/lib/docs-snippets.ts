@@ -128,41 +128,60 @@ export const TS_GENERATE_KEY = `# Once: generate the app's ML-DSA-65 origin key 
 node -e 'import("@bouncer/client").then(async (m) => console.log((await m.generateOriginKeyPair()).seed))'
 # bqs_...  -> store as BOUNCER_ORIGIN_SEED in your secret store (never commit it)`;
 
-export const TS_SERVE_WELL_KNOWN = `// Serves GET /.well-known/bouncer.json; null for every other path
-const wellKnown = await bouncer.handleWellKnownRequest(request);
-if (wellKnown) return wellKnown;`;
+export const TS_SERVE_WELL_KNOWN = `// Serves /.well-known/bouncer.json and the sign-in routes; null for every other request
+const handled = await bouncer.handleRequest(request);
+if (handled) return handled;`;
 
 export const TS_SERVER_QUICKSTART = `import { BouncerClient } from "@bouncer/client";
 
 const bouncer = new BouncerClient({
   origin: "https://myapp.com",                       // your app = its https origin = client_id
-  originKey: { seed: env.BOUNCER_ORIGIN_SEED },      // ML-DSA-65 seed (bqs_...), a secret
-  redirectUri: "https://myapp.com/auth/callback",
+  originKey: { seed: env.BOUNCER_ORIGIN_SEED },      // ML-DSA-65 seed (bqs_...), the only secret
   // Policy: sealed into /.well-known/bouncer.json so only Bouncer can read it
   name: "My App",
   waitlist: true,
   admins: ["alice@example.com"],
-  offlineAccess: true,                               // rotating 30-day refresh tokens
 });
 
-// 0. Publish your keys and sealed policy at /.well-known/bouncer.json
-const wellKnown = await bouncer.handleWellKnownRequest(request);
-if (wellKnown) return wellKnown;
+export default {
+  async fetch(request: Request): Promise<Response> {
+    // /.well-known/bouncer.json, /auth/login, /auth/callback, /auth/logout, /auth/session, ...
+    const handled = await bouncer.handleRequest(request);
+    if (handled) return handled;
 
-// 1. Login: keep state + codeVerifier in an HttpOnly cookie, then redirect to url
-const { url, state, codeVerifier } = await bouncer.createAuthorizationUrl();
+    // The signed-in user from the sealed session cookie, refreshed with Bouncer every 5 minutes
+    const { user, setCookie } = await bouncer.getSession(request);
+    if (!user) return Response.redirect(new URL("/auth/login?return_to=/", request.url), 302);
+    // user -> { sub: "usr_...", appRole: "admin" | "member", isAdmin, role, orgId?, waitlisted, ... }
+    // isAdmin = app admin (appRole); role is the org role whenever orgId is set.
 
-// 2. Callback: exchanges the code (PKCE + signed client assertion) and verifies the ML-DSA-65 id_token
-const { user, idToken, refreshToken } = await bouncer.exchangeCode({ code, codeVerifier });
-// user -> { sub: "usr_...", appRole: "admin" | "member", isAdmin, role, waitlisted, ... }
-// isAdmin = app admin (appRole); role is the org role whenever orgId is set.
+    const response = new Response(\`Hello \${user.sub}\`);
+    for (const cookie of setCookie) response.headers.append("Set-Cookie", cookie);
+    return response;
+  },
+};`;
 
-// 3. Sign out: revokes the tokens and returns Bouncer's /oauth/logout URL to redirect to
-const { url: logoutUrl } = await bouncer.logout({
-  refreshToken,
-  idTokenHint: idToken,
-  postLogoutRedirectUri: "https://myapp.com/",
-});`;
+export const TS_TOKEN_MODE = `// Clients without cookies (browser extensions, native apps calling your backend):
+// enable the device-login proxy and use the sealed session as a bearer token.
+const bouncer = new BouncerClient({ origin, originKey, nativeClients: true, web: { deviceLogin: true } });
+
+// Client side:
+// POST /auth/device/start                 -> { user_code, verification_uri_complete, interval, device_token }
+// POST /auth/device/poll { device_token, mode: "token" }
+//   -> { status: "pending", interval, slow_down } | { status: "approved", user, session, refresh_at }
+// Authorization: Bearer <session>         -> your routes (getSession accepts it)
+// POST /auth/refresh  (Bearer <session>)  -> { user, session, refresh_at }  (401 session_ended)
+// POST /auth/logout   (Bearer <session>)  -> { logged_out: true, logout_url }
+
+// Server side, e.g. a WebSocket that cannot set headers (?session_token=...):
+const { user } = await bouncer.getSession(request, { allowQueryToken: true });`;
+
+export const TS_LOW_LEVEL_SIGN_IN = `// handleRequest is built from these; use them for a flow it does not cover.
+const { url, state, codeVerifier } = await bouncer.createAuthorizationUrl({ redirectUri });
+// ...keep state + codeVerifier somewhere only this browser can present, redirect to url, then:
+const auth = await bouncer.exchangeCode({ code, codeVerifier, redirectUri }); // PKCE + client assertion
+const next = await bouncer.refresh({ refreshToken: auth.refreshToken! });     // single use: keep next
+const { url: logoutUrl } = await bouncer.logout({ refreshToken: next.refreshToken });`;
 
 export const TS_MANAGEMENT = `// The SDK gets an app token (client_credentials + client assertion), caches it until a
 // minute before it expires, and replaces it once if Bouncer answers 401.

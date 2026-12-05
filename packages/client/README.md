@@ -31,44 +31,95 @@ const { seed, kid } = await generateOriginKeyPair();
 
 ## Quickstart (web app)
 
+`handleRequest` serves every route Bouncer needs and `getSession` reads the signed-in user, so
+the app hand-rolls no sign-in plumbing:
+
 ```ts
 import { BouncerClient } from "@bouncer/client";
 
 const bouncer = new BouncerClient({
   origin: "https://myapp.com",
   originKey: { seed: env.BOUNCER_ORIGIN_SEED },
-  redirectUri: "https://myapp.com/auth/callback",
   name: "My App",
   waitlist: true,
   admins: ["alice@example.com"],
-  offlineAccess: true,
 });
 
-// 0. Serve /.well-known/bouncer.json (Content-Type: application/json, Cache-Control: public, max-age=300)
-const wellKnown = await bouncer.handleWellKnownRequest(request);
-if (wellKnown) return wellKnown;
+export default {
+  async fetch(request: Request): Promise<Response> {
+    // /.well-known/bouncer.json, /auth/login, /auth/callback, /auth/logout, /auth/session, ...
+    const handled = await bouncer.handleRequest(request);
+    if (handled) return handled;
 
-// 1. Redirect the user to Bouncer (no network call)
-const { url, state, codeVerifier } = await bouncer.createAuthorizationUrl();
+    const { user, setCookie } = await bouncer.getSession(request);
+    if (!user) return Response.redirect(new URL("/auth/login?return_to=/", request.url), 302);
+    // user => { sub: "usr_...", appRole: "admin" | "member", isAdmin: boolean, role, orgId?, ... }
+    // isAdmin = appRole === "admin" (an admin of the app); role is the org role whenever orgId is set.
 
-// 2. On callback: exchanges the code (PKCE + client assertion) AND verifies the ML-DSA-65 id_token
-const auth = await bouncer.exchangeCode({ code, codeVerifier });
-// auth.user => { sub: "usr_...", appRole: "admin" | "member", isAdmin: boolean, role, ... }
-// isAdmin = appRole === "admin" (an admin of the app); role is the org role whenever orgId is set.
-
-// 3. Rotate the refresh token (verifies the new id_token the same way)
-const refreshed = await bouncer.refresh({ refreshToken: auth.refreshToken! });
-
-// 4. Sign out (revokes tokens & returns Bouncer /oauth/logout URL to clear Bouncer's browser session)
-const { url: logoutUrl } = await bouncer.logout({
-  refreshToken: refreshed.refreshToken,
-  idTokenHint: refreshed.idToken,
-  postLogoutRedirectUri: "https://myapp.com/",
-});
+    const response = new Response(`Hello ${user.sub}`);
+    for (const cookie of setCookie) response.headers.append("Set-Cookie", cookie);
+    return response;
+  },
+};
 ```
 
-`getWellKnownBouncerJson()` returns the same document if you serve it yourself. The policy is
-sealed to the ML-KEM-768 key in Bouncer's JWKS and re-sealed when that key changes.
+### Routes
+
+All under `web.basePath` (default `/auth`):
+
+| Route | What it does |
+|---|---|
+| `GET /login` | Redirects to Bouncer (PKCE, `offline_access`). Query: `return_to` (a path on the origin, or an https URL on `web.cookieDomain`), `organization_id`, `login_hint`, `prompt=login`. |
+| `GET /callback` | Exchanges the code with a client assertion, sets the session cookie, lands on `return_to`. A failure lands there with `?bouncer_error=<code>`. |
+| `GET\|POST /logout` | Revokes the refresh token, clears the cookie, redirects once through Bouncer's `/oauth/logout` (`{ logged_out, logout_url }` for a token-mode session). |
+| `GET /session` | `{ user }`, or `401 { user: null }`. |
+| `POST /refresh` | Token mode: rotates `Authorization: Bearer <session>` into `{ user, session, refresh_at }` (`401 { error: "session_ended" }` once Bouncer refuses). |
+| `POST /switch-org` | `organization_id` (+ optional `return_to`): re-scopes the session to that organization. |
+| `POST /device/start`, `/device/poll` | With `web.deviceLogin: true`: device login through your backend (see below). |
+
+It also serves `/.well-known/bouncer.json`, and with `web.protectedResource` the RFC 9728
+metadata at `/.well-known/oauth-protected-resource` and `/.well-known/oauth-protected-resource<path>`.
+
+### Sessions
+
+- A session is sealed with AES-256-GCM under keys derived (HKDF-SHA256) from the origin seed, one
+  per purpose, with the origin as AAD and an expiry inside: no extra secret. Rotating the seed
+  signs everyone out.
+- It holds the refresh token and the verified user, never raw JWTs (one ML-DSA-65 JWT is ~4.5 KB,
+  over a cookie's limit).
+- `getSession` trusts the claims for `web.refreshAfterSec` (default 300), then refreshes with
+  Bouncer and returns the new cookie in `setCookie`. Bouncer refusing (revoked, waitlisted,
+  consent needed) ends the session; Bouncer being unreachable keeps it until its ID token would
+  have expired. `getSession(request, { refresh: false })` never calls Bouncer.
+- The cookie is `__Host-bouncer_session` (`HttpOnly; SameSite=Lax; Secure; Path=/`), or
+  `__Secure-bouncer_session` with `Domain=` when `web.cookieDomain` shares it with subdomains.
+  Cookie-authenticated POSTs and sign-out must come from the origin's own pages.
+
+### Extensions and native apps (token mode)
+
+Clients without cookies get the same sealed session as a bearer token:
+
+```ts
+const bouncer = new BouncerClient({ origin, originKey, nativeClients: true, web: { deviceLogin: true } });
+```
+
+- `POST /auth/device/start` returns `{ user_code, verification_uri, verification_uri_complete, expires_in, interval, device_token }`; the device code itself stays sealed in `device_token`.
+- `POST /auth/device/poll` with `{ device_token, mode: "token" }` returns `{ status: "pending", interval, slow_down }` or `{ status: "approved", user, session, refresh_at }`. Without `mode: "token"` it sets the session cookie instead (a browser).
+- Send `Authorization: Bearer <session>`; `getSession` accepts it (and `?session_token=` with `{ allowQueryToken: true }`, for WebSockets). Before `refresh_at`, `POST /auth/refresh` with it.
+
+### Lower-level calls
+
+`handleRequest` is built from these; use them only for a flow it does not cover:
+
+```ts
+const { url, state, codeVerifier } = await bouncer.createAuthorizationUrl({ redirectUri });
+const auth = await bouncer.exchangeCode({ code, codeVerifier, redirectUri }); // PKCE + client assertion
+const next = await bouncer.refresh({ refreshToken: auth.refreshToken! });     // single use: keep next
+const { url: logoutUrl } = await bouncer.logout({ refreshToken: next.refreshToken });
+```
+
+`getWellKnownBouncerJson()` returns the `bouncer.json` document if you serve it yourself. The
+policy is sealed to the ML-KEM-768 key in Bouncer's JWKS and re-sealed when that key changes.
 
 ## Management API
 
@@ -101,27 +152,24 @@ See [`examples/cli-ts`](../../examples/cli-ts) for loopback and device login.
 
 ## Workers and Durable Objects
 
-Build a client per request if that is simplest: every `BouncerClient` in the isolate shares one cache of the discovery document, JWKS, and app token, so later ones skip those fetches. Entries are keyed by issuer URL. `client.toConfig()` is a structured-cloneable config to rebuild it from. Pass `cache: createBouncerClientCache()` to give a client its own cache, e.g. one whose `fetch` reaches a different server under the same issuer URL.
+Build a client per request if that is simplest: every `BouncerClient` in the isolate shares one cache of the discovery document, JWKS, app token, derived origin key, and sealed `bouncer.json`, so later ones skip that work. Entries are keyed by issuer URL. `client.toConfig()` is a structured-cloneable config to rebuild it from. Pass `cache: createBouncerClientCache()` to give a client its own cache, e.g. one whose `fetch` reaches a different server under the same issuer URL.
 
 ## Resource servers (MCP) and agents
 
 ```ts
-import { BouncerClient, claimsToUser } from "@bouncer/client";
-
-const bouncer = new BouncerClient({ origin: "https://myapp.com" });
-
-// Serve at /.well-known/oauth-protected-resource
-const metadata = bouncer.getProtectedResourceMetadata({
-  resource: "https://myapp.com/mcp",
-  scopesSupported: ["mcp:read"],
+const bouncer = new BouncerClient({
+  origin: "https://myapp.com",
+  originKey: { seed: env.BOUNCER_ORIGIN_SEED },
+  web: { protectedResource: { resource: "https://myapp.com/mcp", scopesSupported: ["mcp:read"] } },
 });
 
-// Verify an incoming at+jwt and map it to a user (or agent)
-const claims = await bouncer.verifyAccessToken(token, {
+// handleRequest serves the protected resource metadata; on /mcp:
+const auth = await bouncer.verifyBearerRequest(request, {
   resource: "https://myapp.com/mcp",
   requiredScopes: ["mcp:read"],
 });
-const user = claimsToUser(claims);
+if (!auth.ok) return auth.response; // 401/403 with WWW-Authenticate: Bearer resource_metadata="..."
+// auth.user, auth.claims (an agent has actor_type: "agent")
 
 // An agent (static confidential client) getting its own token
 const { accessToken } = await bouncer.getClientCredentialsToken({
@@ -130,6 +178,9 @@ const { accessToken } = await bouncer.getClientCredentialsToken({
   resource: "https://myapp.com/mcp",
 });
 ```
+
+A resource server without the origin key verifies tokens with `verifyAccessToken(token, { resource })`
+and `claimsToUser(claims)`.
 
 ## Lower-level helpers
 

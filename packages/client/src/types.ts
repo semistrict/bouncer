@@ -169,6 +169,14 @@ export interface BouncerPqPublicKeyEntry {
   public_key: string;
 }
 
+/** An origin key derived from its seed: everything needed to publish and sign with it. */
+export interface OriginKeyMaterial {
+  kid: string;
+  secretKey: Uint8Array;
+  /** Ready-to-publish key entry for `/.well-known/bouncer.json`. */
+  wellKnownKey: BouncerPqPublicKeyEntry;
+}
+
 /** The app's ML-DSA-65 signing key: its 32-byte FIPS 204 seed, from which the public key is derived. */
 export interface BouncerOriginKeyConfig {
   /** Compact 32-byte FIPS 204 seed (`bqs_...` or Uint8Array), e.g. from an env secret. */
@@ -400,7 +408,93 @@ export interface BouncerClientCache {
   readonly jwks: Map<string, JwksCacheEntry>;
   /** App token (`bat_...`) per issuer, origin, and signing key, until shortly before it expires. */
   readonly appTokens: Map<string, BouncerCacheEntry<string>>;
+  /**
+   * Origin keys derived from their seeds (an ML-DSA-65 keygen each), keyed by a hash of the seed
+   * and the `kid`, so clients built per request derive their key once per isolate.
+   */
+  readonly originKeys: Map<string, OriginKeyMaterial>;
+  /**
+   * Sealed `/.well-known/bouncer.json` documents per issuer, origin key, Bouncer encryption key,
+   * and policy, so the policy is sealed once per isolate rather than once per client.
+   */
+  readonly wellKnown: Map<string, BouncerWellKnownDocument>;
 }
+
+/**
+ * The web layer `handleRequest` and `getSession` provide, so an app hand-rolls no sign-in
+ * plumbing. Every route lives under `basePath` (default `"/auth"`):
+ *
+ * - `GET <basePath>/login`: redirects to Bouncer. Query: `return_to` (a path on the origin, or
+ *   a URL on `cookieDomain`), `organization_id`, `login_hint`, `prompt=login`.
+ * - `GET <basePath>/callback`: completes sign-in, sets the session cookie, redirects to `return_to`.
+ * - `GET|POST <basePath>/logout`: revokes the session's refresh token, clears the cookie, and
+ *   redirects through Bouncer's `/oauth/logout` (JSON `{ logout_url }` for a token-mode client).
+ * - `GET <basePath>/session`: the signed-in user as JSON (`401` when signed out).
+ * - `POST <basePath>/refresh`: rotates a token-mode session (`Authorization: Bearer <session>`).
+ * - `POST <basePath>/switch-org`: re-scopes the session to `organization_id` (`orgs: true`).
+ * - `POST <basePath>/device/start` and `/device/poll` (with `deviceLogin: true`): device login
+ *   proxied for a browser or extension, so the device code never reaches it.
+ */
+export interface BouncerWebOptions {
+  /** Path prefix of the routes (default `"/auth"`). */
+  basePath?: string;
+  /**
+   * Share the session cookie with subdomains of this domain (e.g. `"myapp.com"`), and allow
+   * `return_to` URLs on them. Sign-in itself always runs on `origin`.
+   */
+  cookieDomain?: string;
+  /** How long a session lasts without use, in seconds (default 30 days, the refresh token's lifetime). */
+  sessionMaxAgeSec?: number;
+  /**
+   * How long verified claims are trusted before the session is refreshed with Bouncer, in seconds
+   * (default 300). Revocation, waitlisting, and role changes reach the app within this window.
+   */
+  refreshAfterSec?: number;
+  /** Where to land after sign-in when no `return_to` was given (default `"/"`). */
+  afterLoginPath?: string;
+  /** Where Bouncer sends the browser after sign-out (default `"/"`). */
+  afterLogoutPath?: string;
+  /** Serve `<basePath>/device/start` and `/device/poll` (default `false`; needs `nativeClients: true`). */
+  deviceLogin?: boolean;
+  /**
+   * Serve RFC 9728 protected resource metadata for this resource (e.g. an MCP server at
+   * `https://myapp.com/mcp`) at `/.well-known/oauth-protected-resource` and
+   * `/.well-known/oauth-protected-resource<path>`.
+   */
+  protectedResource?: { resource: string; scopesSupported?: string[]; resourceName?: string };
+}
+
+/** `getSession`'s result: the signed-in user (or `null`) and any `Set-Cookie` values to send back. */
+export interface BouncerSessionResult {
+  user: BouncerUser | null;
+  /**
+   * `Set-Cookie` header values to append to the response: the refreshed session cookie, or one
+   * that clears it when the session has ended. Empty when nothing changed.
+   */
+  setCookie: string[];
+}
+
+export interface GetSessionOptions {
+  /**
+   * Also accept a token-mode session from the `session_token` query parameter (for WebSockets,
+   * which cannot set headers). Default `false`.
+   */
+  allowQueryToken?: boolean;
+}
+
+export interface VerifyBearerRequestOptions {
+  /** The protected resource the token must be for (e.g. `"https://myapp.com/mcp"`). */
+  resource: string;
+  requiredScopes?: string[];
+}
+
+/**
+ * `verifyBearerRequest`'s result: the verified caller, or the RFC 6750 / RFC 9728 error
+ * response (`401` or `403` with `WWW-Authenticate`) to return as is.
+ */
+export type BearerRequestResult =
+  | { ok: true; user: BouncerUser; claims: BouncerAccessTokenClaims }
+  | { ok: false; response: Response };
 
 export interface BouncerClientConfig {
   /**
@@ -484,6 +578,8 @@ export interface BouncerClientConfig {
   cache?: BouncerClientCache;
   /** In-memory JWKS cache TTL in milliseconds (default 300000 = 5 minutes). */
   jwksCacheTtlMs?: number;
+  /** Options of the web layer (`handleRequest`, `getSession`); the web app only. */
+  web?: BouncerWebOptions;
 }
 
 export interface CreateAuthorizationUrlOptions {
@@ -542,9 +638,12 @@ export interface PollDeviceLoginParams {
   clockSkewSec?: number;
 }
 
-/** One device-code poll: still waiting (poll again after `intervalSec`), or signed in. */
+/**
+ * One device-code poll: still waiting (poll again after `intervalSec`; `slowDown` when Bouncer
+ * asked for a longer interval, RFC 8628 §3.5), or signed in.
+ */
 export type DeviceLoginPollResult =
-  | { status: "pending"; intervalSec: number }
+  | { status: "pending"; intervalSec: number; slowDown: boolean }
   | { status: "approved"; result: BouncerAuthResult };
 
 export interface ClientCredentialsTokenParams {

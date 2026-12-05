@@ -129,10 +129,15 @@ describe("device login", () => {
     });
     const client = isolatedClient({ issuer: ISSUER, origin: ORIGIN, fetch: fetchImpl });
 
-    expect(await client.pollDeviceLoginOnce({ deviceCode: "dc" })).toEqual({ status: "pending", intervalSec: 5 });
+    expect(await client.pollDeviceLoginOnce({ deviceCode: "dc" })).toEqual({
+      status: "pending",
+      intervalSec: 5,
+      slowDown: false,
+    });
     expect(await client.pollDeviceLoginOnce({ deviceCode: "dc", intervalSec: 5 })).toEqual({
       status: "pending",
       intervalSec: 10,
+      slowDown: true,
     });
     const approved = await client.pollDeviceLoginOnce({ deviceCode: "dc", intervalSec: 10 });
     expect(approved).toMatchObject({ status: "approved", result: { user: { sub: "usr_1" } } });

@@ -17,6 +17,9 @@ const PUBLISHED = readJson("../apps/bouncer/src/npm/published.json");
 // The release process publishes the client's current workspace version.
 const CLIENT = readJson("../packages/client/package.json");
 const CURRENT: string = CLIENT.version;
+// The monorepo's pnpm: outside the repo corepack would otherwise pick the newest pnpm, whose
+// defaults (e.g. a minimum release age) can resolve `*` to an older release than `latest`.
+const PACKAGE_MANAGER: string = readJson("../package.json").packageManager;
 
 test.describe("npm registry (/npm/)", () => {
   test("serves the current @bouncer/client version and its tarball", async ({ request }) => {
@@ -43,6 +46,11 @@ test.describe("npm registry (/npm/)", () => {
     const project = mkdtempSync(join(tmpdir(), "bouncer-npm-consumer-"));
     try {
       cpSync(FIXTURE, project, { recursive: true });
+      const manifest = join(project, "package.json");
+      writeFileSync(
+        manifest,
+        JSON.stringify({ ...JSON.parse(readFileSync(manifest, "utf8")), packageManager: PACKAGE_MANAGER }, null, 2),
+      );
       // Point the committed production scope mapping at the dev server under test.
       const npmrc = join(project, ".npmrc");
       writeFileSync(

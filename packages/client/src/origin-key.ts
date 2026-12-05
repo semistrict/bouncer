@@ -5,6 +5,7 @@ import {
   type BouncerOriginKeyConfig,
   type BouncerPqPublicKeyEntry,
   DEFAULT_BOUNCER_ISSUER,
+  type OriginKeyMaterial,
 } from "./types.js";
 
 const ML_DSA_65_SEED_BYTES = 32;
@@ -14,15 +15,8 @@ export const CLIENT_ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-typ
 
 const encoder = new TextEncoder();
 
-/** An origin key derived from its seed: everything needed to publish and sign with it. */
-export interface OriginKeyMaterial {
-  kid: string;
-  secretKey: Uint8Array;
-  /** Ready-to-publish key entry for `/.well-known/bouncer.json`. */
-  wellKnownKey: BouncerPqPublicKeyEntry;
-}
-
-function decodeSeed(seed: string | Uint8Array): Uint8Array {
+/** The 32 seed bytes of an origin key (`bqs_...` base64url or raw bytes). */
+export function decodeSeed(seed: string | Uint8Array): Uint8Array {
   const bytes = seed instanceof Uint8Array ? seed : base64UrlDecode(seed.trim().replace(/^bqs_/, ""));
   if (bytes.length !== ML_DSA_65_SEED_BYTES) {
     throw new BouncerError(
