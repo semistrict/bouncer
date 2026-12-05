@@ -1,6 +1,6 @@
 import { Link } from "@tanstack/react-router";
 import { ArrowRight, Check, Copy, ExternalLink } from "lucide-react";
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -10,6 +10,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import { MANAGEMENT_ERRORS, POLICY_FIELDS, TS_SERVER_QUICKSTART } from "@/lib/docs-snippets";
 
 export function CopyCodeButton({ value }: { value: string }) {
   const [copied, setCopied] = useState(false);
@@ -24,9 +25,22 @@ export function CopyCodeButton({ value }: { value: string }) {
         setTimeout(() => setCopied(false), 1800);
       }}
     >
-      {copied ? <Check className="size-3.5 text-emerald-600" /> : <Copy className="size-3.5" />}
+      {copied ? <Check className="size-3.5 text-primary" /> : <Copy className="size-3.5" />}
       {copied ? "Copied" : "Copy"}
     </Button>
+  );
+}
+
+/** Inline code in docs prose. */
+export function C({ children }: { children: ReactNode }) {
+  return <code className="font-mono text-foreground break-words">{children}</code>;
+}
+
+export function CodeBlock({ code }: { code: string }) {
+  return (
+    <pre className="w-full max-w-full overflow-x-auto rounded-md border-2 border-border bg-muted p-3 sm:p-4 text-[11px] sm:text-xs text-foreground font-mono leading-relaxed">
+      <code>{code}</code>
+    </pre>
   );
 }
 
@@ -36,7 +50,7 @@ export function CodeCard({
   code,
 }: {
   title: string;
-  description?: string;
+  description?: ReactNode;
   code: string;
 }) {
   return (
@@ -51,11 +65,52 @@ export function CodeCard({
         </div>
       </CardHeader>
       <CardContent className="min-w-0">
-        <pre className="w-full max-w-full overflow-x-auto rounded-md border-2 border-border bg-neutral-950 p-3 sm:p-4 text-[11px] sm:text-xs text-neutral-100 font-mono leading-relaxed">
-          <code>{code}</code>
-        </pre>
+        <CodeBlock code={code} />
       </CardContent>
     </Card>
+  );
+}
+
+/** A card of explanatory prose. */
+export function ProseCard({
+  title,
+  description,
+  children,
+}: {
+  title: string;
+  description?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <Card className="min-w-0">
+      <CardHeader>
+        <CardTitle className="text-base">{title}</CardTitle>
+        {description && <CardDescription>{description}</CardDescription>}
+      </CardHeader>
+      <CardContent className="space-y-3 text-sm text-muted-foreground leading-relaxed break-words">
+        {children}
+      </CardContent>
+    </Card>
+  );
+}
+
+export function DocsPageHeader({
+  title,
+  badge,
+  children,
+}: {
+  title: string;
+  badge?: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className="space-y-2">
+      {badge && <Badge variant="warning">{badge}</Badge>}
+      <h1 className="font-display text-3xl tracking-tight">{title}</h1>
+      <div className="text-sm text-muted-foreground leading-relaxed max-w-2xl space-y-2">
+        {children}
+      </div>
+    </div>
   );
 }
 
@@ -64,6 +119,8 @@ export interface OptionRow {
   type: string;
   defaultValue?: string;
   required?: boolean;
+  /** Another name for the same thing (e.g. the SDK option for a policy JSON field). */
+  alias?: string;
   description: string;
 }
 
@@ -73,7 +130,7 @@ export function OptionList({
   rows,
 }: {
   title: string;
-  description?: string;
+  description?: ReactNode;
   rows: OptionRow[];
 }) {
   return (
@@ -89,6 +146,11 @@ export function OptionList({
               <code className="font-mono text-xs font-semibold text-foreground break-all">
                 {row.name}
               </code>
+              {row.alias && (
+                <code className="font-mono text-[11px] text-muted-foreground break-all">
+                  ({row.alias})
+                </code>
+              )}
               <code className="font-mono text-[11px] text-muted-foreground break-all">
                 {row.type}
               </code>
@@ -107,31 +169,40 @@ export function OptionList({
   );
 }
 
-export const TS_SERVER_QUICKSTART = `import { BouncerClient } from "@bouncer/client";
+/** The policy fields an app seals into `/.well-known/bouncer.json`. */
+export function PolicyFieldList({ title, description }: { title: string; description?: ReactNode }) {
+  return (
+    <OptionList
+      title={title}
+      description={description}
+      rows={POLICY_FIELDS.map((f) => ({
+        name: f.field,
+        alias: f.option === f.field ? undefined : f.option,
+        type: f.type,
+        defaultValue: f.defaultValue,
+        description: f.description,
+      }))}
+    />
+  );
+}
 
-const bouncer = new BouncerClient({
-  origin: "https://myapp.com",
-  redirectUri: "https://myapp.com/auth/callback",
-  // Optional: enable waitlist & hashed admin emails (no registration required)
-  waitlist: true,
-  admins: ["alice@example.com"],
-});
-
-// 1. Start login (save state & codeVerifier in an HttpOnly cookie):
-const { url, state, codeVerifier } = await bouncer.createAuthorizationUrl({
-  offlineAccess: true, // optional: also returns a rotating refresh_token
-});
-
-// 2. On callback — exchanges code and verifies ML-DSA-65 signature + policy automatically:
-const { user, idToken, refreshToken } = await bouncer.exchangeCode({ code, codeVerifier });
-// user -> { sub: "usr_...", role: "admin" | "member", isAdmin: boolean }
-
-// 3. On signout — revokes tokens & redirects browser to clear Bouncer's session cookie:
-const { url: logoutUrl } = await bouncer.logout({
-  refreshToken,
-  idTokenHint: idToken,
-  postLogoutRedirectUri: "https://myapp.com/",
-});`;
+export function ManagementErrorList() {
+  return (
+    <OptionList
+      title="Management API errors"
+      description={
+        <>
+          Bodies are <C>{`{ "error": "<code>", "error_description": "..." }`}</C>.
+        </>
+      }
+      rows={MANAGEMENT_ERRORS.map((e) => ({
+        name: e.code,
+        type: e.status,
+        description: e.description,
+      }))}
+    />
+  );
+}
 
 export function HomeLandingOverview() {
   return (
@@ -143,37 +214,40 @@ export function HomeLandingOverview() {
         Email magic-link login.
       </h1>
       <p className="text-base text-muted-foreground font-medium leading-relaxed max-w-xl">
-        Zero app registration and zero client secrets. Pass your origin to get a private,
-        app-specific user ID — emails are never shared with apps. Turn on waitlists and admin
-        emails right in your client config, enforced with cryptographic commitments.
+        No app registration and no client secret: your app is its https origin. It publishes its
+        post-quantum public key and an encrypted policy at{" "}
+        <code className="font-mono font-semibold text-foreground">/.well-known/bouncer.json</code>.
+        Users get a private, app-specific ID; apps never see their email.
       </p>
 
       <div className="grid gap-4 sm:grid-cols-3 pt-1">
         <div className="rounded-lg bg-card p-4 brutal-card space-y-1.5">
-          <div className="font-display text-sm">Zero registration</div>
+          <div className="font-display text-sm">Your origin is your identity</div>
           <p className="text-xs text-muted-foreground leading-relaxed">
-            Use your origin URL directly. No dashboard setup, no API keys, no email leakage.
+            No dashboard and no API keys. Your app proves it owns its origin with an ML-DSA-65
+            signature on each token request.
           </p>
         </div>
         <div className="rounded-lg bg-card p-4 brutal-card space-y-1.5">
-          <div className="font-display text-sm">Signed waitlist policy</div>
+          <div className="font-display text-sm">Private policy</div>
           <p className="text-xs text-muted-foreground leading-relaxed">
-            Pass <code className="font-mono font-semibold text-foreground">waitlist</code> and{" "}
-            <code className="font-mono font-semibold text-foreground">admins</code>; Bouncer signs
-            the policy hash into the token.
+            <code className="font-mono font-semibold text-foreground">waitlist</code>,{" "}
+            <code className="font-mono font-semibold text-foreground">admins</code> and roles are
+            sealed to Bouncer&apos;s ML-KEM-768 key, so only Bouncer can read your admins&apos;
+            emails.
           </p>
         </div>
         <div className="rounded-lg bg-card p-4 brutal-card space-y-1.5">
           <div className="font-display text-sm">Web &amp; CLIs</div>
           <p className="text-xs text-muted-foreground leading-relaxed">
-            Refresh tokens, localhost loopback, and device code login in TypeScript, Go, and Rust.
+            Refresh tokens, loopback and device login for your CLIs, in TypeScript, Go, and Rust.
           </p>
         </div>
       </div>
 
       <CodeCard
         title="TypeScript server quickstart"
-        description="No registration needed — exchangeCode() verifies the Post-Quantum ML-DSA-65 signature and policy automatically."
+        description="exchangeCode() signs the client assertion and verifies the post-quantum ML-DSA-65 id_token for you."
         code={TS_SERVER_QUICKSTART}
       />
 
@@ -186,7 +260,7 @@ export function HomeLandingOverview() {
         </Link>
         <a
           href="/.well-known/openid-configuration"
-          className="inline-flex items-center gap-1 font-mono text-muted-foreground hover:text-foreground underline underline-offset-4"
+          className="inline-flex items-center gap-1 font-mono text-muted-foreground hover:text-foreground underline underline-offset-4 break-all"
         >
           /.well-known/openid-configuration
           <ExternalLink className="size-3" />

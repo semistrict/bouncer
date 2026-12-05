@@ -9,12 +9,12 @@ export const Route = createFileRoute("/docs")({
 
 const DOC_NAV = [
   { to: "/docs", label: "Quickstart", exact: true },
-  { to: "/docs/orgs", label: "Orgs & RBAC", exact: false },
   { to: "/docs/typescript", label: "TypeScript SDK", exact: false },
-  { to: "/docs/cli", label: "CLI & Refresh Tokens", exact: false },
-  { to: "/docs/go", label: "Go Client", exact: false },
-  { to: "/docs/rust", label: "Rust Client", exact: false },
-  { to: "/docs/oidc", label: "OpenID Connect & Math", exact: false },
+  { to: "/docs/go", label: "Go SDK", exact: false },
+  { to: "/docs/rust", label: "Rust SDK", exact: false },
+  { to: "/docs/cli", label: "CLIs & Native Apps", exact: false },
+  { to: "/docs/orgs", label: "Management API & Orgs", exact: false },
+  { to: "/docs/oidc", label: "Raw Protocol (No SDK)", exact: false },
 ] as const;
 
 function DocsLayout() {

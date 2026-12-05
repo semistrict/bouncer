@@ -1,87 +1,90 @@
+import { useQuery } from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
-import { CodeCard } from "@/components/DocsContent";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { C, CodeCard, DocsPageHeader, ProseCard } from "@/components/DocsContent";
+import { DEFAULT_DOCS_ISSUER, TS_NATIVE_CLIENT, nativeClientRequests } from "@/lib/docs-snippets";
+import { getMeFn } from "@/lib/server-fns";
 
 export const Route = createFileRoute("/docs/cli")({
   component: DocsCliPage,
 });
 
-const TS_CLI_SNIPPET = `import { createServer } from "node:http";
-import { BouncerClient } from "@bouncer/client";
-
-// Option A: Localhost loopback (opens browser on desktop, ephemeral port)
+const ENABLE_SNIPPET = `// In the web app (the one holding the origin key):
 const bouncer = new BouncerClient({
-  origin: "http://127.0.0.1",
-  offlineAccess: true,
-  waitlist: true,
-  admins: ["alice@example.com"],
-});
-
-const server = createServer();
-await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-const port = (server.address() as { port: number }).port;
-const redirectUri = \`http://127.0.0.1:\${port}/callback\`;
-
-const { url, state, codeVerifier } = await bouncer.createAuthorizationUrl({ redirectUri });
-console.log("Open in browser:", url);
-
-// Option B: Headless / SSH Device Code Flow (works with any origin!)
-const deviceClient = new BouncerClient({
-  origin: "https://mycli.example.com",
-  offlineAccess: true,
-});
-const device = await deviceClient.startDeviceLogin();
-console.log(\`Visit \${device.verification_uri} and enter code: \${device.user_code}\`);
-const auth = await deviceClient.pollDeviceLogin({ deviceCode: device.device_code });
-console.log("Signed in:", auth.user.sub, "role:", auth.user.role);`;
+  origin: "https://myapp.com",
+  originKey: { seed: env.BOUNCER_ORIGIN_SEED },
+  nativeClients: true, // sealed into bouncer.json as "native_clients": true
+});`;
 
 function DocsCliPage() {
+  const meQuery = useQuery({
+    queryKey: ["me"],
+    queryFn: () => getMeFn(),
+  });
+  const base = meQuery.data?.issuer || DEFAULT_DOCS_ISSUER;
+
   return (
     <div className="space-y-6">
-      <div className="space-y-2">
-        <h1 className="font-display text-3xl tracking-tight">CLI &amp; Refresh Tokens</h1>
-        <p className="text-sm text-muted-foreground leading-relaxed">
-          Bouncer supports both desktop browser loopback (RFC 8252) and headless Device Code Flow
-          (RFC 8628), plus rotating 30-day refresh tokens via{" "}
-          <code className="font-mono font-semibold text-foreground">offline_access</code>.
+      <DocsPageHeader title="CLIs & Native Apps">
+        <p>
+          A CLI or desktop app cannot keep your origin key secret, so it never gets one. It is a{" "}
+          <em>public native client</em> of your web app: it uses the app&apos;s https origin as its{" "}
+          <C>client_id</C>, proves the login with PKCE or a device code, and ships with nothing
+          secret in the binary.
         </p>
-      </div>
+      </DocsPageHeader>
+
+      <CodeCard
+        title="1. Allow native clients in the web app's policy"
+        description="Without native_clients: true, Bouncer rejects loopback redirects and device login for your origin."
+        code={ENABLE_SNIPPET}
+      />
 
       <div className="grid gap-4 sm:grid-cols-2">
-        <Card>
-          <CardHeader className="pb-2">
-            <CardTitle className="text-sm">1. Localhost Loopback (Desktop)</CardTitle>
-          </CardHeader>
-          <CardContent className="text-xs text-muted-foreground leading-relaxed space-y-2">
-            <p>
-              Use <code className="font-mono text-foreground">origin: &quot;http://127.0.0.1&quot;</code>{" "}
-              (or <code className="font-mono text-foreground">&quot;http://localhost&quot;</code>)
-              with any ephemeral port callback like{" "}
-              <code className="font-mono text-foreground">http://127.0.0.1:54321/callback</code>.
-            </p>
-            <p>PKCE S256 and policy commitment verification work identically to web apps.</p>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader className="pb-2">
-            <CardTitle className="text-sm">2. Device Code Flow (SSH / Headless)</CardTitle>
-          </CardHeader>
-          <CardContent className="text-xs text-muted-foreground leading-relaxed space-y-2">
-            <p>
-              Works with any origin (e.g.{" "}
-              <code className="font-mono text-foreground">https://mycli.example.com</code>). Prints
-              a short code like <code className="font-mono text-foreground">ABCD-1234</code> for{" "}
-              <code className="font-mono text-foreground">/device</code> and polls until approved.
-            </p>
-            <p>Full waitlist + hashed admin policy enforcement is supported here too.</p>
-          </CardContent>
-        </Card>
+        <ProseCard title="Loopback redirect (desktop)">
+          <p>
+            RFC 8252: listen on <C>127.0.0.1</C> on any free port and use{" "}
+            <C>http://127.0.0.1:&lt;port&gt;/callback</C> (or <C>localhost</C>) as the redirect.
+            The code exchange needs the PKCE verifier and no client assertion.
+          </p>
+          <p>
+            Go <C>LoginCLI</C> and Rust <C>login_cli</C> do all of it.
+          </p>
+        </ProseCard>
+        <ProseCard title="Device code (SSH, headless)">
+          <p>
+            RFC 8628: print a short code like <C>ABCD-2345</C>, the user enters it at{" "}
+            <C>/device</C> on any device, and the CLI polls until approved.
+          </p>
+          <p>
+            Go <C>LoginDevice</C>, Rust <C>login_device</C>, TypeScript{" "}
+            <C>startDeviceLogin</C> + <C>pollDeviceLogin</C>.
+          </p>
+        </ProseCard>
       </div>
 
       <CodeCard
-        title="TypeScript CLI example (see examples/cli-ts)"
-        description="Supports --device for headless/SSH terminals or default loopback browser login."
-        code={TS_CLI_SNIPPET}
+        title="2. TypeScript CLI (see examples/cli-ts)"
+        description="Go and Rust: see their SDK pages and packages/client-go/examples/cli, packages/client-rust/examples/cli.rs."
+        code={TS_NATIVE_CLIENT}
+      />
+
+      <ProseCard title="Tokens and refresh">
+        <p>
+          The user signs in to your app: same pairwise <C>sub</C>, same role, waitlist and org
+          rules as on the web. ID and access tokens from these flows carry{" "}
+          <C>{`"client_auth": "none"`}</C>, so your API can tell them from web-app logins.
+        </p>
+        <p>
+          With <C>offline_access</C> the CLI gets a rotating 30-day refresh token. Refresh tokens
+          are single use: store the new one after every refresh. If you later turn{" "}
+          <C>native_clients</C> off, these refresh tokens stop working.
+        </p>
+      </ProseCard>
+
+      <CodeCard
+        title="On the wire"
+        description="For CLIs written without an SDK."
+        code={nativeClientRequests(base)}
       />
     </div>
   );

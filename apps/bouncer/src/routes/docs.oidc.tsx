@@ -1,50 +1,94 @@
 import { useQuery } from "@tanstack/react-query";
-import { createFileRoute } from "@tanstack/react-router";
-import { CopyCodeButton } from "@/components/DocsContent";
+import { Link, createFileRoute } from "@tanstack/react-router";
+import {
+  C,
+  CodeBlock,
+  CodeCard,
+  CopyCodeButton,
+  DocsPageHeader,
+  OptionList,
+  type OptionRow,
+  PolicyFieldList,
+  ProseCard,
+} from "@/components/DocsContent";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  DEFAULT_DOCS_ISSUER,
+  POLICY_PLAINTEXT_EXAMPLE,
+  WELL_KNOWN_EXAMPLE,
+  clientAssertionSpec,
+  nativeClientRequests,
+  sealSteps,
+  tokenRequests,
+} from "@/lib/docs-snippets";
 import { getMeFn } from "@/lib/server-fns";
 
 export const Route = createFileRoute("/docs/oidc")({
   component: DocsOidcPage,
 });
 
+const GRANTS: OptionRow[] = [
+  {
+    name: "authorization_code",
+    type: "client assertion + PKCE",
+    description: "Native clients (loopback redirect_uri, native_clients: true): PKCE only.",
+  },
+  {
+    name: "refresh_token",
+    type: "client assertion",
+    description: "When the original exchange used one; native clients send client_id alone.",
+  },
+  {
+    name: "client_credentials",
+    type: "client assertion",
+    description: "Returns an app token (bat_..., 10 minutes) for the management API.",
+  },
+  {
+    name: "urn:ietf:params:oauth:grant-type:device_code",
+    type: "none",
+    description: "Native clients only (native_clients: true).",
+  },
+];
+
 function DocsOidcPage() {
   const meQuery = useQuery({
     queryKey: ["me"],
     queryFn: () => getMeFn(),
   });
-  const base = meQuery.data?.issuer || "https://bouncer.semistrict.com";
+  const base = meQuery.data?.issuer || DEFAULT_DOCS_ISSUER;
+
+  const endpoints = [
+    ["Discovery", `${base}/.well-known/openid-configuration`],
+    ["JWKS (ML-DSA-65 sig, ML-KEM-768 enc)", `${base}/.well-known/jwks.json`],
+    ["Authorize", `${base}/oauth/authorize`],
+    ["Token", `${base}/oauth/token`],
+    ["Device Authorization", `${base}/oauth/device_authorization`],
+    ["Device Verification UI", `${base}/device`],
+    ["UserInfo", `${base}/oauth/userinfo`],
+    ["Revoke", `${base}/oauth/revoke`],
+    ["End Session (Logout)", `${base}/oauth/logout`],
+    ["Management API (app token)", `${base}/api/v1`],
+    ["Invitation Accept UI", `${base}/invite?token=...`],
+  ];
 
   return (
     <div className="space-y-6">
-      <div className="space-y-2">
-        <h1 className="font-display text-3xl tracking-tight">OpenID Connect &amp; Policy Math</h1>
-        <p className="text-sm text-muted-foreground leading-relaxed">
-          Standard OpenID Connect 1.0 + PKCE S256 + RFC 8252 loopback + RFC 8628 Device Code Flow.
-          Works with any OIDC library.
+      <DocsPageHeader title="Raw Protocol (No SDK)">
+        <p>
+          Everything a non-SDK integration needs: OpenID Connect 1.0 with PKCE S256, RFC 7523
+          client assertions, RFC 8252 loopback and RFC 8628 device login. Signatures are FIPS 204
+          ML-DSA-65; the policy is sealed with FIPS 203 ML-KEM-768. All base64url values are
+          unpadded.
         </p>
-      </div>
+      </DocsPageHeader>
 
-      <Card>
+      <Card className="min-w-0">
         <CardHeader>
           <CardTitle className="text-base">Endpoints</CardTitle>
-          <CardDescription>All token endpoints support CORS and PKCE S256.</CardDescription>
+          <CardDescription>Token endpoints answer CORS requests.</CardDescription>
         </CardHeader>
         <CardContent className="space-y-2 font-mono text-xs">
-          {[
-            ["Discovery", `${base}/.well-known/openid-configuration`],
-            ["JWKS (ML-DSA-65)", `${base}/.well-known/jwks.json`],
-            ["Config Store", `${base}/oauth/config`],
-            ["Authorize", `${base}/oauth/authorize`],
-            ["Token", `${base}/oauth/token`],
-            ["Device Auth", `${base}/oauth/device_authorization`],
-            ["Device Verify UI", `${base}/device`],
-            ["UserInfo", `${base}/oauth/userinfo`],
-            ["Revoke", `${base}/oauth/revoke`],
-            ["End Session (Logout)", `${base}/oauth/logout`],
-            ["Organizations API", `${base}/api/v1/orgs`],
-            ["Invitation Accept UI", `${base}/invite?token=...`],
-          ].map(([label, url]) => (
+          {endpoints.map(([label, url]) => (
             <div
               key={label}
               className="flex items-start justify-between gap-2 rounded-md border-2 border-border bg-muted px-3 py-2"
@@ -61,79 +105,115 @@ function DocsOidcPage() {
         </CardContent>
       </Card>
 
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base">Server-Side Configuration IDs (Zero Shared Secrets)</CardTitle>
-        </CardHeader>
-        <CardContent className="space-y-2 text-xs font-mono leading-relaxed text-muted-foreground">
-          <div className="rounded-md border-2 border-border bg-neutral-950 p-4 text-neutral-100 overflow-x-auto whitespace-pre">
-{`// 1. Register config once and cache config_id in memory (idempotent; identical configs reuse the same ID):
-POST ${base}/oauth/config
-{
-  "origin": "https://myapp.com",
-  "waitlist": true,
-  "waitlist_mode": "app",
-  "admins": ["alice@acme.com"],
-  "allowed_domains": ["acme.com"],
-  "orgs": true,
-  "roles": { "editor": ["posts:read", "posts:write"] }
-}
-// -> 201 { "config_id": "cfg_...", "created": true }   (or 200 created: false on cache hit)
+      <ProseCard title="1. Origin key">
+        <p>
+          Generate a FIPS 204 ML-DSA-65 key pair (from a 32-byte seed) and keep the private key or
+          seed secret. The public key is 1952 bytes. Pick any <C>kid</C> (the SDKs use{" "}
+          <C>pq_</C> + the first 12 characters of the base64url SHA-256 of the public key).
+        </p>
+      </ProseCard>
 
-// 2. Pass config_id on /oauth/authorize, /oauth/device_authorization, and refresh_token grants.
-// 3. On exchangeCode/refresh, assert ML-DSA-65 id_token claims.config_id === your cached config_id.`}
-          </div>
-          <p className="font-sans text-xs pt-1">
-            Creating <em>new</em> configurations is strictly rate-limited (10/hr per IP, 20/hr per
-            origin), while identical configs deduplicate with zero creation quota. Updating{" "}
-            <code className="font-mono text-foreground">admins</code>,{" "}
-            <code className="font-mono text-foreground">allowed_domains</code>, or{" "}
-            <code className="font-mono text-foreground">roles</code> never splits your app bucket or
-            breaks existing tokens — refresh tokens automatically re-evaluate against your new{" "}
-            <code className="font-mono text-foreground">config_id</code>.
-          </p>
-        </CardContent>
-      </Card>
+      <CodeCard
+        title="2. Serve /.well-known/bouncer.json"
+        description={
+          <>
+            <C>origin</C> must equal the origin it is served from; <C>keys</C> holds 1–10
+            ML-DSA-65 keys (other <C>alg</C>s are ignored); without <C>policy</C> the app gets the
+            default policy (everything off, no admins). 2xx JSON, at most 64 KiB, no redirect.
+            Bouncer caches it for <C>max-age</C> clamped to 60–3600 s (300 without one) and caches
+            failures for 60 s.
+          </>
+        }
+        code={WELL_KNOWN_EXAMPLE}
+      />
 
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base">RP-Initiated Logout (End Session)</CardTitle>
-          <CardDescription>
-            Advertised as <code className="font-mono text-foreground">end_session_endpoint</code>{" "}
-            in <code className="font-mono text-foreground">/.well-known/openid-configuration</code>.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-2 text-xs font-mono leading-relaxed text-muted-foreground">
-          <div className="rounded-md border-2 border-border bg-neutral-950 p-4 text-neutral-100 overflow-x-auto whitespace-pre">
-{`// Recommended web app signout flow:
-// 1. Clear your app's own session cookie and revoke tokens via POST ${base}/oauth/revoke.
-// 2. Redirect the browser to ${base}/oauth/logout (GET or POST) so Bouncer clears its
-//    remembered bouncer_session cookie and returns to your app:
+      <CodeCard
+        title="3. Policy plaintext (version 1)"
+        description='Only "v" is required. Every other field defaults to off / empty / "member" / "bouncer".'
+        code={POLICY_PLAINTEXT_EXAMPLE}
+      />
+      <PolicyFieldList title="Policy fields" />
+
+      <CodeCard
+        title="4. Seal the policy to Bouncer"
+        description="Binding the origin into both the key and the AAD means a sealed policy copied to another origin does not decrypt."
+        code={sealSteps(base)}
+      />
+
+      <CodeCard
+        title="5. Sign a client assertion"
+        description="One per token request, never per API call. Bouncer checks iss = sub = client_id, aud, a lifetime of at most 120 s, and the signature against your published key."
+        code={clientAssertionSpec(base)}
+      />
+
+      <CodeCard title="6. Sign users in and get tokens" code={tokenRequests(base)} />
+      <OptionList title="Client authentication per grant" rows={GRANTS} />
+
+      <CodeCard
+        title="7. Native clients"
+        description={
+          <>
+            See <Link to="/docs/cli" className="underline">CLIs &amp; native apps</Link>.
+          </>
+        }
+        code={nativeClientRequests(base)}
+      />
+
+      <ProseCard title="8. Verify the ID token">
+        <ol className="list-decimal pl-5 space-y-1.5">
+          <li>
+            Header <C>alg</C> is <C>ML-DSA-65</C>; find its <C>kid</C> among the{" "}
+            <C>{`"use": "sig"`}</C> keys of <C>{`${base}/.well-known/jwks.json`}</C> (
+            <C>{`"kty": "AKP"`}</C>, <C>pub</C> = 1952-byte public key). Refetch the JWKS once on
+            an unknown <C>kid</C>.
+          </li>
+          <li>
+            Verify the ML-DSA-65 signature (3309 bytes) over the ASCII <C>header.payload</C> with
+            an empty context.
+          </li>
+          <li>
+            <C>{`iss === "${base}"`}</C>, <C>aud</C> is your origin, <C>exp</C> is in the future
+            (allow 60 s of skew).
+          </li>
+          <li>
+            Read <C>sub</C> (pairwise per origin), <C>role</C>, <C>roles</C>, <C>permissions</C>,{" "}
+            <C>waitlisted</C>, <C>org_id</C> / <C>org_name</C>, <C>client_auth</C> (
+            <C>{`"none"`}</C> for native clients) and the profile claims your policy requested.
+          </li>
+        </ol>
+        <p>
+          There is nothing else to check: Bouncer reads your policy only from your own origin, so
+          another site cannot start logins under a policy of its own.
+        </p>
+      </ProseCard>
+
+      <ProseCard
+        title="9. RP-Initiated Logout"
+        description={
+          <>
+            Advertised as <C>end_session_endpoint</C> in the discovery document.
+          </>
+        }
+      >
+        <CodeBlock
+          code={`// 1. Clear your own session and revoke tokens: POST ${base}/oauth/revoke (token=...)
+// 2. Send the browser to Bouncer so it clears its remembered session:
 GET ${base}/oauth/logout
   ?client_id=https%3A%2F%2Fmyapp.com
   &post_logout_redirect_uri=https%3A%2F%2Fmyapp.com%2F
-  &id_token_hint=<optional ML-DSA-65 id_token>
+  &id_token_hint=<optional id_token>
   &state=<optional state>
 
-// POST ${base}/oauth/logout also accepts application/x-www-form-urlencoded, multipart/form-data,
-// or application/json (including optional refresh_token / token to revoke in one step) and works
-// cleanly even when browsers send Origin: null (e.g. Referrer-Policy: no-referrer).`}
-          </div>
-          <p className="font-sans text-xs pt-1">
-            To prevent open redirects,{" "}
-            <code className="font-mono text-foreground">post_logout_redirect_uri</code> must match
-            the exact origin of <code className="font-mono text-foreground">client_id</code> and/or
-            the cryptographically verified{" "}
-            <code className="font-mono text-foreground">id_token_hint</code> audience (expired ID
-            tokens are accepted as hints). When{" "}
-            <code className="font-mono text-foreground">post_logout_redirect_uri</code> is omitted,
-            browser navigations redirect to{" "}
-            <code className="font-mono text-foreground">/login?logged_out=1</code> and JSON API
-            calls receive{" "}
-            <code className="font-mono text-foreground">{`{ "logged_out": true }`}</code>.
-          </p>
-        </CardContent>
-      </Card>
+// POST works too (form or JSON, optionally with refresh_token / token to revoke),
+// including from pages that send Origin: null.`}
+        />
+        <p>
+          <C>post_logout_redirect_uri</C> must have the origin of <C>client_id</C> and/or the
+          verified <C>aud</C> of <C>id_token_hint</C> (expired hints are accepted). Without it,
+          browsers land on <C>/login?logged_out=1</C> and JSON callers get{" "}
+          <C>{`{ "logged_out": true }`}</C>.
+        </p>
+      </ProseCard>
     </div>
   );
 }

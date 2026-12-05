@@ -1,67 +1,77 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { CodeCard } from "@/components/DocsContent";
+import { C, CodeCard, DocsPageHeader, ProseCard } from "@/components/DocsContent";
+import {
+  RUST_GENERATE_KEY,
+  RUST_NATIVE_CLI,
+  RUST_SERVE_WELL_KNOWN,
+  RUST_WEB_APP,
+} from "@/lib/docs-snippets";
 
 export const Route = createFileRoute("/docs/rust")({
   component: DocsRustPage,
 });
 
-const RUST_SNIPPET = `use bouncer_client::{BouncerClient, BouncerOptions};
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let client = BouncerClient::new(BouncerOptions {
-        origin: "http://127.0.0.1".into(),
-        waitlist: true,
-        admins: vec!["alice@example.com".into()],
-        offline_access: true,
-        ..Default::default()
-    })?;
-
-    // Desktop CLI loopback flow (binds 127.0.0.1:0, verifies ML-DSA-65 + config_id):
-    let auth = client.login_cli(|url| {
-        println!("Open in browser: {url}");
-    }).await?;
-    println!("Signed in: sub={} role={}", auth.user.sub, auth.user.role);
-
-    // Or headless/SSH Device Code Flow:
-    // let auth = client.login_device(|d| {
-    //     println!("Visit {} and enter code {}", d.verification_uri, d.user_code);
-    // }).await?;
-
-    // Rotate refresh token when needed:
-    if let Some(rt) = auth.refresh_token.as_deref() {
-        let refreshed = client.refresh(rt).await?;
-        println!("Refreshed sub: {}", refreshed.user.sub);
-
-        // Sign out (revokes tokens and builds browser /oauth/logout URL):
-        let logout_url = client.logout(bouncer_client::LogoutOptions {
-            refresh_token: refreshed.refresh_token,
-            id_token_hint: Some(refreshed.id_token),
-            post_logout_redirect_uri: Some("https://myapp.com/".into()),
-            ..Default::default()
-        }).await?;
-        println!("Logout URL: {logout_url}");
-    }
-    Ok(())
-}`;
-
 function DocsRustPage() {
   return (
     <div className="space-y-6">
-      <div className="space-y-2">
-        <h1 className="font-display text-3xl tracking-tight">Rust Client</h1>
-        <p className="text-sm text-muted-foreground leading-relaxed">
-          Located in <code className="font-mono font-semibold text-foreground">packages/client-rust</code>{" "}
-          (<code className="font-mono">bouncer-client</code>). Verifies Post-Quantum ML-DSA-65 JWKS signatures with{" "}
-          <code className="font-mono">fips204</code> and enforces cryptographic policy commitments.
+      <DocsPageHeader title="Rust SDK">
+        <p>
+          The <C>bouncer-client</C> crate (<C>packages/client-rust</C>, imported as{" "}
+          <C>bouncer_client</C>): async on <C>reqwest</C> + <C>tokio</C>, with <C>fips204</C>{" "}
+          ML-DSA-65 and <C>fips203</C> ML-KEM-768. With <C>origin_key: Some(..)</C> the client is
+          your web app; with <C>None</C>, a native client of <C>origin</C>.
         </p>
-      </div>
+      </DocsPageHeader>
 
+      <CodeCard title="Origin key" code={RUST_GENERATE_KEY} />
       <CodeCard
-        title="Rust CLI & Refresh Token example"
-        description="Includes authorization_url(), exchange_code(), login_cli(), login_device(), refresh(), revoke(), logout_url(), and logout()."
-        code={RUST_SNIPPET}
+        title="Serve /.well-known/bouncer.json"
+        description="well_known_bouncer_json() builds the document; serve it with WELL_KNOWN_RESPONSE_HEADERS at WELL_KNOWN_PATH."
+        code={RUST_SERVE_WELL_KNOWN}
       />
+      <CodeCard
+        title="Web app and management API"
+        description="exchange_code and refresh sign a client assertion and verify the ML-DSA-65 id_token. management(act_sub) uses the cached app token."
+        code={RUST_WEB_APP}
+      />
+      <CodeCard
+        title="CLI (native client)"
+        description="See packages/client-rust/examples/cli.rs. The web app's policy must set native_clients: true."
+        code={RUST_NATIVE_CLI}
+      />
+
+      <ProseCard title="Reference">
+        <p>
+          <strong className="text-foreground">BouncerOptions:</strong> <C>origin</C>,{" "}
+          <C>origin_key</C>, <C>redirect_uri</C>, <C>offline_access</C>, <C>jwks_cache_ttl</C>,
+          and the policy fields <C>name</C>, <C>waitlist</C>, <C>waitlist_mode</C>,{" "}
+          <C>admins</C>, <C>allowed_domains</C>, <C>orgs</C>, <C>default_role</C>,{" "}
+          <C>multiple_roles</C>, <C>roles</C>, <C>request_name</C>, <C>request_username</C>,{" "}
+          <C>min_age</C>, <C>native_clients</C>.
+        </p>
+        <p>
+          <strong className="text-foreground">Sign-in:</strong> <C>authorization_url</C>,{" "}
+          <C>exchange_code</C>, <C>refresh</C>, <C>refresh_in_org</C>, <C>login_cli</C>,{" "}
+          <C>login_device</C>, <C>start_device_login</C>, <C>poll_device_login</C>,{" "}
+          <C>verify_id_token</C>, <C>verify_access_token</C>, <C>user_info</C>, <C>revoke</C>,{" "}
+          <C>logout_url</C>, <C>logout</C>.
+        </p>
+        <p>
+          <strong className="text-foreground">App identity:</strong>{" "}
+          <C>well_known_bouncer_json</C>, <C>app_token</C>, <C>OriginKeyConfig::generate</C>,{" "}
+          <C>OriginKey::derive</C>, <C>sign_client_assertion</C>, <C>seal_policy</C>.
+        </p>
+        <p>
+          <strong className="text-foreground">Management:</strong>{" "}
+          <C>management(act_sub)</C> returns a handle with <C>list_orgs</C>, <C>create_org</C>,{" "}
+          <C>get_org</C>, <C>update_org</C>, <C>delete_org</C>, <C>list_org_members</C>,{" "}
+          <C>add_org_member</C>, <C>update_org_member</C>, <C>remove_org_member</C>,{" "}
+          <C>list_org_roles</C>, <C>upsert_org_role</C>, <C>delete_org_role</C>,{" "}
+          <C>list_org_invitations</C>, <C>create_org_invitation</C>,{" "}
+          <C>revoke_org_invitation</C>. Errors are <C>BouncerError</C>; <C>.code()</C> and{" "}
+          <C>.status()</C> expose Bouncer&apos;s error code and HTTP status.
+        </p>
+      </ProseCard>
     </div>
   );
 }

@@ -1,7 +1,21 @@
+import { useQuery } from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
-import { CodeCard, OptionList, type OptionRow } from "@/components/DocsContent";
-import { Badge } from "@/components/ui/badge";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  C,
+  CodeCard,
+  DocsPageHeader,
+  ManagementErrorList,
+  OptionList,
+  type OptionRow,
+  ProseCard,
+} from "@/components/DocsContent";
+import {
+  DEFAULT_DOCS_ISSUER,
+  GO_MANAGEMENT,
+  TS_MANAGEMENT,
+  managementRequests,
+} from "@/lib/docs-snippets";
+import { getMeFn } from "@/lib/server-fns";
 
 export const Route = createFileRoute("/docs/orgs")({
   component: DocsOrgsPage,
@@ -11,11 +25,12 @@ const ORG_CONFIG_SNIPPET = `import { BouncerClient } from "@bouncer/client";
 
 const bouncer = new BouncerClient({
   origin: "https://saas.example.com",
+  originKey: { seed: env.BOUNCER_ORIGIN_SEED },
   redirectUri: "https://saas.example.com/auth/callback",
-  orgs: true,                   // Enable org picker + org JWT claims
-  defaultRole: "member",        // Fallback role on invite, auto-join, or custom role deletion
-  multipleRoles: true,          // Allow multiple roles per org membership (optional)
-  offlineAccess: true,          // Required for refresh-token org switching
+  orgs: true,              // org picker on sign-in + org claims
+  defaultRole: "member",   // on invitation, domain auto-join, or custom role deletion
+  multipleRoles: true,     // several roles per membership (optional)
+  offlineAccess: true,     // needed to switch orgs with a refresh token
   roles: {
     admin: ["org:manage", "org:members:manage", "org:roles:manage", "posts:write", "posts:read"],
     editor: ["posts:write", "posts:read"],
@@ -25,194 +40,217 @@ const bouncer = new BouncerClient({
 
 // After exchangeCode() or refresh():
 // auth.user => {
-//   sub: "usr_...",
-//   orgId: "org_...",
-//   orgName: "Acme Corp",
-//   role: "editor",
-//   roles: ["editor", "org-billing-auditor"],
-//   permissions: ["billing:read", "posts:read", "posts:write"],
-//   isAdmin: false,
+//   sub: "usr_...", orgId: "org_...", orgName: "Acme Corp",
+//   role: "editor", roles: ["editor", "org-billing-auditor"],
+//   permissions: ["billing:read", "posts:read", "posts:write"], isAdmin: false,
 // }`;
 
-const ORG_MANAGEMENT_SNIPPET = `// 1. Create an organization (caller becomes active admin)
-const org = await bouncer.createOrg(accessToken, {
-  name: "Acme Corp",
-  domains: ["acme.com"],
-  auto_join_domains: true, // JIT auto-join for verified @acme.com users
-});
+const ORG_WORKFLOW_SNIPPET = `const asUser = { actSub: auth.user.sub };
 
-// 2. Create an organization-scoped custom role ("org-*" prefix enforced)
-await bouncer.upsertOrgRole(accessToken, org.id, {
+// 1. The signed-in user creates an organization and becomes its admin
+const org = await bouncer.createOrg({ name: "Acme Corp" }, asUser);
+
+// 2. An org-scoped custom role ("org-" is prefixed if missing)
+await bouncer.upsertOrgRole(org.id, {
   slug: "org-billing-auditor",
   name: "Billing Auditor",
   permissions: ["billing:read"],
-});
+}, asUser);
 
-// 3. Invite a teammate (emails link to /invite?token=...; returns masked hint only)
-const invite = await bouncer.createOrgInvitation(accessToken, org.id, {
+// 3. Invite a teammate (emails a link to /invite?token=...)
+await bouncer.createOrgInvitation(org.id, {
   email: "bob@partner.com",
   role_slugs: ["editor", "org-billing-auditor"],
-});
+}, asUser);
 
-// 4. Switch active organization without re-authenticating
-const switched = await bouncer.refresh({
-  refreshToken: saved.refreshToken,
-  organizationId: org.id,
-});`;
+// 4. Domains and auto-join need the app itself (or an app admin)
+await bouncer.updateOrg(org.id, { domains: ["acme.com"], auto_join_domains: true });
+
+// 5. Switch the active organization without signing in again
+const switched = await bouncer.refresh({ refreshToken: saved.refreshToken, organizationId: org.id });`;
 
 const REST_ENDPOINTS: OptionRow[] = [
   {
     name: "GET /api/v1/orgs",
-    type: "Bearer access_token",
-    description: "List all organizations the caller belongs to in this app, with memberships and resolved permissions.",
+    type: "any",
+    description:
+      "As the app: every organization of the app. Acting for a user: their organizations, with membership and resolved permissions.",
   },
   {
     name: "POST /api/v1/orgs",
-    type: "Bearer access_token",
+    type: "any (domains: app or app admin)",
     description:
-      "Create an organization ({ name, slug?, domains?, auto_join_domains?, metadata? }). Caller becomes active admin.",
+      "Create an organization ({ name, slug?, domains?, auto_join_domains?, metadata?, admin_email? }). An acting user becomes its admin; as the app, admin_email seeds the first admin.",
   },
   {
     name: "GET / PATCH / DELETE /api/v1/orgs/:orgId",
-    type: "org:manage (for PATCH/DELETE)",
-    description: "Inspect, update domains/auto-join/metadata, or permanently delete an organization.",
+    type: "org:manage (PATCH, DELETE)",
+    description:
+      "Read, update (name, slug, metadata; domains and auto_join_domains need the app or an app admin), or delete an organization.",
   },
   {
     name: "GET / POST /api/v1/orgs/:orgId/members",
-    type: "org:members:manage (for POST)",
+    type: "org:members:manage (POST)",
     description:
-      "List members (returns pairwise user_sub, never emails) or add/upsert a member by email with role_slug / role_slugs / status / custom_attributes.",
+      "List members (pairwise user_sub, never emails) or add/upsert one by email with role_slug / role_slugs / status / custom_attributes.",
   },
   {
     name: "PATCH / DELETE /api/v1/orgs/:orgId/members/:memberId",
     type: "org:members:manage",
     description:
-      'Update roles, custom_attributes, or status ("active" | "inactive" | "pending"), or remove a member. Setting "inactive" immediately blocks token refreshes.',
+      'Update roles, custom_attributes or status ("active" | "inactive" | "pending"), or remove a member. "inactive" blocks refreshes at once.',
   },
   {
     name: "GET / POST /api/v1/orgs/:orgId/roles",
-    type: "org:roles:manage (for POST)",
-    description:
-      'List environment roles + org custom roles, or upsert an org-scoped custom role (prefixed with "org-").',
+    type: "org:roles:manage (POST)",
+    description: "List policy roles + org custom roles, or upsert an org custom role (org-*).",
   },
   {
     name: "DELETE /api/v1/orgs/:orgId/roles/:slug",
     type: "org:roles:manage",
-    description:
-      "Delete an org-scoped custom role. Members holding it have it removed cleanly and fall back to defaultRole if none remain.",
+    description: "Delete an org custom role; members left without a role fall back to the default role.",
   },
   {
     name: "GET / POST /api/v1/orgs/:orgId/invitations",
     type: "org:members:manage",
-    description:
-      "List invitations (returns masked invited_hint, never raw emails) or send an email invite linking to /invite?token=....",
+    description: "List invitations (masked invited_hint) or send one.",
   },
   {
-    name: "DELETE /api/v1/orgs/:orgId/invitations/:id",
+    name: "DELETE /api/v1/orgs/:orgId/invitations/:invitationId",
     type: "org:members:manage",
-    description: "Revoke a pending organization invitation.",
+    description: "Revoke a pending invitation.",
+  },
+  {
+    name: "GET / POST /api/v1/clients, GET / PATCH / DELETE /api/v1/clients/:clientId",
+    type: "app admin (org-scoped clients: org:manage)",
+    description:
+      "Static OAuth clients (public PKCE apps or confidential agents); GET /api/v1/orgs/:orgId/clients lists one org's.",
   },
 ];
 
 const BUILTIN_PERMS: OptionRow[] = [
   {
     name: "org:manage",
-    type: "Built-in",
-    description: "Update organization settings/domains/metadata or delete the organization.",
+    type: "built-in",
+    description: "Update organization settings and metadata, or delete the organization.",
   },
   {
     name: "org:members:manage",
-    type: "Built-in",
-    description: "Add, update, deactivate, or remove members and create/list/revoke invitations.",
+    type: "built-in",
+    description: "Add, update, deactivate or remove members; create, list and revoke invitations.",
   },
   {
     name: "org:roles:manage",
-    type: "Built-in",
-    description: "Create, update, or delete organization-scoped custom roles (org-*).",
+    type: "built-in",
+    description: "Create, update or delete org custom roles (org-*).",
   },
 ];
 
 function DocsOrgsPage() {
+  const meQuery = useQuery({
+    queryKey: ["me"],
+    queryFn: () => getMeFn(),
+  });
+  const base = meQuery.data?.issuer || DEFAULT_DOCS_ISSUER;
+
   return (
     <div className="space-y-6">
-      <div className="space-y-2">
-        <Badge variant="warning">Multi-tenant · Zero Secrets · Privacy-first</Badge>
-        <h1 className="font-display text-3xl tracking-tight">Organizations, Roles &amp; Permissions</h1>
-        <p className="text-sm text-muted-foreground leading-relaxed max-w-2xl">
-          Build multi-tenant B2B apps without registering apps, storing API keys, or leaking user
-          emails. Declare environment roles in your client config, manage organizations and custom
-          roles via Bearer-authenticated REST APIs, and trust signed{" "}
-          <code className="font-mono text-foreground">org_id</code>,{" "}
-          <code className="font-mono text-foreground">roles</code>, and{" "}
-          <code className="font-mono text-foreground">permissions</code> claims straight out of the
-          ML-DSA-65 <code className="font-mono text-foreground">id_token</code>.
+      <DocsPageHeader title="Management API & Organizations" badge="Multi-tenant · No API keys">
+        <p>
+          Your web app manages organizations, members, roles, invitations and static OAuth clients
+          through <C>{`${base}/api/v1`}</C>. It authenticates with an app token obtained with its
+          origin key, so there is no API key to store, and it can act for one of its users to apply
+          that user&apos;s permissions.
         </p>
-      </div>
+      </DocsPageHeader>
+
+      <ProseCard title="App token">
+        <p>
+          <C>POST /oauth/token</C> with <C>grant_type=client_credentials</C> and your client
+          assertion returns <C>{`{ "access_token": "bat_...", "token_type": "Bearer", "expires_in": 600 }`}</C>.
+          Send it as <C>Authorization: Bearer bat_...</C>. It lasts 10 minutes and only while the
+          key that signed the assertion is still in your <C>bouncer.json</C>.
+        </p>
+        <p>
+          The SDKs do this for you (TypeScript <C>getAppToken()</C>, Go <C>AppToken</C>, Rust{" "}
+          <C>app_token</C>): they cache the token until a minute before it expires and retry once
+          with a new one on 401. User access tokens are not accepted by the management API.
+        </p>
+      </ProseCard>
+
+      <ProseCard title="Acting for a user">
+        <p>
+          Without extra headers a call runs as the app, with full control of the app&apos;s
+          organizations. Add <C>Bouncer-Act-Sub: &lt;sub&gt;</C> (the user&apos;s <C>sub</C> from
+          their ID token) to run it with that user&apos;s permissions: their organizations, their
+          org roles, and an org they create makes them its admin. In the SDKs: <C>{`{ actSub }`}</C>{" "}
+          (TypeScript), <C>bouncer.ActingUser(sub)</C> (Go), <C>management(Some(&sub))</C> (Rust).
+        </p>
+        <p>
+          Users listed in your policy&apos;s <C>admins</C> (and users you made app admins on
+          Bouncer) act with app-level rights. A{" "}
+          <C>sub</C> Bouncer never issued to your app is rejected with{" "}
+          <C>403 invalid_act_sub</C>; a waitlisted or denied user with <C>403 forbidden</C>.
+        </p>
+      </ProseCard>
+
+      <CodeCard title="TypeScript" code={TS_MANAGEMENT} />
+      <CodeCard title="Go" code={GO_MANAGEMENT} />
+      <CodeCard title="HTTP" code={managementRequests(base)} />
 
       <CodeCard
-        title="1. Enable orgs and environment RBAC"
-        description="Registered with your config_id and verified automatically via the token's config_id."
+        title="Enable organizations and roles"
+        description="Policy options, sealed into bouncer.json with the rest of your policy."
         code={ORG_CONFIG_SNIPPET}
       />
 
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base">Sign-in &amp; Org Selection Lifecycle</CardTitle>
-          <CardDescription>
-            How Bouncer resolves the active organization on{" "}
-            <code className="font-mono text-foreground">/oauth/authorize</code> when{" "}
-            <code className="font-mono text-foreground">orgs: true</code>.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-2.5 text-sm text-muted-foreground leading-relaxed break-words">
-          <p>
-            <strong className="text-foreground">JIT Domain Auto-Join:</strong> If any organization
-            in your app claims the user&apos;s verified email domain with{" "}
-            <code className="font-mono text-foreground">auto_join_domains: true</code>, Bouncer
-            automatically creates an active membership with{" "}
-            <code className="font-mono text-foreground">defaultRole</code> before selection.
-          </p>
-          <p>
-            <strong className="text-foreground">0 organizations:</strong> User signs in cleanly
-            with no <code className="font-mono text-foreground">org_id</code> claim so your app can
-            show an onboarding flow and call{" "}
-            <code className="font-mono text-foreground">bouncer.createOrg(accessToken, ...)</code>.
-          </p>
-          <p>
-            <strong className="text-foreground">1 organization (or organizationId hint):</strong>{" "}
-            Selected automatically without extra friction. Pass{" "}
-            <code className="font-mono text-foreground">organizationId</code> to{" "}
-            <code className="font-mono text-foreground">createAuthorizationUrl()</code> to target a
-            specific workspace directly.
-          </p>
-          <p>
-            <strong className="text-foreground">2+ organizations:</strong> Bouncer presents a built-in
-            Organization Picker on the consent screen so the user picks which workspace to enter.
-          </p>
-          <p>
-            <strong className="text-foreground">Org Switching via Refresh Token:</strong> Call{" "}
-            <code className="font-mono text-foreground">
-              bouncer.refresh({`{ refreshToken, organizationId }`})
-            </code>{" "}
-            to mint a fresh ML-DSA-65 <code className="font-mono text-foreground">id_token</code> scoped
-            to another organization the user belongs to. Subsequent refreshes without{" "}
-            <code className="font-mono text-foreground">organizationId</code> remember the active
-            org and re-evaluate live membership status and permissions.
-          </p>
-        </CardContent>
-      </Card>
+      <ProseCard
+        title="Sign-in and org selection"
+        description={
+          <>
+            How Bouncer picks the active organization on <C>/oauth/authorize</C> when{" "}
+            <C>orgs: true</C>.
+          </>
+        }
+      >
+        <p>
+          <strong className="text-foreground">Domain auto-join:</strong> if an organization claims
+          the user&apos;s verified email domain with <C>auto_join_domains: true</C>, Bouncer adds
+          them as an active member with the default role first.
+        </p>
+        <p>
+          <strong className="text-foreground">No organization:</strong> the user signs in without{" "}
+          <C>org_id</C>, so your app can show onboarding and create one acting for them.
+        </p>
+        <p>
+          <strong className="text-foreground">One organization, or an organizationId hint:</strong>{" "}
+          selected automatically. Pass <C>organizationId</C> to <C>createAuthorizationUrl()</C> to
+          target one.
+        </p>
+        <p>
+          <strong className="text-foreground">Several:</strong> Bouncer shows an organization
+          picker.
+        </p>
+        <p>
+          <strong className="text-foreground">Switching:</strong>{" "}
+          <C>{`bouncer.refresh({ refreshToken, organizationId })`}</C> issues tokens for another
+          of the user&apos;s organizations; later refreshes keep it and re-check membership and
+          permissions.
+        </p>
+      </ProseCard>
 
-      <CodeCard
-        title="2. Manage orgs, custom roles, invitations &amp; switching"
-        description="Every API call authenticates with the user's Bearer access_token — no separate management API key."
-        code={ORG_MANAGEMENT_SNIPPET}
-      />
+      <CodeCard title="Orgs, custom roles, invitations and switching" code={ORG_WORKFLOW_SNIPPET} />
 
-      <OptionList title="REST API Reference" rows={REST_ENDPOINTS} />
       <OptionList
-        title="Built-in Admin Permissions (granted automatically to 'admin' unless overridden)"
+        title="REST API"
+        description="The second column is what an acting user needs; the app itself (and app admins) may do everything."
+        rows={REST_ENDPOINTS}
+      />
+      <OptionList
+        title="Built-in permissions (granted to admin unless your roles override them)"
         rows={BUILTIN_PERMS}
       />
+      <ManagementErrorList />
     </div>
   );
 }

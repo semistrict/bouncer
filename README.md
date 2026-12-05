@@ -2,12 +2,12 @@
 
 Passwordless email magic-link & OpenID Connect 1.0 identity provider deployed at **`https://bouncer.semistrict.com`**.
 
-- **Zero registration, zero client secrets**: Identify your app or CLI by its origin URL (`https://myapp.com` or `http://127.0.0.1`).
+- **Zero registration, zero client secrets**: An app is its https origin (`https://myapp.com`), which is also its `client_id`. It publishes `/.well-known/bouncer.json`: its NIST FIPS 204 `ML-DSA-65` public key and its policy sealed to Bouncer's FIPS 203 `ML-KEM-768` key, so only Bouncer can read it (admin emails stay private). The SDKs build and serve the document; the app's only secret is its origin key's seed. The full contract is [`docs/app-protocol.md`](docs/app-protocol.md).
 - **Anonymous pairwise IDs**: Apps never receive user email addresses — only a deterministic, app-isolated `sub` (`usr_...`), `role`, `roles`, `permissions`, and optional `org_id` / `org_name`.
-- **Post-Quantum by default (NIST FIPS 204 `ML-DSA-65`)**: Every `id_token`, RFC 8707 `at+jwt` access token, JWKS (`kty: "AKP"`), and headless `Bouncer-PQ` origin proof uses NIST FIPS 204 `ML-DSA-65` across the server and TypeScript, Go, and Rust SDKs.
-- **Cryptographic waitlist, admins & RBAC**: Declare `waitlist`, `admins`, `orgs`, `defaultRole`, `multipleRoles`, and `roles` in client code. The client registers this config once with `POST /oauth/config` (admin emails travel only in that HTTPS body, never in URLs) and gets an opaque `config_id`; Bouncer signs `config_id` into every `ML-DSA-65` `id_token`, and clients verify it automatically during exchange/refresh.
-- **Multi-tenant Organizations**: Bearer-authenticated REST API (`/api/v1/orgs`, `/members`, `/roles`, `/invitations`) with org-scoped custom roles (`org-*`), email invitations (`/invite`), JIT domain auto-join, built-in `/authorize` Organization Picker, and refresh-token org switching.
-- **Offline access & CLIs**: Rotating 30-day refresh tokens (`offline_access`), RFC 8252 localhost loopback (`http://127.0.0.1` with any ephemeral port), and RFC 8628 Device Code Flow (`/oauth/device_authorization` + `/device`).
+- **Post-Quantum by default**: Every `id_token`, RFC 8707 `at+jwt` access token and JWKS key (`kty: "AKP"`) is `ML-DSA-65`, and web apps authenticate each token request with an RFC 7523 client assertion signed with their `ML-DSA-65` origin key.
+- **Private waitlist, admins & RBAC**: Declare `waitlist`, `admins`, `allowedDomains`, `orgs`, `defaultRole`, `multipleRoles`, `roles`, `requestName`, `requestUsername`, `minAge` and `nativeClients` in client code; the SDK seals them into `bouncer.json`, and Bouncer reads them only from there.
+- **Management API**: The app trades a client assertion for a 10-minute app token (`client_credentials`) and manages organizations, members, custom roles (`org-*`), invitations and static OAuth clients under `/api/v1`, as itself or acting for one of its users (`Bouncer-Act-Sub`). Plus JIT domain auto-join, a built-in Organization Picker, and refresh-token org switching.
+- **Offline access & CLIs**: Rotating 30-day refresh tokens (`offline_access`). CLIs and desktop apps are public native clients of their web app (same origin as `client_id`, `native_clients: true`, no secret in the binary) using an RFC 8252 loopback redirect or the RFC 8628 Device Code Flow.
 - **Multi-language SDKs**: TypeScript (`packages/client`), Go (`packages/client-go`), Rust (`packages/client-rust`), and runnable CLI examples (`examples/cli-ts`, `packages/client-go/examples/cli`, `packages/client-rust/examples/cli.rs`).
 
 ## Using `@bouncer/client` from another project
@@ -36,8 +36,8 @@ Never depend on `@bouncer/client` without the `.npmrc` line: npm would then look
 
 `apps/bouncer` runs on TanStack Start + SQLite-backed Durable Objects managed with **Drizzle ORM** (`drizzle-orm/durable-sqlite`) and **`drizzle-kit`** migrations, communicating exclusively via **Workers RPC**:
 
-- **`RegistryDO`** (`global`): Post-Quantum `ML-DSA-65` signing keys, verified origin claims & replay nonces, app & user directories, pending pre-invites, token routing indexes, and short-lived OAuth/magic-link records.
-- **`AppDO`** (per `appId`): App configuration and `memberRefs` pointers referencing each member's shared `MembershipDO`.
+- **`RegistryDO`** (`global`): Post-Quantum `ML-DSA-65` signing and `ML-KEM-768` policy-encryption keys, app & user directories, pending pre-invites, token routing indexes, and short-lived OAuth/magic-link records.
+- **`AppDO`** (per `appId`): App record (origin, display name, owner) and `memberRefs` pointers referencing each member's shared `MembershipDO`.
 - **`UserDO`** (per `userId`): Global user profile, sessions, rotating refresh tokens, and `appRefs` pointers referencing each app's shared `MembershipDO`.
 - **`OrgDO`** (per `orgId`): Organization settings, JIT auto-join domains, org-scoped custom roles (`org-*`), email invitations, and `memberRefs` pointers to each member's shared `MembershipDO`.
 - **`MembershipDO`** (per `${appId}:${email}` and `${appId}:org:${orgId}:${email}`): Atomic single source of truth for app waitlist status and org memberships (roles, active/inactive status, custom attributes).
@@ -45,7 +45,7 @@ Never depend on `@bouncer/client` without the `.npmrc` line: npm would then look
 ## Monorepo Layout
 
 - `apps/bouncer` — Web app, OIDC endpoints, multi-page `/docs/*`, the `/npm/` package registry, and Durable Objects (`@bouncer/web`)
-- `packages/client` — TypeScript SDK (`@bouncer/client`) with `ML-DSA-65` token verification & `Bouncer-PQ` origin auth
+- `packages/client` — TypeScript SDK (`@bouncer/client`) with `ML-DSA-65` token verification and the well-known app protocol
 - `packages/client-go` — Zero-dependency Go 1.27 stdlib (`crypto/mldsa`) client & CLI example
 - `packages/client-rust` — Pure-Rust `bouncer-client` crate (`fips204` `ML-DSA-65`) & CLI example
 - `examples/cli-ts` — Runnable TypeScript CLI example (loopback + `--device` + `--refresh`)

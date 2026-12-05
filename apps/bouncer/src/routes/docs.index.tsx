@@ -1,97 +1,143 @@
 import { Link, createFileRoute } from "@tanstack/react-router";
 import { ArrowRight } from "lucide-react";
-import { CodeCard, TS_SERVER_QUICKSTART } from "@/components/DocsContent";
-import { Badge } from "@/components/ui/badge";
+import {
+  C,
+  CodeCard,
+  DocsPageHeader,
+  PolicyFieldList,
+  ProseCard,
+} from "@/components/DocsContent";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  GO_SERVE_WELL_KNOWN,
+  RUST_SERVE_WELL_KNOWN,
+  TS_GENERATE_KEY,
+  TS_SERVE_WELL_KNOWN,
+  TS_SERVER_QUICKSTART,
+} from "@/lib/docs-snippets";
 
 export const Route = createFileRoute("/docs/")({
   component: DocsQuickstartPage,
 });
 
+const NEXT_LINKS = [
+  { to: "/docs/typescript", label: "TypeScript SDK" },
+  { to: "/docs/go", label: "Go SDK" },
+  { to: "/docs/rust", label: "Rust SDK" },
+  { to: "/docs/cli", label: "CLIs & native apps" },
+  { to: "/docs/orgs", label: "Management API & orgs" },
+  { to: "/docs/oidc", label: "Raw protocol" },
+] as const;
+
 function DocsQuickstartPage() {
   return (
     <div className="space-y-6">
-      <div className="space-y-2">
-        <Badge variant="warning">No registration · No secrets</Badge>
-        <h1 className="font-display text-3xl tracking-tight">Quickstart</h1>
-        <p className="text-sm text-muted-foreground leading-relaxed max-w-2xl">
-          Bouncer only has one mode: origin-based OpenID Connect. You never register an app, never
-          manage client secrets, and apps never receive user emails — only a stable, anonymous
-          app-specific user ID (<code className="font-mono font-semibold text-foreground">usr_...</code>).
+      <DocsPageHeader title="Quickstart" badge="No registration · No client secret">
+        <p>
+          Your app is its https origin (<C>https://myapp.com</C>), which is also its OAuth{" "}
+          <C>client_id</C>. Instead of registering, it publishes{" "}
+          <C>/.well-known/bouncer.json</C>: its ML-DSA-65 public key and its policy (waitlist,
+          admins, roles...) encrypted so that only Bouncer can read it. Users get a stable,
+          app-specific ID (<C>usr_...</C>); apps never receive their email.
         </p>
-      </div>
+      </DocsPageHeader>
 
       <CodeCard
-        title="TypeScript server quickstart"
-        description="Install @bouncer/client and start authenticating users immediately."
+        title="1. Generate your origin key"
+        description="One ML-DSA-65 key per app. The seed is the private key: keep it in your secret store, like any credential."
+        code={TS_GENERATE_KEY}
+      />
+
+      <CodeCard
+        title="2. Configure the client and sign users in"
+        description="The SDK signs one client assertion per token request and verifies every id_token. Go and Rust work the same way."
         code={TS_SERVER_QUICKSTART}
       />
 
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base">How your config reaches Bouncer</CardTitle>
-        </CardHeader>
-        <CardContent className="space-y-3 text-sm text-muted-foreground leading-relaxed break-words">
-          <p>
-            1. Your client sends its config (<code className="font-mono text-foreground">waitlist</code>,{" "}
-            <code className="font-mono text-foreground">admins</code>,{" "}
-            <code className="font-mono text-foreground">allowedDomains</code>, roles, ...) in the body of{" "}
-            <code className="font-mono text-foreground">POST /oauth/config</code> and gets back an
-            opaque <code className="font-mono text-foreground">config_id</code>. Bouncer stores the
-            admin emails and domains as sent, so it sees them in plain text; they never appear in
-            URLs.
-          </p>
-          <p>
-            2. <code className="font-mono text-foreground">/oauth/authorize</code> and the device flow
-            carry only the <code className="font-mono text-foreground">config_id</code>. Bouncer
-            enforces that config&apos;s waitlist and roles and signs the{" "}
-            <code className="font-mono text-foreground">config_id</code> into the Post-Quantum
-            ML-DSA-65 <code className="font-mono text-foreground">id_token</code> (and into RFC 8707
-            access tokens).
-          </p>
-          <p>
-            3. <code className="font-mono text-foreground">exchangeCode()</code>,{" "}
-            <code className="font-mono text-foreground">refresh()</code> and the device-login methods
-            verify the signature and that <code className="font-mono text-foreground">claims.config_id</code>{" "}
-            is your client&apos;s own. Anyone can start a login for your origin with a config of their
-            own, so that check is what makes <code className="font-mono text-foreground">role</code>{" "}
-            and <code className="font-mono text-foreground">admin_hash</code> trustworthy.
-          </p>
-        </CardContent>
-      </Card>
+      <ProseCard
+        title="3. Serve /.well-known/bouncer.json"
+        description="The SDK builds the document (public key + sealed policy) and re-seals it when Bouncer rotates its encryption key."
+      >
+        <div className="grid gap-4">
+          <CodeCard title="TypeScript" code={TS_SERVE_WELL_KNOWN} />
+          <CodeCard title="Go (net/http)" code={GO_SERVE_WELL_KNOWN} />
+          <CodeCard title="Rust (axum)" code={RUST_SERVE_WELL_KNOWN} />
+        </div>
+        <p>
+          Bouncer must be able to fetch <C>https://&lt;origin&gt;/.well-known/bouncer.json</C>{" "}
+          directly (a 2xx JSON response, no redirect, at most 64 KiB). It caches the document for
+          its <C>Cache-Control: max-age</C> (clamped to 60–3600 s; the SDKs send 300), so policy
+          changes take effect within that time.
+        </p>
+      </ProseCard>
+
+      <ProseCard title="How it fits together">
+        <p>
+          <strong className="text-foreground">Identity.</strong> The <C>keys</C> in your{" "}
+          <C>bouncer.json</C> are the only proof of your origin: whoever can serve files there
+          speaks for your app, just as they could get a TLS certificate for it.
+        </p>
+        <p>
+          <strong className="text-foreground">Policy.</strong> Your policy is sealed to the
+          ML-KEM-768 key in Bouncer&apos;s JWKS and bound to your origin, so it cannot be read by
+          anyone else or copied to another site. Admin emails stay private.
+        </p>
+        <p>
+          <strong className="text-foreground">Authentication.</strong> Each token request (code
+          exchange, refresh, app token) carries an RFC 7523 client assertion signed with your key.
+          Nothing is signed per API call.
+        </p>
+        <p>
+          <strong className="text-foreground">CLIs.</strong> A binary cannot hold your key, so
+          with <C>native_clients: true</C> it signs in as a public client of your origin (loopback
+          redirect or device code). See <Link to="/docs/cli" className="underline">CLIs &amp; native apps</Link>.
+        </p>
+        <p>
+          <strong className="text-foreground">Management API.</strong> The SDK trades a client
+          assertion for a short-lived app token and calls <C>/api/v1</C> as the app, or for a user
+          via <C>Bouncer-Act-Sub</C>. See{" "}
+          <Link to="/docs/orgs" className="underline">Management API &amp; orgs</Link>.
+        </p>
+      </ProseCard>
+
+      <PolicyFieldList
+        title="Policy fields"
+        description={
+          <>
+            Set them as <C>BouncerClient</C> options (names in parentheses; Go and Rust use the same
+            names in their own casing). Every field is optional.
+          </>
+        }
+      />
+
+      <ProseCard title="Rotating your origin key">
+        <p>
+          Generate a new seed and deploy with it. The key ID is derived from the public key, so it
+          changes too. When an assertion names a key ID Bouncer has not cached, it re-fetches your{" "}
+          <C>bouncer.json</C> (at most once a minute), so the new key works right away.
+        </p>
+        <p>
+          An app token stays valid only while the key that obtained it is still published. Once
+          Bouncer&apos;s cached copy expires, tokens and assertions from the old key are rejected;
+          the SDKs then fetch a new app token. If a seed leaks, replace it at once.
+        </p>
+        <p>
+          <C>keys</C> may list up to 10 keys. When several servers roll over one by one, publish
+          the old and new key side by side until all of them sign with the new one (the SDKs
+          publish the key they sign with, so keep that window short or serve the document
+          yourself).
+        </p>
+      </ProseCard>
 
       <div className="flex flex-wrap gap-2">
-        <Link to="/docs/orgs">
-          <Button variant="outline" size="sm">
-            Organizations &amp; RBAC
-            <ArrowRight className="size-3.5" />
-          </Button>
-        </Link>
-        <Link to="/docs/typescript">
-          <Button variant="outline" size="sm">
-            TypeScript SDK Reference
-            <ArrowRight className="size-3.5" />
-          </Button>
-        </Link>
-        <Link to="/docs/cli">
-          <Button variant="outline" size="sm">
-            CLI &amp; Refresh Tokens
-            <ArrowRight className="size-3.5" />
-          </Button>
-        </Link>
-        <Link to="/docs/go">
-          <Button variant="outline" size="sm">
-            Go Client
-            <ArrowRight className="size-3.5" />
-          </Button>
-        </Link>
-        <Link to="/docs/rust">
-          <Button variant="outline" size="sm">
-            Rust Client
-            <ArrowRight className="size-3.5" />
-          </Button>
-        </Link>
+        {NEXT_LINKS.map((link) => (
+          <Link key={link.to} to={link.to}>
+            <Button variant="outline" size="sm">
+              {link.label}
+              <ArrowRight className="size-3.5" />
+            </Button>
+          </Link>
+        ))}
       </div>
     </div>
   );

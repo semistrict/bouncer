@@ -1,107 +1,68 @@
-import { createServer } from "node:http";
-import { type APIRequestContext, type Page, expect, test } from "@playwright/test";
-import jsQR from "jsqr";
-import { PNG } from "pngjs";
+import type { APIRequestContext, Page } from "@playwright/test";
 import {
   BouncerClient,
-  BouncerError,
+  CLIENT_ASSERTION_TYPE,
   type DeviceAuthorizationResponse,
+  type JwksDocument,
   type TokenResponse,
-  computeBouncerPolicy,
+  base64UrlDecode,
+  findPolicyEncryptionKey,
   generateOriginKeyPair,
   generatePkcePair,
-  hashAdminEmail,
-  signAppAuthToken,
+  signClientAssertion,
   verifyAccessToken,
+  verifyIdToken,
 } from "../packages/client/src";
+import {
+  BASE,
+  SUPERADMIN,
+  clearOutbox,
+  openConsoleApp,
+  readScanQr,
+  signInWithMagicLink,
+  waitForEmail,
+} from "./support/bouncer";
+import { expect, test } from "./support/fixtures";
+import { type TestApp, authorizeInBrowser, signInToApp } from "./support/test-app";
 
-const BASE = "http://localhost:3000";
-const SUPERADMIN = "ramon@echophase.com";
+const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
 
-interface DevEmail {
-  id: string;
-  to: string;
-  subject: string;
-  text: string;
-  html: string;
-  meta: {
-    type?: string;
-    magicLink?: string;
-    code?: string;
-    appName?: string | null;
-    rememberMe?: boolean;
-  } | null;
-  createdAt: number;
-}
-
-async function waitForEmail(
+/** POSTs a form to `/oauth/token` and returns the status and JSON body. */
+async function postToken(
   request: APIRequestContext,
-  email: string,
-  predicate?: (msg: DevEmail) => boolean,
-): Promise<DevEmail> {
-  const deadline = Date.now() + 10_000;
-  while (Date.now() < deadline) {
-    const res = await request.get(`${BASE}/api/dev/outbox?email=${encodeURIComponent(email)}`);
-    if (res.ok()) {
-      const data = (await res.json()) as { messages: DevEmail[] };
-      const found = data.messages.find((m) => (predicate ? predicate(m) : true));
-      if (found) return found;
-    }
-    await new Promise((r) => setTimeout(r, 150));
-  }
-  throw new Error(`Timed out waiting for email to ${email}`);
+  form: Record<string, string>,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const res = await request.post(`${BASE}/oauth/token`, { form });
+  return { status: res.status(), body: (await res.json()) as Record<string, unknown> };
 }
 
-async function clearOutbox(request: APIRequestContext) {
-  await request.delete(`${BASE}/api/dev/outbox`);
+/** The form fields that authenticate `app` with a fresh client assertion signed by its key. */
+async function appAssertion(app: TestApp): Promise<Record<string, string>> {
+  return {
+    client_id: app.origin,
+    client_assertion_type: CLIENT_ASSERTION_TYPE,
+    client_assertion: await signClientAssertion({
+      origin: app.origin,
+      issuer: BASE,
+      originKey: app.client.toConfig().originKey!,
+    }),
+  };
 }
 
-/**
- * Decodes the scan sign-in QR code from the pixels on screen, as a phone camera would.
- * A capture that lands while the code is changing is retried.
- */
-async function readScanQr(page: Page): Promise<string> {
-  const qr = page.getByTestId("scan-login-qr");
-  let url = "";
-  await expect(async () => {
-    const png = PNG.sync.read(await qr.screenshot({ animations: "disabled", timeout: 2_000 }));
-    const decoded = jsQR(new Uint8ClampedArray(png.data), png.width, png.height);
-    expect(decoded?.data).toMatch(/\/scan#t=/);
-    url = decoded!.data;
-  }).toPass({ timeout: 10_000 });
-  return url;
-}
-
-async function signInWithMagicLink(
-  page: Page,
-  request: APIRequestContext,
-  email: string,
-  rememberMe = false,
-) {
-  await clearOutbox(request);
-  await page.goto("/login");
-  await page.locator('form[data-hydrated="true"]').waitFor({ state: "visible" });
-  await page.getByTestId("email-input").fill(email);
-  const checkbox = page.getByTestId("remember-me-checkbox");
-  const isChecked = await checkbox.getAttribute("data-state");
-  if (rememberMe && isChecked !== "checked") {
-    await checkbox.click();
-  } else if (!rememberMe && isChecked === "checked") {
-    await checkbox.click();
-  }
-  await page.getByTestId("send-magic-link-button").click();
-  await expect(page.getByTestId("magic-check-email")).toBeVisible();
-
-  const mail = await waitForEmail(request, email, (m) => m.meta?.type === "magic_link");
-  expect(mail.meta?.magicLink).toBeTruthy();
-  await page.goto(mail.meta!.magicLink!);
-  await page.waitForURL((url) => !url.pathname.startsWith("/magic"));
+/** Calls the management API with a raw bearer token. */
+async function apiGet(request: APIRequestContext, path: string, token?: string) {
+  const res = await request.get(`${BASE}${path}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  return { status: res.status(), body: (await res.json()) as Record<string, unknown> };
 }
 
 test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", () => {
-  test("1. OIDC discovery and Post-Quantum ML-DSA-65 JWKS endpoints", async ({ request }) => {
+  test("1. OIDC discovery, Post-Quantum JWKS (ML-DSA-65 signing + ML-KEM-768 policy encryption), and retired endpoints", async ({
+    request,
+  }) => {
     const discRes = await request.get(`${BASE}/.well-known/openid-configuration`);
-    expect(discRes.ok()).toBeTruthy();
+    expect(discRes.status()).toBe(200);
     const disc = (await discRes.json()) as Record<string, unknown>;
     expect(disc.issuer).toBe(BASE);
     expect(disc.authorization_endpoint).toBe(`${BASE}/oauth/authorize`);
@@ -113,57 +74,54 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     expect(disc.end_session_endpoint).toBe(`${BASE}/oauth/logout`);
     expect(disc.id_token_signing_alg_values_supported).toEqual(["ML-DSA-65"]);
     expect(disc.access_token_signing_alg_values_supported).toEqual(["ML-DSA-65"]);
-    expect(disc.origin_auth_alg_values_supported).toEqual(["ML-DSA-65"]);
     expect(disc.code_challenge_methods_supported).toEqual(["S256"]);
     expect(disc.scopes_supported).toEqual(["openid", "offline_access"]);
     expect(disc.grant_types_supported).toEqual([
       "authorization_code",
       "refresh_token",
       "client_credentials",
-      "urn:ietf:params:oauth:grant-type:device_code",
+      DEVICE_GRANT,
     ]);
     expect(disc.registration_endpoint).toBe(`${BASE}/oauth/register`);
+    // Origin apps authenticate with RFC 7523 private_key_jwt client assertions signed with ML-DSA-65.
     expect(disc.token_endpoint_auth_methods_supported).toEqual([
+      "private_key_jwt",
       "none",
       "client_secret_basic",
       "client_secret_post",
     ]);
+    expect(disc.token_endpoint_auth_signing_alg_values_supported).toEqual(["ML-DSA-65"]);
     expect(disc.client_id_metadata_document_supported).toBe(true);
+    expect(disc).not.toHaveProperty("config_endpoint");
+    expect(disc).not.toHaveProperty("origin_auth_alg_values_supported");
+    expect(disc.claims_supported).toContain("client_auth");
+    for (const retired of ["policy_hash", "config_id", "admin_hash"]) {
+      expect(disc.claims_supported).not.toContain(retired);
+    }
 
-    // RFC 8414 OAuth Authorization Server Metadata
+    // RFC 8414 OAuth Authorization Server Metadata is the same document
     const rfc8414Res = await request.get(`${BASE}/.well-known/oauth-authorization-server`);
-    expect(rfc8414Res.ok()).toBeTruthy();
-    const rfc8414 = (await rfc8414Res.json()) as Record<string, unknown>;
-    expect(rfc8414.issuer).toBe(BASE);
-    expect(rfc8414.authorization_endpoint).toBe(`${BASE}/oauth/authorize`);
-    expect(rfc8414.token_endpoint).toBe(`${BASE}/oauth/token`);
-    expect(rfc8414.registration_endpoint).toBe(`${BASE}/oauth/register`);
-    expect(rfc8414.jwks_uri).toBe(`${BASE}/.well-known/jwks.json`);
-    expect(rfc8414.revocation_endpoint).toBe(`${BASE}/oauth/revoke`);
-    expect(rfc8414.grant_types_supported).toEqual([
-      "authorization_code",
-      "refresh_token",
-      "client_credentials",
-      "urn:ietf:params:oauth:grant-type:device_code",
-    ]);
-    expect(rfc8414.code_challenge_methods_supported).toEqual(["S256"]);
-    expect(rfc8414.token_endpoint_auth_methods_supported).toEqual([
-      "none",
-      "client_secret_basic",
-      "client_secret_post",
-    ]);
-    expect(rfc8414.client_id_metadata_document_supported).toBe(true);
+    expect(rfc8414Res.status()).toBe(200);
+    expect(await rfc8414Res.json()).toEqual(disc);
 
+    // JWKS: one ML-DSA-65 signing key and one ML-KEM-768 key apps seal their policy to
     const jwksRes = await request.get(`${BASE}/.well-known/jwks.json`);
-    expect(jwksRes.ok()).toBeTruthy();
-    const jwks = (await jwksRes.json()) as {
-      keys: Array<{ kty: string; alg: string; pub: string; kid: string }>;
-    };
-    expect(jwks.keys.length).toBeGreaterThanOrEqual(1);
-    expect(jwks.keys[0].kty).toBe("AKP");
-    expect(jwks.keys[0].alg).toBe("ML-DSA-65");
-    expect(jwks.keys[0].pub).toBeTruthy();
-    expect(jwks.keys[0].kid).toBeTruthy();
+    expect(jwksRes.status()).toBe(200);
+    const jwks = (await jwksRes.json()) as JwksDocument;
+    expect(jwks.keys.map((k) => [k.kty, k.alg, k.use])).toEqual([
+      ["AKP", "ML-DSA-65", "sig"],
+      ["AKP", "ML-KEM-768", "enc"],
+    ]);
+    const [sig, enc] = jwks.keys;
+    expect(sig.kid).toMatch(/^key_/);
+    expect(base64UrlDecode(sig.pub)).toHaveLength(1952);
+    expect(enc.kid).toMatch(/^kem_/);
+    expect(base64UrlDecode(enc.pub)).toHaveLength(1184);
+    expect(findPolicyEncryptionKey(jwks)).toEqual(enc);
+
+    // The registered-config and origin-verification endpoints are gone
+    expect((await request.post(`${BASE}/oauth/config`, { data: { origin: "https://x.example.com" } })).status()).toBe(404);
+    expect((await request.get(`${BASE}/api/v1/origin/verify`)).status()).toBe(404);
   });
 
   test("2. Magic link sign-in, session-only cookie, single-use link, and invite-only console gate", async ({
@@ -192,9 +150,8 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     // Cookie must be session-only (expires === -1) when Remember Me is unchecked
     const cookies = await context.cookies(BASE);
     const sessionCookie = cookies.find((c) => c.name === "bouncer_session");
-    expect(sessionCookie).toBeTruthy();
-    expect(sessionCookie!.httpOnly).toBe(true);
-    expect(sessionCookie!.expires).toBe(-1);
+    expect(sessionCookie?.httpOnly).toBe(true);
+    expect(sessionCookie?.expires).toBe(-1);
 
     // Reusing the same magic link must fail
     await page.goto(link);
@@ -230,8 +187,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     // Remember Me cookie must persist ~30 days
     const cookies = await context.cookies(BASE);
     const sessionCookie = cookies.find((c) => c.name === "bouncer_session");
-    expect(sessionCookie).toBeTruthy();
-    expect(sessionCookie!.expires).toBeGreaterThan(Date.now() / 1000 + 25 * 24 * 3600);
+    expect(sessionCookie?.expires).toBeGreaterThan(Date.now() / 1000 + 25 * 24 * 3600);
   });
 
   test("4. Cross-device magic link polling signs in the original tab", async ({
@@ -269,129 +225,114 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
   test("5. Origin-only anonymous login: pairwise sub isolation, no email leaked, open-redirect rejected", async ({
     page,
     request,
+    local,
   }) => {
     const userEmail = `anon-${Date.now()}@example.com`;
     await signInWithMagicLink(page, request, userEmail);
 
-    const originA = "https://alpha.example.com";
-    const originB = "https://beta.example.com";
-    const clientA = new BouncerClient({
-      issuer: BASE,
-      origin: originA,
-      redirectUri: `${originA}/cb`,
-    });
-    const clientB = new BouncerClient({
-      issuer: BASE,
-      origin: originB,
-      redirectUri: `${originB}/cb`,
-    });
-
-    async function completeOAuth(client: BouncerClient) {
-      const authReq = await client.createAuthorizationUrl();
-      let capturedUrl = "";
-      await page.route(`${client.origin}/**`, async (route) => {
-        capturedUrl = route.request().url();
-        await route.fulfill({ status: 200, body: "callback ok" });
-      });
-
-      await page.goto(authReq.url);
-      await page.getByTestId("authorize-continue-button").click();
-      await expect.poll(() => capturedUrl).toContain(`${client.origin}/cb`);
-      await page.unroute(`${client.origin}/**`);
-
-      const cb = new URL(capturedUrl);
-      expect(cb.searchParams.get("state")).toBe(authReq.state);
-      const code = cb.searchParams.get("code")!;
-      // exchangeCode auto-verifies ML-DSA-65 + policy_hash!
-      return client.exchangeCode({ code, codeVerifier: authReq.codeVerifier });
-    }
-
-    const resA = await completeOAuth(clientA);
-    const resB = await completeOAuth(clientB);
+    const appA = await local.app();
+    const appB = await local.app();
+    const resA = await signInToApp(page, appA);
+    const resB = await signInToApp(page, appB);
 
     expect(resA.user.sub).toMatch(/^usr_/);
     expect(resB.user.sub).toMatch(/^usr_/);
     expect(resA.user.sub).not.toBe(resB.user.sub);
-    expect((resA.claims as Record<string, unknown>).email).toBeUndefined();
+    expect(resA.claims.aud).toBe(appA.origin);
+    expect(resB.claims.aud).toBe(appB.origin);
+    expect(resA.claims).not.toHaveProperty("email");
+    // The policy reaches Bouncer only from the app's own origin: nothing to re-check in tokens.
+    for (const retired of ["policy_hash", "config_id", "admin_hash", "client_auth"]) {
+      expect(resA.claims).not.toHaveProperty(retired);
+    }
 
-    const uiA = await clientA.getUserInfo(resA.accessToken);
+    const uiA = await appA.client.getUserInfo(resA.accessToken);
     expect(uiA.sub).toBe(resA.user.sub);
-    expect((uiA as unknown as Record<string, unknown>).email).toBeUndefined();
+    expect(uiA).not.toHaveProperty("email");
 
     // Open-redirect attack: redirect_uri on a different origin must be rejected
-    const badAuth = await clientA.createAuthorizationUrl({
+    const badAuth = await appA.client.createAuthorizationUrl({
       redirectUri: "https://evil.example.com/steal",
     });
     await page.goto(badAuth.url);
-    await expect(page.getByTestId("authorize-invalid")).toBeVisible();
-    await expect(page.getByText(/same origin/i)).toBeVisible();
+    await expect(page.getByTestId("authorize-invalid")).toContainText(
+      "redirect_uri must have the exact same origin as client_id.",
+    );
   });
 
-  test("6. Cryptographic waitlist, hashed admins, approval flow, AND policy tampering rejection", async ({
+  test("6. Sealed policy: waitlist and admins enforced though bouncer.json reveals neither, approval flow, refresh rotation, denial and revocation", async ({
     browser,
     request,
+    local,
   }) => {
     const ts = Date.now();
     const adminEmail = `admin-${ts}@example.com`;
     const memberEmail = `member-${ts}@example.com`;
-    const origin = `https://waitlist-${ts}.example.com`;
-
-    const client = new BouncerClient({
-      issuer: BASE,
-      origin,
-      redirectUri: `${origin}/callback`,
+    const appName = `Waitlist ${ts}`;
+    const app = await local.app({
+      name: appName,
       waitlist: true,
       admins: [adminEmail],
       offlineAccess: true,
     });
 
-    const authReq = await client.createAuthorizationUrl();
-    // Plaintext admin email must NEVER appear in the authorize URL
+    // 1) bouncer.json publishes the origin, its ML-DSA-65 key, and the policy sealed to
+    //    Bouncer's ML-KEM-768 key: no admin email, app name or setting in the clear.
+    const wkRes = await request.get(`${app.origin}/.well-known/bouncer.json`);
+    expect(wkRes.status()).toBe(200);
+    expect(wkRes.headers()["content-type"]).toBe("application/json");
+    expect(wkRes.headers()["cache-control"]).toBe("public, max-age=300");
+    const wkText = await wkRes.text();
+    expect(wkText).not.toContain(adminEmail);
+    expect(wkText).not.toContain(appName);
+    expect(wkText).not.toContain("waitlist");
+    const jwks = (await (await request.get(`${BASE}/.well-known/jwks.json`)).json()) as JwksDocument;
+    expect(JSON.parse(wkText)).toEqual({
+      origin: app.origin,
+      keys: [
+        {
+          kid: await app.kid(),
+          alg: "ML-DSA-65",
+          use: "sig",
+          public_key: expect.stringMatching(/^[A-Za-z0-9_-]{2603}$/),
+        },
+      ],
+      policy: {
+        alg: "ML-KEM-768+A256GCM",
+        kid: findPolicyEncryptionKey(jwks)!.kid,
+        ek: expect.stringMatching(/^[A-Za-z0-9_-]{1451}$/),
+        iv: expect.stringMatching(/^[A-Za-z0-9_-]{16}$/),
+        ct: expect.stringMatching(/^[A-Za-z0-9_-]+$/),
+      },
+    });
+
+    const authReq = await app.client.createAuthorizationUrl();
     expect(authReq.url).not.toContain(adminEmail);
 
     const memberCtx = await browser.newContext();
     const adminCtx = await browser.newContext();
     try {
-      // 1) Regular user tries to sign in -> waitlisted
+      // 2) Regular user tries to sign in -> waitlisted under the sealed policy's name
       const memberPage = await memberCtx.newPage();
       await signInWithMagicLink(memberPage, request, memberEmail);
       await memberPage.goto(authReq.url);
+      await expect(memberPage.getByTestId("waitlist-badge")).toBeVisible();
       await memberPage.getByTestId("authorize-continue-button").click();
-      await expect(memberPage.getByTestId("authorize-waitlisted")).toBeVisible();
+      await expect(memberPage.getByTestId("authorize-waitlisted")).toContainText(
+        `You're on the waitlist for ${appName}`,
+      );
+      expect(app.callbacks()).toEqual([]);
 
-      // 2) Tampering test: attacker strips config_id from authorize URL to try bypassing waitlist
-      const tamperedUrl = new URL(authReq.url);
-      tamperedUrl.searchParams.delete("config_id");
-      let tamperedCbUrl = "";
-      await memberPage.route(`${origin}/**`, async (route) => {
-        tamperedCbUrl = route.request().url();
-        await route.fulfill({ status: 200, body: "tampered cb" });
-      });
-      await memberPage.goto(tamperedUrl.toString());
-      await memberPage.getByTestId("authorize-continue-button").click();
-      await expect.poll(() => tamperedCbUrl).toContain(`${origin}/callback`);
-      await memberPage.unroute(`${origin}/**`);
-
-      const tamperedCode = new URL(tamperedCbUrl).searchParams.get("code")!;
-      // Client MUST automatically reject with config_mismatch!
-      let caughtErr: unknown = null;
-      try {
-        await client.exchangeCode({
-          code: tamperedCode,
-          codeVerifier: authReq.codeVerifier,
-        });
-      } catch (err) {
-        caughtErr = err;
-      }
-      expect(caughtErr).toBeInstanceOf(BouncerError);
-      expect((caughtErr as BouncerError).code).toBe("config_mismatch");
-
-      // 3) Admin signs into Bouncer directly -> automatically matched by hashed admin_hashes!
+      // 3) The admin listed only in the sealed policy signs in as role "admin"
       const adminPage = await adminCtx.newPage();
       await signInWithMagicLink(adminPage, request, adminEmail);
-      await expect(adminPage.getByText(`waitlist-${ts}.example.com`).first()).toBeVisible();
-      await adminPage.getByRole("link", { name: new RegExp(`waitlist-${ts}`) }).first().click();
-      await adminPage.waitForURL(/\/apps\//);
+      const adminAuth = await signInToApp(adminPage, app);
+      expect(adminAuth.user.role).toBe("admin");
+      expect(adminAuth.user.isAdmin).toBe(true);
+
+      // 4) ...and manages the app's waitlist in the Bouncer console
+      await openConsoleApp(adminPage, app.origin);
+      await expect(adminPage.getByRole("heading", { name: appName })).toBeVisible();
       await expect(adminPage.getByTestId(`member-row-${memberEmail}`)).toBeVisible();
 
       await clearOutbox(request);
@@ -405,125 +346,80 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       );
       expect(approvalEmail.subject).toMatch(/approved/i);
 
-      // 4) Approved member retries real authorize URL -> succeeds with verified policy_hash & refreshToken!
-      const authReq2 = await client.createAuthorizationUrl();
-      let goodCbUrl = "";
-      await memberPage.route(`${origin}/**`, async (route) => {
-        goodCbUrl = route.request().url();
-        await route.fulfill({ status: 200, body: "ok" });
-      });
-      await memberPage.goto(authReq2.url);
-      await memberPage.getByTestId("authorize-continue-button").click();
-      await expect.poll(() => goodCbUrl).toContain(`${origin}/callback`);
-      await memberPage.unroute(`${origin}/**`);
-
-      const memberAuth = await client.exchangeCode({
-        code: new URL(goodCbUrl).searchParams.get("code")!,
-        codeVerifier: authReq2.codeVerifier,
-      });
+      // 5) Approved member signs in as "member" with a refresh token
+      const memberAuth = await signInToApp(memberPage, app);
       expect(memberAuth.user.role).toBe("member");
       expect(memberAuth.user.isAdmin).toBe(false);
-      expect(memberAuth.claims.config_id).toBe(authReq2.configId);
-      expect(memberAuth.refreshToken).toBeTruthy();
+      expect(memberAuth.refreshToken).toMatch(/^[A-Za-z0-9_-]{48}$/);
 
-      // 5) Refresh token rotation & single-use enforcement
-      const rotated = await client.refresh({ refreshToken: memberAuth.refreshToken! });
+      // 6) Refresh token rotation & single-use enforcement
+      const rotated = await app.client.refresh({ refreshToken: memberAuth.refreshToken! });
       expect(rotated.user.sub).toBe(memberAuth.user.sub);
-      expect(rotated.refreshToken).toBeTruthy();
+      expect(rotated.refreshToken).toMatch(/^[A-Za-z0-9_-]{48}$/);
       expect(rotated.refreshToken).not.toBe(memberAuth.refreshToken);
-
-      // Old refresh token cannot be reused
       await expect(
-        client.refresh({ refreshToken: memberAuth.refreshToken! }),
+        app.client.refresh({ refreshToken: memberAuth.refreshToken! }),
       ).rejects.toMatchObject({ code: "invalid_grant" });
 
-      // 6) Admin denies member -> future refresh MUST fail immediately with access_denied
+      // 7) Admin denies member -> future refresh MUST fail immediately with access_denied
       await adminPage.getByTestId(`deny-member-${memberEmail}`).click();
       await expect(adminPage.getByTestId(`member-status-${memberEmail}`)).toHaveText("denied");
       await expect(
-        client.refresh({ refreshToken: rotated.refreshToken! }),
+        app.client.refresh({ refreshToken: rotated.refreshToken! }),
       ).rejects.toMatchObject({ code: "access_denied" });
 
-      // 7) Revoking access token invalidates /oauth/userinfo
-      await client.revokeToken(rotated.accessToken);
-      await expect(client.getUserInfo(rotated.accessToken)).rejects.toMatchObject({
+      // 8) Revoking an access token invalidates /oauth/userinfo
+      await app.client.revokeToken(adminAuth.accessToken);
+      await expect(app.client.getUserInfo(adminAuth.accessToken)).rejects.toMatchObject({
         code: "userinfo_failed",
+        status: 401,
       });
-
-      // 8) Admin signing into the app gets role: "admin"
-      const adminAuthReq = await client.createAuthorizationUrl();
-      let adminCbUrl = "";
-      await adminPage.route(`${origin}/**`, async (route) => {
-        adminCbUrl = route.request().url();
-        await route.fulfill({ status: 200, body: "ok" });
-      });
-      await adminPage.goto(adminAuthReq.url);
-      await adminPage.getByTestId("authorize-continue-button").click();
-      await expect.poll(() => adminCbUrl).toContain(`${origin}/callback`);
-      await adminPage.unroute(`${origin}/**`);
-
-      const adminAuth = await client.exchangeCode({
-        code: new URL(adminCbUrl).searchParams.get("code")!,
-        codeVerifier: adminAuthReq.codeVerifier,
-      });
-      expect(adminAuth.user.role).toBe("admin");
-      expect(adminAuth.user.isAdmin).toBe(true);
     } finally {
       await memberCtx.close();
       await adminCtx.close();
     }
   });
 
-  test("7. CLI flows: RFC 8252 localhost loopback ephemeral port AND RFC 8628 Device Code Flow", async ({
+  test("7. Native clients of an origin with native_clients: RFC 8252 loopback redirect on any port and RFC 8628 Device Code Flow, issued as public tokens", async ({
     page,
     request,
+    local,
   }) => {
     const cliEmail = `cli-${Date.now()}@example.com`;
     await signInWithMagicLink(page, request, cliEmail);
 
-    // 7a. Localhost loopback with ephemeral port
-    const loopbackClient = new BouncerClient({
-      issuer: BASE,
-      origin: "http://127.0.0.1",
-      offlineAccess: true,
-    });
-    const ephemeralRedirect = "http://127.0.0.1:54321/callback";
-    const loopReq = await loopbackClient.createAuthorizationUrl({
-      redirectUri: ephemeralRedirect,
-    });
+    const app = await local.app({ name: "CLI Demo", nativeClients: true, offlineAccess: true });
+    // The CLI is the app's public client: same origin, no origin key.
+    const cli = new BouncerClient({ issuer: BASE, origin: app.origin, offlineAccess: true });
 
-    let loopCbUrl = "";
-    await page.route("http://127.0.0.1:54321/**", async (route) => {
-      loopCbUrl = route.request().url();
-      await route.fulfill({ status: 200, body: "cli ok" });
-    });
-    await page.goto(loopReq.url);
-    await page.getByTestId("authorize-continue-button").click();
-    await expect.poll(() => loopCbUrl).toContain(ephemeralRedirect);
-    await page.unroute("http://127.0.0.1:54321/**");
-
-    const loopAuth = await loopbackClient.exchangeCode({
-      code: new URL(loopCbUrl).searchParams.get("code")!,
-      codeVerifier: loopReq.codeVerifier,
-      redirectUri: ephemeralRedirect,
+    // 7a. Loopback redirect to an ephemeral port on another origin than the app
+    const listener = await local.loopback();
+    const redirectUri = `${listener.origin}/callback`;
+    const loop = await authorizeInBrowser(page, cli, listener, { redirectUri });
+    const loopAuth = await cli.exchangeCode({
+      code: loop.code,
+      codeVerifier: loop.codeVerifier,
+      redirectUri,
     });
     expect(loopAuth.user.sub).toMatch(/^usr_/);
-    expect(loopAuth.refreshToken).toBeTruthy();
+    expect(loopAuth.claims.aud).toBe(app.origin);
+    expect(loopAuth.claims.client_auth).toBe("none");
+    expect(loopAuth.refreshToken).toMatch(/^[A-Za-z0-9_-]{48}$/);
+
+    // A public refresh token rotates without a client assertion
+    const loopRefreshed = await cli.refresh({ refreshToken: loopAuth.refreshToken! });
+    expect(loopRefreshed.user.sub).toBe(loopAuth.user.sub);
+    expect(loopRefreshed.claims.client_auth).toBe("none");
+
+    // The web app signs the same user in confidentially: same pairwise sub, no client_auth
+    const webAuth = await signInToApp(page, app);
+    expect(webAuth.user.sub).toBe(loopAuth.user.sub);
+    expect(webAuth.claims).not.toHaveProperty("client_auth");
 
     // 7b. RFC 8628 Device Code Flow
-    const deviceClient = new BouncerClient({
-      issuer: BASE,
-      origin: "https://mycli.example.com",
-      offlineAccess: true,
-    });
-    const device = await deviceClient.startDeviceLogin();
+    const device = await cli.startDeviceLogin();
     expect(device.user_code).toMatch(/^[A-Z0-9]{4}-[A-Z0-9]{4}$/);
-
-    // Start polling in background while user approves in browser
-    const pollPromise = deviceClient.pollDeviceLogin({
-      deviceCode: device.device_code,
-      intervalSec: 0.25,
-    });
+    const pollPromise = cli.pollDeviceLogin({ deviceCode: device.device_code, intervalSec: 1 });
 
     await page.goto(device.verification_uri_complete);
     await expect(page.getByTestId("device-approve-card")).toBeVisible();
@@ -531,9 +427,36 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     await expect(page.getByTestId("device-approved")).toBeVisible();
 
     const deviceAuth = await pollPromise;
-    expect(deviceAuth.user.sub).toMatch(/^usr_/);
-    expect(deviceAuth.refreshToken).toBeTruthy();
-    expect(deviceAuth.claims.aud).toBe("https://mycli.example.com");
+    expect(deviceAuth.user.sub).toBe(loopAuth.user.sub);
+    expect(deviceAuth.refreshToken).toMatch(/^[A-Za-z0-9_-]{48}$/);
+    expect(deviceAuth.claims.aud).toBe(app.origin);
+    expect(deviceAuth.claims.client_auth).toBe("none");
+
+    // 7c. Device flow for the app's own RFC 8707 resource: the at+jwt is marked public too
+    const resource = `${app.origin}/mcp`;
+    const startRes = await request.post(`${BASE}/oauth/device_authorization`, {
+      form: { client_id: app.origin, scope: "openid", resource },
+    });
+    expect(startRes.status()).toBe(200);
+    const start = (await startRes.json()) as DeviceAuthorizationResponse;
+    await page.goto(start.verification_uri_complete);
+    await page.getByTestId("device-approve-button").click();
+    await expect(page.getByTestId("device-approved")).toBeVisible();
+    const tokenRes = await postToken(request, {
+      grant_type: DEVICE_GRANT,
+      device_code: start.device_code,
+      client_id: app.origin,
+    });
+    expect(tokenRes.status).toBe(200);
+    const at = await verifyAccessToken((tokenRes.body as unknown as TokenResponse).access_token, {
+      issuer: BASE,
+      resource,
+    });
+    expect(at.aud).toBe(resource);
+    expect(at.client_id).toBe(app.origin);
+    expect(at.client_auth).toBe("none");
+    expect(at.actor_type).toBe("user");
+    expect(at.sub).toBe(loopAuth.user.sub);
   });
 
   test("8. Multi-page docs, llms.txt/agents.txt, dark mode, mobile 390px layout, zero Cloudflare mentions", async ({
@@ -545,7 +468,8 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       expect(res.ok(), `${txtPath} should return 200`).toBeTruthy();
       const text = await res.text();
       expect(text).toContain("# Bouncer");
-      expect(text).toContain("POST /oauth/config");
+      expect(text).toContain("/.well-known/bouncer.json");
+      expect(text).not.toContain("/oauth/config");
       expect(text.toLowerCase()).not.toContain("cloudflare");
     }
 
@@ -553,7 +477,11 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     expect(fullText).toContain("BouncerClient");
     expect(fullText).toContain("LoginCLI");
     expect(fullText).toContain("bouncer_client");
-    expect(fullText).toContain("policy_hash");
+    expect(fullText).toContain("ML-KEM-768+A256GCM");
+    expect(fullText).toContain("client_assertion");
+    for (const retired of ["policy_hash", "config_id", "admin_hash", "Bouncer-PQ", "bouncer_policy"]) {
+      expect(fullText).not.toContain(retired);
+    }
 
     const docRoutes = [
       "/docs",
@@ -681,9 +609,8 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
 
       const laptopCookies = await laptopCtx.cookies(BASE);
       const sessionCookie = laptopCookies.find((c) => c.name === "bouncer_session");
-      expect(sessionCookie).toBeTruthy();
-      expect(sessionCookie!.httpOnly).toBe(true);
-      expect(sessionCookie!.expires).toBeGreaterThan(Date.now() / 1000 + 25 * 24 * 3600);
+      expect(sessionCookie?.httpOnly).toBe(true);
+      expect(sessionCookie?.expires).toBeGreaterThan(Date.now() / 1000 + 25 * 24 * 3600);
     } finally {
       await laptopCtx.close();
       await phoneCtx.close();
@@ -727,38 +654,29 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     }
   });
 
-  test("10. Rate limiting by IP address and normalized redirect_uri returns 429 with Retry-After", async ({
+  test("10. Rate limiting by IP address, normalized redirect_uri, and the management API bucket returns 429 with Retry-After", async ({
     request,
   }) => {
     const ts = Date.now();
     const redirectBase = `https://rl-${ts}.example.com/auth/callback`;
     const ipOctet = Math.floor(Math.random() * 200) + 10;
+    const limited = (ip: string) => ({
+      "cf-connecting-ip": ip,
+      "x-bouncer-enforce-ratelimit": "1",
+      "x-bouncer-test-limit": "3",
+    });
 
     // 10a. Per-redirect_uri limit: vary IP & query params so ONLY redirect_uri bucket triggers 429
     for (let i = 0; i < 3; i++) {
       const res = await request.get(
         `${BASE}/oauth/authorize?client_id=https://rl-${ts}.example.com&redirect_uri=${encodeURIComponent(`${redirectBase}?attempt=${i}`)}`,
-        {
-          maxRedirects: 0,
-          headers: {
-            "cf-connecting-ip": `198.51.${ipOctet}.${i + 1}`,
-            "x-bouncer-enforce-ratelimit": "1",
-            "x-bouncer-test-limit": "3",
-          },
-        },
+        { maxRedirects: 0, headers: limited(`198.51.${ipOctet}.${i + 1}`) },
       );
       expect(res.status()).toBe(302);
     }
     const blockedRedir = await request.get(
       `${BASE}/oauth/authorize?client_id=https://rl-${ts}.example.com&redirect_uri=${encodeURIComponent(`${redirectBase}?attempt=4`)}`,
-      {
-        maxRedirects: 0,
-        headers: {
-          "cf-connecting-ip": `198.51.${ipOctet}.99`,
-          "x-bouncer-enforce-ratelimit": "1",
-          "x-bouncer-test-limit": "3",
-        },
-      },
+      { maxRedirects: 0, headers: limited(`198.51.${ipOctet}.99`) },
     );
     expect(blockedRedir.status()).toBe(429);
     expect(Number(blockedRedir.headers()["retry-after"])).toBeGreaterThan(0);
@@ -769,11 +687,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     const sharedIp = `203.0.${ipOctet}.${(ts % 200) + 10}`;
     for (let i = 0; i < 3; i++) {
       const res = await request.post(`${BASE}/oauth/token`, {
-        headers: {
-          "cf-connecting-ip": sharedIp,
-          "x-bouncer-enforce-ratelimit": "1",
-          "x-bouncer-test-limit": "3",
-        },
+        headers: limited(sharedIp),
         form: {
           grant_type: "refresh_token",
           refresh_token: `invalid_${i}`,
@@ -783,11 +697,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       expect(res.status()).toBe(400);
     }
     const blockedIp = await request.post(`${BASE}/oauth/token`, {
-      headers: {
-        "cf-connecting-ip": sharedIp,
-        "x-bouncer-enforce-ratelimit": "1",
-        "x-bouncer-test-limit": "3",
-      },
+      headers: limited(sharedIp),
       form: {
         grant_type: "refresh_token",
         refresh_token: "invalid_blocked",
@@ -796,24 +706,31 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     });
     expect(blockedIp.status()).toBe(429);
     expect(Number(blockedIp.headers()["retry-after"])).toBeGreaterThan(0);
+
+    // 10c. The management API has its own per-IP bucket, counted before authentication
+    const apiIp = `192.0.${ipOctet}.${(ts % 200) + 10}`;
+    for (let i = 0; i < 3; i++) {
+      const res = await request.get(`${BASE}/api/v1/orgs`, { headers: limited(apiIp) });
+      expect(res.status()).toBe(401);
+    }
+    const blockedApi = await request.get(`${BASE}/api/v1/orgs`, { headers: limited(apiIp) });
+    expect(blockedApi.status()).toBe(429);
+    expect(Number(blockedApi.headers()["retry-after"])).toBeGreaterThan(0);
+    expect(((await blockedApi.json()) as { error: string }).error).toBe("rate_limit_exceeded");
   });
 
-  test("11. Organizations, RBAC, custom org-* roles, invitations, JIT domain auto-join, org picker, and refresh org switching", async ({
+  test("11. Organizations, RBAC, custom org-* roles, invitations, JIT domain auto-join, org picker, and refresh org switching (management API acting for users)", async ({
     browser,
     request,
+    local,
   }) => {
     const ts = Date.now();
-    const origin = `https://orgs-${ts}.example.com`;
-    const redirectUri = `${origin}/auth/callback`;
     const aliceEmail = `alice-${ts}@founder.test`;
     const bobEmail = `bob-${ts}@partner.test`;
     const carolEmail = `carol-${ts}@acme-${ts}.test`;
     const acmeDomain = `acme-${ts}.test`;
 
-    const client = new BouncerClient({
-      issuer: BASE,
-      origin,
-      redirectUri,
+    const app = await local.app({
       admins: [aliceEmail],
       orgs: true,
       defaultRole: "member",
@@ -825,31 +742,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
         member: ["posts:read"],
       },
     });
-
-    async function runAuthorize(
-      page: Page,
-      opts: { organizationId?: string; pickOrgId?: string } = {},
-    ) {
-      const authReq = await client.createAuthorizationUrl({
-        organizationId: opts.organizationId,
-      });
-      await page.route(`${origin}/**`, (route) =>
-        route.fulfill({ status: 200, contentType: "text/plain", body: "ok" }),
-      );
-      await page.goto(authReq.url);
-      await expect(page.getByTestId("authorize-card")).toBeVisible();
-      if (opts.pickOrgId) {
-        await expect(page.getByTestId("org-picker")).toBeVisible();
-        await page.getByTestId(`org-option-${opts.pickOrgId}`).click();
-      }
-      await page.getByTestId("authorize-continue-button").click();
-      await page.waitForURL((u) => u.origin === origin);
-      const callbackUrl = new URL(page.url());
-      expect(callbackUrl.searchParams.get("state")).toBe(authReq.state);
-      const code = callbackUrl.searchParams.get("code")!;
-      expect(code).toBeTruthy();
-      return client.exchangeCode({ code, codeVerifier: authReq.codeVerifier });
-    }
+    const client = app.client;
 
     const aliceCtx = await browser.newContext();
     const bobCtx = await browser.newContext();
@@ -858,58 +751,65 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       // 1) Alice signs in with 0 orgs (onboarding state: no org_id yet)
       const alicePage = await aliceCtx.newPage();
       await signInWithMagicLink(alicePage, request, aliceEmail);
-      const aliceAuth = await runAuthorize(alicePage);
+      const aliceAuth = await signInToApp(alicePage, app);
       expect(aliceAuth.user.orgId).toBeUndefined();
-      expect(aliceAuth.refreshToken).toBeTruthy();
+      const asAlice = { actSub: aliceAuth.user.sub };
 
-      // 2) Alice creates Org 1 (Acme with JIT auto_join_domains) and Org 2 (Beta)
-      const org1 = await client.createOrg(aliceAuth.accessToken, {
-        name: "Acme Corp",
-        domains: [acmeDomain],
-        auto_join_domains: true,
-        metadata: { tier: "enterprise" },
-      });
+      // 2) The app, acting for Alice, creates Org 1 (Acme with JIT auto_join_domains) and Org 2 (Beta)
+      const org1 = await client.createOrg(
+        {
+          name: "Acme Corp",
+          domains: [acmeDomain],
+          auto_join_domains: true,
+          metadata: { tier: "enterprise" },
+        },
+        asAlice,
+      );
       expect(org1.id).toMatch(/^org_/);
       expect(org1.domains).toEqual([acmeDomain]);
       expect(org1.auto_join_domains).toBe(true);
+      // The acting user becomes the org's admin
+      expect(org1.membership?.roles).toEqual([{ slug: "admin" }]);
 
-      const org2 = await client.createOrg(aliceAuth.accessToken, {
-        name: "Beta Labs",
-      });
+      const org2 = await client.createOrg({ name: "Beta Labs" }, asAlice);
       expect(org2.id).toMatch(/^org_/);
 
-      // Verify Alice can list her 2 orgs
-      const aliceOrgs = await client.listOrgs(aliceAuth.accessToken);
+      // Alice's orgs, and the app-wide list (no acting user) holds the same two orgs
+      const aliceOrgs = await client.listOrgs(asAlice);
       expect(aliceOrgs.map((o) => o.organization.id).sort()).toEqual([org1.id, org2.id].sort());
+      const appOrgs = await client.listOrgs();
+      expect(appOrgs.map((o) => o.organization.id).sort()).toEqual([org1.id, org2.id].sort());
+      expect(appOrgs.map((o) => o.membership)).toEqual([null, null]);
 
       // 3) Alice creates an org-scoped custom role ("org-billing-auditor") on Org 1
-      const billingRole = await client.upsertOrgRole(aliceAuth.accessToken, org1.id, {
-        slug: "billing-auditor", // server auto-prefixes with "org-"
-        name: "Billing Auditor",
-        permissions: ["billing:read"],
-      });
+      const billingRole = await client.upsertOrgRole(
+        org1.id,
+        { slug: "billing-auditor", name: "Billing Auditor", permissions: ["billing:read"] },
+        asAlice,
+      );
       expect(billingRole.slug).toBe("org-billing-auditor");
       expect(billingRole.type).toBe("organization");
 
-      const rolesList = await client.listOrgRoles(aliceAuth.accessToken, org1.id);
+      const rolesList = await client.listOrgRoles(org1.id, asAlice);
       expect(rolesList.multiple_roles).toBe(true);
-      expect(rolesList.roles.some((r) => r.slug === "editor" && r.type === "environment")).toBe(true);
+      expect(rolesList.roles.filter((r) => r.slug === "editor").map((r) => r.type)).toEqual([
+        "environment",
+      ]);
       expect(
-        rolesList.roles.some((r) => r.slug === "org-billing-auditor" && r.type === "organization"),
-      ).toBe(true);
+        rolesList.roles.filter((r) => r.slug === "org-billing-auditor").map((r) => r.type),
+      ).toEqual(["organization"]);
 
       // 4) Alice invites Bob to Org 1 with multiple roles: ["editor", "org-billing-auditor"]
       await clearOutbox(request);
-      const invitation = await client.createOrgInvitation(aliceAuth.accessToken, org1.id, {
-        email: bobEmail,
-        role_slugs: ["editor", "org-billing-auditor"],
-      });
+      const invitation = await client.createOrgInvitation(
+        org1.id,
+        { email: bobEmail, role_slugs: ["editor", "org-billing-auditor"] },
+        asAlice,
+      );
       expect(invitation.state).toBe("pending");
-      expect(invitation.invited_hint).not.toBe(bobEmail);
-      expect(invitation.invited_hint).toContain("@partner.test");
+      expect(invitation.invited_hint).toBe(`bo***@partner.test`);
       expect(invitation.accept_invitation_url).toContain("/invite?token=");
 
-      // Verify invitation email arrived in dev outbox
       const inviteMail = await waitForEmail(
         request,
         bobEmail,
@@ -926,34 +826,46 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       await expect(bobPage.getByTestId("invite-accepted-card")).toBeVisible();
 
       // 6) Bob signs into the app (has 1 org -> auto-selected without picker!)
-      const bobAuth1 = await runAuthorize(bobPage);
+      const bobAuth1 = await signInToApp(bobPage, app);
       expect(bobAuth1.user.orgId).toBe(org1.id);
       expect(bobAuth1.user.orgName).toBe("Acme Corp");
       expect(bobAuth1.user.roles).toEqual(["editor", "org-billing-auditor"]);
       expect(bobAuth1.user.permissions).toEqual(["billing:read", "posts:read", "posts:write"]);
       expect(bobAuth1.user.isAdmin).toBe(false);
 
-      // Verify /oauth/userinfo matches verified claims and never leaks email
+      // /oauth/userinfo matches verified claims and never leaks email
       const bobInfo = await client.getUserInfo(bobAuth1.accessToken);
       expect(bobInfo.org_id).toBe(org1.id);
       expect(bobInfo.org_name).toBe("Acme Corp");
       expect(bobInfo.permissions).toEqual(["billing:read", "posts:read", "posts:write"]);
       expect(JSON.stringify(bobInfo)).not.toContain(bobEmail);
 
-      // Verify listOrgMembers returns pairwise user_sub and ZERO raw emails
-      const members = await client.listOrgMembers(aliceAuth.accessToken, org1.id);
-      expect(members).toHaveLength(2);
-      const bobMember = members.find((m) => m.user_sub === bobAuth1.user.sub);
-      expect(bobMember).toBeTruthy();
+      // listOrgMembers returns pairwise user_sub and ZERO raw emails
+      const members = await client.listOrgMembers(org1.id, asAlice);
+      expect(members.map((m) => m.user_sub).sort()).toEqual(
+        [aliceAuth.user.sub, bobAuth1.user.sub].sort(),
+      );
+      const bobMember = members.find((m) => m.user_sub === bobAuth1.user.sub)!;
       expect(JSON.stringify(members)).not.toContain(bobEmail);
       expect(JSON.stringify(members)).not.toContain(aliceEmail);
 
-      // 7) Alice adds Bob to Org 2 as "member" -> Bob now has 2 orgs -> Org Picker appears!
-      await client.addOrgMember(aliceAuth.accessToken, org2.id, {
-        email: bobEmail,
-        role_slug: "member",
+      // Acting for Bob, the app has only Bob's org permissions: he cannot manage members
+      await expect(
+        client.addOrgMember(org1.id, { email: carolEmail }, { actSub: bobAuth1.user.sub }),
+      ).rejects.toMatchObject({
+        status: 403,
+        code: "forbidden",
+        message: 'Missing required permission "org:members:manage" in this organization',
       });
-      const bobAuth2 = await runAuthorize(bobPage, { pickOrgId: org2.id });
+      await expect(client.getOrg(org2.id, { actSub: bobAuth1.user.sub })).rejects.toMatchObject({
+        status: 403,
+        code: "forbidden",
+        message: "You are not an active member of this organization",
+      });
+
+      // 7) Alice adds Bob to Org 2 as "member" -> Bob now has 2 orgs -> Org Picker appears!
+      await client.addOrgMember(org2.id, { email: bobEmail, role_slug: "member" }, asAlice);
+      const bobAuth2 = await signInToApp(bobPage, app, { pickOrgId: org2.id });
       expect(bobAuth2.user.orgId).toBe(org2.id);
       expect(bobAuth2.user.orgName).toBe("Beta Labs");
       expect(bobAuth2.user.roles).toEqual(["member"]);
@@ -969,14 +881,12 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       expect(bobSwitched.user.permissions).toEqual(["billing:read", "posts:read", "posts:write"]);
 
       // Context memory: refreshing again WITHOUT organizationId remembers Org 1!
-      const bobRemembered = await client.refresh({
-        refreshToken: bobSwitched.refreshToken!,
-      });
+      const bobRemembered = await client.refresh({ refreshToken: bobSwitched.refreshToken! });
       expect(bobRemembered.user.orgId).toBe(org1.id);
       expect(bobRemembered.user.roles).toEqual(["editor", "org-billing-auditor"]);
 
       // 9) Deleting custom role "org-billing-auditor" strips it cleanly from Bob on next refresh
-      await client.deleteOrgRole(aliceAuth.accessToken, org1.id, "org-billing-auditor");
+      await client.deleteOrgRole(org1.id, "org-billing-auditor", asAlice);
       const bobAfterRoleDelete = await client.refresh({
         refreshToken: bobRemembered.refreshToken!,
       });
@@ -984,9 +894,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       expect(bobAfterRoleDelete.user.permissions).toEqual(["posts:read", "posts:write"]);
 
       // 10) Deactivating Bob's membership ("inactive") immediately blocks refresh with access_denied
-      await client.updateOrgMember(aliceAuth.accessToken, org1.id, bobMember!.id, {
-        status: "inactive",
-      });
+      await client.updateOrgMember(org1.id, bobMember.id, { status: "inactive" }, asAlice);
       await expect(
         client.refresh({ refreshToken: bobAfterRoleDelete.refreshToken! }),
       ).rejects.toMatchObject({ code: "access_denied" });
@@ -994,7 +902,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       // 11) JIT Domain Auto-Join: Carol (@acme-<ts>.test) signs into app -> automatically joins Org 1!
       const carolPage = await carolCtx.newPage();
       await signInWithMagicLink(carolPage, request, carolEmail);
-      const carolAuth = await runAuthorize(carolPage);
+      const carolAuth = await signInToApp(carolPage, app);
       expect(carolAuth.user.orgId).toBe(org1.id);
       expect(carolAuth.user.orgName).toBe("Acme Corp");
       expect(carolAuth.user.roles).toEqual(["member"]);
@@ -1009,65 +917,42 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
   test("12. Waitlist allowedDomains auto-bypass AND waitlistMode: 'app' passthrough vs 'bouncer' hosted queue", async ({
     browser,
     request,
+    local,
   }) => {
     const ts = Date.now();
-    const origin = `https://queue-${ts}.example.com`;
-    const redirectUri = `${origin}/auth/callback`;
     const adminEmail = `owner-${ts}@founder.test`;
     const fastDomain = `vip-${ts}.test`;
     const vipEmail = `vip-user@${fastDomain}`;
     const queuedEmail = `queued-${ts}@public.test`;
 
-    // Client with waitlist + allowedDomains + waitlistMode: "app"
-    const appModeClient = new BouncerClient({
-      issuer: BASE,
-      origin,
-      redirectUri,
+    const appModeApp = await local.app({
       waitlist: true,
       admins: [adminEmail],
       allowedDomains: [fastDomain],
       waitlistMode: "app",
       offlineAccess: true,
     });
-
-    // Client with waitlist + waitlistMode: "bouncer" (default)
-    const hostedModeClient = new BouncerClient({
-      issuer: BASE,
-      origin: `https://hosted-queue-${ts}.example.com`,
-      redirectUri: `https://hosted-queue-${ts}.example.com/cb`,
+    const hostedModeApp = await local.app({
       waitlist: true,
       admins: [adminEmail],
       allowedDomains: [fastDomain],
       waitlistMode: "bouncer",
     });
 
-    async function authorizeAndExchange(page: Page, client: BouncerClient) {
-      const req = await client.createAuthorizationUrl();
-      await page.route(`${client.origin}/**`, (route) =>
-        route.fulfill({ status: 200, contentType: "text/plain", body: "ok" }),
-      );
-      await page.goto(req.url);
-      await expect(page.getByTestId("authorize-card")).toBeVisible();
-      await page.getByTestId("authorize-continue-button").click();
-      await page.waitForURL((u) => u.origin === client.origin);
-      const cb = new URL(page.url());
-      return client.exchangeCode({ code: cb.searchParams.get("code")!, codeVerifier: req.codeVerifier });
-    }
-
     const adminCtx = await browser.newContext();
     const vipCtx = await browser.newContext();
     const queuedCtx = await browser.newContext();
     try {
-      // 1) VIP domain user skips the waitlist queue automatically in BOTH modes (role: "member", waitlisted: false)
+      // 1) VIP domain user skips the waitlist queue automatically in BOTH modes
       const vipPage = await vipCtx.newPage();
       await signInWithMagicLink(vipPage, request, vipEmail);
 
-      const vipAuth = await authorizeAndExchange(vipPage, appModeClient);
+      const vipAuth = await signInToApp(vipPage, appModeApp);
       expect(vipAuth.user.role).toBe("member");
       expect(vipAuth.user.isAdmin).toBe(false);
       expect(vipAuth.user.waitlisted).toBe(false);
 
-      const vipHostedAuth = await authorizeAndExchange(vipPage, hostedModeClient);
+      const vipHostedAuth = await signInToApp(vipPage, hostedModeApp);
       expect(vipHostedAuth.user.role).toBe("member");
       expect(vipHostedAuth.user.waitlisted).toBe(false);
 
@@ -1075,39 +960,43 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       const queuedPage = await queuedCtx.newPage();
       await signInWithMagicLink(queuedPage, request, queuedEmail);
 
-      const hostedReq = await hostedModeClient.createAuthorizationUrl();
+      const hostedReq = await hostedModeApp.client.createAuthorizationUrl();
       await queuedPage.goto(hostedReq.url);
       await expect(queuedPage.getByTestId("authorize-card")).toBeVisible();
       await queuedPage.getByTestId("authorize-continue-button").click();
       await expect(queuedPage.getByTestId("authorize-waitlisted")).toBeVisible();
+      expect(hostedModeApp.callbacks()).toHaveLength(1); // only the VIP's
 
       // 3) Same public user under waitlistMode: "app" IS returned authenticated with waitlisted: true!
-      const queuedAuth = await authorizeAndExchange(queuedPage, appModeClient);
+      const queuedAuth = await signInToApp(queuedPage, appModeApp);
       expect(queuedAuth.user.sub).toMatch(/^usr_/);
       expect(queuedAuth.user.waitlisted).toBe(true);
       expect(queuedAuth.claims.waitlisted).toBe(true);
-      expect(queuedAuth.refreshToken).toBeTruthy();
+      expect(queuedAuth.refreshToken).toMatch(/^[A-Za-z0-9_-]{48}$/);
 
-      // /oauth/userinfo also reflects waitlisted: true, while org API rejects waitlisted user with 403
-      const queuedInfo = await appModeClient.getUserInfo(queuedAuth.accessToken);
+      // /oauth/userinfo reflects waitlisted: true, and the management API refuses to act for them
+      const queuedInfo = await appModeApp.client.getUserInfo(queuedAuth.accessToken);
       expect(queuedInfo.waitlisted).toBe(true);
-      await expect(appModeClient.listOrgs(queuedAuth.accessToken)).rejects.toMatchObject({
+      await expect(
+        appModeApp.client.listOrgs({ actSub: queuedAuth.user.sub }),
+      ).rejects.toMatchObject({
         status: 403,
+        code: "forbidden",
+        message: "The acting user is waitlisted for this app",
       });
 
       // Refresh while still queued succeeds and keeps waitlisted: true
-      const stillQueued = await appModeClient.refresh({ refreshToken: queuedAuth.refreshToken! });
+      const stillQueued = await appModeApp.client.refresh({
+        refreshToken: queuedAuth.refreshToken!,
+      });
       expect(stillQueued.user.waitlisted).toBe(true);
 
       // 4) Admin signs in, approves the queued user in Bouncer console, AND explicitly denies the VIP user
       const adminPage = await adminCtx.newPage();
       await signInWithMagicLink(adminPage, request, adminEmail);
-      await authorizeAndExchange(adminPage, appModeClient);
-      await adminPage.goto(`${BASE}/`);
-      const appCardText = adminPage.getByText(origin, { exact: true });
-      await expect(appCardText).toBeVisible();
-      await appCardText.click();
-      await adminPage.waitForURL(/\/apps\//);
+      const adminAuth = await signInToApp(adminPage, appModeApp);
+      expect(adminAuth.user.role).toBe("admin");
+      await openConsoleApp(adminPage, appModeApp.origin);
 
       await expect(adminPage.getByTestId(`member-row-${queuedEmail}`)).toBeVisible();
       await adminPage.getByTestId(`approve-member-${queuedEmail}`).click();
@@ -1119,14 +1008,16 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       await expect(adminPage.getByTestId(`member-status-${vipEmail}`)).toHaveText("denied");
 
       // 5) Queued user refreshes -> immediately flips to waitlisted: false!
-      const nowApproved = await appModeClient.refresh({ refreshToken: stillQueued.refreshToken! });
+      const nowApproved = await appModeApp.client.refresh({
+        refreshToken: stillQueued.refreshToken!,
+      });
       expect(nowApproved.user.waitlisted).toBe(false);
-      const approvedInfo = await appModeClient.getUserInfo(nowApproved.accessToken);
+      const approvedInfo = await appModeApp.client.getUserInfo(nowApproved.accessToken);
       expect(approvedInfo.waitlisted).toBe(false);
 
       // 6) Explicitly denied VIP user is blocked on refresh with access_denied despite matching allowedDomains
       await expect(
-        appModeClient.refresh({ refreshToken: vipAuth.refreshToken! }),
+        appModeApp.client.refresh({ refreshToken: vipAuth.refreshToken! }),
       ).rejects.toMatchObject({ code: "access_denied" });
     } finally {
       await adminCtx.close();
@@ -1135,227 +1026,190 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     }
   });
 
-  test("13. Server-side config_id: cached config IDs, severe creation rate limit, zero token breakage on config changes, and tamper rejection", async ({
-    browser,
+  test("13. Origin client authentication: code exchange and refresh need a client assertion from a published key, a sealed policy only opens for its own origin, and the origin must publish bouncer.json", async ({
+    page,
     request,
+    local,
   }) => {
     const ts = Date.now();
-    const origin = `https://cfg-${ts}.example.com`;
-    const redirectUri = `${origin}/cb`;
-    const aliceEmail = `alice-${ts}@corp.test`;
-    const bobEmail = `bob-${ts}@corp.test`;
-    const memberEmail = `member-${ts}@corp.test`;
-    const malloryEmail = `mallory-${ts}@evil.test`;
+    const userEmail = `assert-${ts}@example.com`;
+    await signInWithMagicLink(page, request, userEmail);
 
-    // 13a) POST /oauth/config idempotency + severe rate limit on NEW config creation
-    const ipOctet = Math.floor(Math.random() * 200) + 10;
-    const rlIp = `198.51.${ipOctet}.77`;
-    const cfgPayload = { origin: `https://rl-cfg-${ts}.example.com`, waitlist: true, admins: [aliceEmail] };
+    const app = await local.app({ offlineAccess: true });
+    const { code, codeVerifier, redirectUri } = await authorizeInBrowser(page, app.client, app);
+    const exchange = {
+      grant_type: "authorization_code",
+      code,
+      code_verifier: codeVerifier,
+      redirect_uri: redirectUri,
+      client_id: app.origin,
+    };
+    const assertionRequired = {
+      status: 401,
+      body: {
+        error: "invalid_client",
+        error_description:
+          "Client authentication required: send a private_key_jwt client_assertion signed with a key from your /.well-known/bouncer.json",
+      },
+    };
 
-    const firstCreate = await request.post(`${BASE}/oauth/config`, {
-      data: cfgPayload,
-      headers: {
-        "cf-connecting-ip": rlIp,
-        "x-bouncer-enforce-ratelimit": "1",
-        "x-bouncer-test-limit": "2",
+    // 1) No client authentication: the code alone (even with PKCE) is not enough
+    expect(await postToken(request, exchange)).toEqual(assertionRequired);
+
+    // 2) An assertion signed with another key under the published kid
+    const forged = await signClientAssertion({
+      origin: app.origin,
+      issuer: BASE,
+      originKey: { seed: (await generateOriginKeyPair()).seed, kid: await app.kid() },
+    });
+    expect(
+      await postToken(request, {
+        ...exchange,
+        client_assertion_type: CLIENT_ASSERTION_TYPE,
+        client_assertion: forged,
+      }),
+    ).toEqual({
+      status: 401,
+      body: { error: "invalid_client", error_description: "client_assertion signature is invalid" },
+    });
+
+    // 3) A client secret is not an origin's credential
+    expect(await postToken(request, { ...exchange, client_secret: "bcs_guess" })).toEqual({
+      status: 401,
+      body: {
+        error: "invalid_client",
+        error_description: "Origin clients authenticate with private_key_jwt, not a client secret",
       },
     });
-    expect(firstCreate.status()).toBe(201);
-    const firstJson = (await firstCreate.json()) as { config_id: string; created: boolean };
-    expect(firstJson.config_id).toMatch(/^cfg_/);
-    expect(firstJson.created).toBe(true);
 
-    // Repeating the exact same config returns 200 (cache hit) and does NOT consume creation quota!
-    for (let i = 0; i < 3; i++) {
-      const hit = await request.post(`${BASE}/oauth/config`, {
-        data: cfgPayload,
-        headers: {
-          "cf-connecting-ip": rlIp,
-          "x-bouncer-enforce-ratelimit": "1",
-          "x-bouncer-test-limit": "2",
-        },
-      });
-      expect(hit.status()).toBe(200);
-      const hitJson = (await hit.json()) as { config_id: string; created: boolean };
-      expect(hitJson.config_id).toBe(firstJson.config_id);
-      expect(hitJson.created).toBe(false);
-    }
-
-    // Creating a 2nd NEW config succeeds, 3rd NEW config hits 429 rate limit!
-    const secondCreate = await request.post(`${BASE}/oauth/config`, {
-      data: { ...cfgPayload, admins: [aliceEmail, bobEmail] },
-      headers: {
-        "cf-connecting-ip": rlIp,
-        "x-bouncer-enforce-ratelimit": "1",
-        "x-bouncer-test-limit": "2",
+    // 4) Two authentication methods at once
+    expect(
+      await postToken(request, {
+        ...exchange,
+        ...(await appAssertion(app)),
+        client_secret: "bcs_guess",
+      }),
+    ).toEqual({
+      status: 400,
+      body: {
+        error: "invalid_request",
+        error_description: "Use exactly one client authentication method",
       },
     });
-    expect(secondCreate.status()).toBe(201);
 
-    const thirdCreate = await request.post(`${BASE}/oauth/config`, {
-      data: { ...cfgPayload, admins: [aliceEmail, bobEmail, memberEmail] },
-      headers: {
-        "cf-connecting-ip": rlIp,
-        "x-bouncer-enforce-ratelimit": "1",
-        "x-bouncer-test-limit": "2",
-      },
+    // 5) Failed attempts did not consume the code: the app's own exchange succeeds
+    const auth = await app.client.exchangeCode({ code, codeVerifier });
+    expect(auth.claims.aud).toBe(app.origin);
+    expect(auth.refreshToken).toMatch(/^[A-Za-z0-9_-]{48}$/);
+
+    // 6) A confidentially issued refresh token needs the assertion too, and an
+    //    unauthenticated attempt does not burn it
+    expect(
+      await postToken(request, {
+        grant_type: "refresh_token",
+        refresh_token: auth.refreshToken!,
+        client_id: app.origin,
+      }),
+    ).toEqual(assertionRequired);
+    const refreshed = await app.client.refresh({ refreshToken: auth.refreshToken! });
+    expect(refreshed.user.sub).toBe(auth.user.sub);
+
+    // 7) A sealed policy copied into another origin's bouncer.json does not open there
+    const victim = await local.app({ waitlist: true, admins: [`owner-${ts}@example.com`] });
+    const copycat = await local.app();
+    copycat.serveDocument({
+      ...(await copycat.wellKnownDocument()),
+      policy: (await victim.wellKnownDocument()).policy,
     });
-    expect(thirdCreate.status()).toBe(429);
-    expect(Number(thirdCreate.headers()["retry-after"])).toBeGreaterThan(0);
-
-    // 13b) Seamless config updates without breaking existing tokens
-    const clientV1 = new BouncerClient({
-      issuer: BASE,
-      origin,
-      redirectUri,
-      waitlist: false,
-      admins: [aliceEmail],
-      offlineAccess: true,
+    await page.goto((await copycat.client.createAuthorizationUrl()).url);
+    await expect(page.getByTestId("authorize-invalid")).toContainText("invalid_client");
+    await expect(page.getByTestId("authorize-invalid")).toContainText(
+      `${copycat.origin}/.well-known/bouncer.json: policy is invalid`,
+    );
+    await expect(copycat.client.getAppToken()).rejects.toMatchObject({
+      code: "invalid_client",
+      status: 401,
     });
-    const clientV2 = new BouncerClient({
-      issuer: BASE,
-      origin,
-      redirectUri,
-      waitlist: false,
-      admins: [aliceEmail, bobEmail],
-      allowedDomains: ["partner.test"],
-      offlineAccess: true,
-    });
-    const malloryClient = new BouncerClient({
-      issuer: BASE,
-      origin,
-      redirectUri,
-      waitlist: false,
-      admins: [malloryEmail],
-      offlineAccess: true,
-    });
+    // ...while it still opens (and is enforced) for the origin it was sealed for
+    await page.goto((await victim.client.createAuthorizationUrl()).url);
+    await expect(page.getByTestId("waitlist-badge")).toBeVisible();
 
-    const [cfgId1, cfgId2] = await Promise.all([clientV1.getConfigId(), clientV2.getConfigId()]);
-    expect(cfgId1).toMatch(/^cfg_/);
-    expect(cfgId2).toMatch(/^cfg_/);
-    expect(cfgId1).not.toBe(cfgId2);
+    // 8) An origin that serves no bouncer.json is not a client
+    const dead = await local.deadOrigin();
+    const ghost = new BouncerClient({ issuer: BASE, origin: dead, redirectUri: `${dead}/callback` });
+    await page.goto((await ghost.createAuthorizationUrl()).url);
+    await expect(page.getByTestId("authorize-invalid")).toContainText("invalid_client");
+    await expect(page.getByTestId("authorize-invalid")).toContainText(
+      `${dead}/.well-known/bouncer.json: fetch failed`,
+    );
 
-    async function loginAndExchange(page: Page, client: BouncerClient) {
-      const req = await client.createAuthorizationUrl();
-      await page.route(`${origin}/**`, (route) =>
-        route.fulfill({ status: 200, contentType: "text/plain", body: "ok" }),
-      );
-      await page.goto(req.url);
-      await expect(page.getByTestId("authorize-card")).toBeVisible();
-      await page.getByTestId("authorize-continue-button").click();
-      await page.waitForURL((u) => u.origin === origin);
-      const cb = new URL(page.url());
-      return client.exchangeCode({ code: cb.searchParams.get("code")!, codeVerifier: req.codeVerifier });
-    }
-
-    const aliceCtx = await browser.newContext();
-    const bobCtx = await browser.newContext();
-    const memberCtx = await browser.newContext();
-    const malloryCtx = await browser.newContext();
-    try {
-      // 1) Alice (admin) and Member sign in under v1 config
-      const alicePage = await aliceCtx.newPage();
-      await signInWithMagicLink(alicePage, request, aliceEmail);
-      const aliceAuth = await loginAndExchange(alicePage, clientV1);
-      expect(aliceAuth.user.isAdmin).toBe(true);
-      expect(aliceAuth.claims.config_id).toBe(cfgId1);
-
-      const memberPage = await memberCtx.newPage();
-      await signInWithMagicLink(memberPage, request, memberEmail);
-      const memberAuth = await loginAndExchange(memberPage, clientV1);
-      expect(memberAuth.user.isAdmin).toBe(false);
-      expect(memberAuth.claims.config_id).toBe(cfgId1);
-
-      // 2) Deploy v2 (added Bob to admins + allowedDomains):
-      //    - Existing stored id_tokens STILL verify under clientV2!
-      //    - Existing refresh tokens seamlessly upgrade to cfgId2!
-      await expect(clientV2.verifyIdToken(memberAuth.idToken)).resolves.toMatchObject({
-        sub: memberAuth.user.sub,
-      });
-      await expect(clientV2.verifyIdToken(aliceAuth.idToken)).resolves.toMatchObject({
-        sub: aliceAuth.user.sub,
-      });
-      const memberRefreshed = await clientV2.refresh({ refreshToken: memberAuth.refreshToken! });
-      expect(memberRefreshed.user.isAdmin).toBe(false);
-      expect(memberRefreshed.claims.config_id).toBe(cfgId2);
-
-      const aliceRefreshed = await clientV2.refresh({ refreshToken: aliceAuth.refreshToken! });
-      expect(aliceRefreshed.user.isAdmin).toBe(true);
-      expect(aliceRefreshed.claims.config_id).toBe(cfgId2);
-
-      // 3) Newly-added Bob logs in immediately under clientV2 as admin
-      const bobPage = await bobCtx.newPage();
-      await signInWithMagicLink(bobPage, request, bobEmail);
-      const bobAuth = await loginAndExchange(bobPage, clientV2);
-      expect(bobAuth.user.isAdmin).toBe(true);
-      expect(bobAuth.claims.config_id).toBe(cfgId2);
-
-      // 4) Remove Bob (back to clientV1):
-      //    - Alice & Member tokens STILL verify & refresh cleanly to cfgId1!
-      //    - Bob's refresh against clientV1 seamlessly downgrades him from admin -> member!
-      const aliceStillGood = await clientV1.refresh({ refreshToken: aliceRefreshed.refreshToken! });
-      expect(aliceStillGood.user.isAdmin).toBe(true);
-      expect(aliceStillGood.claims.config_id).toBe(cfgId1);
-
-      const bobDowngraded = await clientV1.refresh({ refreshToken: bobAuth.refreshToken! });
-      expect(bobDowngraded.user.isAdmin).toBe(false);
-      expect(bobDowngraded.user.role).toBe("member");
-      expect(bobDowngraded.claims.config_id).toBe(cfgId1);
-
-      // 5) Mallory creates cfg_mallory claiming herself as admin:
-      //    - Real app's clientV1 rejects Mallory's token immediately (config_mismatch)!
-      //    - Mallory does NOT see the app in Bouncer's admin console!
-      const malloryPage = await malloryCtx.newPage();
-      await signInWithMagicLink(malloryPage, request, malloryEmail);
-      const tamperedReq = await malloryClient.createAuthorizationUrl();
-      await malloryPage.route(`${origin}/**`, (route) =>
-        route.fulfill({ status: 200, contentType: "text/plain", body: "ok" }),
-      );
-      await malloryPage.goto(tamperedReq.url);
-      await expect(malloryPage.getByTestId("authorize-card")).toBeVisible();
-      await malloryPage.getByTestId("authorize-continue-button").click();
-      await malloryPage.waitForURL((u) => u.origin === origin);
-      const tamperedCode = new URL(malloryPage.url()).searchParams.get("code")!;
-
-      await expect(
-        clientV1.exchangeCode({ code: tamperedCode, codeVerifier: tamperedReq.codeVerifier }),
-      ).rejects.toMatchObject({ code: "config_mismatch" });
-
-      await malloryPage.goto(`${BASE}/`);
-      await expect(malloryPage.getByText(origin, { exact: true })).toHaveCount(0);
-    } finally {
-      await aliceCtx.close();
-      await bobCtx.close();
-      await memberCtx.close();
-      await malloryCtx.close();
-    }
+    // 9) Plain http is an origin only on loopback (in development)
+    const pkce = await generatePkcePair();
+    const httpOrigin = "http://app.example.com";
+    await page.goto(
+      `${BASE}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(httpOrigin)}&redirect_uri=${encodeURIComponent(`${httpOrigin}/callback`)}&code_challenge=${pkce.codeChallenge}&code_challenge_method=S256`,
+    );
+    await expect(page.getByTestId("authorize-invalid")).toContainText(
+      "Unknown client_id. Pass an origin URL, a Client ID Metadata Document URL, or a registered client_id.",
+    );
   });
 
-  test("14. Full hostname & URL display (PSL shared hosts) and organization_id validation/UX", async ({
+  test("14. Full hostname & URL display (PSL shared hosts), app names from the policy, and organization_id validation/UX", async ({
     browser,
     request,
+    local,
   }) => {
     const ts = Date.now();
     const userEmail = `psl-user-${ts}@example.test`;
+
+    // Fake https hosts cannot publish bouncer.json, so these redirect URIs belong to a dynamically
+    // registered client (bound to Bouncer's placeholder app, no bouncer.json needed).
+    const subRedirect = "https://very-long-workspace.d7.semistrict.com/api/auth/callback";
+    const herokuRedirect = `https://acme-demo-${ts}.herokuapp.com/oauth/callback`;
+    const dcrRes = await request.post(`${BASE}/oauth/register`, {
+      data: {
+        client_name: "Workspace Portal",
+        redirect_uris: [subRedirect, herokuRedirect],
+        token_endpoint_auth_method: "none",
+      },
+    });
+    expect(dcrRes.status()).toBe(201);
+    const dcr = (await dcrRes.json()) as { client_id: string };
+    const pkce = await generatePkcePair();
+    const dcrAuthorizeUrl = (redirectUri: string, extra: Record<string, string> = {}) => {
+      const url = new URL(`${BASE}/oauth/authorize`);
+      url.search = new URLSearchParams({
+        response_type: "code",
+        client_id: dcr.client_id,
+        redirect_uri: redirectUri,
+        scope: "openid",
+        state: "s",
+        code_challenge: pkce.codeChallenge,
+        code_challenge_method: "S256",
+        ...extra,
+      }).toString();
+      return url.toString();
+    };
+
+    const named = await local.app({ name: "Acme Portal" });
+    const unnamed = await local.app();
 
     const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
     try {
       const page = await ctx.newPage();
       await signInWithMagicLink(page, request, userEmail);
 
-      // 1) Long subdomain shows full untruncated hostname + full redirect URL on mobile
-      const subOrigin = `https://very-long-workspace.d7.semistrict.com`;
-      const subRedirect = `${subOrigin}/api/auth/callback`;
-      const subClient = new BouncerClient({
-        issuer: BASE,
-        origin: subOrigin,
-        redirectUri: subRedirect,
-      });
-      const subAuth = await subClient.createAuthorizationUrl();
-      await page.goto(subAuth.url);
-      await expect(page.getByTestId("authorize-hostname")).toContainText(
-        "very-long-workspace.d7.semistrict.com",
-      );
+      // 1) Origin apps: the policy's name, else the full hostname, plus the full redirect URL
+      await page.goto((await named.client.createAuthorizationUrl()).url);
+      await expect(page.getByTestId("authorize-hostname")).toHaveText("Continue to Acme Portal");
+      await expect(page.getByTestId("authorize-full-url")).toHaveText(named.redirectUri);
+      await page.goto((await unnamed.client.createAuthorizationUrl()).url);
+      await expect(page.getByTestId("authorize-hostname")).toHaveText("Continue to 127.0.0.1");
+      await expect(page.getByTestId("authorize-full-url")).toHaveText(unnamed.redirectUri);
+
+      // 2) Long subdomain shows the full untruncated redirect URL on mobile
+      await page.goto(dcrAuthorizeUrl(subRedirect));
+      await expect(page.getByTestId("authorize-hostname")).toHaveText("Authorize Workspace Portal");
       await expect(page.getByTestId("authorize-full-url")).toHaveText(subRedirect);
       await expect(page.getByTestId("shared-host-badge")).toHaveCount(0);
 
@@ -1365,33 +1219,17 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       );
       expect(overflowSub).toBeLessThanOrEqual(1);
 
-      // 2) Public Suffix List private shared host (*.herokuapp.com) displays shared-host badge + full host/URL
-      const herokuOrigin = `https://acme-demo-${ts}.herokuapp.com`;
-      const herokuRedirect = `${herokuOrigin}/oauth/callback`;
-      const herokuClient = new BouncerClient({
-        issuer: BASE,
-        origin: herokuOrigin,
-        redirectUri: herokuRedirect,
-      });
-      const herokuAuth = await herokuClient.createAuthorizationUrl();
-      await page.goto(herokuAuth.url);
+      // 3) Public Suffix List private shared host (*.herokuapp.com) displays shared-host badge + full URL
+      await page.goto(dcrAuthorizeUrl(herokuRedirect));
       await expect(page.getByTestId("shared-host-badge")).toContainText("herokuapp.com");
-      await expect(page.getByTestId("authorize-hostname")).toContainText(
-        `acme-demo-${ts}.herokuapp.com`,
-      );
       await expect(page.getByTestId("authorize-full-url")).toHaveText(herokuRedirect);
 
-      // 3) Syntactically invalid organization_id (e.g. legacy slug) -> immediate invalid_request
-      const badOrgUrl = new URL(subAuth.url);
-      badOrgUrl.searchParams.set("organization_id", "semistrict");
-      await page.goto(badOrgUrl.toString());
-      await expect(page.getByTestId("authorize-invalid")).toBeVisible();
+      // 4) Syntactically invalid organization_id (e.g. legacy slug) -> immediate invalid_request
+      await page.goto(dcrAuthorizeUrl(subRedirect, { organization_id: "semistrict" }));
       await expect(page.getByTestId("authorize-invalid")).toContainText("invalid_request");
 
-      // 4) Valid-format org_... ID the user isn't a member of -> blocked without looping Continue button
-      const unknownOrgUrl = new URL(subAuth.url);
-      unknownOrgUrl.searchParams.set("organization_id", "org_nonexistent1234");
-      await page.goto(unknownOrgUrl.toString());
+      // 5) Valid-format org_... ID the user isn't a member of -> blocked without looping Continue button
+      await page.goto(dcrAuthorizeUrl(subRedirect, { organization_id: "org_nonexistent1234" }));
       await expect(page.getByTestId("org-access-blocked")).toBeVisible();
       await expect(page.getByTestId("authorize-continue-button")).toHaveCount(0);
       await expect(page.getByTestId("org-blocked-return-button")).toContainText(
@@ -1405,64 +1243,31 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
   test("15. requestName (first & last name) and minAge (private DOB check without leaking DOB)", async ({
     browser,
     request,
+    local,
   }) => {
     const ts = Date.now();
-    const ageAppOrigin = `https://agegate-${ts}.example.test`;
-    const ageAppRedirect = `${ageAppOrigin}/callback`;
-    const plainAppOrigin = `https://plain-${ts}.example.test`;
-    const plainAppRedirect = `${plainAppOrigin}/callback`;
-
     const minorEmail = `minor-${ts}@example.test`;
     const adultEmail = `adult-${ts}@example.test`;
+    const noDobEmail = `nodob-${ts}@example.test`;
 
     const nowYear = new Date().getUTCFullYear();
     const minorDob = `${nowYear - 15}-06-15`;
     const adultDob = `${nowYear - 25}-04-10`;
 
-    const age18Client = new BouncerClient({
-      issuer: BASE,
-      origin: ageAppOrigin,
-      redirectUri: ageAppRedirect,
-      requestName: true,
-      minAge: 18,
-      offlineAccess: true,
-    });
-    const age30Client = new BouncerClient({
-      issuer: BASE,
-      origin: ageAppOrigin,
-      redirectUri: ageAppRedirect,
-      requestName: true,
-      minAge: 30,
-      offlineAccess: true,
-    });
-    const plainClient = new BouncerClient({
-      issuer: BASE,
-      origin: plainAppOrigin,
-      redirectUri: plainAppRedirect,
-      offlineAccess: true,
-    });
-    const plainUpgradedNameClient = new BouncerClient({
-      issuer: BASE,
-      origin: plainAppOrigin,
-      redirectUri: plainAppRedirect,
-      requestName: true,
-      offlineAccess: true,
-    });
-    const plainUpgradedAgeClient = new BouncerClient({
-      issuer: BASE,
-      origin: plainAppOrigin,
-      redirectUri: plainAppRedirect,
-      minAge: 18,
-      offlineAccess: true,
-    });
+    const agePolicy = { requestName: true, offlineAccess: true };
+    const ageApp = await local.app({ ...agePolicy, minAge: 18 });
+    // Two plain apps: each later rolls out one stricter policy.
+    const plainApp = await local.app({ offlineAccess: true });
+    const plainAgeApp = await local.app({ offlineAccess: true });
 
     const minorCtx = await browser.newContext();
     const adultCtx = await browser.newContext();
+    const noDobCtx = await browser.newContext();
     try {
       // 1) Underage user (15) enters name & DOB -> blocked, DOB locked on revisit
       const minorPage = await minorCtx.newPage();
       await signInWithMagicLink(minorPage, request, minorEmail);
-      const minorReq = await age18Client.createAuthorizationUrl();
+      const minorReq = await ageApp.client.createAuthorizationUrl();
       await minorPage.goto(minorReq.url);
 
       await expect(minorPage.getByTestId("request-name-badge")).toBeVisible();
@@ -1483,24 +1288,18 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       await expect(minorPage.getByTestId("authorize-age_restricted")).toBeVisible();
       await expect(minorPage.getByTestId("authorize-dob")).toHaveCount(0);
       await expect(minorPage.getByTestId("authorize-continue-button")).toHaveCount(0);
+      expect(ageApp.callbacks()).toEqual([]);
 
       // 2) Adult user (25) enters Ada Lovelace + DOB -> succeeds with name & age_verified (no DOB/email)
       const adultPage = await adultCtx.newPage();
       await signInWithMagicLink(adultPage, request, adultEmail);
-      const adultReq = await age18Client.createAuthorizationUrl();
-      await adultPage.route(`${ageAppOrigin}/**`, (route) =>
-        route.fulfill({ status: 200, contentType: "text/plain", body: "ok" }),
-      );
-      await adultPage.goto(adultReq.url);
-
-      await adultPage.getByTestId("authorize-first-name").fill("Ada");
-      await adultPage.getByTestId("authorize-last-name").fill("Lovelace");
-      await adultPage.getByTestId("authorize-dob").fill(adultDob);
-      await adultPage.getByTestId("authorize-continue-button").click();
-      await adultPage.waitForURL((u) => u.origin === ageAppOrigin);
-
-      const code = new URL(adultPage.url()).searchParams.get("code")!;
-      const auth = await age18Client.exchangeCode({ code, codeVerifier: adultReq.codeVerifier });
+      const auth = await signInToApp(adultPage, ageApp, {
+        beforeContinue: async (p) => {
+          await p.getByTestId("authorize-first-name").fill("Ada");
+          await p.getByTestId("authorize-last-name").fill("Lovelace");
+          await p.getByTestId("authorize-dob").fill(adultDob);
+        },
+      });
 
       expect(auth.user.firstName).toBe("Ada");
       expect(auth.user.lastName).toBe("Lovelace");
@@ -1509,9 +1308,9 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       expect(auth.user.minAgeVerified).toBe(18);
       expect(JSON.stringify(auth.claims)).not.toContain(adultEmail);
       expect(JSON.stringify(auth.claims)).not.toContain(adultDob);
-      expect(auth.claims.birthdate).toBeUndefined();
+      expect(auth.claims).not.toHaveProperty("birthdate");
 
-      const info = await age18Client.getUserInfo(auth.accessToken);
+      const info = await ageApp.client.getUserInfo(auth.accessToken);
       expect(info.given_name).toBe("Ada");
       expect(info.family_name).toBe("Lovelace");
       expect(info.name).toBe("Ada Lovelace");
@@ -1521,109 +1320,71 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       expect(JSON.stringify(info)).not.toContain(adultDob);
 
       // 3) Returning to an 18+ app shows pre-verified age pill (no DOB input!) and pre-filled name
-      const adultReq2 = await age18Client.createAuthorizationUrl();
-      await adultPage.goto(adultReq2.url);
+      await adultPage.goto((await ageApp.client.createAuthorizationUrl()).url);
       await expect(adultPage.getByTestId("authorize-dob")).toHaveCount(0);
       await expect(adultPage.getByTestId("authorize-age-verified-pill")).toBeVisible();
       await expect(adultPage.getByTestId("authorize-first-name")).toHaveValue("Ada");
       await expect(adultPage.getByTestId("authorize-last-name")).toHaveValue("Lovelace");
 
       // 4) Plain app (requestName: false, no minAge) does NOT receive name or age claims
-      const plainReq = await plainClient.createAuthorizationUrl();
-      await adultPage.route(`${plainAppOrigin}/**`, (route) =>
-        route.fulfill({ status: 200, contentType: "text/plain", body: "ok" }),
-      );
-      await adultPage.goto(plainReq.url);
-      await expect(adultPage.getByTestId("authorize-name-fields")).toHaveCount(0);
-      await expect(adultPage.getByTestId("authorize-dob-field")).toHaveCount(0);
-      await adultPage.getByTestId("authorize-continue-button").click();
-      await adultPage.waitForURL((u) => u.origin === plainAppOrigin);
-      const plainCode = new URL(adultPage.url()).searchParams.get("code")!;
-      const plainAuth = await plainClient.exchangeCode({
-        code: plainCode,
-        codeVerifier: plainReq.codeVerifier,
+      const plainAuth = await signInToApp(adultPage, plainApp, {
+        beforeContinue: async (p) => {
+          await expect(p.getByTestId("authorize-name-fields")).toHaveCount(0);
+          await expect(p.getByTestId("authorize-dob-field")).toHaveCount(0);
+        },
       });
       expect(plainAuth.user.firstName).toBeUndefined();
       expect(plainAuth.user.lastName).toBeUndefined();
       expect(plainAuth.user.name).toBeUndefined();
       expect(plainAuth.user.ageVerified).toBeUndefined();
-      expect(plainAuth.claims.given_name).toBeUndefined();
-      expect(plainAuth.claims.age_verified).toBeUndefined();
+      expect(plainAuth.claims).not.toHaveProperty("given_name");
+      expect(plainAuth.claims).not.toHaveProperty("age_verified");
 
-      // 4b) Upgrading plainApp from requestName: false -> true MUST NOT silently leak the name
-      //     the user saved for ageApp; refresh returns interaction_required!
+      // 4b) The plain app rolls out requestName: true. Its refresh MUST NOT silently leak the
+      //     name the user saved for ageApp: interaction_required.
+      await plainApp.rotate({ requestName: true, offlineAccess: true });
       await expect(
-        plainUpgradedNameClient.refresh({ refreshToken: plainAuth.refreshToken! }),
+        plainApp.client.refresh({ refreshToken: plainAuth.refreshToken! }),
       ).rejects.toMatchObject({ code: "interaction_required" });
 
-      // 4c) A brand-new user with NO DOB saved yet refreshing against minAge: 18 gets interaction_required
-      //     (distinct from underage access_denied)
-      const noDobEmail = `nodob-${ts}@example.test`;
-      const noDobCtx = await browser.newContext();
-      try {
-        const noDobPage = await noDobCtx.newPage();
-        await signInWithMagicLink(noDobPage, request, noDobEmail);
-        const noDobReq = await plainClient.createAuthorizationUrl();
-        await noDobPage.route(`${plainAppOrigin}/**`, (route) =>
-          route.fulfill({ status: 200, contentType: "text/plain", body: "ok" }),
-        );
-        await noDobPage.goto(noDobReq.url);
-        await noDobPage.getByTestId("authorize-continue-button").click();
-        await noDobPage.waitForURL((u) => u.origin === plainAppOrigin);
-        const noDobCode = new URL(noDobPage.url()).searchParams.get("code")!;
-        const noDobAuth = await plainClient.exchangeCode({
-          code: noDobCode,
-          codeVerifier: noDobReq.codeVerifier,
-        });
-        await expect(
-          plainUpgradedAgeClient.refresh({ refreshToken: noDobAuth.refreshToken! }),
-        ).rejects.toMatchObject({ code: "interaction_required" });
-      } finally {
-        await noDobCtx.close();
-      }
-
-      // 5) Raising minAge to 30 immediately rejects 25-year-old user's refresh token with access_denied
+      // 4c) A user with NO DOB saved yet, refreshing after an app rolls out minAge: 18, gets
+      //     interaction_required (distinct from underage access_denied)
+      const noDobPage = await noDobCtx.newPage();
+      await signInWithMagicLink(noDobPage, request, noDobEmail);
+      const noDobAuth = await signInToApp(noDobPage, plainAgeApp);
+      await plainAgeApp.rotate({ minAge: 18, offlineAccess: true });
       await expect(
-        age30Client.refresh({ refreshToken: auth.refreshToken! }),
+        plainAgeApp.client.refresh({ refreshToken: noDobAuth.refreshToken! }),
+      ).rejects.toMatchObject({ code: "interaction_required" });
+
+      // 5) Raising minAge to 30 immediately rejects the 25-year-old's refresh token with access_denied
+      await ageApp.rotate({ ...agePolicy, minAge: 30 });
+      await expect(
+        ageApp.client.refresh({ refreshToken: auth.refreshToken! }),
       ).rejects.toMatchObject({ code: "access_denied" });
     } finally {
       await minorCtx.close();
       await adultCtx.close();
+      await noDobCtx.close();
     }
   });
 
   test("16. requestUsername: per-app unique usernames (KV cache + Member DO strong consistency)", async ({
     browser,
     request,
+    local,
   }) => {
     const ts = Date.now();
-    const appAOrigin = `https://uname-a-${ts}.example.test`;
-    const appARedirect = `${appAOrigin}/callback`;
-    const appBOrigin = `https://uname-b-${ts}.example.test`;
-    const appBRedirect = `${appBOrigin}/callback`;
-
     const aliceEmail = `uname-alice-${ts}@example.test`;
     const bobEmail = `uname-bob-${ts}@example.test`;
 
-    const appAClient = new BouncerClient({
-      issuer: BASE,
-      origin: appAOrigin,
-      redirectUri: appARedirect,
-      requestUsername: true,
-      offlineAccess: true,
-    });
-    const appAPlainClient = new BouncerClient({
-      issuer: BASE,
-      origin: appAOrigin,
-      redirectUri: appARedirect,
-      offlineAccess: true,
-    });
-    const appBClient = new BouncerClient({
-      issuer: BASE,
-      origin: appBOrigin,
-      redirectUri: appBRedirect,
-      requestUsername: true,
-    });
+    const appA = await local.app({ requestUsername: true, offlineAccess: true });
+    const appB = await local.app({ requestUsername: true });
+    const appC = await local.app({ offlineAccess: true });
+    const pickUsername = (username: string) => async (p: Page) => {
+      await p.getByTestId("authorize-username").fill(username);
+      await expect(p.getByTestId("username-status-available")).toContainText(username.toLowerCase());
+    };
 
     const aliceCtx = await browser.newContext();
     const bobCtx = await browser.newContext();
@@ -1631,110 +1392,67 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       // 1) Alice claims @ada_01 on App A
       const alicePage = await aliceCtx.newPage();
       await signInWithMagicLink(alicePage, request, aliceEmail);
-      await alicePage.route(`${appAOrigin}/**`, (route) =>
-        route.fulfill({ status: 200, contentType: "text/plain", body: "ok" }),
-      );
-      const aliceReq = await appAClient.createAuthorizationUrl();
-      await alicePage.goto(aliceReq.url);
-      await expect(alicePage.getByTestId("request-username-badge")).toBeVisible();
-      await alicePage.getByTestId("authorize-username").fill("Ada_01");
-      await expect(alicePage.getByTestId("username-status-available")).toContainText("ada_01");
-      await alicePage.getByTestId("authorize-continue-button").click();
-      await alicePage.waitForURL((u) => u.origin === appAOrigin);
-      const aliceCode = new URL(alicePage.url()).searchParams.get("code")!;
-      const aliceAuth = await appAClient.exchangeCode({
-        code: aliceCode,
-        codeVerifier: aliceReq.codeVerifier,
+      const aliceAuth = await signInToApp(alicePage, appA, {
+        beforeContinue: async (p) => {
+          await expect(p.getByTestId("request-username-badge")).toBeVisible();
+          await pickUsername("Ada_01")(p);
+        },
       });
       expect(aliceAuth.user.username).toBe("ada_01");
       expect(aliceAuth.claims.preferred_username).toBe("ada_01");
       expect(JSON.stringify(aliceAuth.claims)).not.toContain(aliceEmail);
 
-      const aliceInfo = await appAClient.getUserInfo(aliceAuth.accessToken);
+      const aliceInfo = await appA.client.getUserInfo(aliceAuth.accessToken);
       expect(aliceInfo.preferred_username).toBe("ada_01");
 
       // 2) Bob tries @ADA_01 (case-insensitive) on App A -> blocked by KV + DO uniqueness check!
       const bobPage = await bobCtx.newPage();
       await signInWithMagicLink(bobPage, request, bobEmail);
-      await bobPage.route(`${appAOrigin}/**`, (route) =>
-        route.fulfill({ status: 200, contentType: "text/plain", body: "ok" }),
-      );
-      await bobPage.route(`${appBOrigin}/**`, (route) =>
-        route.fulfill({ status: 200, contentType: "text/plain", body: "ok" }),
-      );
-      const bobReqA = await appAClient.createAuthorizationUrl();
-      await bobPage.goto(bobReqA.url);
-      await bobPage.getByTestId("authorize-username").fill("ADA_01");
-      await expect(bobPage.getByTestId("username-status-taken")).toBeVisible();
-      await expect(bobPage.getByTestId("authorize-continue-button")).toBeDisabled();
-
-      // Bob picks a unique username @bob_02 on App A -> succeeds!
-      await bobPage.getByTestId("authorize-username").fill("bob_02");
-      await expect(bobPage.getByTestId("username-status-available")).toContainText("bob_02");
-      await bobPage.getByTestId("authorize-continue-button").click();
-      await bobPage.waitForURL((u) => u.origin === appAOrigin);
-      const bobCodeA = new URL(bobPage.url()).searchParams.get("code")!;
-      const bobAuthA = await appAClient.exchangeCode({
-        code: bobCodeA,
-        codeVerifier: bobReqA.codeVerifier,
+      const bobAuthA = await signInToApp(bobPage, appA, {
+        beforeContinue: async (p) => {
+          await p.getByTestId("authorize-username").fill("ADA_01");
+          await expect(p.getByTestId("username-status-taken")).toBeVisible();
+          await expect(p.getByTestId("authorize-continue-button")).toBeDisabled();
+          // Bob picks a unique username @bob_02 on App A -> succeeds!
+          await pickUsername("bob_02")(p);
+        },
       });
       expect(bobAuthA.user.username).toBe("bob_02");
 
       // 3) Bob CAN claim @ada_01 on App B (per-app scoping!)
-      const bobReqB = await appBClient.createAuthorizationUrl();
-      await bobPage.goto(bobReqB.url);
-      await bobPage.getByTestId("authorize-username").fill("ada_01");
-      await expect(bobPage.getByTestId("username-status-available")).toContainText("ada_01");
-      await bobPage.getByTestId("authorize-continue-button").click();
-      await bobPage.waitForURL((u) => u.origin === appBOrigin);
-      const bobCodeB = new URL(bobPage.url()).searchParams.get("code")!;
-      const bobAuthB = await appBClient.exchangeCode({
-        code: bobCodeB,
-        codeVerifier: bobReqB.codeVerifier,
-      });
+      const bobAuthB = await signInToApp(bobPage, appB, { beforeContinue: pickUsername("ada_01") });
       expect(bobAuthB.user.username).toBe("ada_01");
 
       // 4) Alice renames @ada_01 -> @ada_new on App A; @ada_01 becomes available again!
-      const aliceReq2 = await appAClient.createAuthorizationUrl();
-      await alicePage.goto(aliceReq2.url);
-      await expect(alicePage.getByTestId("authorize-username")).toHaveValue("ada_01");
-      await alicePage.getByTestId("authorize-username").fill("ada_new");
-      await expect(alicePage.getByTestId("username-status-available")).toContainText("ada_new");
-      await alicePage.getByTestId("authorize-continue-button").click();
-      await alicePage.waitForURL((u) => u.origin === appAOrigin);
-      const aliceCode2 = new URL(alicePage.url()).searchParams.get("code")!;
-      const aliceAuth2 = await appAClient.exchangeCode({
-        code: aliceCode2,
-        codeVerifier: aliceReq2.codeVerifier,
+      const aliceAuth2 = await signInToApp(alicePage, appA, {
+        beforeContinue: async (p) => {
+          await expect(p.getByTestId("authorize-username")).toHaveValue("ada_01");
+          await pickUsername("ada_new")(p);
+        },
       });
       expect(aliceAuth2.user.username).toBe("ada_new");
 
       // Refresh carries updated username seamlessly
-      const aliceRefreshed = await appAClient.refresh({
-        refreshToken: aliceAuth2.refreshToken!,
-      });
+      const aliceRefreshed = await appA.client.refresh({ refreshToken: aliceAuth2.refreshToken! });
       expect(aliceRefreshed.user.username).toBe("ada_new");
 
       // Bob now sees @ada_01 as available on App A!
-      const bobReqA2 = await appAClient.createAuthorizationUrl();
-      await bobPage.goto(bobReqA2.url);
-      await bobPage.getByTestId("authorize-username").fill("ada_01");
-      await expect(bobPage.getByTestId("username-status-available")).toContainText("ada_01");
+      await bobPage.goto((await appA.client.createAuthorizationUrl()).url);
+      await pickUsername("ada_01")(bobPage);
 
-      // 5) Plain app (requestUsername: false) does NOT receive username, and upgrading -> true requires interaction
-      const plainReq = await appAPlainClient.createAuthorizationUrl();
-      await alicePage.goto(plainReq.url);
-      await expect(alicePage.getByTestId("authorize-username-field")).toHaveCount(0);
-      await alicePage.getByTestId("authorize-continue-button").click();
-      await alicePage.waitForURL((u) => u.origin === appAOrigin);
-      const plainCode = new URL(alicePage.url()).searchParams.get("code")!;
-      const plainAuth = await appAPlainClient.exchangeCode({
-        code: plainCode,
-        codeVerifier: plainReq.codeVerifier,
+      // 5) A plain app (requestUsername: false) does NOT receive a username...
+      const plainAuth = await signInToApp(alicePage, appC, {
+        beforeContinue: async (p) => {
+          await expect(p.getByTestId("authorize-username-field")).toHaveCount(0);
+        },
       });
       expect(plainAuth.user.username).toBeUndefined();
+      expect(plainAuth.claims).not.toHaveProperty("preferred_username");
+
+      // ...and when it rolls out requestUsername: true, refresh requires interaction
+      await appC.rotate({ requestUsername: true, offlineAccess: true });
       await expect(
-        appAClient.refresh({ refreshToken: plainAuth.refreshToken! }),
+        appC.client.refresh({ refreshToken: plainAuth.refreshToken! }),
       ).rejects.toMatchObject({ code: "interaction_required" });
     } finally {
       await aliceCtx.close();
@@ -1746,220 +1464,183 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     page,
     request,
     context,
+    local,
   }) => {
     const userEmail = `logout-${Date.now()}@example.com`;
-    const receivedPaths: string[] = [];
 
-    // Spin up a real local RP server on 127.0.0.1 (distinct origin from localhost:3000!)
-    // so Chromium follows real 302/303 redirects and sends real Origin: null on Referrer-Policy: no-referrer POSTs.
-    const rpServer = createServer((req, res) => {
-      const reqUrl = req.url || "/";
-      receivedPaths.push(reqUrl);
-      if (reqUrl.startsWith("/app-no-referrer")) {
-        res.writeHead(200, {
-          "Content-Type": "text/html; charset=utf-8",
-          "Referrer-Policy": "no-referrer",
-        });
-        res.end(`<!doctype html><html><body>
+    // A real local RP on 127.0.0.1 (distinct origin from localhost:3000!) so Chromium follows real
+    // 302/303 redirects and sends a real Origin: null on Referrer-Policy: no-referrer POSTs.
+    const rp = await local.app({ offlineAccess: true }, (url) => {
+      if (url.pathname !== "/app-no-referrer") return null;
+      return {
+        headers: { "Content-Type": "text/html; charset=utf-8", "Referrer-Policy": "no-referrer" },
+        body: `<!doctype html><html><body>
           <form id="lo" method="POST" action="${BASE}/oauth/logout">
-            <input name="client_id" value="${rpOrigin}" />
-            <input name="post_logout_redirect_uri" value="${rpOrigin}/post-form-done" />
+            <input name="client_id" value="${url.origin}" />
+            <input name="post_logout_redirect_uri" value="${url.origin}/post-form-done" />
             <input name="state" value="no_ref_ok" />
             <button type="submit">Sign out</button>
           </form>
-        </body></html>`);
-        return;
-      }
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(`<!doctype html><html><body>RP OK: ${reqUrl}</body></html>`);
+        </body></html>`,
+      };
+    });
+    const rpOrigin = rp.origin;
+
+    async function signInAndAuthorize() {
+      await signInWithMagicLink(page, request, userEmail, true);
+      return signInToApp(page, rp);
+    }
+    const sessionCookie = async () =>
+      (await context.cookies(BASE)).find((c) => c.name === "bouncer_session");
+
+    // 1) Sign in with Remember Me and obtain id_token + access_token + refresh_token
+    const auth1 = await signInAndAuthorize();
+    expect(auth1.refreshToken).toMatch(/^[A-Za-z0-9_-]{48}$/);
+    expect((await sessionCookie())?.value).toMatch(/.{20,}/);
+
+    // 2) Open-redirect protections MUST reject mismatched or unauthenticated external redirects
+    const httpsOrigin = "https://browsish.example.com";
+    const evilMismatch = await request.get(
+      `${BASE}/oauth/logout?client_id=${encodeURIComponent(httpsOrigin)}&post_logout_redirect_uri=${encodeURIComponent("https://evil.example.com/")}`,
+      { maxRedirects: 0 },
+    );
+    expect(evilMismatch.status()).toBe(400);
+    expect((await evilMismatch.json()).error).toBe("invalid_request");
+
+    const evilNoClient = await request.get(
+      `${BASE}/oauth/logout?post_logout_redirect_uri=${encodeURIComponent("https://evil.example.com/")}`,
+      { maxRedirects: 0 },
+    );
+    expect(evilNoClient.status()).toBe(400);
+
+    const mismatchedHintAndClient = await request.get(
+      `${BASE}/oauth/logout?client_id=${encodeURIComponent("https://other.example.com")}&id_token_hint=${encodeURIComponent(auth1.idToken)}&post_logout_redirect_uri=${encodeURIComponent("https://other.example.com/")}`,
+      { maxRedirects: 0 },
+    );
+    expect(mismatchedHintAndClient.status()).toBe(400);
+
+    // Valid HTTPS RP redirect works (302)
+    const validHttpsRedirect = await request.get(
+      `${BASE}/oauth/logout?client_id=${encodeURIComponent(httpsOrigin)}&post_logout_redirect_uri=${encodeURIComponent(`${httpsOrigin}/signed-out`)}&state=ok_https`,
+      { maxRedirects: 0 },
+    );
+    expect(validHttpsRedirect.status()).toBe(302);
+    expect(validHttpsRedirect.headers()["location"]).toBe(`${httpsOrigin}/signed-out?state=ok_https`);
+    expect(validHttpsRedirect.headers()["set-cookie"]).toContain("Max-Age=0");
+
+    // 3) GET RP-Initiated Logout via BouncerClient.logout(): revokes tokens, clears Bouncer session cookie, redirects back with state
+    const { url: logoutUrl } = await rp.client.logout({
+      refreshToken: auth1.refreshToken,
+      accessToken: auth1.accessToken,
+      idTokenHint: auth1.idToken,
+      postLogoutRedirectUri: `${rpOrigin}/signed-out`,
+      state: "bye_get",
     });
 
-    await new Promise<void>((resolve) => rpServer.listen(0, "127.0.0.1", resolve));
-    const rpPort = (rpServer.address() as { port: number }).port;
-    const rpOrigin = `http://127.0.0.1:${rpPort}`;
+    await page.goto(logoutUrl);
+    await page.waitForURL((u) => u.href === `${rpOrigin}/signed-out?state=bye_get`);
 
-    try {
-      const client = new BouncerClient({
-        issuer: BASE,
-        origin: rpOrigin,
-        redirectUri: `${rpOrigin}/auth/callback`,
-        offlineAccess: true,
-      });
+    // Remembered cookie MUST be gone from browser AND tokens revoked server-side
+    expect(await sessionCookie()).toBeUndefined();
 
-      async function signInAndAuthorize() {
-        await signInWithMagicLink(page, request, userEmail, true);
-        const authReq = await client.createAuthorizationUrl();
-        await page.goto(authReq.url);
-        await page.getByTestId("authorize-continue-button").click();
-        await page.waitForURL((u) => u.origin === rpOrigin && u.pathname === "/auth/callback");
-        const code = new URL(page.url()).searchParams.get("code")!;
-        return client.exchangeCode({ code, codeVerifier: authReq.codeVerifier });
-      }
+    const oldUserInfo = await request.get(`${BASE}/oauth/userinfo`, {
+      headers: { Authorization: `Bearer ${auth1.accessToken}` },
+    });
+    expect(oldUserInfo.status()).toBe(401);
+    await expect(rp.client.refresh({ refreshToken: auth1.refreshToken! })).rejects.toMatchObject({
+      code: "invalid_grant",
+    });
 
-      // 1) Sign in with Remember Me and obtain id_token + access_token + refresh_token
-      const auth1 = await signInAndAuthorize();
-      expect(auth1.refreshToken).toBeTruthy();
+    // Visiting /authorize now must prompt for email login (not remembered account)
+    await page.goto((await rp.client.createAuthorizationUrl()).url);
+    await expect(page.getByTestId("email-input")).toBeVisible();
 
-      const cookiesBefore = await context.cookies(BASE);
-      const sessionCookieBefore = cookiesBefore.find((c) => c.name === "bouncer_session");
-      expect(sessionCookieBefore?.value).toBeTruthy();
+    // 4) POST /oauth/logout with Origin: null (simulating Referrer-Policy: no-referrer form POST)
+    const auth2 = await signInAndAuthorize();
+    const cookieVal2 = (await sessionCookie())!.value;
 
-      // 2) Open-redirect protections MUST reject mismatched or unauthenticated external redirects
-      const httpsOrigin = "https://browsish.example.com";
-      const evilMismatch = await request.get(
-        `${BASE}/oauth/logout?client_id=${encodeURIComponent(httpsOrigin)}&post_logout_redirect_uri=${encodeURIComponent("https://evil.example.com/")}`,
-        { maxRedirects: 0 },
-      );
-      expect(evilMismatch.status()).toBe(400);
-      expect((await evilMismatch.json()).error).toBe("invalid_request");
+    const postNullOriginRes = await request.post(`${BASE}/oauth/logout`, {
+      maxRedirects: 0,
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Origin: "null",
+        Cookie: `bouncer_session=${encodeURIComponent(cookieVal2)}`,
+      },
+      data: new URLSearchParams({
+        client_id: rpOrigin,
+        post_logout_redirect_uri: `${rpOrigin}/after-post`,
+        state: "bye_post",
+        refresh_token: auth2.refreshToken!,
+      }).toString(),
+    });
+    expect(postNullOriginRes.status()).toBe(303);
+    expect(postNullOriginRes.headers()["location"]).toBe(`${rpOrigin}/after-post?state=bye_post`);
+    expect(postNullOriginRes.headers()["set-cookie"]).toContain("bouncer_session=");
+    expect(postNullOriginRes.headers()["set-cookie"]).toContain("Max-Age=0");
 
-      const evilNoClient = await request.get(
-        `${BASE}/oauth/logout?post_logout_redirect_uri=${encodeURIComponent("https://evil.example.com/")}`,
-        { maxRedirects: 0 },
-      );
-      expect(evilNoClient.status()).toBe(400);
+    // Refresh token passed in POST body must be revoked
+    await expect(rp.client.refresh({ refreshToken: auth2.refreshToken! })).rejects.toMatchObject({
+      code: "invalid_grant",
+    });
 
-      const mismatchedHintAndClient = await request.get(
-        `${BASE}/oauth/logout?client_id=${encodeURIComponent("https://other.example.com")}&id_token_hint=${encodeURIComponent(auth1.idToken)}&post_logout_redirect_uri=${encodeURIComponent("https://other.example.com/")}`,
-        { maxRedirects: 0 },
-      );
-      expect(mismatchedHintAndClient.status()).toBe(400);
+    // Server-side Bouncer session from cookieVal2 must also be revoked (reloading /login shows login form, not redirect to /)
+    await page.goto("/login");
+    await expect(page.getByTestId("email-input")).toBeVisible();
 
-      // Valid HTTPS RP redirect works (302)
-      const validHttpsRedirect = await request.get(
-        `${BASE}/oauth/logout?client_id=${encodeURIComponent(httpsOrigin)}&post_logout_redirect_uri=${encodeURIComponent(`${httpsOrigin}/signed-out`)}&state=ok_https`,
-        { maxRedirects: 0 },
-      );
-      expect(validHttpsRedirect.status()).toBe(302);
-      expect(validHttpsRedirect.headers()["location"]).toBe(`${httpsOrigin}/signed-out?state=ok_https`);
-      expect(validHttpsRedirect.headers()["set-cookie"]).toContain("Max-Age=0");
+    // 5) Real browser HTML <form method="POST"> from a Referrer-Policy: no-referrer page (Chromium sends Origin: null)
+    await signInWithMagicLink(page, request, userEmail, true);
+    await page.goto(`${rpOrigin}/app-no-referrer`);
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await page.waitForURL((u) => u.href === `${rpOrigin}/post-form-done?state=no_ref_ok`);
+    expect(await sessionCookie()).toBeUndefined();
+    expect(rp.requests).toContain("/post-form-done?state=no_ref_ok");
 
-      // 3) GET RP-Initiated Logout via BouncerClient.logout(): revokes tokens, clears Bouncer session cookie, redirects back with state
-      const { url: logoutUrl } = await client.logout({
-        refreshToken: auth1.refreshToken,
-        accessToken: auth1.accessToken,
-        idTokenHint: auth1.idToken,
-        postLogoutRedirectUri: `${rpOrigin}/signed-out`,
-        state: "bye_get",
-      });
+    // 6) Cross-origin JSON POST without post_logout_redirect_uri returns 200 JSON + CORS credentials
+    await signInWithMagicLink(page, request, userEmail, false);
+    const cookieVal3 = (await sessionCookie())!.value;
+    const jsonLogoutRes = await request.post(`${BASE}/oauth/logout`, {
+      headers: {
+        "Content-Type": "application/json",
+        Origin: httpsOrigin,
+        Cookie: `bouncer_session=${encodeURIComponent(cookieVal3)}`,
+      },
+      data: JSON.stringify({}),
+    });
+    expect(jsonLogoutRes.status()).toBe(200);
+    expect(jsonLogoutRes.headers()["access-control-allow-origin"]).toBe(httpsOrigin);
+    expect(jsonLogoutRes.headers()["access-control-allow-credentials"]).toBe("true");
+    expect(jsonLogoutRes.headers()["set-cookie"]).toContain("Max-Age=0");
+    expect(await jsonLogoutRes.json()).toMatchObject({
+      logged_out: true,
+      session_cleared: true,
+      session_revoked: true,
+    });
 
-      await page.goto(logoutUrl);
-      await page.waitForURL((u) => u.href === `${rpOrigin}/signed-out?state=bye_get`);
-
-      // Remembered cookie MUST be gone from browser AND tokens revoked server-side
-      const cookiesAfterGet = await context.cookies(BASE);
-      expect(cookiesAfterGet.find((c) => c.name === "bouncer_session")).toBeUndefined();
-
-      const oldUserInfo = await request.get(`${BASE}/oauth/userinfo`, {
-        headers: { Authorization: `Bearer ${auth1.accessToken}` },
-      });
-      expect(oldUserInfo.status()).toBe(401);
-      await expect(client.refresh({ refreshToken: auth1.refreshToken! })).rejects.toMatchObject({
-        code: "invalid_grant",
-      });
-
-      // Visiting /authorize now must prompt for email login (not remembered account)
-      const reAuthReq = await client.createAuthorizationUrl();
-      await page.goto(reAuthReq.url);
-      await expect(page.getByTestId("email-input")).toBeVisible();
-
-      // 4) POST /oauth/logout with Origin: null (simulating Referrer-Policy: no-referrer form POST)
-      const auth2 = await signInAndAuthorize();
-      const cookieVal2 = (await context.cookies(BASE)).find((c) => c.name === "bouncer_session")!.value;
-      expect(cookieVal2).toBeTruthy();
-
-      const postNullOriginRes = await request.post(`${BASE}/oauth/logout`, {
-        maxRedirects: 0,
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded",
-          Origin: "null",
-          Cookie: `bouncer_session=${encodeURIComponent(cookieVal2)}`,
-        },
-        data: new URLSearchParams({
-          client_id: rpOrigin,
-          post_logout_redirect_uri: `${rpOrigin}/after-post`,
-          state: "bye_post",
-          refresh_token: auth2.refreshToken!,
-        }).toString(),
-      });
-      expect(postNullOriginRes.status()).toBe(303);
-      expect(postNullOriginRes.headers()["location"]).toBe(`${rpOrigin}/after-post?state=bye_post`);
-      expect(postNullOriginRes.headers()["set-cookie"]).toContain("bouncer_session=");
-      expect(postNullOriginRes.headers()["set-cookie"]).toContain("Max-Age=0");
-
-      // Refresh token passed in POST body must be revoked
-      await expect(client.refresh({ refreshToken: auth2.refreshToken! })).rejects.toMatchObject({
-        code: "invalid_grant",
-      });
-
-      // Server-side Bouncer session from cookieVal2 must also be revoked (reloading /login shows login form, not redirect to /)
-      await page.goto("/login");
-      await expect(page.getByTestId("email-input")).toBeVisible();
-
-      // 5) Real browser HTML <form method="POST"> from a Referrer-Policy: no-referrer page (Chromium sends Origin: null)
-      await signInWithMagicLink(page, request, userEmail, true);
-      await page.goto(`${rpOrigin}/app-no-referrer`);
-      await page.getByRole("button", { name: "Sign out" }).click();
-      await page.waitForURL((u) => u.href === `${rpOrigin}/post-form-done?state=no_ref_ok`);
-      expect((await context.cookies(BASE)).find((c) => c.name === "bouncer_session")).toBeUndefined();
-
-      // 6) Cross-origin JSON POST without post_logout_redirect_uri returns 200 JSON + CORS credentials
-      await signInWithMagicLink(page, request, userEmail, false);
-      const cookieVal3 = (await context.cookies(BASE)).find((c) => c.name === "bouncer_session")!.value;
-      const jsonLogoutRes = await request.post(`${BASE}/oauth/logout`, {
-        headers: {
-          "Content-Type": "application/json",
-          Origin: httpsOrigin,
-          Cookie: `bouncer_session=${encodeURIComponent(cookieVal3)}`,
-        },
-        data: JSON.stringify({}),
-      });
-      expect(jsonLogoutRes.status()).toBe(200);
-      expect(jsonLogoutRes.headers()["access-control-allow-origin"]).toBe(httpsOrigin);
-      expect(jsonLogoutRes.headers()["access-control-allow-credentials"]).toBe("true");
-      expect(jsonLogoutRes.headers()["set-cookie"]).toContain("Max-Age=0");
-      expect(await jsonLogoutRes.json()).toMatchObject({
-        logged_out: true,
-        session_cleared: true,
-        session_revoked: true,
-      });
-
-      // 7) GET /oauth/logout without post_logout_redirect_uri redirects to /login?logged_out=1
-      await signInWithMagicLink(page, request, userEmail, false);
-      await page.goto(`${BASE}/oauth/logout`);
-      await page.waitForURL((u) => u.pathname === "/login");
-      await expect(page.getByTestId("logged-out-banner")).toBeVisible();
-      expect((await context.cookies(BASE)).find((c) => c.name === "bouncer_session")).toBeUndefined();
-      expect(receivedPaths.some((p) => p.startsWith("/post-form-done?state=no_ref_ok"))).toBe(true);
-    } finally {
-      rpServer.close();
-    }
+    // 7) GET /oauth/logout without post_logout_redirect_uri redirects to /login?logged_out=1
+    await signInWithMagicLink(page, request, userEmail, false);
+    await page.goto(`${BASE}/oauth/logout`);
+    await page.waitForURL((u) => u.pathname === "/login");
+    await expect(page.getByTestId("logged-out-banner")).toBeVisible();
+    expect(await sessionCookie()).toBeUndefined();
   });
 
-  test("15. OAuth 2.1 for MCP: DCR, CIMD SSRF guard, RFC 8707 JWT access tokens, Org Picker, Static Clients API/UI & client_credentials", async ({
+  test("17. OAuth 2.1 for MCP: DCR, CIMD SSRF guard, RFC 8707 resources that publish bouncer.json, JWT access tokens, Org Picker, Static Clients API/UI & client_credentials", async ({
     page,
     request,
+    local,
   }) => {
     const uniq = Date.now();
     const adminEmail = `mcp-admin-${uniq}@example.com`;
-    const mcpServerOrigin = `https://flamingo-${uniq}.example.com`;
-    const mcpResource = `${mcpServerOrigin}/mcp`;
 
     // 1. Validate DCR error handling & custom scheme / loopback redirect URIs
     const badDcrRes = await request.post(`${BASE}/oauth/register`, {
-      data: {
-        client_name: "Bad Client",
-        redirect_uris: ["http://evil.example.com/cb"],
-      },
+      data: { client_name: "Bad Client", redirect_uris: ["http://evil.example.com/cb"] },
     });
     expect(badDcrRes.status()).toBe(400);
     expect((await badDcrRes.json()).error).toBe("invalid_redirect_uri");
 
     const ccDcrRes = await request.post(`${BASE}/oauth/register`, {
-      data: {
-        client_name: "No CC via DCR",
-        grant_types: ["client_credentials"],
-      },
+      data: { client_name: "No CC via DCR", grant_types: ["client_credentials"] },
     });
     expect(ccDcrRes.status()).toBe(400);
     expect((await ccDcrRes.json()).error).toBe("invalid_client_metadata");
@@ -1997,14 +1678,11 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
         "http://127.0.0.1:43210/cb",
       )}&code_challenge=${encodeURIComponent(ssrfPkce.codeChallenge)}&code_challenge_method=S256`,
     );
-    await expect(page.getByTestId("authorize-invalid")).toBeVisible();
     await expect(page.getByTestId("authorize-invalid")).toContainText("blocked");
 
-    // 3. Establish the app (`mcpServerOrigin`) via normal BouncerClient web OIDC login & create 2 orgs
-    const webClient = new BouncerClient({
-      issuer: BASE,
-      origin: mcpServerOrigin,
-      redirectUri: `${mcpServerOrigin}/auth/callback`,
+    // 3. The MCP server is an app: it publishes bouncer.json with its policy
+    const flamingo = await local.app({
+      name: "Flamingo",
       admins: [adminEmail],
       orgs: true,
       roles: {
@@ -2013,137 +1691,154 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       },
       offlineAccess: true,
     });
+    const mcpResource = `${flamingo.origin}/mcp`;
 
     await signInWithMagicLink(page, request, adminEmail, true);
-
-    // Intercept redirect to fake https origin so browser doesn't make external request
-    let webCallbackUrl = "";
-    await page.route(`${mcpServerOrigin}/**`, async (route) => {
-      webCallbackUrl = route.request().url();
-      await route.fulfill({ status: 200, contentType: "text/html", body: "<html>ok</html>" });
-    });
-
-    const webAuth = await webClient.createAuthorizationUrl();
-    await page.goto(webAuth.url);
-    await expect(page.getByTestId("authorize-continue-button")).toBeVisible();
-    await page.getByTestId("authorize-continue-button").click();
-    await page.waitForURL((u) => u.origin === mcpServerOrigin);
-
-    const webCode = new URL(webCallbackUrl).searchParams.get("code")!;
-    expect(webCode).toBeTruthy();
-    const webTokens = await webClient.exchangeCode({
-      code: webCode,
-      codeVerifier: webAuth.codeVerifier,
-    });
+    const webTokens = await signInToApp(page, flamingo);
     const webPairwiseSub = webTokens.user.sub;
+    expect(webTokens.user.role).toBe("admin");
 
-    // Create 2 organizations inside the app using the web access token
-    const org1 = await webClient.createOrg(webTokens.accessToken, { name: "Flamingo Alpha" });
-    const org2 = await webClient.createOrg(webTokens.accessToken, { name: "Flamingo Beta" });
+    // Create 2 organizations acting for the admin
+    const org1 = await flamingo.client.createOrg({ name: "Flamingo Alpha" }, { actSub: webPairwiseSub });
+    const org2 = await flamingo.client.createOrg({ name: "Flamingo Beta" }, { actSub: webPairwiseSub });
+
+    const mcpAuthorizeUrl = (params: Record<string, string>) => {
+      const url = new URL(`${BASE}/oauth/authorize`);
+      url.search = new URLSearchParams({
+        response_type: "code",
+        client_id: dcrClient.client_id,
+        scope: "openid offline_access mcp:read mcp:write",
+        code_challenge_method: "S256",
+        ...params,
+      }).toString();
+      return url.toString();
+    };
 
     // 4. Interactive MCP OAuth 2.1 flow with DCR client + RFC 8252 ephemeral port + RFC 8707 resource + Org Picker!
     const mcpPkce = await generatePkcePair();
-    const mcpCallback = createServer((req, res) => {
-      res.writeHead(200, { "Content-Type": "text/plain" });
-      res.end("mcp callback ok");
+    const mcpCallback = await local.loopback();
+    const mcpRedirectUri = `${mcpCallback.origin}/mcp-callback`;
+    await page.goto(
+      mcpAuthorizeUrl({
+        redirect_uri: mcpRedirectUri,
+        state: "mcp_state_1",
+        code_challenge: mcpPkce.codeChallenge,
+        resource: mcpResource,
+      }),
+    );
+
+    // Consent UI must display client name, target resource, requested scopes, and Org Picker!
+    await expect(page.getByTestId("authorize-hostname")).toContainText("Claude Code MCP");
+    await expect(page.getByTestId("authorize-resource")).toContainText(mcpResource);
+    await expect(page.getByTestId("authorize-resource-verified")).toBeVisible();
+    await expect(page.getByTestId("authorize-scope-mcp:read")).toBeVisible();
+    await expect(page.getByTestId("authorize-scope-mcp:write")).toBeVisible();
+    await expect(page.getByTestId("org-picker")).toBeVisible();
+
+    // Choose the second organization ("Flamingo Beta")
+    await page.getByTestId(`org-option-${org2.id}`).click();
+    await page.getByTestId("authorize-continue-button").click();
+
+    await page.waitForURL((u) => u.origin === mcpCallback.origin);
+    const [cbUrl] = mcpCallback.callbacks("/mcp-callback");
+    expect(cbUrl.searchParams.get("state")).toBe("mcp_state_1");
+    const mcpCode = cbUrl.searchParams.get("code")!;
+
+    // Exchange code at /oauth/token with PKCE + resource
+    const mcpTokenRes = await postToken(request, {
+      grant_type: "authorization_code",
+      code: mcpCode,
+      redirect_uri: mcpRedirectUri,
+      client_id: dcrClient.client_id,
+      code_verifier: mcpPkce.codeVerifier,
+      resource: mcpResource,
     });
-    await new Promise<void>((resolve) => mcpCallback.listen(0, "127.0.0.1", resolve));
-    const mcpPort = (mcpCallback.address() as { port: number }).port;
-    const mcpRedirectUri = `http://127.0.0.1:${mcpPort}/mcp-callback`;
+    expect(mcpTokenRes.status).toBe(200);
+    const mcpTokens = mcpTokenRes.body as unknown as TokenResponse;
+    expect(mcpTokens.token_type).toBe("Bearer");
+    expect(mcpTokens.refresh_token).toMatch(/^[A-Za-z0-9_-]{48}$/);
 
-    try {
-      const mcpAuthUrl = new URL(`${BASE}/oauth/authorize`);
-      mcpAuthUrl.searchParams.set("response_type", "code");
-      mcpAuthUrl.searchParams.set("client_id", dcrClient.client_id);
-      mcpAuthUrl.searchParams.set("redirect_uri", mcpRedirectUri);
-      mcpAuthUrl.searchParams.set("scope", "openid offline_access mcp:read mcp:write");
-      mcpAuthUrl.searchParams.set("state", "mcp_state_1");
-      mcpAuthUrl.searchParams.set("code_challenge", mcpPkce.codeChallenge);
-      mcpAuthUrl.searchParams.set("code_challenge_method", "S256");
-      mcpAuthUrl.searchParams.set("resource", mcpResource);
+    // Verify ML-DSA-65 JWT access token (`typ: "at+jwt"`) via @bouncer/client `verifyAccessToken`!
+    const verifiedUserAt = await verifyAccessToken(mcpTokens.access_token, {
+      issuer: BASE,
+      resource: mcpResource,
+      requiredScopes: ["mcp:read", "mcp:write"],
+    });
+    expect(verifiedUserAt.iss).toBe(BASE);
+    expect(verifiedUserAt.aud).toBe(mcpResource);
+    // Pairwise sub MUST match the user's web OIDC sub for Flamingo!
+    expect(verifiedUserAt.sub).toBe(webPairwiseSub);
+    expect(verifiedUserAt.client_id).toBe(dcrClient.client_id);
+    expect(verifiedUserAt.actor_type).toBe("user");
+    expect(verifiedUserAt.org_id).toBe(org2.id);
+    expect(verifiedUserAt.org_name).toBe("Flamingo Beta");
+    // The resource's own policy applies: its admin and its role map
+    expect(verifiedUserAt.role).toBe("admin");
+    expect(verifiedUserAt.permissions).toEqual(["mcp:admin", "mcp:read", "mcp:write", "org:manage"]);
+    expect(verifiedUserAt).not.toHaveProperty("client_auth");
 
-      await page.goto(mcpAuthUrl.toString());
+    // Refresh preserves the RFC 8707 resource & mints a new ML-DSA-65 JWT access token
+    const refreshedRes = await postToken(request, {
+      grant_type: "refresh_token",
+      refresh_token: mcpTokens.refresh_token!,
+      client_id: dcrClient.client_id,
+    });
+    expect(refreshedRes.status).toBe(200);
+    const verifiedRefreshed = await flamingo.client.verifyAccessToken(
+      (refreshedRes.body as unknown as TokenResponse).access_token,
+      { resource: mcpResource, requiredScopes: ["mcp:read"] },
+    );
+    expect(verifiedRefreshed.sub).toBe(webPairwiseSub);
+    expect(verifiedRefreshed.org_id).toBe(org2.id);
+    expect(verifiedRefreshed.actor_type).toBe("user");
 
-      // Consent UI must display client name, target resource, requested scopes, and Org Picker!
-      await expect(page.getByTestId("authorize-hostname")).toContainText("Claude Code MCP");
-      await expect(page.getByTestId("authorize-resource")).toContainText(mcpResource);
-      await expect(page.getByTestId("authorize-scope-mcp:read")).toBeVisible();
-      await expect(page.getByTestId("authorize-scope-mcp:write")).toBeVisible();
-      await expect(page.getByTestId("org-picker")).toBeVisible();
+    // 4b. A resource whose origin publishes no bouncer.json is not a valid target
+    const deadResource = `${await local.deadOrigin()}/mcp`;
+    await page.goto(
+      mcpAuthorizeUrl({
+        redirect_uri: mcpRedirectUri,
+        code_challenge: mcpPkce.codeChallenge,
+        resource: deadResource,
+      }),
+    );
+    await expect(page.getByTestId("authorize-invalid")).toContainText("invalid_target");
+    await expect(page.getByTestId("authorize-invalid")).toContainText(
+      `${new URL(deadResource).origin}/.well-known/bouncer.json: fetch failed`,
+    );
 
-      // Choose the second organization ("Flamingo Beta")
-      await page.getByTestId(`org-option-${org2.id}`).click();
-      await page.getByTestId("authorize-continue-button").click();
+    // 4c. Without a resource the DCR client signs users into Bouncer's placeholder app under the
+    //     default policy: not Flamingo's admin, and another pairwise sub
+    const plainPkce = await generatePkcePair();
+    await page.goto(
+      mcpAuthorizeUrl({
+        redirect_uri: mcpRedirectUri,
+        state: "plain",
+        scope: "openid",
+        code_challenge: plainPkce.codeChallenge,
+      }),
+    );
+    await expect(page.getByTestId("authorize-resource")).toHaveCount(0);
+    await page.getByTestId("authorize-continue-button").click();
+    await page.waitForURL((u) => u.origin === mcpCallback.origin && u.search.includes("state=plain"));
+    const plainCb = mcpCallback.callbacks("/mcp-callback").at(-1)!;
+    const plainTokens = await postToken(request, {
+      grant_type: "authorization_code",
+      code: plainCb.searchParams.get("code")!,
+      redirect_uri: mcpRedirectUri,
+      client_id: dcrClient.client_id,
+      code_verifier: plainPkce.codeVerifier,
+    });
+    expect(plainTokens.status).toBe(200);
+    const plainClaims = await verifyIdToken((plainTokens.body as unknown as TokenResponse).id_token, {
+      issuer: BASE,
+      audience: dcrClient.client_id,
+    });
+    expect(plainClaims.role).toBe("member");
+    expect(plainClaims.sub).toMatch(/^usr_/);
+    expect(plainClaims.sub).not.toBe(webPairwiseSub);
 
-      await page.waitForURL((u) => u.origin === `http://127.0.0.1:${mcpPort}`);
-      const cbUrl = new URL(page.url());
-      expect(cbUrl.searchParams.get("state")).toBe("mcp_state_1");
-      const mcpCode = cbUrl.searchParams.get("code")!;
-      expect(mcpCode).toBeTruthy();
-
-      // Exchange code at /oauth/token with PKCE + resource
-      const mcpTokenRes = await request.post(`${BASE}/oauth/token`, {
-        form: {
-          grant_type: "authorization_code",
-          code: mcpCode,
-          redirect_uri: mcpRedirectUri,
-          client_id: dcrClient.client_id,
-          code_verifier: mcpPkce.codeVerifier,
-          resource: mcpResource,
-        },
-      });
-      expect(mcpTokenRes.status()).toBe(200);
-      const mcpTokens = (await mcpTokenRes.json()) as {
-        access_token: string;
-        token_type: string;
-        expires_in: number;
-        scope: string;
-        id_token?: string;
-        refresh_token?: string;
-      };
-      expect(mcpTokens.token_type).toBe("Bearer");
-      expect(mcpTokens.refresh_token).toBeTruthy();
-
-      // Verify ML-DSA-65 JWT access token (`typ: "at+jwt"`) via @bouncer/client `verifyAccessToken`!
-      const verifiedUserAt = await verifyAccessToken(mcpTokens.access_token, {
-        issuer: BASE,
-        resource: mcpResource,
-        requiredScopes: ["mcp:read", "mcp:write"],
-      });
-      expect(verifiedUserAt.iss).toBe(BASE);
-      expect(verifiedUserAt.aud).toBe(mcpResource);
-      // Pairwise sub MUST match the user's web OIDC sub for Flamingo!
-      expect(verifiedUserAt.sub).toBe(webPairwiseSub);
-      expect(verifiedUserAt.client_id).toBe(dcrClient.client_id);
-      expect(verifiedUserAt.actor_type).toBe("user");
-      expect(verifiedUserAt.org_id).toBe(org2.id);
-      expect(verifiedUserAt.org_name).toBe("Flamingo Beta");
-      expect(verifiedUserAt.role).toBe("admin");
-      expect(verifiedUserAt.permissions).toContain("mcp:admin");
-
-      // Also verify refresh token preserves RFC 8707 `resource` & mints a new ML-DSA-65 JWT access token
-      const refreshedRes = await request.post(`${BASE}/oauth/token`, {
-        form: {
-          grant_type: "refresh_token",
-          refresh_token: mcpTokens.refresh_token!,
-          client_id: dcrClient.client_id,
-        },
-      });
-      expect(refreshedRes.status()).toBe(200);
-      const refreshedTokens = (await refreshedRes.json()) as { access_token: string };
-      const verifiedRefreshed = await webClient.verifyAccessToken(refreshedTokens.access_token, {
-        resource: mcpResource,
-        requiredScopes: ["mcp:read"],
-      });
-      expect(verifiedRefreshed.sub).toBe(webPairwiseSub);
-      expect(verifiedRefreshed.org_id).toBe(org2.id);
-      expect(verifiedRefreshed.actor_type).toBe("user");
-    } finally {
-      mcpCallback.close();
-    }
-
-    // 5. Static OAuth Clients REST API + `client_credentials` (Basic & Post) + Secret Rotation
-    const createdAgent = await webClient.createClient(webTokens.accessToken, {
+    // 5. Static OAuth Clients REST API (as the app) + `client_credentials` (Basic & Post) + Secret Rotation
+    const createdAgent = await flamingo.client.createClient({
       client_name: "Pi Durable Runtime",
       client_type: "confidential",
       org_id: org1.id,
@@ -2159,11 +1854,10 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     expect(createdAgent.client_secret).toMatch(/^bcs_/);
     expect(createdAgent.org_id).toBe(org1.id);
 
-    // List org-scoped clients via /api/v1/orgs/:orgId/clients
-    const orgClients = await webClient.listClients(webTokens.accessToken, org1.id);
-    expect(orgClients.some((c) => c.client_id === createdAgent.client_id)).toBe(true);
-    // Secret must never be echoed back on GET/list
-    expect(orgClients.find((c) => c.client_id === createdAgent.client_id)?.client_secret).toBeUndefined();
+    // List org-scoped clients via /api/v1/orgs/:orgId/clients; secrets are never echoed back
+    const orgClients = await flamingo.client.listClients(org1.id);
+    expect(orgClients.map((c) => c.client_id)).toEqual([createdAgent.client_id]);
+    expect(orgClients[0]).not.toHaveProperty("client_secret");
 
     // 5a. client_credentials via HTTP Authorization: Basic (`client_secret_basic`)
     const basicHeader = `Basic ${Buffer.from(
@@ -2171,27 +1865,18 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     ).toString("base64")}`;
     const ccBasicRes = await request.post(`${BASE}/oauth/token`, {
       headers: { Authorization: basicHeader },
-      form: {
-        grant_type: "client_credentials",
-        resource: mcpResource,
-        scope: "mcp:read",
-      },
+      form: { grant_type: "client_credentials", resource: mcpResource, scope: "mcp:read" },
     });
     expect(ccBasicRes.status()).toBe(200);
-    const ccBasicBody = (await ccBasicRes.json()) as {
-      access_token: string;
-      token_type: string;
-      scope: string;
-      id_token?: string;
-    };
+    const ccBasicBody = (await ccBasicRes.json()) as Record<string, unknown>;
     expect(ccBasicBody.token_type).toBe("Bearer");
     expect(ccBasicBody.scope).toBe("mcp:read");
-    expect(ccBasicBody.id_token).toBeUndefined();
+    expect(ccBasicBody).not.toHaveProperty("id_token");
 
-    const verifiedAgentBasic = await webClient.verifyAccessToken(ccBasicBody.access_token, {
-      resource: mcpResource,
-      requiredScopes: ["mcp:read"],
-    });
+    const verifiedAgentBasic = await flamingo.client.verifyAccessToken(
+      ccBasicBody.access_token as string,
+      { resource: mcpResource, requiredScopes: ["mcp:read"] },
+    );
     expect(verifiedAgentBasic.actor_type).toBe("agent");
     expect(verifiedAgentBasic.sub).toBe(`agt_${createdAgent.client_id}`);
     expect(verifiedAgentBasic.client_id).toBe(createdAgent.client_id);
@@ -2200,47 +1885,45 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     expect(verifiedAgentBasic.org_name).toBe("Flamingo Alpha");
     expect(verifiedAgentBasic.agent_name).toBe("Pi Durable");
     expect(verifiedAgentBasic.agent_kind).toBe("pi-durable");
-    expect(verifiedAgentBasic.permissions).toContain("agent:run");
+    // Roles come from the app policy, plus the client's own permissions
+    expect(verifiedAgentBasic.role).toBe("admin");
+    expect(verifiedAgentBasic.permissions).toEqual([
+      "agent:run",
+      "mcp:admin",
+      "mcp:read",
+      "mcp:write",
+      "org:manage",
+    ]);
 
     // 5b. client_credentials via form body (`client_secret_post`)
-    const ccPostRes = await request.post(`${BASE}/oauth/token`, {
-      form: {
-        grant_type: "client_credentials",
-        client_id: createdAgent.client_id,
-        client_secret: createdAgent.client_secret!,
-        resource: mcpResource,
-      },
+    const ccPost = await postToken(request, {
+      grant_type: "client_credentials",
+      client_id: createdAgent.client_id,
+      client_secret: createdAgent.client_secret!,
+      resource: mcpResource,
     });
-    expect(ccPostRes.status()).toBe(200);
-    const ccPostBody = (await ccPostRes.json()) as { access_token: string; scope: string };
-    expect(ccPostBody.scope).toBe("mcp:read mcp:write");
+    expect(ccPost.status).toBe(200);
+    expect(ccPost.body.scope).toBe("mcp:read mcp:write");
 
     // 5c. Reject disallowed cross-origin resource & bad secret
     const badResTarget = await request.post(`${BASE}/oauth/token`, {
       headers: { Authorization: basicHeader },
-      form: {
-        grant_type: "client_credentials",
-        resource: "https://other-victim.example.com/mcp",
-      },
+      form: { grant_type: "client_credentials", resource: "https://other-victim.example.com/mcp" },
     });
     expect(badResTarget.status()).toBe(400);
     expect((await badResTarget.json()).error).toBe("invalid_target");
 
-    const badSecretRes = await request.post(`${BASE}/oauth/token`, {
-      form: {
-        grant_type: "client_credentials",
-        client_id: createdAgent.client_id,
-        client_secret: "bcs_wrong_secret",
-        resource: mcpResource,
-      },
+    const badSecret = await postToken(request, {
+      grant_type: "client_credentials",
+      client_id: createdAgent.client_id,
+      client_secret: "bcs_wrong_secret",
+      resource: mcpResource,
     });
-    expect(badSecretRes.status()).toBe(401);
-    expect((await badSecretRes.json()).error).toBe("invalid_client");
+    expect(badSecret.status).toBe(401);
+    expect(badSecret.body.error).toBe("invalid_client");
 
     // 5d. Rotate secret via PATCH /api/v1/clients/:clientId -> old secret fails, new secret succeeds
-    const rotated = await webClient.updateClient(webTokens.accessToken, createdAgent.client_id, {
-      rotate_secret: true,
-    });
+    const rotated = await flamingo.client.updateClient(createdAgent.client_id, { rotate_secret: true });
     expect(rotated.client_secret).toMatch(/^bcs_/);
     expect(rotated.client_secret).not.toBe(createdAgent.client_secret);
 
@@ -2250,19 +1933,16 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     });
     expect(oldSecretAfterRotate.status()).toBe(401);
 
-    const newSecretAfterRotate = await request.post(`${BASE}/oauth/token`, {
-      form: {
-        grant_type: "client_credentials",
-        client_id: createdAgent.client_id,
-        client_secret: rotated.client_secret!,
-        resource: mcpResource,
-      },
+    const newSecretAfterRotate = await postToken(request, {
+      grant_type: "client_credentials",
+      client_id: createdAgent.client_id,
+      client_secret: rotated.client_secret!,
+      resource: mcpResource,
     });
-    expect(newSecretAfterRotate.status()).toBe(200);
+    expect(newSecretAfterRotate.status).toBe(200);
 
-    // 6. Verify Console UI `/apps/$appId` OAuth Clients tab can list, create, and delete clients
-    await page.goto("/");
-    await page.getByRole("link", { name: new RegExp(`flamingo-${uniq}\\.example\\.com`) }).click();
+    // 6. Console UI `/apps/$appId` OAuth Clients tab can list, create, and delete clients
+    await openConsoleApp(page, flamingo.origin);
     await page.getByTestId("app-tab-clients").click();
     await expect(page.getByTestId(`oauth-client-row-${createdAgent.client_id}`)).toBeVisible();
 
@@ -2282,320 +1962,240 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     await expect(page.getByTestId(`oauth-client-row-${uiClientId}`)).not.toBeVisible();
   });
 
-  test("16. Post-Quantum (ML-DSA-65) origin verification, Bouncer-PQ headless management, replay/tamper defense & API token isolation", async ({
-    page,
+  test("18. App token and management API: client_credentials with a client assertion, app-wide vs Bouncer-Act-Sub permissions, invalid_act_sub, user tokens rejected, and unpublishing the key revokes the token", async ({
+    browser,
     request,
+    local,
   }) => {
-    const uniq = Date.now();
-    const regularUser = `pq-user-${uniq}@example.com`;
-    const kp = await generateOriginKeyPair({ kid: `pq_${uniq}` });
-
-    let requirePqAppAuth = false;
-    let wellKnownDoc: Record<string, unknown> = {};
-
-    const originServer = createServer((req, res) => {
-      if (req.url === "/.well-known/bouncer.json") {
-        res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-        res.end(JSON.stringify(wellKnownDoc));
-        return;
-      }
-      res.writeHead(200, { "Content-Type": "text/plain" });
-      res.end("ok");
-    });
-    await new Promise<void>((resolve) => originServer.listen(0, "127.0.0.1", resolve));
-    const port = (originServer.address() as { port: number }).port;
-    const origin = `http://127.0.0.1:${port}`;
-    const mcpResource = `${origin}/mcp`;
-
-    const pqClient = new BouncerClient({
-      issuer: BASE,
-      origin,
-      redirectUri: `${origin}/callback`,
+    const ts = Date.now();
+    const adminEmail = `mgmt-admin-${ts}@example.com`;
+    const crewDomain = `crew-${ts}.test`;
+    const memberEmail = `mia@${crewDomain}`;
+    const queuedEmail = `mgmt-queued-${ts}@example.com`;
+    const policy = {
+      name: "Mgmt App",
+      waitlist: true,
+      waitlistMode: "app" as const,
+      admins: [adminEmail],
+      allowedDomains: [crewDomain],
       orgs: true,
-      offlineAccess: true,
-      originKey: { kid: kp.kid, seed: kp.seed },
+    };
+    const app = await local.app(policy);
+    const other = await local.app();
+
+    // 1) client_credentials with the app's client assertion -> a 10-minute app token
+    const cc = await postToken(request, {
+      grant_type: "client_credentials",
+      ...(await appAssertion(app)),
+    });
+    expect(cc).toEqual({
+      status: 200,
+      body: {
+        access_token: expect.stringMatching(/^bat_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/),
+        token_type: "Bearer",
+        expires_in: 600,
+      },
+    });
+    const appToken = cc.body.access_token as string;
+
+    // App tokens are for Bouncer's own API: no RFC 8707 resource, and never without an assertion
+    expect(
+      await postToken(request, {
+        grant_type: "client_credentials",
+        resource: `${app.origin}/mcp`,
+        ...(await appAssertion(app)),
+      }),
+    ).toEqual({
+      status: 400,
+      body: {
+        error: "invalid_target",
+        error_description: "App tokens are for Bouncer's management API and take no resource parameter",
+      },
+    });
+    expect(
+      await postToken(request, { grant_type: "client_credentials", client_id: app.origin }),
+    ).toMatchObject({ status: 401, body: { error: "invalid_client" } });
+
+    // 2) The management API accepts nothing but an app token
+    expect(await apiGet(request, "/api/v1/orgs")).toMatchObject({
+      status: 401,
+      body: { error: "unauthorized" },
+    });
+    expect(await apiGet(request, "/api/v1/orgs", "bat_forged.c2lnbmF0dXJl")).toMatchObject({
+      status: 401,
+      body: { error: "unauthorized" },
+    });
+    expect(await apiGet(request, "/api/v1/orgs", appToken)).toEqual({
+      status: 200,
+      body: { object: "list", data: [] },
     });
 
-    wellKnownDoc = await pqClient.getWellKnownBouncerJson({ requirePqAppAuth });
-
+    const adminCtx = await browser.newContext();
+    const memberCtx = await browser.newContext();
+    const queuedCtx = await browser.newContext();
     try {
-      // 1. Cryptographically verify & claim the origin using FIPS 204 ML-DSA-65
-      const verified = await pqClient.verifyOrigin({ name: "PQ Flamingo" });
-      expect(verified.verified).toBe(true);
-      expect(verified.algorithm).toBe("ML-DSA-65");
-      expect(verified.origin).toBe(origin);
-      expect(verified.kid).toBe(kp.kid);
+      const adminPage = await adminCtx.newPage();
+      await signInWithMagicLink(adminPage, request, adminEmail);
+      const adminAuth = await signInToApp(adminPage, app);
+      expect(adminAuth.user.role).toBe("admin");
 
-      // 2. Replay protection: reusing the exact same Bouncer-PQ token must be rejected
-      const replayBody = JSON.stringify({ name: "Replay Org" });
-      const replayToken = await signAppAuthToken({
-        origin,
-        issuer: BASE,
-        originKey: { kid: kp.kid, seed: kp.seed },
-        method: "POST",
-        url: `${BASE}/api/v1/orgs`,
-        body: replayBody,
-      });
-      const firstReq = await request.post(`${BASE}/api/v1/orgs`, {
-        headers: {
-          Authorization: `Bouncer-PQ ${replayToken}`,
-          "Content-Type": "application/json",
-        },
-        data: replayBody,
-      });
-      expect(firstReq.status()).toBe(201);
+      const memberPage = await memberCtx.newPage();
+      await signInWithMagicLink(memberPage, request, memberEmail);
+      const memberAuth = await signInToApp(memberPage, app);
+      expect(memberAuth.user.role).toBe("member");
+      expect(memberAuth.user.waitlisted).toBe(false);
+      const memberOnOther = await signInToApp(memberPage, other);
 
-      const secondReq = await request.post(`${BASE}/api/v1/orgs`, {
-        headers: {
-          Authorization: `Bouncer-PQ ${replayToken}`,
-          "Content-Type": "application/json",
-        },
-        data: replayBody,
-      });
-      expect(secondReq.status()).toBe(401);
-      expect((await secondReq.json()).error).toBe("replay_detected");
+      const queuedPage = await queuedCtx.newPage();
+      await signInWithMagicLink(queuedPage, request, queuedEmail);
+      const queuedAuth = await signInToApp(queuedPage, app);
+      expect(queuedAuth.user.waitlisted).toBe(true);
 
-      // 3. Body tampering defense: signing one body and sending another must fail (401)
-      const tamperToken = await signAppAuthToken({
-        origin,
-        issuer: BASE,
-        originKey: { kid: kp.kid, seed: kp.seed },
-        method: "POST",
-        url: `${BASE}/api/v1/orgs`,
-        body: JSON.stringify({ name: "Original" }),
+      // A user's own access token is not accepted on the management API
+      expect(await apiGet(request, "/api/v1/orgs", adminAuth.accessToken)).toEqual({
+        status: 401,
+        body: { error: "unauthorized", error_description: "Not an app token" },
       });
-      const tamperRes = await request.post(`${BASE}/api/v1/orgs`, {
-        headers: {
-          Authorization: `Bouncer-PQ ${tamperToken}`,
-          "Content-Type": "application/json",
-        },
-        data: JSON.stringify({ name: "Tampered" }),
-      });
-      expect(tamperRes.status()).toBe(401);
 
-      // 4. Headless org + domain auto-join + static agent client provisioning via Bouncer-PQ (no user token!)
-      const pqOrg = await pqClient.createOrg(null, {
-        name: "Quantum Workspace",
-        domains: [`pq-${uniq}.example`],
+      // 3) As the app itself: full control of the app's tenant
+      const appOrg = await app.client.createOrg({
+        name: "App Org",
+        domains: [`app-${ts}.test`],
         auto_join_domains: true,
       });
-      expect(pqOrg.id).toMatch(/^org_/);
-      expect(pqOrg.auto_join_domains).toBe(true);
+      expect(appOrg.membership).toBeNull();
 
-      const allOrgs = await pqClient.listOrgs(null);
-      expect(allOrgs.some((o) => o.organization.id === pqOrg.id)).toBe(true);
+      // 4) Acting for the policy admin: app admin, so domains are allowed; the creator is org admin
+      const asAdmin = { actSub: adminAuth.user.sub };
+      const adminOrg = await app.client.createOrg(
+        { name: "Admin Org", domains: [`admin-${ts}.test`] },
+        asAdmin,
+      );
+      expect(adminOrg.membership?.roles).toEqual([{ slug: "admin" }]);
 
-      const pqAgent = await pqClient.createClient(null, {
-        client_name: "PQ Provisioned Agent",
-        client_type: "confidential",
-        org_id: pqOrg.id,
-        grant_types: ["client_credentials"],
-        scopes: ["mcp:read"],
-        allowed_resources: [mcpResource],
-        agent_name: "Pi Quantum",
-        agent_kind: "pi-durable",
+      // 5) Acting for a regular member: only their own permissions
+      const asMember = { actSub: memberAuth.user.sub };
+      await expect(
+        app.client.createOrg({ name: "Hijack", domains: ["victim-corp.example"] }, asMember),
+      ).rejects.toMatchObject({
+        status: 403,
+        code: "forbidden",
+        message:
+          "Only the app itself or app admins can configure organization domains or auto_join_domains",
       });
-      expect(pqAgent.client_id).toMatch(/^cli_/);
-      expect(pqAgent.client_secret).toMatch(/^bcs_/);
-
-      // 5. Security isolation checks on user tokens:
-      // 5a. Regular user signs in via web OIDC -> cannot hijack `auto_join_domains` (403)
-      await signInWithMagicLink(page, request, regularUser, true);
-      const webAuth = await pqClient.createAuthorizationUrl();
-      await page.goto(webAuth.url);
-      await page.getByTestId("authorize-continue-button").click();
-      await page.waitForURL((u) => u.origin === origin);
-      const webCode = new URL(page.url()).searchParams.get("code")!;
-      const webTokens = await pqClient.exchangeCode({
-        code: webCode,
-        codeVerifier: webAuth.codeVerifier,
+      const memberOrg = await app.client.createOrg({ name: "Member Org" }, asMember);
+      expect(memberOrg.membership?.roles).toEqual([{ slug: "admin" }]);
+      expect((await app.client.listOrgs(asMember)).map((o) => o.organization.id)).toEqual([
+        memberOrg.id,
+      ]);
+      await expect(app.client.getOrg(appOrg.id, asMember)).rejects.toMatchObject({
+        status: 403,
+        code: "forbidden",
+      });
+      await expect(app.client.listClients(undefined, asMember)).rejects.toMatchObject({
+        status: 403,
+        code: "forbidden",
       });
 
-      const hijackRes = await request.post(`${BASE}/api/v1/orgs`, {
-        headers: { Authorization: `Bearer ${webTokens.accessToken}` },
-        data: {
-          name: "Hijack Org",
-          domains: ["victim-corp.example"],
-          auto_join_domains: true,
+      // Without an acting user the app sees every org in its tenant; another app sees none of them
+      expect((await app.client.listOrgs()).map((o) => o.organization.id).sort()).toEqual(
+        [appOrg.id, adminOrg.id, memberOrg.id].sort(),
+      );
+      expect(await other.client.listOrgs()).toEqual([]);
+
+      // 6) Bouncer-Act-Sub must be a sub Bouncer issued to THIS app, for a user with access
+      const invalidActSub = {
+        status: 403,
+        code: "invalid_act_sub",
+        message: "Bouncer-Act-Sub names a sub Bouncer has not issued to this app",
+      };
+      await expect(app.client.listOrgs({ actSub: "usr_unknown" })).rejects.toMatchObject(
+        invalidActSub,
+      );
+      // The same user's pairwise sub for another app is unknown here
+      expect(memberOnOther.user.sub).not.toBe(memberAuth.user.sub);
+      await expect(
+        app.client.listOrgs({ actSub: memberOnOther.user.sub }),
+      ).rejects.toMatchObject(invalidActSub);
+      await expect(app.client.listOrgs({ actSub: queuedAuth.user.sub })).rejects.toMatchObject({
+        status: 403,
+        code: "forbidden",
+        message: "The acting user is waitlisted for this app",
+      });
+
+      // 7) Unpublishing the key that authenticated the app token revokes the token
+      const oldKid = await app.kid();
+      await app.rotate(policy);
+      expect(await app.kid()).not.toBe(oldKid);
+      expect(await apiGet(request, "/api/v1/orgs", appToken)).toEqual({
+        status: 401,
+        body: {
+          error: "unauthorized",
+          error_description: `The key "${oldKid}" that issued this app token is no longer published`,
         },
       });
-      expect(hijackRes.status()).toBe(403);
-
-      // 5b. Device Code Flow token must be rejected (403) on /api/v1/orgs
-      const devStart = await pqClient.startDeviceLogin();
-      await page.goto(devStart.verification_uri_complete);
-      await page.getByTestId("device-approve-button").click();
-      await expect(page.getByTestId("device-approved")).toBeVisible();
-      const devTokens = await pqClient.pollDeviceLogin({
-        deviceCode: devStart.device_code,
-        intervalSec: 1,
-      });
-      const devOrgRes = await request.get(`${BASE}/api/v1/orgs`, {
-        headers: { Authorization: `Bearer ${devTokens.accessToken}` },
-      });
-      expect(devOrgRes.status()).toBe(403);
-
-      // 5c. Third-party DCR MCP resource token must be rejected (403) on /api/v1/orgs & /api/v1/clients
-      const dcrRes = await request.post(`${BASE}/oauth/register`, {
-        data: {
-          client_name: "Third Party MCP",
-          redirect_uris: [`${origin}/mcp-cb`],
-        },
-      });
-      const dcr = (await dcrRes.json()) as { client_id: string };
-      const mcpPkce = await generatePkcePair();
-      const mcpUrl = new URL(`${BASE}/oauth/authorize`);
-      mcpUrl.searchParams.set("response_type", "code");
-      mcpUrl.searchParams.set("client_id", dcr.client_id);
-      mcpUrl.searchParams.set("redirect_uri", `${origin}/mcp-cb`);
-      mcpUrl.searchParams.set("scope", "openid mcp:read");
-      mcpUrl.searchParams.set("code_challenge", mcpPkce.codeChallenge);
-      mcpUrl.searchParams.set("code_challenge_method", "S256");
-      mcpUrl.searchParams.set("resource", mcpResource);
-      await page.goto(mcpUrl.toString());
-      await page.getByTestId("authorize-continue-button").click();
-      await page.waitForURL((u) => u.pathname === "/mcp-cb");
-      const mcpCode = new URL(page.url()).searchParams.get("code")!;
-      const mcpTokRes = await request.post(`${BASE}/oauth/token`, {
-        form: {
-          grant_type: "authorization_code",
-          code: mcpCode,
-          redirect_uri: `${origin}/mcp-cb`,
-          client_id: dcr.client_id,
-          code_verifier: mcpPkce.codeVerifier,
-          resource: mcpResource,
-        },
-      });
-      const mcpTok = (await mcpTokRes.json()) as { access_token: string };
-      const confusedDeputyRes = await request.get(`${BASE}/api/v1/orgs`, {
-        headers: { Authorization: `Bearer ${mcpTok.access_token}` },
-      });
-      expect(confusedDeputyRes.status()).toBe(403);
-
-      // 6. Strict `require_pq_app_auth: true`: once enabled in /.well-known/bouncer.json & verified,
-      // even first-party user Bearer tokens are rejected on /api/v1/orgs while Bouncer-PQ succeeds!
-      requirePqAppAuth = true;
-      wellKnownDoc = await pqClient.getWellKnownBouncerJson({ requirePqAppAuth: true });
-      const strictVerified = await pqClient.verifyOrigin();
-      expect(strictVerified.require_pq_app_auth).toBe(true);
-
-      const bearerBlocked = await request.get(`${BASE}/api/v1/orgs`, {
-        headers: { Authorization: `Bearer ${webTokens.accessToken}` },
-      });
-      expect(bearerBlocked.status()).toBe(403);
-
-      const pqAllowed = await pqClient.listOrgs(null);
-      expect(pqAllowed.length).toBeGreaterThanOrEqual(2);
+      // The app's new key gets a working token
+      expect(await app.client.listOrgs()).toHaveLength(3);
     } finally {
-      originServer.close();
+      await adminCtx.close();
+      await memberCtx.close();
+      await queuedCtx.close();
     }
   });
 
-  test("17. admin_hash for configured admins in ID tokens, RFC 8707 at+jwt access tokens, and userinfo, bound to the owner's config (config_id and bouncer_policy device grants)", async ({
+  test("19. Native clients need native_clients in the policy: loopback redirects and device login are refused without it, and public refresh tokens stop working once it is turned off", async ({
     page,
     request,
+    local,
   }) => {
-    const ts = Date.now();
-    const adminEmail = `admin-hash-${ts}@example.com`;
-    await signInWithMagicLink(page, request, adminEmail);
+    const email = `native-off-${Date.now()}@example.com`;
+    await signInWithMagicLink(page, request, email);
+    const listener = await local.loopback();
 
-    async function approveDeviceGrant(form: Record<string, string>): Promise<TokenResponse> {
-      const startRes = await request.post(`${BASE}/oauth/device_authorization`, { form });
-      expect(startRes.status()).toBe(200);
-      const start = (await startRes.json()) as DeviceAuthorizationResponse;
-      await page.goto(start.verification_uri_complete);
-      await page.getByTestId("device-approve-button").click();
-      await expect(page.getByTestId("device-approved")).toBeVisible();
-      const tokenRes = await request.post(`${BASE}/oauth/token`, {
-        form: {
-          grant_type: "urn:ietf:params:oauth:grant-type:device_code",
-          device_code: start.device_code,
-          client_id: form.client_id,
-        },
+    async function expectNativeRefused(app: TestApp) {
+      const cli = new BouncerClient({ issuer: BASE, origin: app.origin, offlineAccess: true });
+      const loopReq = await cli.createAuthorizationUrl({ redirectUri: `${listener.origin}/callback` });
+      await page.goto(loopReq.url);
+      await expect(page.getByTestId("authorize-invalid")).toContainText(
+        `Loopback redirect_uris are not enabled for ${app.origin} (set native_clients: true in its policy)`,
+      );
+      await expect(cli.startDeviceLogin()).rejects.toMatchObject({
+        status: 400,
+        code: "unauthorized_client",
+        message: `Device login is not enabled for ${app.origin} (set native_clients: true in its policy)`,
       });
-      expect(tokenRes.status()).toBe(200);
-      return (await tokenRes.json()) as TokenResponse;
     }
 
-    // 17a. config_id device grant for a same-origin MCP resource
-    const cfgOrigin = `https://admin-hash-cfg-${ts}.example.com`;
-    const cfgResource = `${cfgOrigin}/mcp`;
-    const cfgAdminHash = await hashAdminEmail(cfgOrigin, adminEmail);
-    const cfgClient = new BouncerClient({ issuer: BASE, origin: cfgOrigin, admins: [adminEmail] });
-    const configId = await cfgClient.getConfigId();
+    // 1) Off by default
+    const closed = await local.app({ name: "No Natives" });
+    await expectNativeRefused(closed);
+    expect(listener.callbacks()).toEqual([]);
 
-    const cfgTokens = await approveDeviceGrant({
-      client_id: cfgOrigin,
-      scope: "openid offline_access",
-      config_id: configId,
-      resource: cfgResource,
-    });
-    const cfgIdClaims = await cfgClient.verifyIdToken(cfgTokens.id_token, {
-      expectedConfigId: configId,
-    });
-    expect(cfgIdClaims.admin_hash).toBe(cfgAdminHash);
-    const cfgAtClaims = await cfgClient.verifyAccessToken(cfgTokens.access_token, {
-      resource: cfgResource,
-    });
-    expect(cfgAtClaims.admin_hash).toBe(cfgAdminHash);
-    expect(cfgAtClaims.config_id).toBe(configId);
-    expect(cfgAtClaims.policy_hash).toBe(cfgIdClaims.policy_hash);
-    expect((await cfgClient.getUserInfo(cfgTokens.access_token)).admin_hash).toBe(cfgAdminHash);
+    // 2) On: a device login yields a public refresh token; the web app holds a confidential one
+    const policy = { name: "Native Toggle", offlineAccess: true };
+    const toggled = await local.app({ ...policy, nativeClients: true });
+    const cli = new BouncerClient({ issuer: BASE, origin: toggled.origin, offlineAccess: true });
+    const device = await cli.startDeviceLogin();
+    const pollPromise = cli.pollDeviceLogin({ deviceCode: device.device_code, intervalSec: 1 });
+    await page.goto(device.verification_uri_complete);
+    await page.getByTestId("device-approve-button").click();
+    await expect(page.getByTestId("device-approved")).toBeVisible();
+    const deviceAuth = await pollPromise;
+    expect(deviceAuth.claims.client_auth).toBe("none");
+    const webAuth = await signInToApp(page, toggled);
 
-    // 17b. Refreshing against a config that no longer lists the admin drops admin_hash
-    const demotedClient = new BouncerClient({ issuer: BASE, origin: cfgOrigin });
-    const demoted = await demotedClient.refresh({ refreshToken: cfgTokens.refresh_token! });
-    expect(demoted.claims.config_id).toBe(await demotedClient.getConfigId());
-    expect(demoted.claims.admin_hash).toBeUndefined();
-    const demotedAtClaims = await demotedClient.verifyAccessToken(demoted.accessToken, {
-      resource: cfgResource,
+    // 3) The app turns native clients off
+    await toggled.rotate(policy);
+    await expect(cli.refresh({ refreshToken: deviceAuth.refreshToken! })).rejects.toMatchObject({
+      status: 400,
+      code: "unauthorized_client",
+      message: `Native clients are no longer enabled for ${toggled.origin}`,
     });
-    expect(demotedAtClaims.admin_hash).toBeUndefined();
-    expect((await demotedClient.getUserInfo(demoted.accessToken)).admin_hash).toBeUndefined();
+    await expectNativeRefused(toggled);
 
-    // 17c. Legacy bouncer_policy device grant for a same-origin MCP resource
-    const policyOrigin = `https://admin-hash-policy-${ts}.example.com`;
-    const policyResource = `${policyOrigin}/mcp`;
-    const policyAdminHash = await hashAdminEmail(policyOrigin, adminEmail);
-    const policy = await computeBouncerPolicy({ origin: policyOrigin, admins: [adminEmail] });
-    const policyClient = new BouncerClient({ issuer: BASE, origin: policyOrigin });
-
-    const policyTokens = await approveDeviceGrant({
-      client_id: policyOrigin,
-      scope: "openid offline_access",
-      bouncer_policy: policy.encoded,
-      resource: policyResource,
-    });
-    const policyIdClaims = await policyClient.verifyIdToken(policyTokens.id_token);
-    expect(policyIdClaims.admin_hash).toBe(policyAdminHash);
-    const policyAtClaims = await policyClient.verifyAccessToken(policyTokens.access_token, {
-      resource: policyResource,
-    });
-    expect(policyAtClaims.admin_hash).toBe(policyAdminHash);
-    expect(policyAtClaims.policy_hash).toBe(policy.policyHash);
-    expect((await policyClient.getUserInfo(policyTokens.access_token)).admin_hash).toBe(
-      policyAdminHash,
-    );
-
-    // 17d. The 17a config was registered by the signed-in user, listing themselves as admin.
-    // The origin's real owner binds tokens to its own config and admins, and rejects it.
-    const ownerEmail = `admin-hash-owner-${ts}@example.com`;
-    const ownerClient = new BouncerClient({ issuer: BASE, origin: cfgOrigin, admins: [ownerEmail] });
-    const ownerConfigId = await ownerClient.getConfigId();
-    await expect(
-      ownerClient.verifyAccessToken(cfgTokens.access_token, {
-        resource: cfgResource,
-        expectedConfigId: ownerConfigId,
-      }),
-    ).rejects.toMatchObject({ code: "config_mismatch" });
-    await expect(
-      ownerClient.verifyAccessToken(cfgTokens.access_token, {
-        resource: cfgResource,
-        expectedAdminHashes: [await hashAdminEmail(cfgOrigin, ownerEmail)],
-      }),
-    ).rejects.toMatchObject({ code: "policy_mismatch" });
-    await expect(
-      ownerClient.verifyIdToken(cfgTokens.id_token, { expectedConfigId: ownerConfigId }),
-    ).rejects.toMatchObject({ code: "config_mismatch" });
+    // ...while its own confidential sessions keep refreshing
+    const webRefreshed = await toggled.client.refresh({ refreshToken: webAuth.refreshToken! });
+    expect(webRefreshed.user.sub).toBe(deviceAuth.user.sub);
+    expect(webRefreshed.claims).not.toHaveProperty("client_auth");
   });
 });

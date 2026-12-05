@@ -3,6 +3,11 @@ import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:f
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { expect, test } from "@playwright/test";
+import {
+  type JwksDocument,
+  findPolicyEncryptionKey,
+  generateOriginKeyPair,
+} from "../packages/client/src";
 
 const BASE = "http://localhost:3000";
 const REGISTRY = `${BASE}/npm/`;
@@ -65,17 +70,23 @@ test.describe("npm registry (/npm/)", () => {
       run("pnpm", ["typecheck"]);
 
       const output = JSON.parse(run("node", ["consumer.ts", BASE]));
+      // The same seed through the workspace SDK gives the kid the installed package must derive.
+      const { kid } = await generateOriginKeyPair({ seed: new Uint8Array(32).fill(7) });
+      const jwks = (await (await request.get(`${BASE}/.well-known/jwks.json`)).json()) as JwksDocument;
       expect(output).toEqual({
-        pq: {
-          kid: "fixture",
-          iss: "https://consumer.example",
-          htm: "GET",
-          htu: `${BASE}/api/v1/orgs`,
+        originKey: { kid, alg: "ML-DSA-65" },
+        wellKnown: {
+          sameOrigin: true,
+          kids: [kid],
+          policyAlg: "ML-KEM-768+A256GCM",
+          policyKid: findPolicyEncryptionKey(jwks)!.kid,
         },
+        appTokenPrefix: "bat_",
+        orgs: [],
         authorize: {
           endpoint: `${BASE}/oauth/authorize`,
-          clientId: "http://127.0.0.1",
-          hasConfigId: true,
+          clientIsOrigin: true,
+          codeChallengeMethod: "S256",
         },
       });
     } finally {

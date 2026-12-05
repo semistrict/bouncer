@@ -1,6 +1,19 @@
 import { useQuery } from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
-import { CodeCard, OptionList, type OptionRow } from "@/components/DocsContent";
+import {
+  C,
+  CodeCard,
+  DocsPageHeader,
+  OptionList,
+  type OptionRow,
+  PolicyFieldList,
+} from "@/components/DocsContent";
+import {
+  DEFAULT_DOCS_ISSUER,
+  TS_GENERATE_KEY,
+  TS_MANAGEMENT,
+  TS_SERVER_QUICKSTART,
+} from "@/lib/docs-snippets";
 import { getMeFn } from "@/lib/server-fns";
 import { npmInstallSnippet } from "@/npm/install";
 
@@ -14,114 +27,44 @@ const CONSTRUCTOR_OPTIONS: OptionRow[] = [
     type: "string",
     required: true,
     description:
-      'Your app or CLI origin URL (e.g. "https://myapp.com" or "http://127.0.0.1"). Also accepted as clientId.',
+      'Your app\'s https origin (e.g. "https://myapp.com", port 443, no path): its client_id. A native client (CLI) uses its web app\'s origin.',
+  },
+  {
+    name: "originKey",
+    type: "{ seed: string | Uint8Array; kid?: string }",
+    description:
+      "The web app's ML-DSA-65 key (seed bqs_... from generateOriginKeyPair(), kept secret). With it the client serves bouncer.json, signs client assertions, and can call the management API. Leave it out in native clients.",
   },
   {
     name: "redirectUri",
     type: "string",
     description:
-      'Default callback URL (must match origin, or any localhost/127.0.0.1 port when origin is "http://127.0.0.1"). Not required for Device Code Flow.',
-  },
-  {
-    name: "waitlist",
-    type: "boolean",
-    defaultValue: "false",
-    description:
-      "Require admin approval before issuing tokens. Part of the config registered as config_id, which every ID token carries and the client verifies.",
-  },
-  {
-    name: "admins",
-    type: "string[]",
-    defaultValue: "[]",
-    description:
-      "Admin email addresses. Sent once in the HTTPS body of POST /oauth/config (never in URLs); authorize URLs carry only the opaque config_id. Admins bypass the waitlist, receive role: 'admin', and manage the waitlist in Bouncer.",
-  },
-  {
-    name: "allowedDomains",
-    type: "string[]",
-    defaultValue: "[]",
-    description:
-      'Email domains (e.g. ["acme.com"]) whose verified users automatically skip the waitlist queue as "member". Sent like admins: in the POST /oauth/config body, never in URLs. Explicit admin denials still override domain allowlisting.',
-  },
-  {
-    name: "waitlistMode",
-    type: '"bouncer" | "app"',
-    defaultValue: '"bouncer"',
-    description:
-      '"bouncer" shows Bouncer\'s built-in waitlist screen and blocks tokens; "app" adds the user to the queue AND returns them authenticated to your app with user.waitlisted === true so your app can render its own queued UI.',
-  },
-  {
-    name: "orgs",
-    type: "boolean",
-    defaultValue: "false",
-    description:
-      "Enable multi-tenant Organizations, org picker on /authorize, JIT domain auto-join, and org_id / org_name / roles / permissions JWT claims.",
-  },
-  {
-    name: "defaultRole",
-    type: "string",
-    defaultValue: '"member"',
-    description:
-      "Default role slug assigned on invitations, domain auto-join, and custom role deletion fallback.",
-  },
-  {
-    name: "multipleRoles",
-    type: "boolean",
-    defaultValue: "false",
-    description:
-      "Allow assigning multiple roles per organization membership (permissions are the sorted union of all assigned roles).",
-  },
-  {
-    name: "roles",
-    type: "Record<string, string[]>",
-    description:
-      "Environment-level RBAC role-to-permissions map (e.g. { admin: [...], editor: ['posts:write'] }).",
-  },
-  {
-    name: "requestName",
-    type: "boolean",
-    defaultValue: "false",
-    description:
-      "Prompt the user for their first & last name on sign-in and return user.firstName, user.lastName, and user.name (given_name / family_name / name). Email is still never shared.",
-  },
-  {
-    name: "requestUsername",
-    type: "boolean",
-    defaultValue: "false",
-    description:
-      "Prompt the user for a per-app unique username (3–32 chars) on sign-in and return user.username (preferred_username). Uniqueness is scoped per app.",
-  },
-  {
-    name: "minAge",
-    type: "number",
-    description:
-      "Minimum required age in years (1–120). Triggers a private date-of-birth check on Bouncer, blocks underage users, and returns user.ageVerified: true & user.minAgeVerified without ever sharing the raw DOB.",
+      "Default callback URL: on origin for the web app, http://127.0.0.1:<port>/... or http://localhost:<port>/... for a native client. Not needed for device login.",
   },
   {
     name: "offlineAccess",
     type: "boolean",
     defaultValue: "false",
-    description:
-      'Default offline_access setting — when true, requests a rotating 30-day refresh_token alongside access_token & id_token.',
-  },
-  {
-    name: "jwksCacheTtlMs",
-    type: "number",
-    defaultValue: "300000",
-    description: "In-memory JWKS cache TTL in milliseconds (auto-refreshes once on key rotation).",
+    description: "Request rotating 30-day refresh tokens (offline_access scope) by default.",
   },
   {
     name: "cache",
     type: "BouncerClientCache",
     defaultValue: "shared",
     description:
-      "Where config_id, the discovery document, and JWKS are cached. By default every client in the isolate shares one cache, so clients built per request (Workers, Durable Objects) reuse the config_id (for an hour) and JWKS instead of refetching them. Pass createBouncerClientCache() to isolate a client, e.g. one whose custom fetch reaches a different Bouncer server.",
+      "Where the discovery document, JWKS and app token are cached. Every client in the isolate shares one cache by default, so building a client per request is cheap. Pass createBouncerClientCache() to isolate one.",
+  },
+  {
+    name: "jwksCacheTtlMs",
+    type: "number",
+    defaultValue: "300000",
+    description: "In-memory JWKS cache TTL; an unknown kid triggers one refetch.",
   },
   {
     name: "fetch",
     type: "typeof fetch",
     defaultValue: "globalThis.fetch",
-    description: "Optional custom fetch implementation.",
+    description: "Custom fetch implementation.",
   },
 ];
 
@@ -130,200 +73,265 @@ const AUTH_URL_OPTIONS: OptionRow[] = [
   {
     name: "offlineAccess",
     type: "boolean",
-    description: "Override offline_access scope to receive a rotating refresh_token.",
+    description: "Override the offline_access scope for this request.",
   },
   {
     name: "state",
     type: "string",
     defaultValue: "random",
-    description: "CSRF state value echoed back to your redirectUri.",
+    description: "CSRF state echoed back to your redirectUri.",
   },
   {
     name: "prompt",
     type: '"login"',
-    description: "Force fresh magic-link verification even if the user is already remembered.",
+    description: "Force a fresh email verification even if the user is remembered.",
   },
-  { name: "loginHint", type: "string", description: "Pre-fill the email field on the login screen." },
-  { name: "maxAge", type: "number", description: "Maximum Bouncer session age in seconds." },
+  { name: "loginHint", type: "string", description: "Pre-fill the email field." },
+  {
+    name: "maxAge",
+    type: "number",
+    description: "Maximum Bouncer session age in seconds (pass the same value to exchangeCode).",
+  },
   {
     name: "organizationId",
     type: "string",
-    description: "Pre-select a specific organization ID during /oauth/authorize (skips org picker).",
+    description: "Pre-select an organization (skips the org picker).",
   },
 ];
 
 const METHODS: OptionRow[] = [
   {
-    name: "createAuthorizationUrl(options?)",
-    type: "Promise<{ url, state, codeVerifier, codeChallenge, configId }>",
-    description: "Builds the /oauth/authorize URL with PKCE S256 and this client's config_id.",
+    name: "handleWellKnownRequest(request)",
+    type: "Promise<Response | null>",
+    description:
+      "Serves GET /.well-known/bouncer.json (Content-Type: application/json, Cache-Control: public, max-age=300); null for other paths. Throws without originKey.",
   },
   {
-    name: "exchangeCode({ code, codeVerifier, redirectUri? })",
+    name: "getWellKnownBouncerJson()",
+    type: "Promise<BouncerWellKnownDocument>",
+    description:
+      "The same document, to serve yourself: { origin, keys, policy }. Re-sealed when Bouncer's JWKS encryption key changes.",
+  },
+  {
+    name: "createAuthorizationUrl(options?)",
+    type: "Promise<{ url, state, codeVerifier, codeChallenge }>",
+    description: "Builds the /oauth/authorize URL with PKCE S256. No network call.",
+  },
+  {
+    name: "exchangeCode({ code, codeVerifier, redirectUri?, maxAge? })",
     type: "Promise<BouncerAuthResult>",
     description:
-      "Exchanges the authorization code AND automatically verifies the Post-Quantum ML-DSA-65 id_token signature, typ, iss, aud, sub, expiry, and config_id. Returns { user, claims, idToken, accessToken, refreshToken?, expiresIn }.",
+      "Exchanges the code (PKCE, plus a client assertion for the web app) and verifies the ML-DSA-65 id_token (signature, typ, iss, aud, sub, exp). Returns { user, claims, idToken, accessToken, refreshToken?, expiresIn }.",
   },
   {
     name: "refresh({ refreshToken, organizationId? })",
     type: "Promise<BouncerAuthResult>",
     description:
-      "Rotates a refresh_token and automatically verifies the freshly minted ML-DSA-65 id_token and config_id. Pass organizationId to switch active organization context. Throws immediately if the user was denied, deactivated, or revoked.",
+      "Rotates a refresh token (single use) and verifies the new id_token. organizationId switches the active org. Fails once the user is denied, deactivated or revoked.",
   },
   {
-    name: "startDeviceLogin(options?)",
+    name: "startDeviceLogin({ offlineAccess? })",
     type: "Promise<DeviceAuthorizationResponse>",
     description:
-      "Starts RFC 8628 CLI/device login. Returns { device_code, user_code, verification_uri, verification_uri_complete, expires_in, interval } (interval defaults to 5s).",
+      "Native clients: starts RFC 8628 device login. Returns { device_code, user_code, verification_uri, verification_uri_complete, expires_in, interval }.",
   },
   {
     name: "pollDeviceLogin({ deviceCode, intervalSec?, signal? })",
     type: "Promise<BouncerAuthResult>",
-    description:
-      "Polls /oauth/token until approved (honoring slow_down) and verifies the returned ML-DSA-65 id_token and config_id.",
+    description: "Polls until the user approves (honoring slow_down) and verifies the id_token.",
   },
   {
     name: "pollDeviceLoginOnce({ deviceCode, intervalSec? })",
     type: 'Promise<{ status: "pending", intervalSec } | { status: "approved", result }>',
-    description:
-      "One poll, for apps that proxy the device flow through their own backend (one request per poll). slow_down raises intervalSec by 5.",
+    description: "One poll, for apps that proxy device login through their own backend.",
   },
   {
-    name: "getClientCredentialsToken({ clientId, clientSecret, resource?, scope?, authMethod? })",
-    type: "Promise<{ accessToken, tokenType, expiresIn, scope, claims? }>",
+    name: "getAppToken()",
+    type: "Promise<string>",
     description:
-      "OAuth client_credentials grant for static confidential clients (agents). With resource, the at+jwt is verified and its claims returned.",
+      "The management API's app token (bat_..., client_credentials + client assertion). Cached until a minute before it expires; the management methods call it for you.",
   },
   {
-    name: "verifyIdToken(idToken, { expectedConfigId?, maxAge?, clockSkewSec?, nowSec? })",
+    name: "listOrgs / createOrg / getOrg / updateOrg / deleteOrg",
+    type: "Organizations",
+    description:
+      "Each management method takes a last options argument { actSub } to act for a user; without it the call runs as the app.",
+  },
+  {
+    name: "listOrgMembers / addOrgMember / updateOrgMember / removeOrgMember",
+    type: "Memberships",
+    description: "Members are listed by pairwise user_sub, never by email.",
+  },
+  {
+    name: "listOrgRoles / upsertOrgRole / deleteOrgRole",
+    type: "Custom roles",
+    description: "Policy roles plus org-scoped custom roles (org-*).",
+  },
+  {
+    name: "listOrgInvitations / createOrgInvitation / revokeOrgInvitation",
+    type: "Invitations",
+    description: "Email invitations; listings show a masked hint only.",
+  },
+  {
+    name: "listClients / createClient / getClient / updateClient / deleteClient",
+    type: "Static OAuth clients",
+    description: "Pre-registered OAuth clients (public PKCE or confidential agents) for your app or one org.",
+  },
+  {
+    name: "verifyIdToken(idToken, { maxAge?, clockSkewSec? })",
     type: "Promise<BouncerIdTokenClaims>",
-    description: "Re-verifies a stored id_token JWT offline via cached JWKS.",
+    description: "Re-verifies a stored id_token offline with the cached JWKS.",
   },
   {
-    name: "verifyAccessToken(accessToken, { resource?, audience?, requiredScopes?, expectedConfigId?, expectedPolicyHash?, expectedAdminHashes? })",
+    name: "verifyAccessToken(token, { resource?, audience?, requiredScopes? })",
     type: "Promise<BouncerAccessTokenClaims>",
     description:
-      "Verifies an ML-DSA-65 at+jwt access token (e.g. in an MCP server). Pair with claimsToUser(claims). Anyone can start a login for your client_id with a config listing themselves as admin, so before trusting role or permissions on user tokens pass expectedConfigId: await client.getConfigId(). expectedAdminHashes only checks a present admin_hash, so to treat a user as a listed admin also require claims.admin_hash. expectedPolicyHash does not cover admins or allowedDomains.",
+      "Verifies an ML-DSA-65 at+jwt access token (e.g. in an MCP server). Pair with claimsToUser(claims).",
   },
   {
-    name: "getProtectedResourceMetadata({ resource, scopesSupported?, includeConfigId?, requirePqAppAuth?, extraKeys? })",
-    type: "Promise<object>",
+    name: "getProtectedResourceMetadata({ resource, scopesSupported? })",
+    type: "object",
+    description: "The RFC 9728 /.well-known/oauth-protected-resource document naming Bouncer.",
+  },
+  {
+    name: "getClientCredentialsToken({ clientId, clientSecret, resource?, scope? })",
+    type: "Promise<{ accessToken, tokenType, expiresIn, scope, claims? }>",
+    description: "client_credentials for a static confidential client (cli_..., e.g. an agent).",
+  },
+  {
+    name: "getUserInfo(accessToken) / revokeToken(token)",
+    type: "Promise<...>",
+    description: "/oauth/userinfo and /oauth/revoke.",
+  },
+  {
+    name: "logout({ refreshToken?, accessToken?, idTokenHint?, postLogoutRedirectUri?, state? })",
+    type: "Promise<{ url }>",
     description:
-      "Builds the RFC 9728 /.well-known/oauth-protected-resource document naming Bouncer as authorization server, with this client's policy, config_id (includeConfigId: false skips the /oauth/config call), and origin keys.",
+      "Revokes the given tokens and returns the /oauth/logout URL that also clears Bouncer's browser session. createLogoutUrl() builds the URL alone.",
   },
   {
     name: "toConfig()",
     type: "BouncerClientConfig",
-    description:
-      "The plain, structured-cloneable config (without fetch or cache), e.g. to hand to a Durable Object and rebuild with new BouncerClient(config); the rebuilt client reuses the isolate's cached config_id and JWKS.",
-  },
-  {
-    name: "getUserInfo(accessToken)",
-    type: "Promise<{ sub, role, roles, permissions, org_id?, org_name? }>",
-    description: "Fetches pairwise sub, org context, roles, and resolved permissions from /oauth/userinfo.",
-  },
-  {
-    name: "revokeToken(token)",
-    type: "Promise<void>",
-    description: "Revokes an access_token or refresh_token via /oauth/revoke.",
-  },
-  {
-    name: "createLogoutUrl({ postLogoutRedirectUri?, idTokenHint?, state? })",
-    type: "string",
-    description:
-      "Builds the /oauth/logout (OIDC end_session_endpoint) browser redirect URL with client_id and optional post_logout_redirect_uri, id_token_hint, and state.",
-  },
-  {
-    name: "logout({ refreshToken?, accessToken?, postLogoutRedirectUri?, idTokenHint?, state? })",
-    type: "Promise<{ url }>",
-    description:
-      "Revokes any provided tokens via /oauth/revoke and returns the browser /oauth/logout URL to redirect to so Bouncer's remembered session cookie is also cleared.",
-  },
-  {
-    name: "listOrgs / createOrg / getOrg / updateOrg / deleteOrg",
-    type: "Org Management API",
-    description: "Manage organizations via Bearer access_token (see Organizations & RBAC docs).",
-  },
-  {
-    name: "listOrgMembers / addOrgMember / updateOrgMember / removeOrgMember",
-    type: "Membership API",
-    description: "Manage org members, roles, active/inactive status, and custom_attributes (returns pairwise user_sub, never emails).",
-  },
-  {
-    name: "listOrgRoles / upsertOrgRole / deleteOrgRole",
-    type: "Custom Roles API",
-    description: "Inspect environment roles and manage org-scoped custom roles (org-*).",
-  },
-  {
-    name: "listOrgInvitations / createOrgInvitation / revokeOrgInvitation",
-    type: "Invitations API",
-    description: "Send, list (masked hint only), and revoke organization email invitations.",
+    description: "Structured-cloneable config (without fetch or cache) to rebuild the client elsewhere.",
   },
 ];
 
-const REFRESH_SNIPPET = `// Refreshing an expired session (single-use rotating refresh token):
+const HELPERS: OptionRow[] = [
+  {
+    name: "generateOriginKeyPair({ seed?, kid? })",
+    type: "Promise<{ seed, kid, publicKey, wellKnownKey }>",
+    description: "Generates an ML-DSA-65 origin key, or derives the public half from an existing seed.",
+  },
+  {
+    name: "signClientAssertion({ origin, originKey })",
+    type: "Promise<string>",
+    description:
+      "One RFC 7523 client assertion (valid 60 s), sent with client_assertion_type = CLIENT_ASSERTION_TYPE.",
+  },
+  {
+    name: "sealPolicy({ origin, policy, key }) / findPolicyEncryptionKey(jwks)",
+    type: "Promise<SealedPolicy>",
+    description: "Seals a policy plaintext to Bouncer's ML-KEM-768 JWKS key.",
+  },
+  {
+    name: "verifyIdToken / verifyAccessToken / fetchJwks / claimsToUser",
+    type: "standalone",
+    description: "Token verification without a BouncerClient, e.g. in a resource server.",
+  },
+];
+
+const REFRESH_SNIPPET = `// Refresh tokens are single use: always store the new one
 const next = await bouncer.refresh({ refreshToken: saved.refreshToken });
+saveTokens({ accessToken: next.accessToken, refreshToken: next.refreshToken!, user: next.user });`;
 
-// Always persist the newly rotated refreshToken!
-saveTokens({
-  accessToken: next.accessToken,
-  refreshToken: next.refreshToken!,
-  user: next.user,
-});`;
-
-const LOGOUT_SNIPPET = `// Recommended web app signout (clear local app cookie + clear Bouncer browser session):
-const { url } = await bouncer.logout({
+const LOGOUT_SNIPPET = `const { url } = await bouncer.logout({
   refreshToken: session.refreshToken,
   accessToken: session.accessToken,
   idTokenHint: session.idToken,
   postLogoutRedirectUri: "https://myapp.com/",
 });
 
-// Clear your app's own session cookie and redirect the browser to Bouncer's /oauth/logout:
+// Clear your own session cookie, then send the browser through Bouncer's /oauth/logout
 return new Response(null, {
   status: 302,
-  headers: {
-    Location: url,
-    "Set-Cookie": "app_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0",
-  },
+  headers: { Location: url, "Set-Cookie": "app_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0" },
 });`;
+
+const RESOURCE_SERVER_SNIPPET = `import { BouncerClient, claimsToUser } from "@bouncer/client";
+
+const bouncer = new BouncerClient({ origin: "https://myapp.com" });
+
+// Serve at /.well-known/oauth-protected-resource
+const metadata = bouncer.getProtectedResourceMetadata({
+  resource: "https://myapp.com/mcp",
+  scopesSupported: ["mcp:read"],
+});
+
+// Verify an incoming at+jwt and map it to a user (or agent)
+const claims = await bouncer.verifyAccessToken(token, {
+  resource: "https://myapp.com/mcp",
+  requiredScopes: ["mcp:read"],
+});
+const user = claimsToUser(claims);`;
 
 function DocsTypeScriptPage() {
   const meQuery = useQuery({
     queryKey: ["me"],
     queryFn: () => getMeFn(),
   });
-  const issuer = meQuery.data?.issuer || "https://bouncer.semistrict.com";
+  const registryBase = meQuery.data?.issuer || DEFAULT_DOCS_ISSUER;
 
   return (
     <div className="space-y-6" data-testid="options-reference">
-      <div className="space-y-2">
-        <h1 className="font-display text-3xl tracking-tight">TypeScript SDK</h1>
-        <p className="text-sm text-muted-foreground leading-relaxed">
-          Uses standard Fetch and Web Crypto plus <code>@noble/post-quantum</code>. Every
-          sign-in method verifies the Post-Quantum ML-DSA-65 ID token and this client&apos;s
-          config_id before returning.
+      <DocsPageHeader title="TypeScript SDK">
+        <p>
+          <C>@bouncer/client</C> uses standard <C>fetch</C>, Web Crypto and{" "}
+          <C>@noble/post-quantum</C>, with no Node-only APIs. It serves your <C>bouncer.json</C>, signs client assertions, verifies every ML-DSA-65
+          token, and manages the app token for the management API.
         </p>
-      </div>
+      </DocsPageHeader>
 
       <CodeCard
         title="Installing"
         description="@bouncer/client is served from Bouncer's own npm registry. Map the @bouncer scope to it once per project; dependencies still come from npmjs.org."
-        code={npmInstallSnippet(issuer)}
+        code={npmInstallSnippet(registryBase)}
       />
+      <CodeCard title="Origin key" code={TS_GENERATE_KEY} />
+      <CodeCard title="Web app" code={TS_SERVER_QUICKSTART} />
 
       <OptionList title="new BouncerClient(options)" rows={CONSTRUCTOR_OPTIONS} />
+      <PolicyFieldList
+        title="Policy options"
+        description={
+          <>
+            Also <C>BouncerClient</C> options (in parentheses where the name differs). The web app
+            seals them into <C>bouncer.json</C>; a native client&apos;s copy has no effect.
+          </>
+        }
+      />
       <OptionList title="bouncer.createAuthorizationUrl(options)" rows={AUTH_URL_OPTIONS} />
       <OptionList title="Methods" rows={METHODS} />
+      <OptionList title="Exported helpers" rows={HELPERS} />
+
+      <CodeCard
+        title="Management API"
+        description="See Management API & orgs for endpoints, permissions and errors."
+        code={TS_MANAGEMENT}
+      />
       <CodeCard
         title="Refreshing offline sessions"
-        description="Refresh tokens rotate on every use and re-check waitlist/denied status."
+        description="Refresh tokens rotate on every use and re-check waitlist and denied status."
         code={REFRESH_SNIPPET}
       />
       <CodeCard
         title="Signing out (RP-Initiated Logout)"
-        description="Revoke tokens server-side and redirect the browser through /oauth/logout so Bouncer's remembered session cookie is also cleared."
+        description="Revoke tokens server-side and redirect through /oauth/logout so Bouncer's remembered session is cleared too."
         code={LOGOUT_SNIPPET}
+      />
+      <CodeCard
+        title="Resource servers (MCP) and agents"
+        description="Verify Bouncer access tokens for your API without an origin key."
+        code={RESOURCE_SERVER_SNIPPET}
       />
     </div>
   );

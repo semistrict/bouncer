@@ -1,51 +1,71 @@
-// Uses the installed @bouncer/client package (not workspace source): a Post-Quantum
-// ML-DSA-65 sign/verify round trip (exercises the @noble/post-quantum runtime dependency)
-// and an authorization URL from a live Bouncer issuer.
+// Uses the installed @bouncer/client package (not workspace source) the way an external app does
+// against a live Bouncer issuer in development mode: it serves its own
+// /.well-known/bouncer.json (ML-DSA-65 key + policy sealed with ML-KEM-768, exercising the
+// @noble/post-quantum runtime dependency) on a loopback origin, gets an app token with a
+// client assertion, calls the management API, and builds an authorization URL.
 //
 //   node consumer.ts <issuer-url>
-import {
-  BouncerClient,
-  type BouncerClientConfig,
-  generateOriginKeyPair,
-  signAppAuthToken,
-  verifyAppAuthToken,
-} from "@bouncer/client";
+import { createServer } from "node:http";
+import { BouncerClient, type BouncerClientConfig, generateOriginKeyPair } from "@bouncer/client";
 
 const issuer = process.argv[2];
 if (!issuer) throw new Error("usage: node consumer.ts <issuer-url>");
 
-const origin = "https://consumer.example";
-const url = `${issuer}/api/v1/orgs`;
-const key = await generateOriginKeyPair({ seed: new Uint8Array(32).fill(7), kid: "fixture" });
-const token = await signAppAuthToken({
-  origin,
-  issuer,
-  originKey: { kid: key.kid, seed: key.seed },
-  method: "GET",
-  url,
-});
-const claims = await verifyAppAuthToken(token, key.publicKey, {
-  expectedOrigin: origin,
-  expectedIssuer: issuer,
-  expectedMethod: "GET",
-  expectedUrl: url,
-});
+const key = await generateOriginKeyPair({ seed: new Uint8Array(32).fill(7) });
 
-const config: BouncerClientConfig = {
-  issuer,
-  origin: "http://127.0.0.1",
-  redirectUri: "http://127.0.0.1:43123/callback",
-};
-const authorization = await new BouncerClient(config).createAuthorizationUrl();
-const authorizeUrl = new URL(authorization.url);
+let bouncer: BouncerClient | null = null;
+const server = createServer((req, res) => {
+  const url = new URL(req.url ?? "/", `http://${req.headers.host}`);
+  bouncer!
+    .handleWellKnownRequest(new Request(url, { method: req.method }))
+    .then(async (wellKnown) => {
+      const response = wellKnown ?? new Response("not found", { status: 404 });
+      res.writeHead(response.status, Object.fromEntries(response.headers));
+      res.end(await response.text());
+    })
+    .catch((err: unknown) => {
+      res.writeHead(500).end(String(err));
+    });
+});
+await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+const { port } = server.address() as { port: number };
+const origin = `http://127.0.0.1:${port}`;
 
-console.log(
-  JSON.stringify({
-    pq: { kid: claims.kid, iss: claims.iss, htm: claims.htm, htu: claims.htu },
-    authorize: {
-      endpoint: `${authorizeUrl.origin}${authorizeUrl.pathname}`,
-      clientId: authorizeUrl.searchParams.get("client_id"),
-      hasConfigId: authorizeUrl.searchParams.has("config_id"),
-    },
-  }),
-);
+try {
+  const config: BouncerClientConfig = {
+    issuer,
+    origin,
+    originKey: { seed: key.seed },
+    redirectUri: `${origin}/callback`,
+    name: "npm consumer",
+    admins: ["owner@consumer.example"],
+  };
+  bouncer = new BouncerClient(config);
+
+  const wellKnown = await bouncer.getWellKnownBouncerJson();
+  const appToken = await bouncer.getAppToken();
+  const orgs = await bouncer.listOrgs();
+  const authorizeUrl = new URL((await bouncer.createAuthorizationUrl()).url);
+
+  console.log(
+    JSON.stringify({
+      originKey: { kid: key.kid, alg: key.alg },
+      wellKnown: {
+        sameOrigin: wellKnown.origin === origin,
+        kids: wellKnown.keys.map((k) => k.kid),
+        policyAlg: wellKnown.policy.alg,
+        policyKid: wellKnown.policy.kid,
+      },
+      appTokenPrefix: appToken.slice(0, 4),
+      orgs,
+      authorize: {
+        endpoint: `${authorizeUrl.origin}${authorizeUrl.pathname}`,
+        clientIsOrigin: authorizeUrl.searchParams.get("client_id") === origin,
+        codeChallengeMethod: authorizeUrl.searchParams.get("code_challenge_method"),
+      },
+    }),
+  );
+} finally {
+  server.closeAllConnections();
+  server.close();
+}
