@@ -198,10 +198,10 @@ const METHODS: OptionRow[] = [
     description: "Verifies an ML-DSA-65 at+jwt access token (e.g. in an MCP server). Pair with claimsToUser(claims).",
   },
   {
-    name: "getProtectedResourceMetadata({ resource, scopesSupported? })",
+    name: "getProtectedResourceMetadata({ resource, scopesSupported?, includeConfigId?, requirePqAppAuth?, extraKeys? })",
     type: "Promise<object>",
     description:
-      "Builds the RFC 9728 /.well-known/oauth-protected-resource document naming Bouncer as authorization server, with this client's config_id and policy.",
+      "Builds the RFC 9728 /.well-known/oauth-protected-resource document naming Bouncer as authorization server, with this client's policy, config_id (includeConfigId: false skips the /oauth/config call), and origin keys.",
   },
   {
     name: "toConfig()",

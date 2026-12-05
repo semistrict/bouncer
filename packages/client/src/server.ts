@@ -677,14 +677,8 @@ export class BouncerClient {
     };
   }
 
-  /**
-   * Builds the JSON document to serve at `https://<your-origin>/.well-known/bouncer.json`
-   * publishing your Post-Quantum `ML-DSA-65` public key(s) and org/role policy.
-   */
-  async getWellKnownBouncerJson(options?: {
-    requirePqAppAuth?: boolean;
-    extraKeys?: BouncerPqPublicKeyEntry[];
-  }): Promise<Record<string, unknown>> {
+  /** Public origin-key entries: the configured seed's key, then `extraKeys` with new kids. */
+  private async originKeyEntries(extraKeys: BouncerPqPublicKeyEntry[] = []): Promise<BouncerPqPublicKeyEntry[]> {
     const keys: BouncerPqPublicKeyEntry[] = [];
     if (this.originKey?.seed) {
       const derived = await generateOriginKeyPair({
@@ -693,35 +687,62 @@ export class BouncerClient {
       });
       keys.push(derived.wellKnownKey);
     }
-    for (const k of options?.extraKeys ?? []) {
+    for (const k of extraKeys) {
       if (!keys.some((existing) => existing.kid === k.kid)) {
         keys.push(k);
       }
     }
+    return keys;
+  }
+
+  /**
+   * Builds the JSON document to serve at `https://<your-origin>/.well-known/bouncer.json`
+   * publishing your Post-Quantum `ML-DSA-65` public key(s) and org/role policy.
+   */
+  async getWellKnownBouncerJson(options?: {
+    requirePqAppAuth?: boolean;
+    extraKeys?: BouncerPqPublicKeyEntry[];
+  }): Promise<Record<string, unknown>> {
     return {
       origin: this.origin,
       ...this.policyFields(),
       ...(options?.requirePqAppAuth ? { require_pq_app_auth: true } : {}),
-      keys,
+      keys: await this.originKeyEntries(options?.extraKeys),
     };
   }
 
   /**
    * Builds the RFC 9728 OAuth Protected Resource Metadata document for a resource server
    * (e.g. an MCP server), served at `/.well-known/oauth-protected-resource`. Names Bouncer as
-   * the authorization server and carries this client's `config_id` and policy.
+   * the authorization server; its `bouncer` block carries this client's policy, `config_id`, and
+   * origin keys (Bouncer falls back to this document when `/.well-known/bouncer.json` is absent).
    */
   async getProtectedResourceMetadata(options: {
     /** The protected resource URI (e.g. `"https://myapp.com/mcp"`). */
     resource: string;
     scopesSupported?: string[];
+    /**
+     * Include `config_id` (default `true`). It costs one `POST /oauth/config` per client
+     * instance (then cached); pass `false` to build the document without any network call.
+     */
+    includeConfigId?: boolean;
+    requirePqAppAuth?: boolean;
+    extraKeys?: BouncerPqPublicKeyEntry[];
   }): Promise<Record<string, unknown>> {
+    const keys = await this.originKeyEntries(options.extraKeys);
+    const configId = options.includeConfigId === false ? undefined : await this.getConfigId();
     return {
       resource: options.resource,
       authorization_servers: [this.issuer],
       ...(options.scopesSupported?.length ? { scopes_supported: options.scopesSupported } : {}),
       bearer_methods_supported: ["header"],
-      bouncer: { config_id: await this.getConfigId(), ...this.policyFields() },
+      bouncer: {
+        ...(configId ? { config_id: configId } : {}),
+        origin: this.origin,
+        ...this.policyFields(),
+        ...(options.requirePqAppAuth ? { require_pq_app_auth: true } : {}),
+        ...(keys.length > 0 ? { keys } : {}),
+      },
     };
   }
 

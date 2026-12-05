@@ -239,11 +239,45 @@ describe("published documents and config", () => {
       bearer_methods_supported: ["header"],
       bouncer: {
         config_id: CONFIG_ID,
+        origin: ORIGIN,
         orgs: false,
         waitlist: true,
         waitlist_mode: "app",
         default_role: "member",
         multiple_roles: false,
+      },
+    });
+  });
+
+  it("builds protected resource metadata with origin keys and no network call when config_id is skipped", async () => {
+    const pair = await generateOriginKeyPair({ seed: new Uint8Array(32).fill(5) });
+    const client = new BouncerClient({
+      issuer: ISSUER,
+      origin: ORIGIN,
+      originKey: { seed: pair.seed },
+      fetch: async (input) => {
+        throw new Error(`Unexpected fetch: ${requestUrl(input)}`);
+      },
+    });
+    expect(
+      await client.getProtectedResourceMetadata({
+        resource: `${ORIGIN}/mcp`,
+        includeConfigId: false,
+        requirePqAppAuth: true,
+      }),
+    ).toEqual({
+      resource: `${ORIGIN}/mcp`,
+      authorization_servers: [ISSUER],
+      bearer_methods_supported: ["header"],
+      bouncer: {
+        origin: ORIGIN,
+        orgs: false,
+        waitlist: false,
+        waitlist_mode: "bouncer",
+        default_role: "member",
+        multiple_roles: false,
+        require_pq_app_auth: true,
+        keys: [pair.wellKnownKey],
       },
     });
   });
