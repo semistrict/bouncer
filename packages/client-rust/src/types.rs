@@ -9,6 +9,9 @@ pub struct BouncerUser {
     pub role: String,
     pub roles: Vec<String>,
     pub permissions: Vec<String>,
+    /// The user's role in the app itself (`"admin"` or `"member"`), independent of `org_id`.
+    pub app_role: String,
+    /// `app_role == "admin"`: an admin of the app itself, never just of an organization.
     pub is_admin: bool,
     #[serde(default)]
     pub waitlisted: bool,
@@ -43,12 +46,19 @@ impl BouncerUser {
         } else {
             claims.roles.clone()
         };
-        let is_admin = roles.iter().chain([&role]).any(|r| r == "admin");
+        let app_role = if claims.app_role.as_deref() == Some("admin") {
+            "admin"
+        } else {
+            DEFAULT_ROLE
+        }
+        .to_string();
+        let is_admin = app_role == "admin";
         Self {
             sub: claims.sub.clone(),
             role,
             roles,
             permissions: claims.permissions.clone(),
+            app_role,
             is_admin,
             waitlisted: claims.waitlisted,
             org_id: claims.org_id.clone(),
@@ -156,4 +166,59 @@ pub struct UserInfo {
     pub age_verified: Option<bool>,
     #[serde(default)]
     pub min_age_verified: Option<u8>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user(claims: serde_json::Value) -> BouncerUser {
+        BouncerUser::from_claims(&serde_json::from_value(claims).unwrap())
+    }
+
+    #[test]
+    fn is_admin_comes_only_from_app_role_never_from_an_org_role() {
+        let base = serde_json::json!({"iss": "https://bouncer.test", "aud": "https://app.test", "exp": 2, "iat": 1});
+        let with = |extra: serde_json::Value| {
+            let mut claims = base.clone();
+            claims
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            user(claims)
+        };
+
+        let org_creator = with(serde_json::json!({
+            "sub": "usr_creator", "app_role": "member", "role": "admin", "roles": ["admin"], "org_id": "org_1"
+        }));
+        assert_eq!(
+            (
+                org_creator.role.as_str(),
+                org_creator.app_role.as_str(),
+                org_creator.is_admin
+            ),
+            ("admin", "member", false)
+        );
+
+        let app_admin_in_org = with(serde_json::json!({
+            "sub": "usr_owner", "app_role": "admin", "role": "member", "org_id": "org_1"
+        }));
+        assert_eq!(
+            (
+                app_admin_in_org.role.as_str(),
+                app_admin_in_org.app_role.as_str(),
+                app_admin_in_org.is_admin
+            ),
+            ("member", "admin", true)
+        );
+
+        let without_app_role = with(serde_json::json!({"sub": "usr_old", "role": "admin"}));
+        assert_eq!(
+            (
+                without_app_role.app_role.as_str(),
+                without_app_role.is_admin
+            ),
+            ("member", false)
+        );
+    }
 }

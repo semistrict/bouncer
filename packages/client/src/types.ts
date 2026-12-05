@@ -49,6 +49,12 @@ export interface BouncerIdTokenClaims {
   iat: number;
   auth_time?: number;
   nonce?: string;
+  /**
+   * The user's role in the app itself, independent of any organization: `"admin"` for the
+   * policy's admins (and approved app admins), else `"member"`. Use this, not `role`, to decide
+   * app-wide admin rights: `role` is the org role whenever `org_id` is present.
+   */
+  app_role?: "admin" | "member";
   /** Primary role slug (e.g. `"admin"`, `"member"`, or a custom role slug). */
   role: string;
   /** All assigned role slugs for the active context. */
@@ -97,6 +103,12 @@ export interface BouncerAccessTokenClaims {
   jti?: string;
   /** Whether the token represents a human user or a headless `client_credentials` agent. */
   actor_type: "user" | "agent";
+  /**
+   * The user's role in the app itself, independent of any organization: `"admin"` for the
+   * policy's admins (and approved app admins), else `"member"`. Use this, not `role`, to decide
+   * app-wide admin rights: `role` is the org role whenever `org_id` is present.
+   */
+  app_role?: "admin" | "member";
   /** Primary role slug. */
   role: string;
   /** All assigned role slugs. */
@@ -281,7 +293,9 @@ export interface BouncerUser {
   roles: string[];
   /** Flattened, deduplicated permission slugs resolved from `roles`. */
   permissions: string[];
-  /** Convenience boolean (`role === "admin"` or `"admin"` in `roles`). */
+  /** The user's app-level role (`app_role`), independent of the active organization. */
+  appRole: "admin" | "member";
+  /** `appRole === "admin"`: an admin of the app itself, never just of an organization. */
   isAdmin: boolean;
   /** `true` when `waitlistMode: "app"` and the user is currently queued on the waitlist. */
   waitlisted: boolean;
@@ -345,6 +359,8 @@ export interface DeviceAuthorizationResponse {
 
 export interface UserInfoResponse {
   sub: string;
+  /** The user's role in the app itself, independent of `org_id` (see `BouncerIdTokenClaims.app_role`). */
+  app_role: "admin" | "member";
   role: string;
   roles: string[];
   permissions: string[];

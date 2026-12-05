@@ -48,14 +48,17 @@ func (d *jwksDoc) encryptionKey() *jwkKey {
 
 // IDTokenClaims holds verified ID token claims.
 type IDTokenClaims struct {
-	Iss               string   `json:"iss"`
-	Sub               string   `json:"sub"`
-	Aud               any      `json:"aud"`
-	Exp               int64    `json:"exp"`
-	Iat               int64    `json:"iat"`
-	AuthTime          int64    `json:"auth_time,omitempty"`
-	Nonce             string   `json:"nonce,omitempty"`
-	ClientAuth        string   `json:"client_auth,omitempty"`
+	Iss        string `json:"iss"`
+	Sub        string `json:"sub"`
+	Aud        any    `json:"aud"`
+	Exp        int64  `json:"exp"`
+	Iat        int64  `json:"iat"`
+	AuthTime   int64  `json:"auth_time,omitempty"`
+	Nonce      string `json:"nonce,omitempty"`
+	ClientAuth string `json:"client_auth,omitempty"`
+	// AppRole is "admin" or "member" in the app itself, independent of OrgID; Role is the org
+	// role whenever OrgID is set, so decide app-wide admin rights from AppRole only.
+	AppRole           string   `json:"app_role,omitempty"`
 	Role              string   `json:"role"`
 	Roles             []string `json:"roles,omitempty"`
 	Permissions       []string `json:"permissions,omitempty"`
@@ -87,6 +90,7 @@ type AccessTokenClaims struct {
 	Iat               int64    `json:"iat"`
 	Jti               string   `json:"jti,omitempty"`
 	ActorType         string   `json:"actor_type,omitempty"`
+	AppRole           string   `json:"app_role,omitempty"`
 	Role              string   `json:"role,omitempty"`
 	Roles             []string `json:"roles,omitempty"`
 	Permissions       []string `json:"permissions,omitempty"`

@@ -97,6 +97,10 @@ pub struct IdTokenClaims {
     pub auth_time: Option<i64>,
     #[serde(default)]
     pub nonce: Option<String>,
+    /// The user's role in the app itself (`"admin"` or `"member"`), independent of `org_id`.
+    /// `role` is the org role whenever `org_id` is set, so decide app-wide admin rights from this.
+    #[serde(default)]
+    pub app_role: Option<String>,
     #[serde(default = "default_role")]
     pub role: String,
     #[serde(default)]
@@ -141,6 +145,8 @@ pub struct AccessTokenClaims {
     pub jti: Option<String>,
     #[serde(default)]
     pub actor_type: Option<String>,
+    #[serde(default)]
+    pub app_role: Option<String>,
     #[serde(default)]
     pub role: Option<String>,
     #[serde(default)]

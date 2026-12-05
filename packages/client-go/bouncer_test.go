@@ -1154,3 +1154,18 @@ func TestLogoutHelpers(t *testing.T) {
 		t.Fatalf("logout URL:\n got %s\nwant %s", logoutURL, want)
 	}
 }
+
+func TestUserFromClaimsAdminComesOnlyFromAppRole(t *testing.T) {
+	orgCreator := UserFromClaims(&IDTokenClaims{Sub: "usr_creator", Role: "admin", Roles: []string{"admin"}, OrgID: "org_1", OrgName: "Acme", AppRole: "member"})
+	if orgCreator.IsAdmin || orgCreator.AppRole != "member" || orgCreator.Role != "admin" {
+		t.Fatalf("org creator = %+v, want Role admin, AppRole member, IsAdmin false", orgCreator)
+	}
+	appAdminInOrg := UserFromClaims(&IDTokenClaims{Sub: "usr_owner", Role: "member", OrgID: "org_1", AppRole: "admin"})
+	if !appAdminInOrg.IsAdmin || appAdminInOrg.AppRole != "admin" || appAdminInOrg.Role != "member" {
+		t.Fatalf("app admin in org = %+v, want Role member, AppRole admin, IsAdmin true", appAdminInOrg)
+	}
+	noAppRole := UserFromClaims(&IDTokenClaims{Sub: "usr_old", Role: "admin"})
+	if noAppRole.IsAdmin || noAppRole.AppRole != "member" {
+		t.Fatalf("token without app_role = %+v, want AppRole member, IsAdmin false", noAppRole)
+	}
+}

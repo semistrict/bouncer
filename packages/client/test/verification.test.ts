@@ -172,11 +172,42 @@ describe("claimsToUser", () => {
       role: "admin",
       roles: ["admin"],
       permissions: ["agent:run"],
-      isAdmin: true,
+      appRole: "member",
+      isAdmin: false,
       waitlisted: false,
       orgId: "org_1",
       orgName: "Acme",
     });
+  });
+
+  it("takes isAdmin only from app_role, never from an org role", () => {
+    const base = { iss: ISSUER, aud: "https://app.example", exp: NOW, iat: NOW };
+    const orgCreator = claimsToUser({
+      ...base,
+      sub: "usr_creator",
+      app_role: "member",
+      role: "admin",
+      roles: ["admin"],
+      org_id: "org_1",
+      org_name: "Acme",
+    });
+    expect([orgCreator.role, orgCreator.appRole, orgCreator.isAdmin]).toEqual(["admin", "member", false]);
+
+    const appAdminInOrg = claimsToUser({
+      ...base,
+      sub: "usr_owner",
+      app_role: "admin",
+      role: "member",
+      org_id: "org_1",
+    });
+    expect([appAdminInOrg.role, appAdminInOrg.appRole, appAdminInOrg.isAdmin]).toEqual([
+      "member",
+      "admin",
+      true,
+    ]);
+
+    const withoutAppRole = claimsToUser({ ...base, sub: "usr_old", role: "admin" });
+    expect([withoutAppRole.appRole, withoutAppRole.isAdmin]).toEqual(["member", false]);
   });
 });
 

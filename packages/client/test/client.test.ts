@@ -43,7 +43,7 @@ async function signingBouncer(extraRoutes: Record<string, FakeRoute> = {}) {
   const tokenResponse = async (role: string, refreshToken: string) => {
     const now = Math.floor(Date.now() / 1000);
     const idToken = await signJwt(
-      { iss: ISSUER, sub: "usr_pairwise_123", aud: ORIGIN, iat: now, exp: now + 3600, role },
+      { iss: ISSUER, sub: "usr_pairwise_123", aud: ORIGIN, iat: now, exp: now + 3600, app_role: role, role },
       privateKey,
     );
     return json({
@@ -176,6 +176,7 @@ describe("sign-in", () => {
       role: "admin",
       roles: ["admin"],
       permissions: [],
+      appRole: "admin",
       isAdmin: true,
       waitlisted: false,
     });

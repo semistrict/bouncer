@@ -907,6 +907,36 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       expect(carolAuth.user.orgName).toBe("Acme Corp");
       expect(carolAuth.user.roles).toEqual(["member"]);
       expect(carolAuth.user.permissions).toEqual(["posts:read"]);
+
+      // 12) app_role separates app admins from org admins. Carol creates her own org and is its
+      // admin, yet her org-scoped token says she is no admin of the app...
+      const carolOrg = await client.createOrg({ name: "Carol Co" }, { actSub: carolAuth.user.sub });
+      const carolInOwnOrg = await client.refresh({
+        refreshToken: carolAuth.refreshToken!,
+        organizationId: carolOrg.id,
+      });
+      expect(carolInOwnOrg.user.orgId).toBe(carolOrg.id);
+      expect(carolInOwnOrg.user.role).toBe("admin");
+      expect(carolInOwnOrg.user.appRole).toBe("member");
+      expect(carolInOwnOrg.user.isAdmin).toBe(false);
+      const carolInfo = await client.getUserInfo(carolInOwnOrg.accessToken);
+      expect([carolInfo.org_id, carolInfo.role, carolInfo.app_role]).toEqual([
+        carolOrg.id,
+        "admin",
+        "member",
+      ]);
+
+      // ...while Alice, the policy's admin, stays an app admin inside any org.
+      const aliceInOrg = await client.refresh({
+        refreshToken: aliceAuth.refreshToken!,
+        organizationId: org2.id,
+      });
+      expect(aliceInOrg.user.orgId).toBe(org2.id);
+      expect(aliceInOrg.user.role).toBe("admin");
+      expect(aliceInOrg.user.appRole).toBe("admin");
+      expect(aliceInOrg.user.isAdmin).toBe(true);
+      const aliceInfo = await client.getUserInfo(aliceInOrg.accessToken);
+      expect([aliceInfo.org_id, aliceInfo.app_role]).toEqual([org2.id, "admin"]);
     } finally {
       await aliceCtx.close();
       await bobCtx.close();

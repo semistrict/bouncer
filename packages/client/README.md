@@ -53,7 +53,8 @@ const { url, state, codeVerifier } = await bouncer.createAuthorizationUrl();
 
 // 2. On callback: exchanges the code (PKCE + client assertion) AND verifies the ML-DSA-65 id_token
 const auth = await bouncer.exchangeCode({ code, codeVerifier });
-// auth.user => { sub: "usr_...", role: "admin" | "member", isAdmin: boolean, ... }
+// auth.user => { sub: "usr_...", appRole: "admin" | "member", isAdmin: boolean, role, ... }
+// isAdmin = appRole === "admin" (an admin of the app); role is the org role whenever orgId is set.
 
 // 3. Rotate the refresh token (verifies the new id_token the same way)
 const refreshed = await bouncer.refresh({ refreshToken: auth.refreshToken! });

@@ -42,7 +42,7 @@ const bouncer = new BouncerClient({
 // auth.user => {
 //   sub: "usr_...", orgId: "org_...", orgName: "Acme Corp",
 //   role: "editor", roles: ["editor", "org-billing-auditor"],
-//   permissions: ["billing:read", "posts:read", "posts:write"], isAdmin: false,
+//   permissions: ["billing:read", "posts:read", "posts:write"], appRole: "member", isAdmin: false,
 // }`;
 
 const ORG_WORKFLOW_SNIPPET = `const asUser = { actSub: auth.user.sub };

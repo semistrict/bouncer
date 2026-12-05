@@ -599,6 +599,9 @@ async function mintTokens(params: {
     throw new OAuthError("access_denied", "User is on the waitlist pending admin approval", 403);
   }
   const isWaitlisted = access.passthroughWaitlisted;
+  // App-level role, independent of any org: lets apps tell their own admins apart from
+  // admins of an org a user created (whose `role` is the org role).
+  const appRole: AppRole = isWaitlisted ? "member" : access.role;
 
   // Pairwise subject: scoped to the RFC 8707 resource origin when present (so MCP tokens and
   // web logins for the same resource server share the same `usr_...` sub), else the app origin.
@@ -650,6 +653,7 @@ async function mintTokens(params: {
       iat,
       exp: iat + ID_TOKEN_TTL_SEC,
       auth_time: params.authTime,
+      app_role: appRole,
       role,
       roles,
       permissions,
@@ -686,6 +690,7 @@ async function mintTokens(params: {
       exp: iat + ACCESS_TOKEN_TTL_SEC,
       jti: randomId("at_", 12),
       actor_type: "user",
+      app_role: appRole,
       role,
       roles,
       permissions,
@@ -1208,6 +1213,8 @@ export async function exchangeClientCredentials(params: {
     exp: iat + ACCESS_TOKEN_TTL_SEC,
     jti: randomId("at_", 12),
     actor_type: "agent",
+    // An org-scoped agent never administers the app itself.
+    app_role: !resolvedOrgId && effectiveRoles.includes("admin") ? "admin" : "member",
     role: effectiveRole,
     roles: effectiveRoles,
     permissions: effectivePermissions,
@@ -1407,8 +1414,11 @@ export async function exchangeDeviceCode(params: {
   });
 }
 
+export type AppRole = "admin" | "member";
+
 export interface UserInfoClaims {
   sub: string;
+  app_role: AppRole;
   role: string;
   roles: string[];
   permissions: string[];
@@ -1468,7 +1478,15 @@ export async function resolveUserInfoFromAccessToken(
   const sub = await computePairwiseSub(signingKey.pairwiseSecret, subjectScope, row.userId);
 
   if (access.passthroughWaitlisted) {
-    return { sub, role: "member", roles: ["member"], permissions: [], waitlisted: true, ...extraClaims };
+    return {
+      sub,
+      app_role: "member",
+      role: "member",
+      roles: ["member"],
+      permissions: [],
+      waitlisted: true,
+      ...extraClaims,
+    };
   }
   if (row.orgId) {
     const orgClaims = await resolveOrgClaimsForToken(app, policy, user.email, row.orgId);
@@ -1477,6 +1495,7 @@ export async function resolveUserInfoFromAccessToken(
       sub,
       org_id: orgClaims.orgId,
       org_name: orgClaims.orgName,
+      app_role: access.role,
       role: orgClaims.role,
       roles: orgClaims.roles,
       permissions: orgClaims.permissions,
@@ -1487,6 +1506,7 @@ export async function resolveUserInfoFromAccessToken(
   const roles = [access.role];
   return {
     sub,
+    app_role: access.role,
     role: access.role,
     roles,
     permissions: resolvePermissionsForRoles(roles, policy.roles),
@@ -1554,6 +1574,7 @@ export function buildDiscoveryDocument(issuer: string): Record<string, unknown> 
       "actor_type",
       "auth_time",
       "nonce",
+      "app_role",
       "role",
       "roles",
       "permissions",

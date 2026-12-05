@@ -92,7 +92,9 @@ type Options struct {
 }
 
 type User struct {
-	Sub            string   `json:"sub"`
+	Sub string `json:"sub"`
+	// AppRole is the user's role in the app itself ("admin" or "member"), independent of OrgID.
+	AppRole        string   `json:"app_role"`
 	Role           string   `json:"role"`
 	Roles          []string `json:"roles"`
 	Permissions    []string `json:"permissions"`
@@ -750,6 +752,21 @@ func (c *Client) verifyAndBuild(ctx context.Context, tok *tokenResponse, opts Ve
 	if err != nil {
 		return nil, err
 	}
+	return &AuthResult{
+		User:         UserFromClaims(claims),
+		Claims:       *claims,
+		IDToken:      tok.IDToken,
+		AccessToken:  tok.AccessToken,
+		RefreshToken: tok.RefreshToken,
+		ExpiresIn:    tok.ExpiresIn,
+		Scope:        tok.Scope,
+	}, nil
+}
+
+// UserFromClaims maps verified ID-token claims to a User. Role defaults to "member" and Roles to
+// [Role]. IsAdmin comes only from the app-level AppRole claim, never from an org role: a user who
+// created an org is that org's "admin" but not an admin of the app.
+func UserFromClaims(claims *IDTokenClaims) User {
 	role := claims.Role
 	if role == "" {
 		role = "member"
@@ -762,37 +779,27 @@ func (c *Client) verifyAndBuild(ctx context.Context, tok *tokenResponse, opts Ve
 	if perms == nil {
 		perms = []string{}
 	}
-	isAdmin := role == "admin"
-	for _, r := range roles {
-		if r == "admin" {
-			isAdmin = true
-			break
-		}
+	appRole := "member"
+	if claims.AppRole == "admin" {
+		appRole = "admin"
 	}
-	return &AuthResult{
-		User: User{
-			Sub:            claims.Sub,
-			Role:           role,
-			Roles:          roles,
-			Permissions:    perms,
-			IsAdmin:        isAdmin,
-			Waitlisted:     claims.Waitlisted,
-			OrgID:          claims.OrgID,
-			OrgName:        claims.OrgName,
-			FirstName:      claims.GivenName,
-			LastName:       claims.FamilyName,
-			Name:           claims.Name,
-			Username:       claims.PreferredUsername,
-			AgeVerified:    claims.AgeVerified,
-			MinAgeVerified: claims.MinAgeVerified,
-		},
-		Claims:       *claims,
-		IDToken:      tok.IDToken,
-		AccessToken:  tok.AccessToken,
-		RefreshToken: tok.RefreshToken,
-		ExpiresIn:    tok.ExpiresIn,
-		Scope:        tok.Scope,
-	}, nil
+	return User{
+		Sub:            claims.Sub,
+		Role:           role,
+		Roles:          roles,
+		Permissions:    perms,
+		AppRole:        appRole,
+		IsAdmin:        appRole == "admin",
+		Waitlisted:     claims.Waitlisted,
+		OrgID:          claims.OrgID,
+		OrgName:        claims.OrgName,
+		FirstName:      claims.GivenName,
+		LastName:       claims.FamilyName,
+		Name:           claims.Name,
+		Username:       claims.PreferredUsername,
+		AgeVerified:    claims.AgeVerified,
+		MinAgeVerified: claims.MinAgeVerified,
+	}
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {

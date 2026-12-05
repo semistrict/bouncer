@@ -80,7 +80,7 @@ export function buildLlmsTxt(issuer: string): string {
 4. **Serve \`/.well-known/bouncer.json\`**: TypeScript \`const res = await bouncer.handleWellKnownRequest(request); if (res) return res;\`, Go \`mux.Handle(bouncer.WellKnownPath, client.WellKnownHandler())\`, Rust \`well_known_bouncer_json()\` served at \`WELL_KNOWN_PATH\` with \`WELL_KNOWN_RESPONSE_HEADERS\`.
    - Done when: \`curl https://<origin>/.well-known/bouncer.json\` returns 200 JSON with \`origin\`, \`keys\`, \`policy\`.
 5. **Wire login and callback**: \`createAuthorizationUrl()\` -> store \`state\` + \`codeVerifier\` in an \`HttpOnly; SameSite=Lax\` cookie -> redirect -> on callback check \`state\` and call \`exchangeCode({ code, codeVerifier })\` (signs the client assertion and verifies the ML-DSA-65 \`id_token\`).
-   - Done when: \`exchangeCode\` returns \`{ user: { sub, role, roles, permissions, isAdmin, waitlisted, orgId?, orgName? }, idToken, accessToken, refreshToken? }\`.
+   - Done when: \`exchangeCode\` returns \`{ user: { sub, appRole, isAdmin, role, roles, permissions, waitlisted, orgId?, orgName? }, idToken, accessToken, refreshToken? }\`.
 6. **Sessions and signout**: key users by \`user.sub\` (\`usr_...\`, pairwise per origin, never an email); after \`refresh()\` always store the new \`refreshToken\`; sign out with \`bouncer.logout({ refreshToken, accessToken, idTokenHint, postLogoutRedirectUri })\` and redirect the browser to the returned \`${base}/oauth/logout?...\` URL.
    - Done when: signout clears both the app session and Bouncer's session cookie.
 7. **CLIs (optional)**: \`new BouncerClient({ origin: "https://myapp.com" })\` without \`originKey\`; loopback (\`createAuthorizationUrl({ redirectUri: "http://127.0.0.1:<port>/callback" })\`, Go \`LoginCLI\`, Rust \`login_cli\`) or device flow (\`startDeviceLogin\` + \`pollDeviceLogin\`, Go \`LoginDevice\`, Rust \`login_device\`).
@@ -197,7 +197,8 @@ export async function callbackHandler(req: Request) {
   // Sends PKCE + a signed client assertion, then verifies the ML-DSA-65 id_token (signature, typ, iss, aud, sub, exp)
   const auth = await bouncer.exchangeCode({ code, codeVerifier: saved.codeVerifier });
 
-  // auth.user => { sub: "usr_...", role, roles, permissions, isAdmin, waitlisted, orgId?, orgName? }
+  // auth.user => { sub: "usr_...", appRole, isAdmin, role, roles, permissions, waitlisted, orgId?, orgName? }
+  // isAdmin follows appRole (app admin); role is the org role whenever orgId is set.
   return createAppSession(auth.user, auth.refreshToken);
 }
 
@@ -383,7 +384,7 @@ Nothing else needs checking: the policy reaches Bouncer only from the app's own 
 
 ### 9. UserInfo, Revocation & RP-Initiated Logout
 
-- \`GET ${base}/oauth/userinfo\` with \`Authorization: Bearer <access_token>\` -> \`{ "sub", "role", "roles", "permissions", "waitlisted", "org_id"?, "org_name"?, ... }\`
+- \`GET ${base}/oauth/userinfo\` with \`Authorization: Bearer <access_token>\` -> \`{ "sub", "app_role", "role", "roles", "permissions", "waitlisted", "org_id"?, "org_name"?, ... }\`
 - \`POST ${base}/oauth/revoke\` with \`token=<access_token or refresh_token>\` -> \`200 OK\`
 - \`GET\` or \`POST ${base}/oauth/logout\` (\`end_session_endpoint\`):
   - Revokes Bouncer's browser session and clears its cookie; optionally revokes a \`refresh_token\` / \`access_token\` / \`token\` passed in a \`POST\` body.

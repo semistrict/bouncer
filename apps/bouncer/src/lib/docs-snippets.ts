@@ -154,7 +154,8 @@ const { url, state, codeVerifier } = await bouncer.createAuthorizationUrl();
 
 // 2. Callback: exchanges the code (PKCE + signed client assertion) and verifies the ML-DSA-65 id_token
 const { user, idToken, refreshToken } = await bouncer.exchangeCode({ code, codeVerifier });
-// user -> { sub: "usr_...", role: "admin" | "member", isAdmin, waitlisted, ... }
+// user -> { sub: "usr_...", appRole: "admin" | "member", isAdmin, role, waitlisted, ... }
+// isAdmin = app admin (appRole); role is the org role whenever orgId is set.
 
 // 3. Sign out: revokes the tokens and returns Bouncer's /oauth/logout URL to redirect to
 const { url: logoutUrl } = await bouncer.logout({
@@ -356,7 +357,7 @@ let login = bouncer.authorization_url(AuthUrlOptions::default())?;
 
 // Callback: PKCE + signed client assertion; verifies the ML-DSA-65 id_token
 let auth = bouncer.exchange_code(&code, &login.code_verifier, ExchangeCodeOptions::default()).await?;
-println!("sub={} role={} admin={}", auth.user.sub, auth.user.role, auth.user.is_admin);
+println!("sub={} app_role={} admin={}", auth.user.sub, auth.user.app_role, auth.user.is_admin);
 
 // Management API with the cached app token, acting for the signed-in user
 let org = bouncer
