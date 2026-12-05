@@ -28,11 +28,11 @@ const bouncer = new BouncerClient({
 // 1. Redirect user to Bouncer
 const { url, state, codeVerifier } = await bouncer.createAuthorizationUrl();
 
-// 2. On callback — exchanges code AND verifies ML-DSA-65 JWKS signature + policy_hash automatically
+// 2. On callback — exchanges code AND verifies the ML-DSA-65 id_token (signature, typ, iss, aud, sub, exp, config_id)
 const auth = await bouncer.exchangeCode({ code, codeVerifier });
 // auth.user => { sub: "usr_...", role: "admin" | "member", isAdmin: boolean }
 
-// 3. Rotate refresh token (also auto-verifies ML-DSA-65 + policy_hash)
+// 3. Rotate refresh token (verifies the new id_token the same way)
 const refreshed = await bouncer.refresh({ refreshToken: auth.refreshToken! });
 
 // 4. Sign out (revokes tokens & returns Bouncer /oauth/logout URL to clear Bouncer's browser session)
@@ -50,3 +50,36 @@ const device = await bouncer.startDeviceLogin();
 console.log(`Visit ${device.verification_uri} and enter ${device.user_code}`);
 const auth = await bouncer.pollDeviceLogin({ deviceCode: device.device_code });
 ```
+
+## Resource servers (MCP) and agents
+
+```ts
+import { BouncerClient, claimsToUser } from "@bouncer/client";
+
+const bouncer = new BouncerClient({ origin: "https://myapp.com" });
+
+// Serve at /.well-known/oauth-protected-resource
+const metadata = await bouncer.getProtectedResourceMetadata({
+  resource: "https://myapp.com/mcp",
+  scopesSupported: ["mcp:read"],
+});
+
+// Verify an incoming at+jwt and map it to a user (or agent)
+const claims = await bouncer.verifyAccessToken(token, {
+  resource: "https://myapp.com/mcp",
+  requiredScopes: ["mcp:read"],
+});
+const user = claimsToUser(claims);
+
+// An agent (static confidential client) getting its own token
+const { accessToken } = await bouncer.getClientCredentialsToken({
+  clientId: "cli_...",
+  clientSecret: process.env.BOUNCER_CLIENT_SECRET!,
+  resource: "https://myapp.com/mcp",
+});
+```
+
+## Other OIDC providers
+
+`verifyIdToken(idToken, { issuer, audience, jwksUri? })` verifies ML-DSA-65 ID tokens from any issuer, with JWKS caching and a refetch when a key rotates; `fetchJwks(uri)` is exported on its own.
+

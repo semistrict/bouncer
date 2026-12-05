@@ -27,21 +27,21 @@ const CONSTRUCTOR_OPTIONS: OptionRow[] = [
     type: "boolean",
     defaultValue: "false",
     description:
-      "Require admin approval before issuing tokens. Cryptographically committed in policy_hash and verified automatically on exchange.",
+      "Require admin approval before issuing tokens. Part of the config registered as config_id, which every ID token carries and the client verifies.",
   },
   {
     name: "admins",
     type: "string[]",
     defaultValue: "[]",
     description:
-      "Admin email addresses (sent as salted SHA-256 hashes, never plaintext). Admins bypass the waitlist, receive role: 'admin', and manage the waitlist in Bouncer.",
+      "Admin email addresses. Sent once in the HTTPS body of POST /oauth/config (never in URLs); authorize URLs carry only the opaque config_id. Admins bypass the waitlist, receive role: 'admin', and manage the waitlist in Bouncer.",
   },
   {
     name: "allowedDomains",
     type: "string[]",
     defaultValue: "[]",
     description:
-      'Email domains (e.g. ["acme.com"]) whose verified users automatically skip the waitlist queue as "member". Hashed locally with origin-salted SHA-256 so domains stay private. Explicit admin denials still override domain allowlisting.',
+      'Email domains (e.g. ["acme.com"]) whose verified users automatically skip the waitlist queue as "member". Sent like admins: in the POST /oauth/config body, never in URLs. Explicit admin denials still override domain allowlisting.',
   },
   {
     name: "waitlistMode",
@@ -148,41 +148,70 @@ const AUTH_URL_OPTIONS: OptionRow[] = [
 const METHODS: OptionRow[] = [
   {
     name: "createAuthorizationUrl(options?)",
-    type: "Promise<{ url, state, codeVerifier, codeChallenge, policyHash }>",
-    description: "Builds the /oauth/authorize URL with PKCE S256 and hashed bouncer_policy.",
+    type: "Promise<{ url, state, codeVerifier, codeChallenge, configId }>",
+    description: "Builds the /oauth/authorize URL with PKCE S256 and this client's config_id.",
   },
   {
     name: "exchangeCode({ code, codeVerifier, redirectUri? })",
     type: "Promise<BouncerAuthResult>",
     description:
-      "Exchanges the authorization code AND automatically verifies the Post-Quantum ML-DSA-65 id_token signature, audience, expiry, and policy_hash. Returns { user, claims, idToken, accessToken, refreshToken?, expiresIn }.",
+      "Exchanges the authorization code AND automatically verifies the Post-Quantum ML-DSA-65 id_token signature, typ, iss, aud, sub, expiry, and config_id. Returns { user, claims, idToken, accessToken, refreshToken?, expiresIn }.",
   },
   {
     name: "refresh({ refreshToken, organizationId? })",
     type: "Promise<BouncerAuthResult>",
     description:
-      "Rotates a refresh_token and automatically verifies the freshly minted ML-DSA-65 id_token + policy_hash. Pass organizationId to switch active organization context. Throws immediately if the user was denied, deactivated, or revoked.",
+      "Rotates a refresh_token and automatically verifies the freshly minted ML-DSA-65 id_token and config_id. Pass organizationId to switch active organization context. Throws immediately if the user was denied, deactivated, or revoked.",
   },
   {
     name: "startDeviceLogin(options?)",
     type: "Promise<DeviceAuthorizationResponse>",
     description:
-      "Starts RFC 8628 CLI/device login. Returns { device_code, user_code, verification_uri, verification_uri_complete, expires_in, interval }.",
+      "Starts RFC 8628 CLI/device login. Returns { device_code, user_code, verification_uri, verification_uri_complete, expires_in, interval } (interval defaults to 5s).",
   },
   {
     name: "pollDeviceLogin({ deviceCode, intervalSec?, signal? })",
     type: "Promise<BouncerAuthResult>",
     description:
-      "Polls /oauth/token until approved and automatically verifies the returned ML-DSA-65 id_token + policy_hash.",
+      "Polls /oauth/token until approved (honoring slow_down) and verifies the returned ML-DSA-65 id_token and config_id.",
   },
   {
-    name: "verifyIdToken(idToken, { maxAge?, clockSkewSec? })",
+    name: "pollDeviceLoginOnce({ deviceCode, intervalSec? })",
+    type: 'Promise<{ status: "pending", intervalSec } | { status: "approved", result }>',
+    description:
+      "One poll, for apps that proxy the device flow through their own backend (one request per poll). slow_down raises intervalSec by 5.",
+  },
+  {
+    name: "getClientCredentialsToken({ clientId, clientSecret, resource?, scope?, authMethod? })",
+    type: "Promise<{ accessToken, tokenType, expiresIn, scope, claims? }>",
+    description:
+      "OAuth client_credentials grant for static confidential clients (agents). With resource, the at+jwt is verified and its claims returned.",
+  },
+  {
+    name: "verifyIdToken(idToken, { expectedConfigId?, maxAge?, clockSkewSec?, nowSec? })",
     type: "Promise<BouncerIdTokenClaims>",
-    description: "Optional helper to re-verify a stored id_token JWT offline via cached JWKS.",
+    description: "Re-verifies a stored id_token JWT offline via cached JWKS.",
+  },
+  {
+    name: "verifyAccessToken(accessToken, { resource?, audience?, requiredScopes? })",
+    type: "Promise<BouncerAccessTokenClaims>",
+    description: "Verifies an ML-DSA-65 at+jwt access token (e.g. in an MCP server). Pair with claimsToUser(claims).",
+  },
+  {
+    name: "getProtectedResourceMetadata({ resource, scopesSupported? })",
+    type: "Promise<object>",
+    description:
+      "Builds the RFC 9728 /.well-known/oauth-protected-resource document naming Bouncer as authorization server, with this client's config_id and policy.",
+  },
+  {
+    name: "toConfig()",
+    type: "BouncerClientConfig",
+    description:
+      "The plain, structured-cloneable config (without fetch), e.g. to hand to a Durable Object and rebuild with new BouncerClient(config).",
   },
   {
     name: "getUserInfo(accessToken)",
-    type: "Promise<{ sub, role, roles, permissions, org_id?, org_name?, policy_hash }>",
+    type: "Promise<{ sub, role, roles, permissions, org_id?, org_name? }>",
     description: "Fetches pairwise sub, org context, roles, and resolved permissions from /oauth/userinfo.",
   },
   {
@@ -264,8 +293,8 @@ function DocsTypeScriptPage() {
         <h1 className="font-display text-3xl tracking-tight">TypeScript SDK</h1>
         <p className="text-sm text-muted-foreground leading-relaxed">
           Uses standard Fetch and Web Crypto plus <code>@noble/post-quantum</code>. Every
-          token-returning method verifies the Post-Quantum ML-DSA-65 signature and policy hash
-          before returning.
+          sign-in method verifies the Post-Quantum ML-DSA-65 ID token and this client&apos;s
+          config_id before returning.
         </p>
       </div>
 

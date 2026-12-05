@@ -1,8 +1,15 @@
 export { BouncerClient } from "./server.js";
+export { claimsToUser } from "./user.js";
 export {
+  bouncerJwksUri,
+  fetchJwks,
   verifyAccessToken,
   verifyAccessTokenWithJwks,
+  verifyIdToken,
   verifyIdTokenWithJwks,
+  type FetchJwksOptions,
+  type JwksCacheEntry,
+  type StandaloneVerifyIdTokenOptions,
   type VerifyAccessTokenWithJwksOptions,
   type VerifyIdTokenOptions,
 } from "./jwt.js";
@@ -53,12 +60,15 @@ export {
   type BouncerRole,
   type BouncerUser,
   type BouncerUserOrgEntry,
+  type ClientCredentialsTokenParams,
+  type ClientCredentialsTokenResult,
   type CreateAuthorizationUrlOptions,
   type CreateLogoutUrlOptions,
   type CreateOrgInvitationParams,
   type CreateOrgParams,
   type CreateStaticClientParams,
   type DeviceAuthorizationResponse,
+  type DeviceLoginPollResult,
   type ExchangeCodeParams,
   type JwksDocument,
   type LogoutOptions,

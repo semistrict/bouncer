@@ -29,7 +29,7 @@ Follow these steps to add Bouncer authentication to a project:
    - Done when: \`origin\` is fixed in server/CLI configuration and matches the callback origin.
 2. **Choose access policy, organizations, RBAC, and offline access**:
    - Open access: \`waitlist: false\`, \`admins: []\`.
-   - Invite-only / waitlisted app: \`waitlist: true\`, \`admins: ["owner@example.com"]\`, optional \`allowedDomains: ["acme.com"]\` (hashed locally with origin-salted SHA-256 so matching email domains automatically skip the waitlist queue as \`"member"\`), and optional \`waitlistMode: "bouncer" | "app"\` (\`"bouncer"\` default shows Bouncer's waitlist page; \`"app"\` returns the queued user authenticated to your app with \`user.waitlisted === true\` so you can render your own queued UI).
+   - Invite-only / waitlisted app: \`waitlist: true\`, \`admins: ["owner@example.com"]\`, optional \`allowedDomains: ["acme.com"]\` (sent in the \`POST /oauth/config\` body, never in URLs; matching email domains automatically skip the waitlist queue as \`"member"\`), and optional \`waitlistMode: "bouncer" | "app"\` (\`"bouncer"\` default shows Bouncer's waitlist page; \`"app"\` returns the queued user authenticated to your app with \`user.waitlisted === true\` so you can render your own queued UI).
    - Multi-tenant Organizations & RBAC (optional): set \`orgs: true\`, \`roles: { admin: [...], editor: ["posts:write"], member: ["posts:read"] }\`, \`defaultRole: "member"\`, \`multipleRoles: true\`. All committed inside \`config_id\`.
    - Name, Username & Age verification (optional): set \`requestName: true\` for first & last name (\`given_name\`, \`family_name\`, \`name\`), \`requestUsername: true\` for a per-app unique username (\`preferred_username\`), and/or \`minAge: 18\` (integer 1–120) to trigger a private date-of-birth check on Bouncer (blocks underage users and returns \`age_verified: true\` & \`min_age_verified\` without ever sharing raw DOB).
    - Persistent / CLI sessions & org switching: set \`offlineAccess: true\` to receive a single-use rotating 30-day \`refresh_token\`.
@@ -107,8 +107,8 @@ const bouncer = new BouncerClient({
   origin: "https://myapp.com",
   redirectUri: "https://myapp.com/auth/callback",
   waitlist: true,                   // optional: require admin approval
-  admins: ["alice@example.com"],    // optional: sent as salted SHA-256 hashes, never plaintext
-  allowedDomains: ["acme.com"],     // optional: hashed domains that auto-skip the waitlist as "member"
+  admins: ["alice@example.com"],    // optional: sent once in the POST /oauth/config body, never in URLs
+  allowedDomains: ["acme.com"],     // optional: email domains that auto-skip the waitlist as "member"
   waitlistMode: "bouncer",          // optional: "bouncer" (hosted queue UI) or "app" (returns user.waitlisted: true)
   requestName: true,                // optional: ask user for first & last name (email is still never shared)
   requestUsername: true,            // optional: per-app unique username (preferred_username)
@@ -135,8 +135,8 @@ export async function callbackHandler(req: Request) {
     return new Response(params.get("error_description") || "Sign-in cancelled", { status: 400 });
   }
 
-  // Exchanges code AND automatically verifies ML-DSA-65 JWKS signature, iss, aud, exp, and policy_hash.
-  // Throws BouncerError("policy_mismatch") if anyone tampered with bouncer_policy in the URL.
+  // Exchanges code AND automatically verifies the ML-DSA-65 id_token: signature, typ, iss, aud, sub, exp, config_id.
+  // Throws BouncerError("config_mismatch") if the token was issued for a different config.
   const auth = await bouncer.exchangeCode({
     code,
     codeVerifier: saved.codeVerifier,

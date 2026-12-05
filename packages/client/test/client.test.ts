@@ -1,10 +1,8 @@
-import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 import { describe, expect, it } from "vitest";
 import {
   BouncerClient,
   BouncerError,
   PQ_AUTH_SCHEME,
-  base64UrlEncode,
   computeBouncerPolicy,
   generateOriginKeyPair,
   hashAdminEmail,
@@ -15,35 +13,7 @@ import {
   verifyAppAuthToken,
   verifyIdTokenWithJwks,
 } from "../src/index.js";
-
-async function generateTestKeyPair() {
-  const seed = new Uint8Array(32);
-  crypto.getRandomValues(seed);
-  const pair = ml_dsa65.keygen(seed);
-  return {
-    publicJwk: {
-      kty: "AKP" as const,
-      alg: "ML-DSA-65" as const,
-      use: "sig",
-      kid: "test-key-1",
-      pub: base64UrlEncode(pair.publicKey),
-    },
-    privateKey: pair.secretKey,
-  };
-}
-
-async function signJwt(
-  payload: Record<string, unknown>,
-  privateKey: Uint8Array,
-  kid = "test-key-1",
-  typ = "JWT",
-) {
-  const enc = new TextEncoder();
-  const h = base64UrlEncode(enc.encode(JSON.stringify({ alg: "ML-DSA-65", typ, kid })));
-  const p = base64UrlEncode(enc.encode(JSON.stringify(payload)));
-  const sig = ml_dsa65.sign(enc.encode(`${h}.${p}`), privateKey);
-  return `${h}.${p}.${base64UrlEncode(sig)}`;
-}
+import { generateTestKeyPair, signJwt } from "./helpers.js";
 
 describe("@bouncer/client", () => {
   it("computes deterministic origin-salted admin hashes and canonical policy_hash", async () => {

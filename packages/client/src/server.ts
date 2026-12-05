@@ -1,7 +1,15 @@
-import { verifyAccessTokenWithJwks, verifyIdTokenWithJwks } from "./jwt.js";
+import {
+  type JwksCacheEntry,
+  bouncerJwksUri,
+  fetchJwks,
+  verifyAccessTokenWithJwks,
+  verifyIdTokenWithJwks,
+  verifyWithJwksRefresh,
+} from "./jwt.js";
 import { generatePkcePair, generateRandomString } from "./pkce.js";
 import { type ComputedBouncerPolicy, computeBouncerPolicy } from "./policy.js";
 import { PQ_AUTH_SCHEME, generateOriginKeyPair, signAppAuthToken } from "./pq.js";
+import { claimsToUser } from "./user.js";
 import {
   type AddOrgMemberParams,
   type AuthorizationUrlResult,
@@ -20,6 +28,8 @@ import {
   type BouncerPqPublicKeyEntry,
   type BouncerRole,
   type BouncerUserOrgEntry,
+  type ClientCredentialsTokenParams,
+  type ClientCredentialsTokenResult,
   type CreateAuthorizationUrlOptions,
   type CreateLogoutUrlOptions,
   type CreateOrgInvitationParams,
@@ -27,6 +37,7 @@ import {
   type CreateStaticClientParams,
   DEFAULT_BOUNCER_ISSUER,
   type DeviceAuthorizationResponse,
+  type DeviceLoginPollResult,
   type ExchangeCodeParams,
   type JwksDocument,
   type LogoutOptions,
@@ -62,6 +73,51 @@ function normalizeOrigin(input: string): string {
   return parsed.origin;
 }
 
+/** RFC 8628 §3.2: clients poll every 5 seconds when the server sends no `interval`. */
+const DEFAULT_DEVICE_POLL_INTERVAL_SEC = 5;
+
+/** `application/x-www-form-urlencoded` encoding, as RFC 6749 §2.3.1 requires for Basic credentials. */
+function formEncode(value: string): string {
+  return encodeURIComponent(value).replace(/%20/g, "+");
+}
+
+function parseDeviceAuthorizationResponse(data: Record<string, unknown>): DeviceAuthorizationResponse {
+  const { device_code, user_code, verification_uri, expires_in } = data;
+  if (
+    typeof device_code !== "string" ||
+    !device_code ||
+    typeof user_code !== "string" ||
+    !user_code ||
+    typeof verification_uri !== "string" ||
+    !verification_uri ||
+    typeof expires_in !== "number"
+  ) {
+    throw new BouncerError(
+      "device_authorization_failed",
+      "Device authorization response is missing device_code, user_code, verification_uri, or expires_in",
+      undefined,
+      data,
+    );
+  }
+  let verificationUriComplete = data.verification_uri_complete;
+  if (typeof verificationUriComplete !== "string" || !verificationUriComplete) {
+    const url = new URL(verification_uri);
+    url.searchParams.set("user_code", user_code);
+    verificationUriComplete = url.toString();
+  }
+  return {
+    device_code,
+    user_code,
+    verification_uri,
+    verification_uri_complete: verificationUriComplete as string,
+    expires_in,
+    interval:
+      typeof data.interval === "number" && data.interval > 0
+        ? data.interval
+        : DEFAULT_DEVICE_POLL_INTERVAL_SEC,
+  };
+}
+
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -81,11 +137,12 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 /**
- * Zero-dependency Bouncer OpenID Connect & Organizations client for servers and CLIs.
+ * Bouncer OpenID Connect & Organizations client for servers and CLIs.
  *
- * Every token-returning method (`exchangeCode`, `refresh`, `pollDeviceLogin`)
- * automatically verifies the ML-DSA-65 JWKS signature, `iss`, `aud`, `exp`, and
- * cryptographic `policy_hash` before returning.
+ * Every user-token-returning method (`exchangeCode`, `refresh`, `pollDeviceLogin`,
+ * `pollDeviceLoginOnce`) verifies the ML-DSA-65 ID token signature, `typ`, `iss`, `aud`,
+ * `sub`, `exp`, and that its `config_id` is this client's current config (which commits
+ * Bouncer to this client's waitlist, admins, and roles) before returning.
  */
 export class BouncerClient {
   readonly issuer: string;
@@ -106,15 +163,18 @@ export class BouncerClient {
   readonly offlineAccess: boolean;
   readonly originKey?: BouncerOriginKeyConfig;
 
-  private readonly fetchImpl: typeof fetch;
+  private readonly plainConfig: Omit<BouncerClientConfig, "fetch">;
+  private readonly customFetch?: typeof fetch;
   private readonly jwksCacheTtlMs: number;
-  private jwksCache: { doc: JwksDocument; fetchedAt: number } | null = null;
+  private readonly jwksCache = new Map<string, JwksCacheEntry>();
   private discoveryCache: OidcDiscoveryDocument | null = null;
   private policyPromise: Promise<ComputedBouncerPolicy> | null = null;
   private configIdCache: string | null = null;
   private configIdInflight: Promise<string> | null = null;
 
   constructor(config: BouncerClientConfig) {
+    const { fetch: customFetch, ...plainConfig } = config;
+    this.plainConfig = structuredClone(plainConfig);
     const rawOrigin = config.origin ?? config.clientId;
     if (!rawOrigin) {
       throw new BouncerError(
@@ -145,8 +205,13 @@ export class BouncerClient {
     }
     this.offlineAccess = Boolean(config.offlineAccess);
     this.originKey = config.originKey;
-    this.fetchImpl = config.fetch ?? globalThis.fetch.bind(globalThis);
+    this.customFetch = customFetch;
     this.jwksCacheTtlMs = config.jwksCacheTtlMs ?? 5 * 60 * 1000;
+  }
+
+  /** The configured `fetch`, else the global one looked up now (so later overrides apply). */
+  private fetchImpl(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+    return (this.customFetch ?? globalThis.fetch)(input, init);
   }
 
   /**
@@ -237,20 +302,13 @@ export class BouncerClient {
     return this.discoveryCache;
   }
 
-  async getJwks(forceRefresh = false): Promise<JwksDocument> {
-    const now = Date.now();
-    if (!forceRefresh && this.jwksCache && now - this.jwksCache.fetchedAt < this.jwksCacheTtlMs) {
-      return this.jwksCache.doc;
-    }
-    const res = await this.fetchImpl(`${this.issuer}/.well-known/jwks.json`, {
-      headers: { Accept: "application/json" },
+  getJwks(forceRefresh = false): Promise<JwksDocument> {
+    return fetchJwks(bouncerJwksUri(this.issuer), {
+      fetch: this.customFetch,
+      cacheTtlMs: this.jwksCacheTtlMs,
+      forceRefresh,
+      cache: this.jwksCache,
     });
-    if (!res.ok) {
-      throw new BouncerError("jwks_failed", `Failed to fetch JWKS (${res.status})`, res.status);
-    }
-    const doc = (await res.json()) as JwksDocument;
-    this.jwksCache = { doc, fetchedAt: now };
-    return doc;
   }
 
   /**
@@ -298,7 +356,7 @@ export class BouncerClient {
 
   /**
    * Exchanges an authorization code AND automatically verifies the returned
-   * ML-DSA-65 `id_token` signature, `iss`, `aud`, `exp`, and `config_id`.
+   * ML-DSA-65 `id_token` signature, `typ`, `iss`, `aud`, `sub`, `exp`, and `config_id`.
    */
   async exchangeCode(params: ExchangeCodeParams): Promise<BouncerAuthResult> {
     const redirectUri = params.redirectUri ?? this.redirectUri;
@@ -365,119 +423,138 @@ export class BouncerClient {
     body.set("scope", scope);
     body.set("config_id", configId);
 
-    const res = await this.fetchImpl(`${this.issuer}/oauth/device_authorization`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-        Accept: "application/json",
-      },
-      body: body.toString(),
-    });
+    const data = await this.postForm("/oauth/device_authorization", body, "device_authorization_failed");
+    return parseDeviceAuthorizationResponse(data);
+  }
 
-    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-    if (!res.ok) {
-      throw new BouncerError(
-        typeof data.error === "string" ? data.error : "device_authorization_failed",
-        typeof data.error_description === "string"
-          ? data.error_description
-          : `Device authorization failed (${res.status})`,
-        res.status,
-        data,
-      );
+  /**
+   * Polls `/oauth/token` once for a Device Authorization Grant. Use this when each poll is its
+   * own request (e.g. a browser polling your backend); `pollDeviceLogin` loops over it.
+   * On approval, verifies the ID token like `exchangeCode`.
+   */
+  async pollDeviceLoginOnce(params: {
+    deviceCode: string;
+    /** The current poll interval in seconds (default 5); `slow_down` raises it by 5 (RFC 8628 §3.5). */
+    intervalSec?: number;
+    signal?: AbortSignal;
+    clockSkewSec?: number;
+  }): Promise<DeviceLoginPollResult> {
+    const intervalSec = params.intervalSec ?? DEFAULT_DEVICE_POLL_INTERVAL_SEC;
+    const body = new URLSearchParams();
+    body.set("grant_type", "urn:ietf:params:oauth:grant-type:device_code");
+    body.set("device_code", params.deviceCode);
+    body.set("client_id", this.clientId);
+
+    let tokenRes: TokenResponse;
+    try {
+      tokenRes = await this.postTokenEndpoint(body, { signal: params.signal });
+    } catch (err) {
+      if (err instanceof BouncerError && err.code === "authorization_pending") {
+        return { status: "pending", intervalSec };
+      }
+      if (err instanceof BouncerError && err.code === "slow_down") {
+        return { status: "pending", intervalSec: intervalSec + 5 };
+      }
+      throw err;
     }
-
-    return data as unknown as DeviceAuthorizationResponse;
+    const configId = await this.getConfigId();
+    const result = await this.verifyAndBuildAuthResult(tokenRes, {
+      expectedConfigId: configId,
+      clockSkewSec: params.clockSkewSec,
+    });
+    return { status: "approved", result };
   }
 
   /**
    * Polls `/oauth/token` for a Device Authorization Grant until the user completes
-   * approval in their browser, then verifies the ML-DSA-65 `id_token` and `policy_hash`.
+   * approval in their browser, then verifies the ID token like `exchangeCode`.
    */
   async pollDeviceLogin(params: PollDeviceLoginParams): Promise<BouncerAuthResult> {
-    let intervalMs = Math.max(1, params.intervalSec ?? 2) * 1000;
-
+    let intervalSec = Math.max(1, params.intervalSec ?? DEFAULT_DEVICE_POLL_INTERVAL_SEC);
     while (true) {
       if (params.signal?.aborted) {
         throw new BouncerError("aborted", "Device login polling aborted");
       }
-
-      const body = new URLSearchParams();
-      body.set("grant_type", "urn:ietf:params:oauth:grant-type:device_code");
-      body.set("device_code", params.deviceCode);
-      body.set("client_id", this.clientId);
-
-      const res = await this.fetchImpl(`${this.issuer}/oauth/token`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded",
-          Accept: "application/json",
-        },
-        body: body.toString(),
+      const poll = await this.pollDeviceLoginOnce({
+        deviceCode: params.deviceCode,
+        intervalSec,
         signal: params.signal,
+        clockSkewSec: params.clockSkewSec,
       });
-
-      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-      if (res.ok) {
-        const configId = await this.getConfigId();
-        return this.verifyAndBuildAuthResult(data as unknown as TokenResponse, {
-          expectedConfigId: configId,
-          clockSkewSec: params.clockSkewSec,
-        });
-      }
-
-      const errCode = typeof data.error === "string" ? data.error : "token_exchange_failed";
-      if (errCode === "authorization_pending") {
-        await sleep(intervalMs, params.signal);
-        continue;
-      }
-      if (errCode === "slow_down") {
-        intervalMs += 2000;
-        await sleep(intervalMs, params.signal);
-        continue;
-      }
-
-      throw new BouncerError(
-        errCode,
-        typeof data.error_description === "string"
-          ? data.error_description
-          : `Device login failed (${res.status})`,
-        res.status,
-        data,
-      );
+      if (poll.status === "approved") return poll.result;
+      intervalSec = poll.intervalSec;
+      await sleep(intervalSec * 1000, params.signal);
     }
   }
 
   /**
-   * Verifies an ML-DSA-65 ID token offline via cached JWKS (`iss`, `aud`, `exp`).
+   * Gets an `at+jwt` access token for a static confidential client (`cli_...`) with the
+   * OAuth `client_credentials` grant, e.g. for an agent calling an MCP server. When `resource`
+   * is passed, the token is verified with it as the expected audience and `claims` is returned.
+   */
+  async getClientCredentialsToken(
+    params: ClientCredentialsTokenParams,
+  ): Promise<ClientCredentialsTokenResult> {
+    const body = new URLSearchParams();
+    body.set("grant_type", "client_credentials");
+    if (params.resource) body.set("resource", params.resource);
+    if (params.scope !== undefined) {
+      body.set("scope", Array.isArray(params.scope) ? params.scope.join(" ") : params.scope);
+    }
+    const headers: Record<string, string> = {};
+    if ((params.authMethod ?? "client_secret_basic") === "client_secret_basic") {
+      // RFC 6749 §2.3.1: form-encode each part before Base64.
+      headers.Authorization = `Basic ${btoa(
+        `${formEncode(params.clientId)}:${formEncode(params.clientSecret)}`,
+      )}`;
+    } else {
+      body.set("client_id", params.clientId);
+      body.set("client_secret", params.clientSecret);
+    }
+
+    const tokenRes = await this.postTokenEndpoint(body, { headers });
+    if (typeof tokenRes.access_token !== "string" || !tokenRes.access_token) {
+      throw new BouncerError("invalid_token_response", "Token response has no access_token", undefined, tokenRes);
+    }
+    const claims = params.resource
+      ? await this.verifyAccessToken(tokenRes.access_token, { resource: params.resource })
+      : undefined;
+    return {
+      accessToken: tokenRes.access_token,
+      tokenType: tokenRes.token_type,
+      expiresIn: tokenRes.expires_in,
+      scope: tokenRes.scope,
+      ...(claims ? { claims } : {}),
+    };
+  }
+
+  /**
+   * Verifies an ML-DSA-65 ID token offline via cached JWKS (`typ`, `iss`, `aud`, `sub`, `exp`).
    * Stored ID tokens remain valid across config updates unless `expectedConfigId` is passed;
-   * `exchangeCode`, `refresh`, and `pollDeviceLogin` enforce `config_id` automatically.
+   * `exchangeCode`, `refresh`, and the device-login methods enforce `config_id` automatically.
    */
   async verifyIdToken(
     idToken: string,
-    options: { expectedConfigId?: string; maxAge?: number; clockSkewSec?: number } = {},
+    options: {
+      expectedConfigId?: string;
+      maxAge?: number;
+      clockSkewSec?: number;
+      /** Current Unix time in seconds (for deterministic tests). */
+      nowSec?: number;
+    } = {},
   ): Promise<BouncerIdTokenClaims> {
-    const jwks = await this.getJwks(false);
-    try {
-      return await verifyIdTokenWithJwks(idToken, jwks, {
-        issuer: this.issuer,
-        audience: this.clientId,
-        expectedConfigId: options.expectedConfigId,
-        maxAge: options.maxAge,
-        clockSkewSec: options.clockSkewSec,
-      });
-    } catch (err) {
-      if (err instanceof BouncerError && err.code === "unknown_kid") {
-        const refreshed = await this.getJwks(true);
-        return verifyIdTokenWithJwks(idToken, refreshed, {
+    return verifyWithJwksRefresh(
+      (forceRefresh) => this.getJwks(forceRefresh),
+      (jwks) =>
+        verifyIdTokenWithJwks(idToken, jwks, {
           issuer: this.issuer,
           audience: this.clientId,
           expectedConfigId: options.expectedConfigId,
           maxAge: options.maxAge,
           clockSkewSec: options.clockSkewSec,
-        });
-      }
-      throw err;
-    }
+          nowSec: options.nowSec,
+        }),
+    );
   }
 
   /**
@@ -490,28 +567,17 @@ export class BouncerClient {
     options: VerifyAccessTokenOptions = {},
   ): Promise<BouncerAccessTokenClaims> {
     const expectedAudience = options.audience ?? options.resource ?? this.origin;
-    const jwks = await this.getJwks(false);
-    try {
-      return await verifyAccessTokenWithJwks(accessToken, jwks, {
-        issuer: this.issuer,
-        audience: expectedAudience,
-        requiredScopes: options.requiredScopes,
-        clockSkewSec: options.clockSkewSec,
-        nowSec: options.nowSec,
-      });
-    } catch (err) {
-      if (err instanceof BouncerError && err.code === "unknown_kid") {
-        const refreshed = await this.getJwks(true);
-        return verifyAccessTokenWithJwks(accessToken, refreshed, {
+    return verifyWithJwksRefresh(
+      (forceRefresh) => this.getJwks(forceRefresh),
+      (jwks) =>
+        verifyAccessTokenWithJwks(accessToken, jwks, {
           issuer: this.issuer,
           audience: expectedAudience,
           requiredScopes: options.requiredScopes,
           clockSkewSec: options.clockSkewSec,
           nowSec: options.nowSec,
-        });
-      }
-      throw err;
-    }
+        }),
+    );
   }
 
   async getUserInfo(accessToken: string): Promise<UserInfoResponse> {
@@ -589,6 +655,29 @@ export class BouncerClient {
   // -------------------------------------------------------------------------
 
   /**
+   * The plain (structured-cloneable) config this client was built from, without `fetch`:
+   * store or pass it (e.g. to a Durable Object) and rebuild with `new BouncerClient(config)`.
+   */
+  toConfig(): Omit<BouncerClientConfig, "fetch"> {
+    return structuredClone(this.plainConfig);
+  }
+
+  /** This client's policy, in the snake_case form Bouncer reads from published documents. */
+  private policyFields(): Record<string, unknown> {
+    return {
+      orgs: this.orgs,
+      waitlist: this.waitlist,
+      waitlist_mode: this.waitlistMode,
+      default_role: this.defaultRole ?? "member",
+      multiple_roles: this.multipleRoles,
+      ...(this.roles && Object.keys(this.roles).length > 0 ? { roles: this.roles } : {}),
+      ...(this.requestName ? { request_name: true } : {}),
+      ...(this.requestUsername ? { request_username: true } : {}),
+      ...(this.minAge !== undefined ? { min_age: this.minAge } : {}),
+    };
+  }
+
+  /**
    * Builds the JSON document to serve at `https://<your-origin>/.well-known/bouncer.json`
    * publishing your Post-Quantum `ML-DSA-65` public key(s) and org/role policy.
    */
@@ -604,23 +693,36 @@ export class BouncerClient {
       });
       keys.push(derived.wellKnownKey);
     }
-    if (options?.extraKeys) {
-      for (const k of options.extraKeys) {
-        if (!keys.some((existing) => existing.kid === k.kid)) {
-          keys.push(k);
-        }
+    for (const k of options?.extraKeys ?? []) {
+      if (!keys.some((existing) => existing.kid === k.kid)) {
+        keys.push(k);
       }
     }
-    const doc: Record<string, unknown> = {
+    return {
       origin: this.origin,
-      orgs: this.orgs,
-      default_role: this.defaultRole ?? "member",
-      multiple_roles: this.multipleRoles,
-      ...(this.roles && Object.keys(this.roles).length > 0 ? { roles: this.roles } : {}),
+      ...this.policyFields(),
       ...(options?.requirePqAppAuth ? { require_pq_app_auth: true } : {}),
       keys,
     };
-    return doc;
+  }
+
+  /**
+   * Builds the RFC 9728 OAuth Protected Resource Metadata document for a resource server
+   * (e.g. an MCP server), served at `/.well-known/oauth-protected-resource`. Names Bouncer as
+   * the authorization server and carries this client's `config_id` and policy.
+   */
+  async getProtectedResourceMetadata(options: {
+    /** The protected resource URI (e.g. `"https://myapp.com/mcp"`). */
+    resource: string;
+    scopesSupported?: string[];
+  }): Promise<Record<string, unknown>> {
+    return {
+      resource: options.resource,
+      authorization_servers: [this.issuer],
+      ...(options.scopesSupported?.length ? { scopes_supported: options.scopesSupported } : {}),
+      bearer_methods_supported: ["header"],
+      bouncer: { config_id: await this.getConfigId(), ...this.policyFields() },
+    };
   }
 
   /**
@@ -933,61 +1035,62 @@ export class BouncerClient {
     return data as unknown as T;
   }
 
-  private async postTokenEndpoint(body: URLSearchParams): Promise<TokenResponse> {
-    const res = await this.fetchImpl(`${this.issuer}/oauth/token`, {
+  private async postTokenEndpoint(
+    body: URLSearchParams,
+    options: { headers?: Record<string, string>; signal?: AbortSignal } = {},
+  ): Promise<TokenResponse> {
+    const data = await this.postForm("/oauth/token", body, "token_exchange_failed", options);
+    return data as unknown as TokenResponse;
+  }
+
+  /** POSTs a form to a Bouncer endpoint; throws `BouncerError` with the OAuth error on failure. */
+  private async postForm(
+    path: string,
+    body: URLSearchParams,
+    fallbackError: string,
+    options: { headers?: Record<string, string>; signal?: AbortSignal } = {},
+  ): Promise<Record<string, unknown>> {
+    const res = await this.fetchImpl(`${this.issuer}${path}`, {
       method: "POST",
       headers: {
         "Content-Type": "application/x-www-form-urlencoded",
         Accept: "application/json",
+        ...options.headers,
       },
       body: body.toString(),
+      ...(options.signal ? { signal: options.signal } : {}),
     });
 
     const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
     if (!res.ok) {
       throw new BouncerError(
-        typeof data.error === "string" ? data.error : "token_exchange_failed",
+        typeof data.error === "string" ? data.error : fallbackError,
         typeof data.error_description === "string"
           ? data.error_description
-          : `Token endpoint failed (${res.status})`,
+          : `${path} failed (${res.status})`,
         res.status,
         data,
       );
     }
-    return data as unknown as TokenResponse;
+    return data;
   }
 
   private async verifyAndBuildAuthResult(
     tokenRes: TokenResponse,
     opts: { expectedConfigId?: string; maxAge?: number; clockSkewSec?: number },
   ): Promise<BouncerAuthResult> {
+    if (typeof tokenRes.id_token !== "string" || !tokenRes.id_token) {
+      throw new BouncerError("invalid_token_response", "Token response has no id_token", undefined, tokenRes);
+    }
+    if (typeof tokenRes.access_token !== "string" || !tokenRes.access_token) {
+      throw new BouncerError("invalid_token_response", "Token response has no access_token", undefined, tokenRes);
+    }
     const claims = await this.verifyIdToken(tokenRes.id_token, opts);
-    const role = typeof claims.role === "string" && claims.role ? claims.role : "member";
-    const roles = Array.isArray(claims.roles)
-      ? claims.roles.filter((r): r is string => typeof r === "string")
-      : [role];
-    const permissions = Array.isArray(claims.permissions)
-      ? claims.permissions.filter((p): p is string => typeof p === "string")
-      : [];
-    const orgId = typeof claims.org_id === "string" && claims.org_id ? claims.org_id : undefined;
-    const orgName =
-      typeof claims.org_name === "string" && claims.org_name ? claims.org_name : undefined;
-    const firstName =
-      typeof claims.given_name === "string" && claims.given_name ? claims.given_name : undefined;
-    const lastName =
-      typeof claims.family_name === "string" && claims.family_name ? claims.family_name : undefined;
-    const name = typeof claims.name === "string" && claims.name ? claims.name : undefined;
-    const username =
-      typeof claims.preferred_username === "string" && claims.preferred_username
-        ? claims.preferred_username
-        : undefined;
-    const ageVerified = claims.age_verified === true ? true : undefined;
-    const minAgeVerified =
-      typeof claims.min_age_verified === "number" ? claims.min_age_verified : undefined;
+    const user = claimsToUser(claims);
 
     if (
       this.minAge !== undefined &&
-      (!ageVerified || minAgeVerified === undefined || minAgeVerified < this.minAge)
+      (!user.ageVerified || user.minAgeVerified === undefined || user.minAgeVerified < this.minAge)
     ) {
       throw new BouncerError(
         "age_not_verified",
@@ -996,22 +1099,7 @@ export class BouncerClient {
     }
 
     return {
-      user: {
-        sub: claims.sub,
-        role,
-        roles,
-        permissions,
-        isAdmin: role === "admin" || roles.includes("admin"),
-        waitlisted: Boolean(claims.waitlisted),
-        ...(orgId ? { orgId } : {}),
-        ...(orgName ? { orgName } : {}),
-        ...(firstName ? { firstName } : {}),
-        ...(lastName ? { lastName } : {}),
-        ...(name ? { name } : {}),
-        ...(username ? { username } : {}),
-        ...(ageVerified !== undefined ? { ageVerified } : {}),
-        ...(minAgeVerified !== undefined ? { minAgeVerified } : {}),
-      },
+      user,
       claims,
       idToken: tokenRes.id_token,
       accessToken: tokenRes.access_token,

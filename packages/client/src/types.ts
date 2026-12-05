@@ -139,17 +139,12 @@ export interface StandaloneVerifyAccessTokenOptions extends VerifyAccessTokenOpt
   issuer?: string;
   /** Optional pre-fetched JWKS document (skips network fetch if provided). */
   jwks?: JwksDocument;
-  /** Optional custom `fetch` implementation. */
+  /** Custom `fetch` (default: the global `fetch`, resolved at call time). */
   fetch?: typeof fetch;
   /** In-memory JWKS cache TTL in milliseconds (default 300000 = 5 minutes). */
   jwksCacheTtlMs?: number;
-  /**
-   * Optional Post-Quantum (NIST FIPS 204 `ML-DSA-65`) origin keypair configuration.
-   * When configured, management API calls (`createOrg`, `createClient`, `verifyOrigin`, etc.)
-   * can be authenticated directly as the cryptographically verified app owner via
-   * `Authorization: Bouncer-PQ <ml-dsa-65-jws>` by passing `null` as `accessToken`.
-   */
-  originKey?: BouncerOriginKeyConfig;
+  /** JWKS URI (default: `<issuer>/.well-known/jwks.json`). */
+  jwksUri?: string;
 }
 
 export interface BouncerPqPublicKeyEntry {
@@ -160,7 +155,11 @@ export interface BouncerPqPublicKeyEntry {
 }
 
 export interface BouncerOriginKeyConfig {
-  kid: string;
+  /**
+   * Key ID. Optional with a `seed`: defaults to `pq_` + the first 12 chars of the base64url
+   * SHA-256 of the public key, as `generateOriginKeyPair` derives it. Required with `secretKey`.
+   */
+  kid?: string;
   /** Compact 32-byte FIPS 204 seed (`bqs_...` or Uint8Array). Preferred for env vars. */
   seed?: string | Uint8Array;
   /** Raw 4032-byte ML-DSA-65 secret key (base64url or Uint8Array). */
@@ -303,6 +302,11 @@ export interface BouncerAuthResult {
   scope: string;
 }
 
+/**
+ * RFC 8628 device authorization response. `startDeviceLogin` fills the two fields the RFC
+ * makes optional: `interval` defaults to 5 seconds and `verification_uri_complete` to
+ * `verification_uri` with `user_code` appended.
+ */
 export interface DeviceAuthorizationResponse {
   device_code: string;
   user_code: string;
@@ -346,13 +350,14 @@ export interface BouncerClientConfig {
   /** Require admin approval before issuing tokens (default `false`). */
   waitlist?: boolean;
   /**
-   * Admin email addresses (hashed locally with origin-salted SHA-256 before sending).
+   * Admin email addresses. Sent once in the HTTPS body of `POST /oauth/config` (never in a URL);
+   * authorization requests carry only the resulting opaque `config_id`.
    * Admins bypass the waitlist, receive `role: "admin"`, and manage the waitlist in Bouncer.
    */
   admins?: string[];
   /**
    * Email domains (e.g. `["acme.com"]`) that automatically skip the waitlist queue as `"member"`.
-   * Hashed locally with origin-salted SHA-256 before sending so domains are never exposed in URLs.
+   * Sent like `admins`: in the `POST /oauth/config` body, never in URLs.
    */
   allowedDomains?: string[];
   /**
@@ -393,7 +398,7 @@ export interface BouncerClientConfig {
   offlineAccess?: boolean;
   /** @internal Override issuer URL (defaults to `https://bouncer.semistrict.com`). */
   issuer?: string;
-  /** Optional custom `fetch` implementation. */
+  /** Custom `fetch` (default: the global `fetch`, looked up on every call so later overrides apply). */
   fetch?: typeof fetch;
   /** In-memory JWKS cache TTL in milliseconds (default 300000 = 5 minutes). */
   jwksCacheTtlMs?: number;
@@ -406,36 +411,6 @@ export interface BouncerClientConfig {
   originKey?: BouncerOriginKeyConfig;
 }
 
-export interface BouncerPqPublicKeyEntry {
-  kid: string;
-  alg: "ML-DSA-65";
-  use: "sig";
-  public_key: string;
-}
-
-export interface BouncerOriginKeyConfig {
-  kid: string;
-  /** Compact 32-byte FIPS 204 seed (`bqs_...` or Uint8Array). Preferred for env vars. */
-  seed?: string | Uint8Array;
-  /** Raw 4032-byte ML-DSA-65 secret key (base64url or Uint8Array). */
-  secretKey?: string | Uint8Array;
-  /** Set true when verifying via DNS TXT `_bouncer.<host>` (`pk_sha256` commitment) instead of `/.well-known/bouncer.json`. */
-  includePublicKeyInHeader?: boolean;
-}
-
-export interface OriginVerificationResult {
-  verified: true;
-  algorithm: "ML-DSA-65";
-  origin: string;
-  app_id: string;
-  kid: string;
-  verification_method: "well_known" | "dns_txt" | "pinned";
-  source_url: string;
-  require_pq_app_auth: boolean;
-  keys: Array<{ kid: string; alg: "ML-DSA-65"; pk_sha256: string }>;
-  verified_at: number;
-}
-
 export interface CreateAuthorizationUrlOptions {
   /** Override `redirectUri` for this request. */
   redirectUri?: string;
@@ -443,7 +418,10 @@ export interface CreateAuthorizationUrlOptions {
   offlineAccess?: boolean;
   /** CSRF state value echoed back to your callback (random if omitted). */
   state?: string;
-  /** Set `"login"` to force fresh email magic-link verification. */
+  /**
+   * Set `"login"` to force fresh email magic-link verification. Bouncer implements no other
+   * OIDC `prompt` value, so others are not accepted here.
+   */
   prompt?: "login";
   /** Pre-fill the email input on the Bouncer login screen. */
   loginHint?: string;
@@ -483,11 +461,38 @@ export interface StartDeviceLoginOptions {
 
 export interface PollDeviceLoginParams {
   deviceCode: string;
-  /** Override poll interval in seconds (default 2). */
+  /** Poll interval in seconds (default: the `interval` from `startDeviceLogin`, else 5). */
   intervalSec?: number;
   /** Optional AbortSignal to cancel polling. */
   signal?: AbortSignal;
   clockSkewSec?: number;
+}
+
+/** One device-code poll: still waiting (poll again after `intervalSec`), or signed in. */
+export type DeviceLoginPollResult =
+  | { status: "pending"; intervalSec: number }
+  | { status: "approved"; result: BouncerAuthResult };
+
+export interface ClientCredentialsTokenParams {
+  /** Static OAuth client ID (`cli_...`). */
+  clientId: string;
+  /** Client secret (`bcs_...`). */
+  clientSecret: string;
+  /** RFC 8707 resource URI the token is for (default: the client's first allowed resource). */
+  resource?: string;
+  /** Space-separated scopes, or a list (default: all of the client's scopes). */
+  scope?: string | string[];
+  /** How to send the credentials (default `client_secret_basic`). */
+  authMethod?: "client_secret_basic" | "client_secret_post";
+}
+
+export interface ClientCredentialsTokenResult {
+  accessToken: string;
+  tokenType: "Bearer";
+  expiresIn: number;
+  scope: string;
+  /** Verified `at+jwt` claims, present when `resource` was passed (the expected audience). */
+  claims?: BouncerAccessTokenClaims;
 }
 
 export interface CreateLogoutUrlOptions {

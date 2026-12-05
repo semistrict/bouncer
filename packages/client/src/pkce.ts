@@ -10,7 +10,8 @@ export function base64UrlEncode(input: Uint8Array | ArrayBuffer): string {
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
-export function base64UrlDecode(str: string): Uint8Array {
+/** Decodes base64url. The result owns a plain `ArrayBuffer`, so it is a valid WebCrypto `BufferSource`. */
+export function base64UrlDecode(str: string): Uint8Array<ArrayBuffer> {
   const padded = str.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((str.length + 3) % 4);
   const binary = atob(padded);
   const bytes = new Uint8Array(binary.length);

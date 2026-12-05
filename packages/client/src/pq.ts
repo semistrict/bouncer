@@ -89,8 +89,7 @@ export async function generateOriginKeyPair(options?: {
   const publicKey = base64UrlEncode(kp.publicKey);
   const secretKey = base64UrlEncode(kp.secretKey);
   const publicKeySha256 = await sha256BytesBase64Url(kp.publicKey);
-  const kid =
-    options?.kid?.trim() || `pq_${publicKeySha256.slice(0, 12)}`;
+  const kid = options?.kid?.trim() || defaultKid(publicKeySha256);
 
   return {
     kid,
@@ -109,27 +108,37 @@ export async function generateOriginKeyPair(options?: {
   };
 }
 
-export function resolveOriginKeyMaterial(config: BouncerOriginKeyConfig): {
+/** Default key ID: `pq_` + the first 12 chars of the base64url SHA-256 of the public key. */
+function defaultKid(publicKeySha256: string): string {
+  return `pq_${publicKeySha256.slice(0, 12)}`;
+}
+
+/**
+ * Resolves the signing key and `kid` for an origin key config. `kid` defaults to the same
+ * derivation as {@link generateOriginKeyPair} when the public key is known (i.e. from a seed).
+ */
+export async function resolveOriginKeyMaterial(config: BouncerOriginKeyConfig): Promise<{
   kid: string;
   secretKey: Uint8Array;
   publicKey?: Uint8Array;
-} {
-  if (!config.kid || !config.kid.trim()) {
-    throw new BouncerError("invalid_config", "originKey.kid is required");
-  }
+}> {
+  const explicitKid = config.kid?.trim();
   if (config.seed !== undefined) {
     const kp = ml_dsa65.keygen(decodeSeedBytes(config.seed));
     return {
-      kid: config.kid.trim(),
+      kid: explicitKid || defaultKid(await sha256BytesBase64Url(kp.publicKey)),
       secretKey: kp.secretKey,
       publicKey: kp.publicKey,
     };
   }
   if (config.secretKey !== undefined) {
-    return {
-      kid: config.kid.trim(),
-      secretKey: decodeSecretKeyBytes(config.secretKey),
-    };
+    if (!explicitKid) {
+      throw new BouncerError(
+        "invalid_config",
+        "originKey.kid is required with a raw secretKey (it can only be derived from a seed)",
+      );
+    }
+    return { kid: explicitKid, secretKey: decodeSecretKeyBytes(config.secretKey) };
   }
   throw new BouncerError(
     "invalid_config",
@@ -155,7 +164,7 @@ export interface SignAppAuthTokenParams {
  * (`Authorization: Bouncer-PQ <token>`) binding HTTP method (`htm`), URL (`htu`), and body SHA-256 (`bh`).
  */
 export async function signAppAuthToken(params: SignAppAuthTokenParams): Promise<string> {
-  const material = resolveOriginKeyMaterial(params.originKey);
+  const material = await resolveOriginKeyMaterial(params.originKey);
   const nowSec = params.nowSec ?? Math.floor(Date.now() / 1000);
   const ttlSec = Math.max(1, Math.min(120, params.ttlSec ?? 60));
   const bodyBytes =
