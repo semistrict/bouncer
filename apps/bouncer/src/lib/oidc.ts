@@ -812,6 +812,7 @@ async function mintTokens(params: {
   storedConfig?: StoredAppConfigPayload | null;
   adminHash?: string | null;
   resource?: string | null;
+  grantType?: "authorization_code" | "refresh_token" | "device_code";
   allowRefreshToken?: boolean;
   issueRefreshForResource?: boolean;
   userId: string;
@@ -1085,6 +1086,7 @@ async function mintTokens(params: {
     configId: params.configId ?? null,
     adminHash: claimedAdminHash,
     resource: normalizedResource,
+    grantType: params.grantType ?? "authorization_code",
     userId: params.userId,
     scope: params.scope,
     expiresAt: accessExpiresAt,
@@ -1249,6 +1251,7 @@ export async function exchangeAuthorizationCode(params: {
     configId: codeRow.configId,
     adminHash: codeRow.adminHash,
     resource: effectiveResource,
+    grantType: "authorization_code",
     allowRefreshToken,
     issueRefreshForResource,
     userId: user.id,
@@ -1437,6 +1440,7 @@ export async function exchangeRefreshToken(params: {
       storedConfig: cfgRec.config,
       adminHash: null,
       resource: effectiveResource,
+      grantType: "refresh_token",
       allowRefreshToken: true,
       issueRefreshForResource,
       userId: userProfile.id,
@@ -1495,6 +1499,7 @@ export async function exchangeRefreshToken(params: {
     policyHash: consumed.record.policyHash,
     adminHash: carriedAdminHash,
     resource: effectiveResource,
+    grantType: "refresh_token",
     allowRefreshToken: true,
     issueRefreshForResource,
     userId: userProfile.id,
@@ -1765,9 +1770,11 @@ export async function startDeviceAuthorization(params: {
         );
       }
       resolvedConfigId = cfgRec.id;
+      // Do not allow an unverified Device Code request to initialize adminHashes on a brand-new AppDO
+      const existingApp = await getRegistryStub().findPreferredAppByOrigin(originInfo.origin);
       [policy, app] = await Promise.all([
         storedConfigToComputedPolicy(originInfo.origin, cfgRec.config),
-        ensureOriginConfigApp(cfgRec),
+        existingApp ? Promise.resolve(existingApp) : ensureResourceApp(originInfo.origin),
       ]);
     } else {
       try {
@@ -1906,6 +1913,7 @@ export async function exchangeDeviceCode(params: {
     configId: row.configId,
     adminHash: row.adminHash,
     resource: row.resource ?? null,
+    grantType: "device_code",
     userId: user.id,
     userEmail: user.email,
     userProfile: user,
@@ -2141,7 +2149,7 @@ export function buildDiscoveryDocument(issuer: string): Record<string, unknown> 
 export const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Authorization, Content-Type",
+  "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Bouncer-App-Auth",
 };
 
 export function jsonResponse(

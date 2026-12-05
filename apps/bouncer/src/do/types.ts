@@ -219,6 +219,7 @@ export interface AccessTokenRecord {
   configId: string | null;
   adminHash: string | null;
   resource?: string | null;
+  grantType?: string | null;
   userId: string;
   scope: string;
   expiresAt: number;
@@ -248,6 +249,24 @@ export interface DeviceCodeRecord {
 export type OAuthClientRegistrationType = "dynamic" | "static";
 export type OAuthClientType = "public" | "confidential";
 export type TokenEndpointAuthMethod = "none" | "client_secret_basic" | "client_secret_post";
+
+export interface PqOriginPublicKeyRecord {
+  kid: string;
+  alg: "ML-DSA-65";
+  public_key: string;
+  pk_sha256: string;
+}
+
+export interface OriginVerificationRecord {
+  origin: string;
+  appId: string;
+  verificationMethod: "well_known" | "dns_txt";
+  sourceUrl: string;
+  keys: PqOriginPublicKeyRecord[];
+  requirePqAppAuth: boolean;
+  verifiedAt: number;
+  updatedAt: number;
+}
 
 export interface OAuthClientRecord {
   clientId: string;

@@ -142,6 +142,7 @@ export const accessTokens = sqliteTable(
     configId: text("config_id"),
     adminHash: text("admin_hash"),
     resource: text("resource"),
+    grantType: text("grant_type"),
     userId: text("user_id").notNull(),
     scope: text("scope").notNull(),
     expiresAt: integer("expires_at").notNull(),
@@ -308,4 +309,36 @@ export const oauthClients = sqliteTable(
     index("idx_oauth_clients_org").on(table.orgId),
     index("idx_oauth_clients_type").on(table.registrationType),
   ],
+);
+
+/**
+ * Post-quantum (FIPS 204 ML-DSA-65) verified origin claims & pinned public keys.
+ */
+export const originVerifications = sqliteTable(
+  "origin_verifications",
+  {
+    origin: text("origin").primaryKey(),
+    appId: text("app_id").notNull(),
+    verificationMethod: text("verification_method").notNull(), // 'well_known' | 'dns_txt'
+    sourceUrl: text("source_url").notNull(),
+    keysJson: text("keys_json").notNull().default("[]"),
+    requirePqAppAuth: integer("require_pq_app_auth").notNull().default(0),
+    verifiedAt: integer("verified_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (table) => [index("idx_origin_verifications_app").on(table.appId)],
+);
+
+/**
+ * Single-use replay-protection nonces for ML-DSA-65 Bouncer-PQ request assertions.
+ */
+export const pqAuthNonces = sqliteTable(
+  "pq_auth_nonces",
+  {
+    jtiHash: text("jti_hash").primaryKey(),
+    origin: text("origin").notNull(),
+    expiresAt: integer("expires_at").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [index("idx_pq_nonces_expires").on(table.expiresAt)],
 );

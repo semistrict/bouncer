@@ -24,6 +24,7 @@ import {
   normalizeRoleSlug,
   resolvePermissionsForRoles,
 } from "./policy";
+import { PQ_AUTH_SCHEME, PqAuthError, verifyPqAppAuthRequest } from "./pq-origin";
 import {
   RATE_LIMITS,
   RateLimitError,
@@ -43,11 +44,19 @@ export class ApiError extends Error {
 }
 
 export interface ApiAuthContext {
-  token: AccessTokenRecord;
-  user: UserProfileRecord;
+  authKind: "user_bearer" | "app_pq";
+  token: AccessTokenRecord | null;
+  user: UserProfileRecord | null;
   app: AppRecord;
   isAppAdmin: boolean;
   signingKey: SigningKeyRecord;
+  pqAuth?: {
+    origin: string;
+    kid: string;
+    verificationMethod: "well_known" | "dns_txt" | "pinned";
+    sourceUrl: string;
+    actSub: string | null;
+  };
 }
 
 export interface ResolvedOrgClaims {
@@ -112,8 +121,43 @@ export async function authenticateApiRequest(request: Request): Promise<ApiAuthC
   await enforceIpRateLimit(request, "oauth-userinfo", RATE_LIMITS.oauthUserInfoIp);
 
   const auth = request.headers.get("authorization");
+  const pqHeader = request.headers.get("x-bouncer-app-auth")?.trim();
+  const pqPrefix = `${PQ_AUTH_SCHEME} `;
+
+  // 1. Post-Quantum App Authentication (FIPS 204 ML-DSA-65 request-bound assertion)
+  const rawPqToken =
+    auth && auth.startsWith(pqPrefix)
+      ? auth.slice(pqPrefix.length).trim()
+      : pqHeader || null;
+  if (rawPqToken) {
+    const [verified, signingKey] = await Promise.all([
+      verifyPqAppAuthRequest(request, rawPqToken),
+      ensureSigningKey(),
+    ]);
+    return {
+      authKind: "app_pq",
+      token: null,
+      user: null,
+      app: verified.app,
+      isAppAdmin: true,
+      signingKey,
+      pqAuth: {
+        origin: verified.origin,
+        kid: verified.kid,
+        verificationMethod: verified.verificationMethod,
+        sourceUrl: verified.sourceUrl,
+        actSub: verified.actSub,
+      },
+    };
+  }
+
+  // 2. First-party web OIDC user Bearer access_token (with strict isolation guards)
   if (!auth || !auth.startsWith("Bearer ")) {
-    throw new ApiError("unauthorized", "Missing Bearer access token", 401);
+    throw new ApiError(
+      "unauthorized",
+      "Missing Authorization header (expected 'Bouncer-PQ <ml-dsa-65-jws>' or 'Bearer <access_token>')",
+      401,
+    );
   }
   const rawToken = auth.slice(7).trim();
   if (!rawToken) {
@@ -126,6 +170,22 @@ export async function authenticateApiRequest(request: Request): Promise<ApiAuthC
     throw new ApiError("unauthorized", "Access token is invalid or expired", 401);
   }
 
+  // Security isolation: never allow Device Code tokens or RFC 8707 MCP resource tokens on Bouncer's management API
+  if (token.grantType === "device_code") {
+    throw new ApiError(
+      "forbidden",
+      "Device-flow tokens cannot access Bouncer management APIs",
+      403,
+    );
+  }
+  if (token.resource) {
+    throw new ApiError(
+      "forbidden",
+      "Resource-scoped MCP access tokens cannot access Bouncer management APIs",
+      403,
+    );
+  }
+
   const [user, app, signingKey] = await Promise.all([
     getUserStub(token.userId).getProfile(),
     getAppStub(token.appId).getConfig(),
@@ -133,6 +193,25 @@ export async function authenticateApiRequest(request: Request): Promise<ApiAuthC
   ]);
   if (!user || !app) {
     throw new ApiError("unauthorized", "Account or app not found", 401);
+  }
+
+  // Security isolation: reject third-party DCR/CIMD/static client tokens on Bouncer management APIs
+  if (token.clientId !== app.origin) {
+    throw new ApiError(
+      "forbidden",
+      "Third-party OAuth client tokens cannot access Bouncer management APIs",
+      403,
+    );
+  }
+
+  // If this origin has opted into strict post-quantum app auth, reject bare user Bearer tokens
+  const originVerification = await getRegistryStub().getOriginVerification(app.origin);
+  if (originVerification?.requirePqAppAuth) {
+    throw new ApiError(
+      "forbidden",
+      "This origin requires Post-Quantum Bouncer-PQ (ML-DSA-65) authentication for management APIs",
+      403,
+    );
   }
 
   if (app.accessMode === "waitlist") {
@@ -157,7 +236,7 @@ export async function authenticateApiRequest(request: Request): Promise<ApiAuthC
     isSuperadminEmail(user.email),
   );
 
-  return { token, user, app, isAppAdmin, signingKey };
+  return { authKind: "user_bearer", token, user, app, isAppAdmin, signingKey };
 }
 
 /**
@@ -281,11 +360,9 @@ export async function requireOrgAccess(
     throw new ApiError("not_found", "Organization not found", 404);
   }
 
-  const callerMembership = await getOrgMembershipStub(
-    ctx.app.id,
-    org.id,
-    ctx.user.email,
-  ).getOrgMembership();
+  const callerMembership = ctx.user
+    ? await getOrgMembershipStub(ctx.app.id, org.id, ctx.user.email).getOrgMembership()
+    : null;
 
   const callerPermissions =
     callerMembership && callerMembership.status === "active"
@@ -466,6 +543,19 @@ export function serializeOrgInvitation(inv: OrgInvitationRecord, acceptUrl?: str
 export function handleApiError(err: unknown, headers: Record<string, string>): Response {
   if (err instanceof RateLimitError) {
     return rateLimitJsonResponse(err, headers);
+  }
+  if (err instanceof PqAuthError) {
+    return new Response(
+      JSON.stringify({ error: err.code, error_description: err.message }),
+      {
+        status: err.status,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+          ...headers,
+        },
+      },
+    );
   }
   if (err instanceof ApiError) {
     return new Response(

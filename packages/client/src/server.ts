@@ -1,6 +1,7 @@
 import { verifyAccessTokenWithJwks, verifyIdTokenWithJwks } from "./jwt";
 import { generatePkcePair, generateRandomString } from "./pkce";
 import { type ComputedBouncerPolicy, computeBouncerPolicy } from "./policy";
+import { PQ_AUTH_SCHEME, generateOriginKeyPair, signAppAuthToken } from "./pq";
 import {
   type AddOrgMemberParams,
   type AuthorizationUrlResult,
@@ -15,6 +16,8 @@ import {
   type BouncerOrgRolesList,
   type BouncerOrgWithMembership,
   type BouncerOrganization,
+  type BouncerOriginKeyConfig,
+  type BouncerPqPublicKeyEntry,
   type BouncerRole,
   type BouncerUserOrgEntry,
   type CreateAuthorizationUrlOptions,
@@ -29,6 +32,7 @@ import {
   type LogoutOptions,
   type LogoutResult,
   type OidcDiscoveryDocument,
+  type OriginVerificationResult,
   type PollDeviceLoginParams,
   type RefreshTokenParams,
   type StartDeviceLoginOptions,
@@ -100,6 +104,7 @@ export class BouncerClient {
   readonly requestUsername: boolean;
   readonly minAge?: number;
   readonly offlineAccess: boolean;
+  readonly originKey?: BouncerOriginKeyConfig;
 
   private readonly fetchImpl: typeof fetch;
   private readonly jwksCacheTtlMs: number;
@@ -139,6 +144,7 @@ export class BouncerClient {
       this.minAge = config.minAge;
     }
     this.offlineAccess = Boolean(config.offlineAccess);
+    this.originKey = config.originKey;
     this.fetchImpl = config.fetch ?? globalThis.fetch.bind(globalThis);
     this.jwksCacheTtlMs = config.jwksCacheTtlMs ?? 5 * 60 * 1000;
   }
@@ -579,11 +585,69 @@ export class BouncerClient {
   }
 
   // -------------------------------------------------------------------------
-  // Organizations, Memberships, Roles & Invitations API (Bearer accessToken)
+  // Post-Quantum (ML-DSA-65) Origin Claiming & `/.well-known/bouncer.json`
   // -------------------------------------------------------------------------
 
-  /** Lists all organizations the authenticated user belongs to in this app. */
-  async listOrgs(accessToken: string): Promise<BouncerUserOrgEntry[]> {
+  /**
+   * Builds the JSON document to serve at `https://<your-origin>/.well-known/bouncer.json`
+   * publishing your Post-Quantum `ML-DSA-65` public key(s) and org/role policy.
+   */
+  async getWellKnownBouncerJson(options?: {
+    requirePqAppAuth?: boolean;
+    extraKeys?: BouncerPqPublicKeyEntry[];
+  }): Promise<Record<string, unknown>> {
+    const keys: BouncerPqPublicKeyEntry[] = [];
+    if (this.originKey?.seed) {
+      const derived = await generateOriginKeyPair({
+        seed: this.originKey.seed,
+        kid: this.originKey.kid,
+      });
+      keys.push(derived.wellKnownKey);
+    }
+    if (options?.extraKeys) {
+      for (const k of options.extraKeys) {
+        if (!keys.some((existing) => existing.kid === k.kid)) {
+          keys.push(k);
+        }
+      }
+    }
+    const doc: Record<string, unknown> = {
+      origin: this.origin,
+      orgs: this.orgs,
+      default_role: this.defaultRole ?? "member",
+      multiple_roles: this.multipleRoles,
+      ...(this.roles && Object.keys(this.roles).length > 0 ? { roles: this.roles } : {}),
+      ...(options?.requirePqAppAuth ? { require_pq_app_auth: true } : {}),
+      keys,
+    };
+    return doc;
+  }
+
+  /**
+   * Cryptographically claims and verifies this origin with Bouncer using an ML-DSA-65 signed
+   * `POST /api/v1/origin/verify` request against `/.well-known/bouncer.json` or `_bouncer` DNS TXT.
+   */
+  async verifyOrigin(options?: { name?: string }): Promise<OriginVerificationResult> {
+    if (!this.originKey) {
+      throw new BouncerError(
+        "invalid_config",
+        "originKey (ML-DSA-65 seed or secretKey) must be configured on BouncerClient to call verifyOrigin()",
+      );
+    }
+    return this.apiJson<OriginVerificationResult>(
+      null,
+      "POST",
+      "/api/v1/origin/verify",
+      options?.name ? { name: options.name } : {},
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Organizations, Memberships, Roles & Invitations API (Bouncer-PQ or Bearer)
+  // -------------------------------------------------------------------------
+
+  /** Lists organizations in this app (all app orgs when `accessToken` is `null` with `originKey`, or caller's orgs with a user token). */
+  async listOrgs(accessToken: string | null = null): Promise<BouncerUserOrgEntry[]> {
     const res = await this.apiJson<{ data: BouncerUserOrgEntry[] }>(
       accessToken,
       "GET",
@@ -592,16 +656,16 @@ export class BouncerClient {
     return res.data;
   }
 
-  /** Creates a new organization and makes the caller its active `admin`. */
+  /** Creates a new organization (`accessToken: null` uses Post-Quantum `Bouncer-PQ` app auth). */
   async createOrg(
-    accessToken: string,
+    accessToken: string | null,
     params: CreateOrgParams,
   ): Promise<BouncerOrgWithMembership> {
     return this.apiJson<BouncerOrgWithMembership>(accessToken, "POST", "/api/v1/orgs", params);
   }
 
   /** Fetches an organization and the caller's membership details. */
-  async getOrg(accessToken: string, orgId: string): Promise<BouncerOrgWithMembership> {
+  async getOrg(accessToken: string | null, orgId: string): Promise<BouncerOrgWithMembership> {
     return this.apiJson<BouncerOrgWithMembership>(
       accessToken,
       "GET",
@@ -611,7 +675,7 @@ export class BouncerClient {
 
   /** Updates organization settings (`name`, `slug`, `domains`, `auto_join_domains`, `metadata`). */
   async updateOrg(
-    accessToken: string,
+    accessToken: string | null,
     orgId: string,
     params: UpdateOrgParams,
   ): Promise<BouncerOrganization> {
@@ -624,7 +688,7 @@ export class BouncerClient {
   }
 
   /** Permanently deletes an organization and its memberships/invitations. */
-  async deleteOrg(accessToken: string, orgId: string): Promise<{ deleted: true; id: string }> {
+  async deleteOrg(accessToken: string | null, orgId: string): Promise<{ deleted: true; id: string }> {
     return this.apiJson<{ deleted: true; id: string }>(
       accessToken,
       "DELETE",
@@ -633,7 +697,7 @@ export class BouncerClient {
   }
 
   /** Lists organization memberships (returns pairwise `user_sub`, never raw emails). */
-  async listOrgMembers(accessToken: string, orgId: string): Promise<BouncerOrgMember[]> {
+  async listOrgMembers(accessToken: string | null, orgId: string): Promise<BouncerOrgMember[]> {
     const res = await this.apiJson<{ data: BouncerOrgMember[] }>(
       accessToken,
       "GET",
@@ -642,9 +706,9 @@ export class BouncerClient {
     return res.data;
   }
 
-  /** Adds or updates a member by email (requires `org:members:manage`). */
+  /** Adds or updates a member by email (requires `Bouncer-PQ` or `org:members:manage`). */
   async addOrgMember(
-    accessToken: string,
+    accessToken: string | null,
     orgId: string,
     params: AddOrgMemberParams,
   ): Promise<BouncerOrgMember> {
@@ -658,7 +722,7 @@ export class BouncerClient {
 
   /** Updates a member's roles, status (`active`/`inactive`/`pending`), or custom attributes. */
   async updateOrgMember(
-    accessToken: string,
+    accessToken: string | null,
     orgId: string,
     memberId: string,
     params: UpdateOrgMemberParams,
@@ -673,7 +737,7 @@ export class BouncerClient {
 
   /** Removes a member from an organization. */
   async removeOrgMember(
-    accessToken: string,
+    accessToken: string | null,
     orgId: string,
     memberId: string,
   ): Promise<{ deleted: true; id: string }> {
@@ -684,8 +748,8 @@ export class BouncerClient {
     );
   }
 
-  /** Lists environment roles (from `bouncer_policy`) plus org-scoped custom `org-*` roles. */
-  async listOrgRoles(accessToken: string, orgId: string): Promise<BouncerOrgRolesList> {
+  /** Lists environment roles plus org-scoped custom `org-*` roles. */
+  async listOrgRoles(accessToken: string | null, orgId: string): Promise<BouncerOrgRolesList> {
     return this.apiJson<BouncerOrgRolesList>(
       accessToken,
       "GET",
@@ -695,7 +759,7 @@ export class BouncerClient {
 
   /** Creates or updates an organization-scoped custom role (`org-*`). */
   async upsertOrgRole(
-    accessToken: string,
+    accessToken: string | null,
     orgId: string,
     params: UpsertOrgRoleParams,
   ): Promise<BouncerRole> {
@@ -709,7 +773,7 @@ export class BouncerClient {
 
   /** Deletes an org-scoped custom role (`org-*`); affected members fall back to `defaultRole`. */
   async deleteOrgRole(
-    accessToken: string,
+    accessToken: string | null,
     orgId: string,
     slug: string,
   ): Promise<{ deleted: true; slug: string }> {
@@ -722,7 +786,7 @@ export class BouncerClient {
 
   /** Lists organization invitations (returns masked `invited_hint`, never raw emails). */
   async listOrgInvitations(
-    accessToken: string,
+    accessToken: string | null,
     orgId: string,
   ): Promise<BouncerOrgInvitation[]> {
     const res = await this.apiJson<{ data: BouncerOrgInvitation[] }>(
@@ -735,7 +799,7 @@ export class BouncerClient {
 
   /** Creates an email invitation to join the organization (sends email unless `send_email: false`). */
   async createOrgInvitation(
-    accessToken: string,
+    accessToken: string | null,
     orgId: string,
     params: CreateOrgInvitationParams,
   ): Promise<BouncerOrgInvitation> {
@@ -749,7 +813,7 @@ export class BouncerClient {
 
   /** Revokes a pending organization invitation. */
   async revokeOrgInvitation(
-    accessToken: string,
+    accessToken: string | null,
     orgId: string,
     invitationId: string,
   ): Promise<{ revoked: true; id: string }> {
@@ -761,11 +825,11 @@ export class BouncerClient {
   }
 
   // -------------------------------------------------------------------------
-  // Static OAuth 2.1 / Agent Clients API (Bearer accessToken)
+  // Static OAuth 2.1 / Agent Clients API (Bouncer-PQ or Bearer)
   // -------------------------------------------------------------------------
 
   /** Lists pre-registered static OAuth clients for this app (or scoped to an org). */
-  async listClients(accessToken: string, orgId?: string): Promise<BouncerOAuthClient[]> {
+  async listClients(accessToken: string | null, orgId?: string): Promise<BouncerOAuthClient[]> {
     const path = orgId
       ? `/api/v1/orgs/${encodeURIComponent(orgId)}/clients`
       : "/api/v1/clients";
@@ -775,14 +839,14 @@ export class BouncerClient {
 
   /** Creates a pre-registered static OAuth client (public PKCE or confidential/agent). */
   async createClient(
-    accessToken: string,
+    accessToken: string | null,
     params: CreateStaticClientParams,
   ): Promise<BouncerOAuthClient> {
     return this.apiJson<BouncerOAuthClient>(accessToken, "POST", "/api/v1/clients", params);
   }
 
   /** Fetches a pre-registered static OAuth client by `client_id`. */
-  async getClient(accessToken: string, clientId: string): Promise<BouncerOAuthClient> {
+  async getClient(accessToken: string | null, clientId: string): Promise<BouncerOAuthClient> {
     return this.apiJson<BouncerOAuthClient>(
       accessToken,
       "GET",
@@ -792,7 +856,7 @@ export class BouncerClient {
 
   /** Updates a static OAuth client (pass `rotate_secret: true` to rotate a confidential secret). */
   async updateClient(
-    accessToken: string,
+    accessToken: string | null,
     clientId: string,
     params: UpdateStaticClientParams,
   ): Promise<BouncerOAuthClient> {
@@ -806,7 +870,7 @@ export class BouncerClient {
 
   /** Permanently deletes a static OAuth client. */
   async deleteClient(
-    accessToken: string,
+    accessToken: string | null,
     clientId: string,
   ): Promise<{ deleted: true; client_id: string }> {
     return this.apiJson<{ deleted: true; client_id: string }>(
@@ -817,22 +881,43 @@ export class BouncerClient {
   }
 
   private async apiJson<T>(
-    accessToken: string,
+    accessToken: string | null,
     method: "GET" | "POST" | "PATCH" | "DELETE",
     path: string,
     body?: unknown,
   ): Promise<T> {
+    const url = `${this.issuer}${path}`;
+    const serializedBody = body !== undefined ? JSON.stringify(body) : undefined;
     const headers: Record<string, string> = {
-      Authorization: `Bearer ${accessToken}`,
       Accept: "application/json",
     };
-    if (body !== undefined) {
+
+    if (accessToken) {
+      headers.Authorization = `Bearer ${accessToken}`;
+    } else if (this.originKey) {
+      const pqToken = await signAppAuthToken({
+        origin: this.origin,
+        issuer: this.issuer,
+        originKey: this.originKey,
+        method,
+        url,
+        body: serializedBody,
+      });
+      headers.Authorization = `${PQ_AUTH_SCHEME} ${pqToken}`;
+    } else {
+      throw new BouncerError(
+        "unauthorized",
+        "Provide either a Bearer accessToken or configure originKey (ML-DSA-65) on BouncerClient",
+      );
+    }
+
+    if (serializedBody !== undefined) {
       headers["Content-Type"] = "application/json";
     }
-    const res = await this.fetchImpl(`${this.issuer}${path}`, {
+    const res = await this.fetchImpl(url, {
       method,
       headers,
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      ...(serializedBody !== undefined ? { body: serializedBody } : {}),
     });
     const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
     if (!res.ok) {

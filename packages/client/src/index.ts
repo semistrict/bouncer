@@ -14,6 +14,16 @@ export {
   generateRandomString,
 } from "./pkce";
 export {
+  PQ_ALG,
+  PQ_AUTH_SCHEME,
+  PQ_TYP,
+  generateOriginKeyPair,
+  signAppAuthToken,
+  verifyAppAuthToken,
+  type GeneratedOriginKeyPair,
+  type SignAppAuthTokenParams,
+} from "./pq";
+export {
   computeBouncerPolicy,
   hashAdminEmail,
   hashAllowedDomain,
@@ -38,6 +48,8 @@ export {
   type BouncerOrgRolesList,
   type BouncerOrgWithMembership,
   type BouncerOrganization,
+  type BouncerOriginKeyConfig,
+  type BouncerPqPublicKeyEntry,
   type BouncerRole,
   type BouncerUser,
   type BouncerUserOrgEntry,
@@ -53,6 +65,7 @@ export {
   type LogoutResult,
   type OidcDiscoveryDocument,
   type OrgMembershipStatus,
+  type OriginVerificationResult,
   type PollDeviceLoginParams,
   type PublicJwk,
   type RefreshTokenParams,

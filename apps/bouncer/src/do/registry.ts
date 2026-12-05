@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { and, desc, eq, gt, isNull } from "drizzle-orm";
+import { and, desc, eq, gt, isNull, lte } from "drizzle-orm";
 import { type DrizzleSqliteDODatabase, drizzle } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import {
@@ -24,6 +24,8 @@ import {
   type OAuthClientRecord,
   type OAuthClientRegistrationType,
   type OAuthClientType,
+  type OriginVerificationRecord,
+  type PqOriginPublicKeyRecord,
   type SigningKeyRecord,
   type StoredAppConfigPayload,
   type TokenEndpointAuthMethod,
@@ -710,6 +712,7 @@ export class RegistryDO extends DurableObject<Env> {
     this.db.delete(schema.appsIndex).where(eq(schema.appsIndex.id, appId)).run();
     this.db.delete(schema.pendingInvites).where(eq(schema.pendingInvites.appId, appId)).run();
     this.db.delete(schema.oauthClients).where(eq(schema.oauthClients.appId, appId)).run();
+    this.db.delete(schema.originVerifications).where(eq(schema.originVerifications.appId, appId)).run();
   }
 
   // --- Session Index (routes tokenHash -> UserDO) ---
@@ -1052,6 +1055,7 @@ export class RegistryDO extends DurableObject<Env> {
         configId: input.configId ?? null,
         adminHash: input.adminHash ?? null,
         resource: input.resource ?? null,
+        grantType: input.grantType ?? null,
         userId: input.userId,
         scope: input.scope,
         expiresAt: input.expiresAt,
@@ -1082,6 +1086,7 @@ export class RegistryDO extends DurableObject<Env> {
           configId: row.configId ?? null,
           adminHash: row.adminHash ?? null,
           resource: row.resource ?? null,
+          grantType: row.grantType ?? null,
         }
       : null;
   }
@@ -1598,6 +1603,97 @@ export class RegistryDO extends DurableObject<Env> {
     if (!existing) return false;
 
     this.db.delete(schema.oauthClients).where(eq(schema.oauthClients.clientId, clientId)).run();
+    return true;
+  }
+
+  // --- Post-Quantum (ML-DSA-65) Origin Verifications & Replay Protection ---
+
+  async upsertOriginVerification(input: OriginVerificationRecord): Promise<OriginVerificationRecord> {
+    this.db
+      .insert(schema.originVerifications)
+      .values({
+        origin: input.origin,
+        appId: input.appId,
+        verificationMethod: input.verificationMethod,
+        sourceUrl: input.sourceUrl,
+        keysJson: JSON.stringify(input.keys),
+        requirePqAppAuth: input.requirePqAppAuth ? 1 : 0,
+        verifiedAt: input.verifiedAt,
+        updatedAt: input.updatedAt,
+      })
+      .onConflictDoUpdate({
+        target: schema.originVerifications.origin,
+        set: {
+          appId: input.appId,
+          verificationMethod: input.verificationMethod,
+          sourceUrl: input.sourceUrl,
+          keysJson: JSON.stringify(input.keys),
+          requirePqAppAuth: input.requirePqAppAuth ? 1 : 0,
+          verifiedAt: input.verifiedAt,
+          updatedAt: input.updatedAt,
+        },
+      })
+      .run();
+    return input;
+  }
+
+  async getOriginVerification(origin: string): Promise<OriginVerificationRecord | null> {
+    const row = this.db
+      .select()
+      .from(schema.originVerifications)
+      .where(eq(schema.originVerifications.origin, origin))
+      .limit(1)
+      .get();
+    if (!row) return null;
+    let keys: PqOriginPublicKeyRecord[] = [];
+    try {
+      const parsed = JSON.parse(row.keysJson);
+      if (Array.isArray(parsed)) {
+        keys = parsed as PqOriginPublicKeyRecord[];
+      }
+    } catch {
+      keys = [];
+    }
+    return {
+      origin: row.origin,
+      appId: row.appId,
+      verificationMethod: row.verificationMethod === "dns_txt" ? "dns_txt" : "well_known",
+      sourceUrl: row.sourceUrl,
+      keys,
+      requirePqAppAuth: row.requirePqAppAuth === 1,
+      verifiedAt: row.verifiedAt,
+      updatedAt: row.updatedAt,
+    };
+  }
+
+  async consumePqAuthNonce(input: {
+    jtiHash: string;
+    origin: string;
+    expiresAt: number;
+  }): Promise<boolean> {
+    const now = Date.now();
+    // Clean up expired nonces opportunistically
+    this.db.delete(schema.pqAuthNonces).where(lte(schema.pqAuthNonces.expiresAt, now)).run();
+
+    const existing = this.db
+      .select({ jtiHash: schema.pqAuthNonces.jtiHash })
+      .from(schema.pqAuthNonces)
+      .where(eq(schema.pqAuthNonces.jtiHash, input.jtiHash))
+      .limit(1)
+      .get();
+    if (existing) {
+      return false;
+    }
+
+    this.db
+      .insert(schema.pqAuthNonces)
+      .values({
+        jtiHash: input.jtiHash,
+        origin: input.origin,
+        expiresAt: input.expiresAt,
+        createdAt: now,
+      })
+      .run();
     return true;
   }
 }

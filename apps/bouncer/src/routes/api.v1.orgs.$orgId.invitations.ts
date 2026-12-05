@@ -85,7 +85,7 @@ export const Route = createFileRoute("/api/v1/orgs/$orgId/invitations")({
             tokenHash,
             email,
             roleSlugs,
-            invitedByUserId: ctx.user.id,
+            invitedByUserId: ctx.user?.id ?? null,
             expiresAt,
           });
 

@@ -3,7 +3,9 @@ import { type APIRequestContext, type Page, expect, test } from "@playwright/tes
 import {
   BouncerClient,
   BouncerError,
+  generateOriginKeyPair,
   generatePkcePair,
+  signAppAuthToken,
   verifyAccessToken,
 } from "../packages/client/src";
 
@@ -791,6 +793,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       issuer: BASE,
       origin,
       redirectUri,
+      admins: [aliceEmail],
       orgs: true,
       defaultRole: "member",
       multipleRoles: true,
@@ -2256,5 +2259,215 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     // Delete via UI
     await page.getByTestId(`delete-oauth-client-${uiClientId}`).click();
     await expect(page.getByTestId(`oauth-client-row-${uiClientId}`)).not.toBeVisible();
+  });
+
+  test("16. Post-Quantum (ML-DSA-65) origin verification, Bouncer-PQ headless management, replay/tamper defense & API token isolation", async ({
+    page,
+    request,
+  }) => {
+    const uniq = Date.now();
+    const regularUser = `pq-user-${uniq}@example.com`;
+    const kp = await generateOriginKeyPair({ kid: `pq_${uniq}` });
+
+    let requirePqAppAuth = false;
+    let wellKnownDoc: Record<string, unknown> = {};
+
+    const originServer = createServer((req, res) => {
+      if (req.url === "/.well-known/bouncer.json") {
+        res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+        res.end(JSON.stringify(wellKnownDoc));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end("ok");
+    });
+    await new Promise<void>((resolve) => originServer.listen(0, "127.0.0.1", resolve));
+    const port = (originServer.address() as { port: number }).port;
+    const origin = `http://127.0.0.1:${port}`;
+    const mcpResource = `${origin}/mcp`;
+
+    const pqClient = new BouncerClient({
+      issuer: BASE,
+      origin,
+      redirectUri: `${origin}/callback`,
+      orgs: true,
+      offlineAccess: true,
+      originKey: { kid: kp.kid, seed: kp.seed },
+    });
+
+    wellKnownDoc = await pqClient.getWellKnownBouncerJson({ requirePqAppAuth });
+
+    try {
+      // 1. Cryptographically verify & claim the origin using FIPS 204 ML-DSA-65
+      const verified = await pqClient.verifyOrigin({ name: "PQ Flamingo" });
+      expect(verified.verified).toBe(true);
+      expect(verified.algorithm).toBe("ML-DSA-65");
+      expect(verified.origin).toBe(origin);
+      expect(verified.kid).toBe(kp.kid);
+      expect(verified.verification_method).toBe("well_known");
+
+      // 2. Replay protection: reusing the exact same Bouncer-PQ token must be rejected
+      const replayBody = JSON.stringify({ name: "Replay Org" });
+      const replayToken = await signAppAuthToken({
+        origin,
+        issuer: BASE,
+        originKey: { kid: kp.kid, seed: kp.seed },
+        method: "POST",
+        url: `${BASE}/api/v1/orgs`,
+        body: replayBody,
+      });
+      const firstReq = await request.post(`${BASE}/api/v1/orgs`, {
+        headers: {
+          Authorization: `Bouncer-PQ ${replayToken}`,
+          "Content-Type": "application/json",
+        },
+        data: replayBody,
+      });
+      expect(firstReq.status()).toBe(201);
+
+      const secondReq = await request.post(`${BASE}/api/v1/orgs`, {
+        headers: {
+          Authorization: `Bouncer-PQ ${replayToken}`,
+          "Content-Type": "application/json",
+        },
+        data: replayBody,
+      });
+      expect(secondReq.status()).toBe(401);
+      expect((await secondReq.json()).error).toBe("replay_detected");
+
+      // 3. Body tampering defense: signing one body and sending another must fail (401)
+      const tamperToken = await signAppAuthToken({
+        origin,
+        issuer: BASE,
+        originKey: { kid: kp.kid, seed: kp.seed },
+        method: "POST",
+        url: `${BASE}/api/v1/orgs`,
+        body: JSON.stringify({ name: "Original" }),
+      });
+      const tamperRes = await request.post(`${BASE}/api/v1/orgs`, {
+        headers: {
+          Authorization: `Bouncer-PQ ${tamperToken}`,
+          "Content-Type": "application/json",
+        },
+        data: JSON.stringify({ name: "Tampered" }),
+      });
+      expect(tamperRes.status()).toBe(401);
+
+      // 4. Headless org + domain auto-join + static agent client provisioning via Bouncer-PQ (no user token!)
+      const pqOrg = await pqClient.createOrg(null, {
+        name: "Quantum Workspace",
+        domains: [`pq-${uniq}.example`],
+        auto_join_domains: true,
+      });
+      expect(pqOrg.id).toMatch(/^org_/);
+      expect(pqOrg.auto_join_domains).toBe(true);
+
+      const allOrgs = await pqClient.listOrgs(null);
+      expect(allOrgs.some((o) => o.organization.id === pqOrg.id)).toBe(true);
+
+      const pqAgent = await pqClient.createClient(null, {
+        client_name: "PQ Provisioned Agent",
+        client_type: "confidential",
+        org_id: pqOrg.id,
+        grant_types: ["client_credentials"],
+        scopes: ["mcp:read"],
+        allowed_resources: [mcpResource],
+        agent_name: "Pi Quantum",
+        agent_kind: "pi-durable",
+      });
+      expect(pqAgent.client_id).toMatch(/^cli_/);
+      expect(pqAgent.client_secret).toMatch(/^bcs_/);
+
+      // 5. Security isolation checks on user tokens:
+      // 5a. Regular user signs in via web OIDC -> cannot hijack `auto_join_domains` (403)
+      await signInWithMagicLink(page, request, regularUser, true);
+      const webAuth = await pqClient.createAuthorizationUrl();
+      await page.goto(webAuth.url);
+      await page.getByTestId("authorize-continue-button").click();
+      await page.waitForURL((u) => u.origin === origin);
+      const webCode = new URL(page.url()).searchParams.get("code")!;
+      const webTokens = await pqClient.exchangeCode({
+        code: webCode,
+        codeVerifier: webAuth.codeVerifier,
+      });
+
+      const hijackRes = await request.post(`${BASE}/api/v1/orgs`, {
+        headers: { Authorization: `Bearer ${webTokens.accessToken}` },
+        data: {
+          name: "Hijack Org",
+          domains: ["victim-corp.example"],
+          auto_join_domains: true,
+        },
+      });
+      expect(hijackRes.status()).toBe(403);
+
+      // 5b. Device Code Flow token must be rejected (403) on /api/v1/orgs
+      const devStart = await pqClient.startDeviceLogin();
+      await page.goto(devStart.verification_uri_complete);
+      await page.getByTestId("device-approve-button").click();
+      await expect(page.getByTestId("device-approved")).toBeVisible();
+      const devTokens = await pqClient.pollDeviceLogin({
+        deviceCode: devStart.device_code,
+        intervalSec: 1,
+      });
+      const devOrgRes = await request.get(`${BASE}/api/v1/orgs`, {
+        headers: { Authorization: `Bearer ${devTokens.accessToken}` },
+      });
+      expect(devOrgRes.status()).toBe(403);
+
+      // 5c. Third-party DCR MCP resource token must be rejected (403) on /api/v1/orgs & /api/v1/clients
+      const dcrRes = await request.post(`${BASE}/oauth/register`, {
+        data: {
+          client_name: "Third Party MCP",
+          redirect_uris: [`${origin}/mcp-cb`],
+        },
+      });
+      const dcr = (await dcrRes.json()) as { client_id: string };
+      const mcpPkce = await generatePkcePair();
+      const mcpUrl = new URL(`${BASE}/oauth/authorize`);
+      mcpUrl.searchParams.set("response_type", "code");
+      mcpUrl.searchParams.set("client_id", dcr.client_id);
+      mcpUrl.searchParams.set("redirect_uri", `${origin}/mcp-cb`);
+      mcpUrl.searchParams.set("scope", "openid mcp:read");
+      mcpUrl.searchParams.set("code_challenge", mcpPkce.codeChallenge);
+      mcpUrl.searchParams.set("code_challenge_method", "S256");
+      mcpUrl.searchParams.set("resource", mcpResource);
+      await page.goto(mcpUrl.toString());
+      await page.getByTestId("authorize-continue-button").click();
+      await page.waitForURL((u) => u.pathname === "/mcp-cb");
+      const mcpCode = new URL(page.url()).searchParams.get("code")!;
+      const mcpTokRes = await request.post(`${BASE}/oauth/token`, {
+        form: {
+          grant_type: "authorization_code",
+          code: mcpCode,
+          redirect_uri: `${origin}/mcp-cb`,
+          client_id: dcr.client_id,
+          code_verifier: mcpPkce.codeVerifier,
+          resource: mcpResource,
+        },
+      });
+      const mcpTok = (await mcpTokRes.json()) as { access_token: string };
+      const confusedDeputyRes = await request.get(`${BASE}/api/v1/orgs`, {
+        headers: { Authorization: `Bearer ${mcpTok.access_token}` },
+      });
+      expect(confusedDeputyRes.status()).toBe(403);
+
+      // 6. Strict `require_pq_app_auth: true`: once enabled in /.well-known/bouncer.json & verified,
+      // even first-party user Bearer tokens are rejected on /api/v1/orgs while Bouncer-PQ succeeds!
+      requirePqAppAuth = true;
+      wellKnownDoc = await pqClient.getWellKnownBouncerJson({ requirePqAppAuth: true });
+      const strictVerified = await pqClient.verifyOrigin();
+      expect(strictVerified.require_pq_app_auth).toBe(true);
+
+      const bearerBlocked = await request.get(`${BASE}/api/v1/orgs`, {
+        headers: { Authorization: `Bearer ${webTokens.accessToken}` },
+      });
+      expect(bearerBlocked.status()).toBe(403);
+
+      const pqAllowed = await pqClient.listOrgs(null);
+      expect(pqAllowed.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      originServer.close();
+    }
   });
 });

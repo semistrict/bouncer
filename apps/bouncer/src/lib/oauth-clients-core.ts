@@ -716,7 +716,7 @@ export async function fetchClientMetadataDocumentCore(
     res = await fetchImpl(safeUrl.toString(), {
       method: "GET",
       headers: { Accept: "application/json" },
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(CIMD_FETCH_TIMEOUT_MS),
     });
   } catch (err) {
@@ -726,6 +726,12 @@ export async function fetchClientMetadataDocumentCore(
     );
   }
 
+  if (res.status >= 300 && res.status < 400) {
+    throw new OAuthClientError(
+      "invalid_client",
+      "Client metadata document must not redirect",
+    );
+  }
   if (!res.ok) {
     throw new OAuthClientError(
       "invalid_client",
@@ -795,14 +801,14 @@ export async function fetchProtectedResourceMetadataCore(
       res = await opts.fetchImpl(url, {
         method: "GET",
         headers: { Accept: "application/json" },
-        redirect: "error",
+        redirect: "manual",
         signal: AbortSignal.timeout(CIMD_FETCH_TIMEOUT_MS),
       });
     } catch {
       continue;
     }
 
-    if (!res.ok) continue;
+    if (!res.ok || (res.status >= 300 && res.status < 400)) continue;
     const ct = (res.headers.get("content-type") || "").toLowerCase();
     if (ct && !ct.includes("json")) continue;
 
@@ -834,10 +840,10 @@ export async function fetchProtectedResourceMetadataCore(
         const bRes = await opts.fetchImpl(bouncerUrl, {
           method: "GET",
           headers: { Accept: "application/json" },
-          redirect: "error",
+          redirect: "manual",
           signal: AbortSignal.timeout(CIMD_FETCH_TIMEOUT_MS),
         });
-        if (bRes.ok) {
+        if (bRes.ok && bRes.status < 300) {
           const bText = await bRes.text();
           if (bText.length <= MAX_CIMD_BYTES) {
             const bValidated = validateProtectedResourceMetadataPayload({

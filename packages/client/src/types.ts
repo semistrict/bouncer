@@ -142,6 +142,43 @@ export interface StandaloneVerifyAccessTokenOptions extends VerifyAccessTokenOpt
   fetch?: typeof fetch;
   /** In-memory JWKS cache TTL in milliseconds (default 300000 = 5 minutes). */
   jwksCacheTtlMs?: number;
+  /**
+   * Optional Post-Quantum (NIST FIPS 204 `ML-DSA-65`) origin keypair configuration.
+   * When configured, management API calls (`createOrg`, `createClient`, `verifyOrigin`, etc.)
+   * can be authenticated directly as the cryptographically verified app owner via
+   * `Authorization: Bouncer-PQ <ml-dsa-65-jws>` by passing `null` as `accessToken`.
+   */
+  originKey?: BouncerOriginKeyConfig;
+}
+
+export interface BouncerPqPublicKeyEntry {
+  kid: string;
+  alg: "ML-DSA-65";
+  use: "sig";
+  public_key: string;
+}
+
+export interface BouncerOriginKeyConfig {
+  kid: string;
+  /** Compact 32-byte FIPS 204 seed (`bqs_...` or Uint8Array). Preferred for env vars. */
+  seed?: string | Uint8Array;
+  /** Raw 4032-byte ML-DSA-65 secret key (base64url or Uint8Array). */
+  secretKey?: string | Uint8Array;
+  /** Set true when verifying via DNS TXT `_bouncer.<host>` (`pk_sha256` commitment) instead of `/.well-known/bouncer.json`. */
+  includePublicKeyInHeader?: boolean;
+}
+
+export interface OriginVerificationResult {
+  verified: true;
+  algorithm: "ML-DSA-65";
+  origin: string;
+  app_id: string;
+  kid: string;
+  verification_method: "well_known" | "dns_txt" | "pinned";
+  source_url: string;
+  require_pq_app_auth: boolean;
+  keys: Array<{ kid: string; alg: "ML-DSA-65"; pk_sha256: string }>;
+  verified_at: number;
 }
 
 export interface BouncerOAuthClient {
@@ -359,6 +396,43 @@ export interface BouncerClientConfig {
   fetch?: typeof fetch;
   /** In-memory JWKS cache TTL in milliseconds (default 300000 = 5 minutes). */
   jwksCacheTtlMs?: number;
+  /**
+   * Optional Post-Quantum (NIST FIPS 204 `ML-DSA-65`) origin keypair configuration.
+   * When configured, management API calls (`createOrg`, `createClient`, `verifyOrigin`, etc.)
+   * can be authenticated directly as the cryptographically verified app owner via
+   * `Authorization: Bouncer-PQ <ml-dsa-65-jws>` by passing `null` as `accessToken`.
+   */
+  originKey?: BouncerOriginKeyConfig;
+}
+
+export interface BouncerPqPublicKeyEntry {
+  kid: string;
+  alg: "ML-DSA-65";
+  use: "sig";
+  public_key: string;
+}
+
+export interface BouncerOriginKeyConfig {
+  kid: string;
+  /** Compact 32-byte FIPS 204 seed (`bqs_...` or Uint8Array). Preferred for env vars. */
+  seed?: string | Uint8Array;
+  /** Raw 4032-byte ML-DSA-65 secret key (base64url or Uint8Array). */
+  secretKey?: string | Uint8Array;
+  /** Set true when verifying via DNS TXT `_bouncer.<host>` (`pk_sha256` commitment) instead of `/.well-known/bouncer.json`. */
+  includePublicKeyInHeader?: boolean;
+}
+
+export interface OriginVerificationResult {
+  verified: true;
+  algorithm: "ML-DSA-65";
+  origin: string;
+  app_id: string;
+  kid: string;
+  verification_method: "well_known" | "dns_txt" | "pinned";
+  source_url: string;
+  require_pq_app_auth: boolean;
+  keys: Array<{ kid: string; alg: "ML-DSA-65"; pk_sha256: string }>;
+  verified_at: number;
 }
 
 export interface CreateAuthorizationUrlOptions {
@@ -532,6 +606,8 @@ export interface CreateOrgParams {
   domains?: string[];
   auto_join_domains?: boolean;
   metadata?: BouncerMetadata;
+  /** Optional initial org admin email when creating an org via headless `Bouncer-PQ` app auth. */
+  admin_email?: string;
 }
 
 export interface UpdateOrgParams {

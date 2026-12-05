@@ -81,6 +81,13 @@ export const Route = createFileRoute("/api/v1/orgs/$orgId")({
             patch.slug = slugifyOrgName(body.slug);
           }
           if (body.domains !== undefined) {
+            if (!ctx.isAppAdmin) {
+              throw new ApiError(
+                "forbidden",
+                "Only verified app owners (Bouncer-PQ) or app admins can modify organization domains",
+                403,
+              );
+            }
             if (!Array.isArray(body.domains)) {
               throw new ApiError("invalid_request", "domains must be an array of strings", 400);
             }
@@ -89,6 +96,13 @@ export const Route = createFileRoute("/api/v1/orgs/$orgId")({
             );
           }
           if (body.auto_join_domains !== undefined) {
+            if (!ctx.isAppAdmin) {
+              throw new ApiError(
+                "forbidden",
+                "Only verified app owners (Bouncer-PQ) or app admins can modify auto_join_domains",
+                403,
+              );
+            }
             patch.autoJoinDomains = Boolean(body.auto_join_domains);
           }
           if (body.metadata !== undefined) {

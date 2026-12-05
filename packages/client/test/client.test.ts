@@ -2,12 +2,16 @@ import { describe, expect, it } from "vitest";
 import {
   BouncerClient,
   BouncerError,
+  PQ_AUTH_SCHEME,
   base64UrlEncode,
   computeBouncerPolicy,
+  generateOriginKeyPair,
   hashAdminEmail,
   hashAllowedDomain,
+  signAppAuthToken,
   verifyAccessToken,
   verifyAccessTokenWithJwks,
+  verifyAppAuthToken,
   verifyIdTokenWithJwks,
 } from "../src";
 
@@ -811,5 +815,90 @@ describe("@bouncer/client", () => {
         resource: "https://flamingo.semistrict.com/mcp",
       }),
     ).rejects.toThrow(/at\+jwt/);
+  });
+
+  it("generates ML-DSA-65 origin keypairs, builds /.well-known/bouncer.json, and signs Bouncer-PQ management requests", async () => {
+    const kp = await generateOriginKeyPair({ kid: "pq_flamingo_1" });
+    expect(kp.alg).toBe("ML-DSA-65");
+    expect(kp.seed).toMatch(/^bqs_/);
+    expect(kp.dnsTxtRecord).toContain("v=bouncer1; alg=ML-DSA-65; kid=pq_flamingo_1; pk_sha256=");
+
+    // Deterministic derivation from the compact 32-byte seed
+    const derived = await generateOriginKeyPair({ seed: kp.seed, kid: "pq_flamingo_1" });
+    expect(derived.publicKey).toBe(kp.publicKey);
+    expect(derived.publicKeySha256).toBe(kp.publicKeySha256);
+
+    let capturedAuth = "";
+    let capturedBody = "";
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://bouncer.test/api/v1/orgs") {
+        const headers = new Headers(init?.headers);
+        capturedAuth = headers.get("authorization") || "";
+        capturedBody = String(init?.body ?? "");
+        return new Response(
+          JSON.stringify({
+            object: "organization",
+            id: "org_pq_1",
+            name: "PQ Corp",
+            slug: "pq-corp",
+            domains: ["pqcorp.example"],
+            auto_join_domains: true,
+            metadata: {},
+            created_at: 1,
+            updated_at: 1,
+            membership: null,
+          }),
+          { status: 201, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+
+    const client = new BouncerClient({
+      issuer: "https://bouncer.test",
+      origin: "https://flamingo.semistrict.com",
+      orgs: true,
+      originKey: { kid: kp.kid, seed: kp.seed },
+      fetch: mockFetch,
+    });
+
+    const wellKnown = await client.getWellKnownBouncerJson({ requirePqAppAuth: true });
+    expect(wellKnown.origin).toBe("https://flamingo.semistrict.com");
+    expect(wellKnown.orgs).toBe(true);
+    expect(wellKnown.require_pq_app_auth).toBe(true);
+    expect((wellKnown.keys as Array<{ kid: string }>)[0].kid).toBe("pq_flamingo_1");
+
+    const org = await client.createOrg(null, {
+      name: "PQ Corp",
+      domains: ["pqcorp.example"],
+      auto_join_domains: true,
+    });
+    expect(org.id).toBe("org_pq_1");
+    expect(capturedAuth.startsWith(`${PQ_AUTH_SCHEME} `)).toBe(true);
+
+    const verified = await verifyAppAuthToken(
+      capturedAuth.slice(PQ_AUTH_SCHEME.length + 1),
+      kp.publicKey,
+      {
+        expectedOrigin: "https://flamingo.semistrict.com",
+        expectedIssuer: "https://bouncer.test",
+        expectedMethod: "POST",
+        expectedUrl: "https://bouncer.test/api/v1/orgs",
+        expectedBody: capturedBody,
+      },
+    );
+    expect(verified.kid).toBe("pq_flamingo_1");
+    expect(verified.iss).toBe("https://flamingo.semistrict.com");
+
+    // Standalone signAppAuthToken sanity check
+    const standalone = await signAppAuthToken({
+      origin: "https://flamingo.semistrict.com",
+      issuer: "https://bouncer.test",
+      originKey: { kid: kp.kid, seed: kp.seed },
+      method: "GET",
+      url: "https://bouncer.test/api/v1/clients",
+    });
+    expect(standalone.split(".")).toHaveLength(3);
   });
 });

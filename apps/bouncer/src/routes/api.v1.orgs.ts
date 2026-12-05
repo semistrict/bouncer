@@ -1,6 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { isValidEmail, normalizeEmail } from "@/lib/auth";
 import { randomId } from "@/lib/crypto";
-import { getOrgMembershipStub, getOrgStub } from "@/lib/db";
+import { getAppStub, getOrgMembershipStub, getOrgStub, getRegistryStub } from "@/lib/db";
 import { CORS_HEADERS, jsonResponse } from "@/lib/oidc";
 import {
   ApiError,
@@ -21,6 +22,23 @@ export const Route = createFileRoute("/api/v1/orgs")({
       GET: async ({ request }) => {
         try {
           const ctx = await authenticateApiRequest(request);
+          if (ctx.authKind === "app_pq" || !ctx.user) {
+            const refs = await getAppStub(ctx.app.id).listOrgRefs();
+            const orgs = (
+              await Promise.all(refs.map((r) => getOrgStub(r.orgId).getConfig()))
+            ).filter((o): o is NonNullable<typeof o> => o !== null);
+            return jsonResponse(
+              {
+                object: "list",
+                data: orgs.map((org) => ({
+                  organization: serializeOrg(org),
+                  membership: null,
+                })),
+              },
+              { headers: CORS_HEADERS },
+            );
+          }
+
           const summaries = await listUserOrgsInApp(ctx.app, ctx.user.id, false);
           return jsonResponse(
             {
@@ -55,6 +73,7 @@ export const Route = createFileRoute("/api/v1/orgs")({
             domains?: unknown;
             auto_join_domains?: unknown;
             metadata?: unknown;
+            admin_email?: unknown;
           };
 
           const name = typeof body.name === "string" ? body.name.trim() : "";
@@ -70,6 +89,13 @@ export const Route = createFileRoute("/api/v1/orgs")({
             ? normalizeDomains(body.domains.filter((d): d is string => typeof d === "string"))
             : [];
           const autoJoinDomains = Boolean(body.auto_join_domains);
+          if ((domains.length > 0 || autoJoinDomains) && !ctx.isAppAdmin) {
+            throw new ApiError(
+              "forbidden",
+              "Only verified app owners (Bouncer-PQ) or app admins can configure organization domains or auto_join_domains",
+              403,
+            );
+          }
           const metadata = sanitizeMetadataMap(body.metadata);
 
           const orgId = randomId("org_", 12);
@@ -85,31 +111,62 @@ export const Route = createFileRoute("/api/v1/orgs")({
             createdAt: now,
           });
 
-          // Creator automatically becomes an active admin of the new organization
-          const membership = await getOrgMembershipStub(
-            ctx.app.id,
-            org.id,
-            ctx.user.email,
-          ).upsertOrgMembership({
-            appId: ctx.app.id,
-            orgId: org.id,
-            email: ctx.user.email,
-            userId: ctx.user.id,
-            status: "active",
-            roles: ["admin"],
-          });
+          // If called with a user token, creator becomes active admin.
+          // If called via Bouncer-PQ app auth, optionally seed an initial admin_email if provided.
+          let membershipSummary: Record<string, unknown> | null = null;
+          if (ctx.user) {
+            const membership = await getOrgMembershipStub(
+              ctx.app.id,
+              org.id,
+              ctx.user.email,
+            ).upsertOrgMembership({
+              appId: ctx.app.id,
+              orgId: org.id,
+              email: ctx.user.email,
+              userId: ctx.user.id,
+              status: "active",
+              roles: ["admin"],
+            });
+            membershipSummary = {
+              object: "organization_membership",
+              id: membership.id,
+              organization_id: org.id,
+              status: membership.status,
+              role: { slug: membership.role },
+              roles: membership.roles.map((r) => ({ slug: r })),
+            };
+          } else if (typeof body.admin_email === "string" && body.admin_email.trim()) {
+            const adminEmail = normalizeEmail(body.admin_email);
+            if (!isValidEmail(adminEmail)) {
+              throw new ApiError("invalid_request", "Invalid admin_email", 400);
+            }
+            const existingUser = await getRegistryStub().findUserByEmail(adminEmail);
+            const membership = await getOrgMembershipStub(
+              ctx.app.id,
+              org.id,
+              adminEmail,
+            ).upsertOrgMembership({
+              appId: ctx.app.id,
+              orgId: org.id,
+              email: adminEmail,
+              userId: existingUser?.id ?? null,
+              status: "active",
+              roles: ["admin"],
+            });
+            membershipSummary = {
+              object: "organization_membership",
+              id: membership.id,
+              organization_id: org.id,
+              status: membership.status,
+              role: { slug: membership.role },
+              roles: membership.roles.map((r) => ({ slug: r })),
+            };
+          }
 
           return jsonResponse(
             {
               ...serializeOrg(org),
-              membership: {
-                object: "organization_membership",
-                id: membership.id,
-                organization_id: org.id,
-                status: membership.status,
-                role: { slug: membership.role },
-                roles: membership.roles.map((r) => ({ slug: r })),
-              },
+              membership: membershipSummary,
             },
             { status: 201, headers: CORS_HEADERS },
           );

@@ -60,7 +60,7 @@ export const Route = createFileRoute("/api/v1/orgs/$orgId/clients")({
           const { client, clientSecret } = await createStaticOAuthClient({
             appId: ctx.app.id,
             orgId: params.orgId,
-            createdByUserId: ctx.user.id,
+            createdByUserId: ctx.user?.id ?? null,
             clientId: typeof body.client_id === "string" ? body.client_id : undefined,
             clientName,
             clientType:
