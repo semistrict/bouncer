@@ -217,20 +217,35 @@ export const loginTransfers = sqliteTable(
   "login_transfers",
   {
     id: text("id").primaryKey(),
-    tokenHash: text("token_hash").notNull().unique(),
     pollTokenHash: text("poll_token_hash").notNull(),
+    // Set when a phone scans the QR code; only this token may then decide the transfer.
+    claimedTokenHash: text("claimed_token_hash").unique(),
     rememberMe: integer("remember_me").notNull().default(0),
     returnTo: text("return_to"),
     appName: text("app_name"),
     targetUserAgent: text("target_user_agent"),
     targetCountry: text("target_country"),
-    status: text("status").notNull().default("pending"), // 'pending' | 'approved' | 'denied' | 'consumed'
+    status: text("status").notNull().default("pending"), // LoginTransferStatus
     approvedUserId: text("approved_user_id"),
     approvedEmail: text("approved_email"),
     createdAt: integer("created_at").notNull(),
     expiresAt: integer("expires_at").notNull(),
   },
   (table) => [index("idx_login_transfers_expires").on(table.expiresAt)],
+);
+
+// Rotating QR tokens of a pending login transfer; several stay live briefly while the code re-keys.
+export const loginTransferTokens = sqliteTable(
+  "login_transfer_tokens",
+  {
+    tokenHash: text("token_hash").primaryKey(),
+    transferId: text("transfer_id").notNull(),
+    expiresAt: integer("expires_at").notNull(),
+  },
+  (table) => [
+    index("idx_login_transfer_tokens_transfer").on(table.transferId, table.expiresAt),
+    index("idx_login_transfer_tokens_expires").on(table.expiresAt),
+  ],
 );
 
 export const orgIndex = sqliteTable(

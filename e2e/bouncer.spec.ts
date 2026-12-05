@@ -1,5 +1,7 @@
 import { createServer } from "node:http";
 import { type APIRequestContext, type Page, expect, test } from "@playwright/test";
+import jsQR from "jsqr";
+import { PNG } from "pngjs";
 import {
   BouncerClient,
   BouncerError,
@@ -52,6 +54,16 @@ async function waitForEmail(
 
 async function clearOutbox(request: APIRequestContext) {
   await request.delete(`${BASE}/api/dev/outbox`);
+}
+
+/** Decodes the scan sign-in QR code from the pixels on screen, as a phone camera would. */
+async function readScanQr(page: Page): Promise<string> {
+  const qr = page.getByTestId("scan-login-qr");
+  await expect(qr).toBeVisible();
+  const png = PNG.sync.read(await qr.screenshot({ animations: "disabled" }));
+  const decoded = jsQR(new Uint8ClampedArray(png.data), png.width, png.height);
+  if (!decoded) throw new Error("QR code on screen did not decode");
+  return decoded.data;
 }
 
 async function signInWithMagicLink(
@@ -605,10 +617,11 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     }
   });
 
-  test("9. Visual dot-cloud camera login transfer (animated canvas -> phone /scan -> laptop auto-signin)", async ({
+  test("9. Scan-to-sign-in: phone camera opens the morphing QR code, phone approves, laptop signs in", async ({
     browser,
     request,
   }) => {
+    test.setTimeout(60_000);
     const laptopCtx = await browser.newContext();
     const phoneCtx = await browser.newContext();
     try {
@@ -621,86 +634,42 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       await laptop.goto(`${BASE}/login`);
       await laptop.locator('form[data-hydrated="true"]').waitFor({ state: "visible" });
       await laptop.getByTestId("tab-scan-login").click();
-      await expect(laptop.getByTestId("visual-transfer-canvas")).toBeVisible();
       await laptop.getByTestId("remember-me-checkbox").click();
 
-      // 3) Capture all 4 distinct animated dot-cloud frames directly off the laptop's <canvas>
-      const capturedFrames: Record<number, string> = {};
-      const deadline = Date.now() + 8_000;
-      while (Object.keys(capturedFrames).length < 4 && Date.now() < deadline) {
-        const snap = await laptop.evaluate(() => {
-          const canvas = document.querySelector<HTMLCanvasElement>(
-            '[data-testid="visual-transfer-canvas"]',
-          );
-          if (!canvas) return null;
-          const idx = Number(canvas.dataset.frameIndex ?? "-1");
-          return { idx, dataUrl: canvas.toDataURL("image/png") };
-        });
-        if (snap && snap.idx >= 0 && snap.idx < 4 && !capturedFrames[snap.idx]) {
-          capturedFrames[snap.idx] = snap.dataUrl;
-        }
-        await new Promise((r) => setTimeout(r, 90));
-      }
-      expect(Object.keys(capturedFrames)).toHaveLength(4);
-      const frameList = [
-        capturedFrames[0],
-        capturedFrames[1],
-        capturedFrames[2],
-        capturedFrames[3],
-      ];
+      // 3) Read the code off the screen pixels with an independent QR reader, like a phone camera
+      const firstUrl = await readScanQr(laptop);
+      expect(firstUrl).toMatch(new RegExp(`^${BASE}/scan#t=[A-Za-z0-9_-]{22}$`));
 
-      // 4) Mock phone camera with a real canvas MediaStream cycling through the captured laptop frames
-      await phone.addInitScript((urls: string[]) => {
-        const images = urls.map((src) => {
-          const img = new Image();
-          img.src = src;
-          return img;
-        });
-
-        const fakeStream = () => {
-          const c = document.createElement("canvas");
-          c.width = 360;
-          c.height = 360;
-          const ctx = c.getContext("2d")!;
-          let i = 0;
-          const draw = () => {
-            ctx.fillStyle = "#111827";
-            ctx.fillRect(0, 0, 360, 360);
-            const img = images[i % images.length];
-            if (img.complete && img.naturalWidth > 0) {
-              ctx.drawImage(img, 30, 30, 300, 300);
-            }
-            i++;
-          };
-          draw();
-          const timer = window.setInterval(draw, 180);
-          const stream = c.captureStream(15);
-          for (const t of stream.getTracks()) {
-            const origStop = t.stop.bind(t);
-            t.stop = () => {
-              window.clearInterval(timer);
-              origStop();
-            };
-          }
-          return stream;
-        };
-
-        Object.defineProperty(navigator, "mediaDevices", {
-          configurable: true,
-          value: {
-            getUserMedia: async () => fakeStream(),
+      // 4) The code morphs into a new one by itself
+      let morphedUrl = firstUrl;
+      await expect
+        .poll(
+          async () => {
+            morphedUrl = await readScanQr(laptop);
+            return morphedUrl;
           },
-        });
-      }, frameList);
+          { timeout: 15_000, intervals: [500] },
+        )
+        .not.toBe(firstUrl);
 
-      // 5) Open /scan on phone -> camera decodes all 4 frames automatically -> approve sign-in!
-      await phone.goto(`${BASE}/scan`);
-      await expect(phone.getByTestId("scan-confirm-card")).toBeVisible({ timeout: 15_000 });
+      // 5) The phone opens the code it saw just before the morph (still within its lifetime)
+      await phone.goto(firstUrl);
       await expect(phone.getByTestId("scan-confirm-card").getByText(SUPERADMIN)).toBeVisible();
+      expect(new URL(phone.url()).hash).toBe("");
+      await expect(laptop.getByTestId("scan-login-scanned")).toBeVisible();
+
+      // 6) Once claimed, the newer code is dead
+      const otherPhone = await phoneCtx.newPage();
+      await otherPhone.goto(morphedUrl);
+      await expect(otherPhone.getByTestId("scan-invalid-alert")).toHaveText(
+        "This sign-in code is not valid. Scan the code on the other screen again.",
+      );
+      await otherPhone.close();
+
       await phone.getByTestId("scan-approve-button").click();
       await expect(phone.getByTestId("scan-result-approved")).toBeVisible();
 
-      // 6) Laptop automatically polls, gets persistent Remember Me cookie, and signs into console!
+      // 7) Laptop automatically polls, gets persistent Remember Me cookie, and signs into console!
       await laptop.waitForURL((u) => u.pathname === "/", { timeout: 15_000 });
       await expect(laptop.getByRole("tab", { name: /apps/i })).toBeVisible();
 
@@ -709,6 +678,43 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       expect(sessionCookie).toBeTruthy();
       expect(sessionCookie!.httpOnly).toBe(true);
       expect(sessionCookie!.expires).toBeGreaterThan(Date.now() / 1000 + 25 * 24 * 3600);
+    } finally {
+      await laptopCtx.close();
+      await phoneCtx.close();
+    }
+  });
+
+  test("9b. Scan-to-sign-in from a signed-out phone keeps the scanned code while signing in", async ({
+    browser,
+    request,
+  }) => {
+    const laptopCtx = await browser.newContext();
+    const phoneCtx = await browser.newContext();
+    try {
+      const laptop = await laptopCtx.newPage();
+      await laptop.goto(`${BASE}/login`);
+      await laptop.locator('form[data-hydrated="true"]').waitFor({ state: "visible" });
+      await laptop.getByTestId("tab-scan-login").click();
+      const scanUrl = await readScanQr(laptop);
+
+      const phone = await phoneCtx.newPage();
+      await phone.goto(scanUrl);
+      await expect(phone.getByTestId("scan-sign-in-card")).toBeVisible();
+      await expect(laptop.getByTestId("scan-login-scanned")).toBeVisible();
+
+      await clearOutbox(request);
+      await phone.locator('form[data-hydrated="true"]').waitFor({ state: "visible" });
+      await phone.getByTestId("email-input").fill(SUPERADMIN);
+      await phone.getByTestId("send-magic-link-button").click();
+      const mail = await waitForEmail(request, SUPERADMIN, (m) => m.meta?.type === "magic_link");
+      await phone.getByTestId("magic-code-input").fill(mail.meta!.code!);
+
+      await expect(phone.getByTestId("scan-confirm-card").getByText(SUPERADMIN)).toBeVisible();
+      await phone.getByTestId("scan-deny-button").click();
+      await expect(phone.getByTestId("scan-result-denied")).toBeVisible();
+      await expect(laptop.getByTestId("transfer-denied-alert")).toHaveText(
+        "Sign-in was declined on the other device.",
+      );
     } finally {
       await laptopCtx.close();
       await phoneCtx.close();

@@ -1,20 +1,13 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { ArrowLeft, Loader2, Mail, RefreshCw, ScanLine } from "lucide-react";
+import { ArrowLeft, Loader2, Mail, ScanLine } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { VisualTransferCode } from "@/components/VisualTransferCode";
+import { ScanLoginPanel } from "@/components/ScanLoginPanel";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import {
-  pollLoginTransferFn,
-  pollMagicChallengeFn,
-  startLoginTransferFn,
-  startMagicLoginFn,
-  updateLoginTransferRememberMeFn,
-  verifyMagicCodeFn,
-} from "@/lib/server-fns";
+import { pollMagicChallengeFn, startMagicLoginFn, verifyMagicCodeFn } from "@/lib/server-fns";
 
 export function MagicLoginCard({
   returnTo = "/",
@@ -55,13 +48,6 @@ export function MagicLoginCard({
     expiresAt: number;
   } | null>(null);
 
-  const [transfer, setTransfer] = useState<{
-    transferId: string;
-    transferTokenHex: string;
-    pollToken: string;
-    expiresAt: number;
-  } | null>(null);
-
   const startMutation = useMutation({
     mutationFn: () =>
       startMagicLoginFn({
@@ -78,40 +64,6 @@ export function MagicLoginCard({
       lastSubmittedCodeRef.current = null;
     },
   });
-
-  const startTransferMutation = useMutation({
-    mutationFn: () =>
-      startLoginTransferFn({
-        data: {
-          rememberMe: allowRememberMe ? rememberMe : false,
-          returnTo,
-          appName,
-        },
-      }),
-    onSuccess: (res) => {
-      setTransfer(res);
-    },
-  });
-
-  const handleSelectMode = (next: "email" | "scan") => {
-    setMode(next);
-    if (next === "scan" && !transfer && !startTransferMutation.isPending) {
-      startTransferMutation.mutate();
-    }
-  };
-
-  const handleRememberMeChange = (checked: boolean) => {
-    setRememberMe(checked);
-    if (mode === "scan" && transfer) {
-      void updateLoginTransferRememberMeFn({
-        data: {
-          transferId: transfer.transferId,
-          pollToken: transfer.pollToken,
-          rememberMe: checked,
-        },
-      });
-    }
-  };
 
   const verifyCodeMutation = useMutation({
     mutationFn: (codeToVerify?: string) => {
@@ -171,44 +123,11 @@ export function MagicLoginCard({
     refetchIntervalInBackground: false,
   });
 
-  const transferPollQuery = useQuery({
-    queryKey: ["transfer-poll", transfer?.transferId],
-    queryFn: async () => {
-      if (!transfer) return { status: "pending" as const };
-      return pollLoginTransferFn({
-        data: {
-          transferId: transfer.transferId,
-          pollToken: transfer.pollToken,
-        },
-      });
-    },
-    enabled: mode === "scan" && Boolean(transfer),
-    refetchInterval: (query) => {
-      const status = query.state.data?.status;
-      if (
-        status === "authenticated" ||
-        status === "denied" ||
-        status === "expired" ||
-        status === "consumed"
-      ) {
-        return false;
-      }
-      return 1200;
-    },
-    refetchIntervalInBackground: false,
-  });
-
   useEffect(() => {
     if (pollQuery.data?.status === "authenticated") {
       void onAuthenticated(pollQuery.data.returnTo);
     }
   }, [pollQuery.data, onAuthenticated]);
-
-  useEffect(() => {
-    if (transferPollQuery.data?.status === "authenticated") {
-      void onAuthenticated(transferPollQuery.data.returnTo);
-    }
-  }, [transferPollQuery.data, onAuthenticated]);
 
   if (challenge) {
     return (
@@ -320,7 +239,7 @@ export function MagicLoginCard({
             role="tab"
             aria-selected={mode === "email"}
             data-testid="tab-email-login"
-            onClick={() => handleSelectMode("email")}
+            onClick={() => setMode("email")}
             className={`inline-flex items-center justify-center gap-1.5 rounded px-2.5 py-1.5 text-xs font-semibold transition-colors ${
               mode === "email"
                 ? "bg-card text-foreground border-2 border-border shadow-[2px_2px_0_0_var(--shadow-color)]"
@@ -335,7 +254,7 @@ export function MagicLoginCard({
             role="tab"
             aria-selected={mode === "scan"}
             data-testid="tab-scan-login"
-            onClick={() => handleSelectMode("scan")}
+            onClick={() => setMode("scan")}
             className={`inline-flex items-center justify-center gap-1.5 rounded px-2.5 py-1.5 text-xs font-semibold transition-colors ${
               mode === "scan"
                 ? "bg-card text-foreground border-2 border-border shadow-[2px_2px_0_0_var(--shadow-color)]"
@@ -350,54 +269,12 @@ export function MagicLoginCard({
 
       {mode === "scan" ? (
         <div className="space-y-4" data-testid="scan-login-panel">
-          {startTransferMutation.isPending && !transfer ? (
-            <div className="flex flex-col items-center justify-center py-12 gap-2 text-xs text-muted-foreground">
-              <Loader2 className="size-5 animate-spin" />
-              Preparing visual code…
-            </div>
-          ) : startTransferMutation.error ? (
-            <Alert variant="destructive">
-              {startTransferMutation.error instanceof Error
-                ? startTransferMutation.error.message
-                : "Could not start visual sign-in"}
-            </Alert>
-          ) : transfer ? (
-            <div className="flex flex-col items-center gap-3">
-              <VisualTransferCode tokenHex={transfer.transferTokenHex} />
-
-              <p className="text-center text-xs text-muted-foreground leading-relaxed max-w-xs">
-                Open <span className="font-mono font-semibold text-foreground">/scan</span> on a
-                signed-in phone and hold the camera over this circle.
-              </p>
-
-              {transferPollQuery.data?.status === "denied" ? (
-                <Alert variant="destructive" className="w-full" data-testid="transfer-denied-alert">
-                  Sign-in was declined on the other device.
-                </Alert>
-              ) : transferPollQuery.data?.status === "expired" ? (
-                <Alert variant="warning" className="w-full">
-                  Code expired. Generate a fresh one below.
-                </Alert>
-              ) : (
-                <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                  <Loader2 className="size-3 animate-spin" />
-                  Waiting for scan…
-                </div>
-              )}
-
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => startTransferMutation.mutate()}
-                disabled={startTransferMutation.isPending}
-                data-testid="refresh-visual-code-button"
-              >
-                <RefreshCw className="size-3.5" />
-                New code
-              </Button>
-            </div>
-          ) : null}
+          <ScanLoginPanel
+            rememberMe={allowRememberMe ? rememberMe : false}
+            returnTo={returnTo}
+            appName={appName}
+            onAuthenticated={onAuthenticated}
+          />
 
           {allowRememberMe && (
             <div className="flex items-center gap-2.5 rounded-md border-2 border-border bg-muted px-3 py-2.5">
@@ -405,7 +282,7 @@ export function MagicLoginCard({
                 id="remember-me-scan"
                 data-testid="remember-me-checkbox"
                 checked={rememberMe}
-                onCheckedChange={(checked) => handleRememberMeChange(checked === true)}
+                onCheckedChange={(checked) => setRememberMe(checked === true)}
               />
               <Label htmlFor="remember-me-scan" className="cursor-pointer font-medium text-sm">
                 Remember me on this computer
@@ -445,7 +322,7 @@ export function MagicLoginCard({
                 id="remember-me"
                 data-testid="remember-me-checkbox"
                 checked={rememberMe}
-                onCheckedChange={(checked) => handleRememberMeChange(checked === true)}
+                onCheckedChange={(checked) => setRememberMe(checked === true)}
               />
               <Label htmlFor="remember-me" className="cursor-pointer font-medium text-sm">
                 Remember me on this computer

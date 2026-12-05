@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { and, desc, eq, gt, isNull, lte, ne } from "drizzle-orm";
+import { type SQL, and, desc, eq, gt, isNull, lte, ne, notInArray } from "drizzle-orm";
 import { type DrizzleSqliteDODatabase, drizzle } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import {
@@ -9,6 +9,12 @@ import {
   generateSigningKeyPair,
   randomId,
 } from "@/lib/crypto";
+import {
+  type ClaimOutcome,
+  LOGIN_TRANSFER_MAX_LIVE_TOKENS,
+  type LoginTransferStatus,
+  decideClaim,
+} from "@/lib/login-transfer-core";
 import type { PolicyRoleConfig } from "@/lib/policy";
 import migrations from "./migrations/registry/migrations.js";
 import * as schema from "./schema/registry";
@@ -1274,15 +1280,19 @@ export class RegistryDO extends DurableObject<Env> {
     this.db.delete(schema.devOutbox).run();
   }
 
-  // --- Visual Login Transfers (Device-to-Device Camera Pairing) ---
+  // --- Scan-to-Sign-In Login Transfers (QR code on the new device, approved on a signed-in phone) ---
 
-  async createLoginTransfer(input: LoginTransferRecord): Promise<void> {
+  async createLoginTransfer(
+    input: LoginTransferRecord,
+    firstToken: { tokenHash: string; expiresAt: number },
+  ): Promise<void> {
+    this.deleteExpiredLoginTransferTokens(input.createdAt);
     this.db
       .insert(schema.loginTransfers)
       .values({
         id: input.id,
-        tokenHash: input.tokenHash,
         pollTokenHash: input.pollTokenHash,
+        claimedTokenHash: input.claimedTokenHash,
         rememberMe: input.rememberMe ? 1 : 0,
         returnTo: input.returnTo,
         appName: input.appName,
@@ -1295,35 +1305,114 @@ export class RegistryDO extends DurableObject<Env> {
         expiresAt: input.expiresAt,
       })
       .run();
+    this.db
+      .insert(schema.loginTransferTokens)
+      .values({
+        tokenHash: firstToken.tokenHash,
+        transferId: input.id,
+        expiresAt: firstToken.expiresAt,
+      })
+      .run();
   }
 
-  async getLoginTransferByTokenHash(tokenHash: string): Promise<LoginTransferRecord | null> {
-    const row = this.db
-      .select()
-      .from(schema.loginTransfers)
-      .where(eq(schema.loginTransfers.tokenHash, tokenHash))
-      .limit(1)
-      .get();
-    if (!row) return null;
-    return {
-      ...row,
-      rememberMe: row.rememberMe === 1,
-      status: row.status as LoginTransferRecord["status"],
-    };
+  /**
+   * Adds a fresh QR token to a still-pending transfer. Keeps at most
+   * LOGIN_TRANSFER_MAX_LIVE_TOKENS per transfer however often the poller asks.
+   */
+  async rotateLoginTransferToken(input: {
+    id: string;
+    tokenHash: string;
+    tokenExpiresAt: number;
+    now: number;
+  }): Promise<boolean> {
+    const transfer = this.loadLoginTransfer(eq(schema.loginTransfers.id, input.id));
+    if (!transfer || transfer.status !== "pending" || transfer.expiresAt <= input.now) {
+      return false;
+    }
+    this.deleteExpiredLoginTransferTokens(input.now);
+    this.db
+      .insert(schema.loginTransferTokens)
+      .values({
+        tokenHash: input.tokenHash,
+        transferId: input.id,
+        expiresAt: input.tokenExpiresAt,
+      })
+      .run();
+    const keep = this.db
+      .select({ tokenHash: schema.loginTransferTokens.tokenHash })
+      .from(schema.loginTransferTokens)
+      .where(eq(schema.loginTransferTokens.transferId, input.id))
+      .orderBy(desc(schema.loginTransferTokens.expiresAt))
+      .limit(LOGIN_TRANSFER_MAX_LIVE_TOKENS);
+    this.db
+      .delete(schema.loginTransferTokens)
+      .where(
+        and(
+          eq(schema.loginTransferTokens.transferId, input.id),
+          notInArray(schema.loginTransferTokens.tokenHash, keep),
+        ),
+      )
+      .run();
+    return true;
+  }
+
+  /** Tokens are worthless once expired, including those of transfers nobody finished. */
+  private deleteExpiredLoginTransferTokens(now: number): void {
+    this.db
+      .delete(schema.loginTransferTokens)
+      .where(lte(schema.loginTransferTokens.expiresAt, now))
+      .run();
+  }
+
+  /**
+   * A phone scanned the QR code: binds the transfer to that token and retires its other tokens.
+   * Claiming again with the same token (a page reload) succeeds while the transfer is still scanned.
+   */
+  async claimLoginTransfer(input: { tokenHash: string; now: number }): Promise<ClaimOutcome> {
+    const claimedBySameToken = this.loadLoginTransfer(
+      eq(schema.loginTransfers.claimedTokenHash, input.tokenHash),
+    );
+    const token = claimedBySameToken
+      ? null
+      : (this.db
+          .select()
+          .from(schema.loginTransferTokens)
+          .where(eq(schema.loginTransferTokens.tokenHash, input.tokenHash))
+          .get() ?? null);
+    const transfer = token
+      ? this.loadLoginTransfer(eq(schema.loginTransfers.id, token.transferId))
+      : null;
+
+    const outcome = decideClaim({ now: input.now, claimedBySameToken, token, transfer });
+    if (outcome === "claimed" && transfer) {
+      this.db
+        .update(schema.loginTransfers)
+        .set({ status: "scanned", claimedTokenHash: input.tokenHash })
+        .where(eq(schema.loginTransfers.id, transfer.id))
+        .run();
+      this.db
+        .delete(schema.loginTransferTokens)
+        .where(eq(schema.loginTransferTokens.transferId, transfer.id))
+        .run();
+    }
+    return outcome;
   }
 
   async getLoginTransferById(id: string): Promise<LoginTransferRecord | null> {
-    const row = this.db
-      .select()
-      .from(schema.loginTransfers)
-      .where(eq(schema.loginTransfers.id, id))
-      .limit(1)
-      .get();
+    return this.loadLoginTransfer(eq(schema.loginTransfers.id, id));
+  }
+
+  async getLoginTransferByClaimedTokenHash(tokenHash: string): Promise<LoginTransferRecord | null> {
+    return this.loadLoginTransfer(eq(schema.loginTransfers.claimedTokenHash, tokenHash));
+  }
+
+  private loadLoginTransfer(where: SQL): LoginTransferRecord | null {
+    const row = this.db.select().from(schema.loginTransfers).where(where).limit(1).get();
     if (!row) return null;
     return {
       ...row,
       rememberMe: row.rememberMe === 1,
-      status: row.status as LoginTransferRecord["status"],
+      status: row.status as LoginTransferStatus,
     };
   }
 

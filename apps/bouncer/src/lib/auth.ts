@@ -1,5 +1,4 @@
 import {
-  randomBytes,
   randomId,
   randomNumericCode,
   randomToken,
@@ -18,13 +17,21 @@ import {
   enforceIpRateLimit,
   enforceRateLimit,
 } from "./rate-limit";
-import { VISUAL_TOKEN_BYTES, bytesToHex } from "./visual-code";
+import type { LoginTransferRecord } from "@/do/types";
+import {
+  type ClaimOutcome,
+  type LoginTransferCode,
+  LOGIN_TRANSFER_TOKEN_BYTES,
+  LOGIN_TRANSFER_TOKEN_ROTATE_MS,
+  LOGIN_TRANSFER_TOKEN_TTL_MS,
+  LOGIN_TRANSFER_TTL_MS,
+  isLoginTransferToken,
+} from "./login-transfer-core";
 
 export const SESSION_COOKIE_NAME = "bouncer_session";
 export const REMEMBER_ME_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 export const EPHEMERAL_SESSION_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
 export const MAGIC_LINK_TTL_MS = 15 * 60 * 1000; // 15 minutes
-export const LOGIN_TRANSFER_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
 export interface AuthUser {
   id: string;
@@ -506,7 +513,7 @@ export async function pollMagicChallengeStatus(params: {
   return { status: "pending" };
 }
 
-// --- Visual Device-to-Device Login Transfer ---
+// --- Scan-to-Sign-In Login Transfer (see login-transfer-core.ts) ---
 
 export function summarizeUserAgent(ua: string | null | undefined): string {
   if (!ua) return "Unknown browser";
@@ -533,6 +540,29 @@ export function summarizeUserAgent(ua: string | null | undefined): string {
   return `${os} · ${browser}`;
 }
 
+async function issueLoginTransferToken(now: number): Promise<{
+  code: LoginTransferCode;
+  tokenHash: string;
+  tokenExpiresAt: number;
+}> {
+  const token = randomToken(LOGIN_TRANSFER_TOKEN_BYTES);
+  return {
+    code: { token, rotateInMs: LOGIN_TRANSFER_TOKEN_ROTATE_MS },
+    tokenHash: await sha256Base64Url(token),
+    tokenExpiresAt: now + LOGIN_TRANSFER_TOKEN_TTL_MS,
+  };
+}
+
+async function loadLoginTransferForPoller(params: {
+  transferId: string;
+  pollToken: string;
+}): Promise<LoginTransferRecord | null> {
+  const transfer = await getRegistryStub().getLoginTransferById(params.transferId);
+  if (!transfer) return null;
+  const pollHash = await sha256Base64Url(params.pollToken);
+  return timingSafeEqual(pollHash, transfer.pollTokenHash) ? transfer : null;
+}
+
 export async function startLoginTransfer(params: {
   rememberMe: boolean;
   returnTo?: string | null;
@@ -540,57 +570,70 @@ export async function startLoginTransfer(params: {
   request: Request;
 }): Promise<{
   transferId: string;
-  transferTokenHex: string;
   pollToken: string;
-  expiresAt: number;
+  code: LoginTransferCode;
 }> {
   await enforceIpRateLimit(
     params.request,
     "transfer-create",
     RATE_LIMITS.transferCreateIp,
-    "Too many visual sign-in codes requested. Try again shortly.",
+    "Too many scan sign-in codes requested. Try again shortly.",
   );
 
   const transferId = randomId("xfr_", 12);
-  const rawTokenBytes = randomBytes(VISUAL_TOKEN_BYTES);
-  const transferTokenHex = bytesToHex(rawTokenBytes);
   const pollToken = randomToken(24);
   const now = Date.now();
-  const expiresAt = now + LOGIN_TRANSFER_TTL_MS;
-  const returnTo = sanitizeReturnTo(params.returnTo);
-  const targetUserAgent = params.request.headers.get("user-agent")?.slice(0, 240) ?? null;
   const targetCountry =
     params.request.headers.get("cf-ipcountry") ??
     (params.request as { cf?: { country?: string } }).cf?.country ??
     null;
 
-  const [tokenHash, pollTokenHash] = await Promise.all([
-    sha256Base64Url(transferTokenHex),
+  const [first, pollTokenHash] = await Promise.all([
+    issueLoginTransferToken(now),
     sha256Base64Url(pollToken),
   ]);
 
-  await getRegistryStub().createLoginTransfer({
-    id: transferId,
-    tokenHash,
-    pollTokenHash,
-    rememberMe: params.rememberMe,
-    returnTo,
-    appName: params.appName ?? null,
-    targetUserAgent,
-    targetCountry,
-    status: "pending",
-    approvedUserId: null,
-    approvedEmail: null,
-    createdAt: now,
-    expiresAt,
-  });
+  await getRegistryStub().createLoginTransfer(
+    {
+      id: transferId,
+      pollTokenHash,
+      claimedTokenHash: null,
+      rememberMe: params.rememberMe,
+      returnTo: sanitizeReturnTo(params.returnTo),
+      appName: params.appName ?? null,
+      targetUserAgent: params.request.headers.get("user-agent")?.slice(0, 240) ?? null,
+      targetCountry,
+      status: "pending",
+      approvedUserId: null,
+      approvedEmail: null,
+      createdAt: now,
+      expiresAt: now + LOGIN_TRANSFER_TTL_MS,
+    },
+    { tokenHash: first.tokenHash, expiresAt: first.tokenExpiresAt },
+  );
 
-  return {
-    transferId,
-    transferTokenHex,
-    pollToken,
-    expiresAt,
-  };
+  return { transferId, pollToken, code: first.code };
+}
+
+/**
+ * Re-keys the QR code of a transfer that is still waiting for a scan. Returns
+ * null once the transfer was scanned, decided, or expired; polling says which.
+ */
+export async function rotateLoginTransferToken(params: {
+  transferId: string;
+  pollToken: string;
+}): Promise<LoginTransferCode | null> {
+  const transfer = await loadLoginTransferForPoller(params);
+  if (!transfer) return null;
+  const now = Date.now();
+  const next = await issueLoginTransferToken(now);
+  const rotated = await getRegistryStub().rotateLoginTransferToken({
+    id: transfer.id,
+    tokenHash: next.tokenHash,
+    tokenExpiresAt: next.tokenExpiresAt,
+    now,
+  });
+  return rotated ? next.code : null;
 }
 
 export async function updateLoginTransferRememberMe(params: {
@@ -598,26 +641,63 @@ export async function updateLoginTransferRememberMe(params: {
   pollToken: string;
   rememberMe: boolean;
 }): Promise<void> {
-  const registry = getRegistryStub();
-  const transfer = await registry.getLoginTransferById(params.transferId);
+  const transfer = await loadLoginTransferForPoller(params);
   if (!transfer || transfer.status !== "pending") return;
-  const pollHash = await sha256Base64Url(params.pollToken);
-  if (!timingSafeEqual(pollHash, transfer.pollTokenHash)) return;
-  await registry.updateLoginTransferRememberMe(transfer.id, params.rememberMe);
+  await getRegistryStub().updateLoginTransferRememberMe(transfer.id, params.rememberMe);
+}
+
+const CLAIM_ERRORS: Record<Exclude<ClaimOutcome, "claimed">, string> = {
+  not_found: "This sign-in code is not valid. Scan the code on the other screen again.",
+  expired: "This sign-in code expired. Scan the code on the other screen again.",
+  used: "This sign-in code was already used.",
+};
+
+/**
+ * Called by the phone as soon as it opens a scanned QR code, before the user
+ * is necessarily signed in there, so the code cannot go stale during sign-in.
+ */
+export async function claimLoginTransfer(params: {
+  token: string;
+  request: Request;
+}): Promise<{ valid: true } | { valid: false; error: string }> {
+  await enforceIpRateLimit(
+    params.request,
+    "transfer-action",
+    RATE_LIMITS.transferActionIp,
+    "Too many scan attempts. Try again shortly.",
+  );
+  if (!isLoginTransferToken(params.token)) {
+    return { valid: false, error: CLAIM_ERRORS.not_found };
+  }
+  const outcome = await getRegistryStub().claimLoginTransfer({
+    tokenHash: await sha256Base64Url(params.token),
+    now: Date.now(),
+  });
+  return outcome === "claimed" ? { valid: true } : { valid: false, error: CLAIM_ERRORS[outcome] };
+}
+
+/** The transfer a phone claimed with this token, while it still awaits the phone's decision. */
+async function loadClaimedLoginTransfer(token: string): Promise<LoginTransferRecord | null> {
+  if (!isLoginTransferToken(token)) return null;
+  const transfer = await getRegistryStub().getLoginTransferByClaimedTokenHash(
+    await sha256Base64Url(token),
+  );
+  if (!transfer || transfer.status !== "scanned" || transfer.expiresAt <= Date.now()) {
+    return null;
+  }
+  return transfer;
 }
 
 export async function lookupLoginTransferByToken(params: {
-  tokenHex: string;
+  token: string;
   request: Request;
 }): Promise<
   | {
       valid: true;
-      transferId: string;
       appName: string | null;
       targetDevice: string;
       targetCountry: string | null;
       rememberMe: boolean;
-      expiresAt: number;
     }
   | { valid: false; error: string }
 > {
@@ -628,36 +708,21 @@ export async function lookupLoginTransferByToken(params: {
     "Too many scan attempts. Try again shortly.",
   );
 
-  const normalized = params.tokenHex.trim().toLowerCase();
-  if (!/^[0-9a-f]{24}$/.test(normalized)) {
-    return { valid: false, error: "Invalid visual code." };
-  }
-
-  const tokenHash = await sha256Base64Url(normalized);
-  const transfer = await getRegistryStub().getLoginTransferByTokenHash(tokenHash);
+  const transfer = await loadClaimedLoginTransfer(params.token);
   if (!transfer) {
-    return { valid: false, error: "Sign-in code not found or already expired." };
+    return { valid: false, error: "This sign-in code is invalid, expired, or already used." };
   }
-  if (transfer.expiresAt <= Date.now()) {
-    return { valid: false, error: "This sign-in code has expired. Refresh it on the other device." };
-  }
-  if (transfer.status !== "pending") {
-    return { valid: false, error: "This sign-in code has already been used." };
-  }
-
   return {
     valid: true,
-    transferId: transfer.id,
     appName: transfer.appName,
     targetDevice: summarizeUserAgent(transfer.targetUserAgent),
     targetCountry: transfer.targetCountry,
     rememberMe: transfer.rememberMe,
-    expiresAt: transfer.expiresAt,
   };
 }
 
 export async function approveLoginTransferByToken(params: {
-  tokenHex: string;
+  token: string;
   approve: boolean;
   user: AuthUser;
   request: Request;
@@ -669,22 +734,15 @@ export async function approveLoginTransferByToken(params: {
     "Too many scan attempts. Try again shortly.",
   );
 
-  const normalized = params.tokenHex.trim().toLowerCase();
-  if (!/^[0-9a-f]{24}$/.test(normalized)) {
-    throw new Error("Invalid visual code.");
-  }
-
-  const registry = getRegistryStub();
-  const tokenHash = await sha256Base64Url(normalized);
-  const transfer = await registry.getLoginTransferByTokenHash(tokenHash);
-  if (!transfer || transfer.expiresAt <= Date.now() || transfer.status !== "pending") {
+  const transfer = await loadClaimedLoginTransfer(params.token);
+  if (!transfer) {
     throw new Error("This sign-in code is invalid, expired, or already used.");
   }
 
   const nextStatus = params.approve ? "approved" : "denied";
-  const ok = await registry.transitionLoginTransfer({
+  const ok = await getRegistryStub().transitionLoginTransfer({
     id: transfer.id,
-    fromStatus: "pending",
+    fromStatus: "scanned",
     toStatus: nextStatus,
     approvedUserId: params.user.id,
     approvedEmail: params.user.email,
@@ -702,20 +760,15 @@ export async function pollLoginTransferStatus(params: {
   request: Request;
 }): Promise<
   | { status: "pending" }
+  | { status: "scanned" }
   | { status: "denied" }
   | { status: "expired" }
   | { status: "consumed" }
   | { status: "authenticated"; returnTo: string; cookieHeader: string; user: AuthUser }
 > {
   const registry = getRegistryStub();
-  const now = Date.now();
-  const transfer = await registry.getLoginTransferById(params.transferId);
+  const transfer = await loadLoginTransferForPoller(params);
   if (!transfer) {
-    return { status: "expired" };
-  }
-
-  const pollHash = await sha256Base64Url(params.pollToken);
-  if (!timingSafeEqual(pollHash, transfer.pollTokenHash)) {
     return { status: "expired" };
   }
 
@@ -725,7 +778,7 @@ export async function pollLoginTransferStatus(params: {
   if (transfer.status === "denied") {
     return { status: "denied" };
   }
-  if (transfer.expiresAt <= now) {
+  if (transfer.expiresAt <= Date.now()) {
     return { status: "expired" };
   }
 
@@ -754,5 +807,5 @@ export async function pollLoginTransferStatus(params: {
     };
   }
 
-  return { status: "pending" };
+  return { status: transfer.status === "scanned" ? "scanned" : "pending" };
 }

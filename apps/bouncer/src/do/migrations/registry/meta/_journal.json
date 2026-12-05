@@ -50,6 +50,13 @@
       "when": 1796449275437,
       "tag": "0006_purple_lockjaw",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1796506323233,
+      "tag": "0007_scan_qr_rotating_tokens",
+      "breakpoints": true
     }
   ]
 }

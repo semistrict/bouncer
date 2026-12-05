@@ -13,6 +13,9 @@
     "db:generate": "pnpm --filter @bouncer/web db:generate"
   },
   "devDependencies": {
-    "@playwright/test": "^1.65.2"
+    "@playwright/test": "^1.65.2",
+    "@types/pngjs": "^6.0.5",
+    "jsqr": "^1.4.0",
+    "pngjs": "^7.0.0"
   }
 }

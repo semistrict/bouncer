@@ -10,6 +10,7 @@ import {
   type AuthUser,
   approveLoginTransferByToken,
   buildClearSessionCookieHeader,
+  claimLoginTransfer,
   getSessionFromRequest,
   isValidEmail,
   lookupLoginTransferByToken,
@@ -17,12 +18,14 @@ import {
   pollLoginTransferStatus,
   pollMagicChallengeStatus,
   revokeSessionById,
+  rotateLoginTransferToken,
   startLoginTransfer,
   startMagicLinkChallenge,
   updateLoginTransferRememberMe,
   verifyMagicCode,
   verifyMagicLinkToken,
 } from "./auth";
+import { isLoginTransferToken } from "./login-transfer-core";
 import {
   RATE_LIMITS,
   RateLimitError,
@@ -336,26 +339,28 @@ export const startLoginTransferFn = createServerFn({ method: "POST" })
     });
   });
 
+const loginTransferPollerSchema = z.object({
+  transferId: z.string().min(1),
+  pollToken: z.string().min(1),
+});
+
+const loginTransferTokenSchema = z.string().refine(isLoginTransferToken, "Invalid sign-in code");
+
+export const rotateLoginTransferTokenFn = createServerFn({ method: "POST" })
+  .validator(loginTransferPollerSchema)
+  .handler(async ({ data }) => {
+    return { code: await rotateLoginTransferToken(data) };
+  });
+
 export const updateLoginTransferRememberMeFn = createServerFn({ method: "POST" })
-  .validator(
-    z.object({
-      transferId: z.string().min(1),
-      pollToken: z.string().min(1),
-      rememberMe: z.boolean(),
-    }),
-  )
+  .validator(loginTransferPollerSchema.extend({ rememberMe: z.boolean() }))
   .handler(async ({ data }) => {
     await updateLoginTransferRememberMe(data);
     return { ok: true };
   });
 
 export const pollLoginTransferFn = createServerFn({ method: "POST" })
-  .validator(
-    z.object({
-      transferId: z.string().min(1),
-      pollToken: z.string().min(1),
-    }),
-  )
+  .validator(loginTransferPollerSchema)
   .handler(async ({ data }) => {
     const request = getRequest();
     const res = await pollLoginTransferStatus({
@@ -374,27 +379,30 @@ export const pollLoginTransferFn = createServerFn({ method: "POST" })
     return { status: res.status };
   });
 
+export const claimLoginTransferFn = createServerFn({ method: "POST" })
+  .validator(z.object({ token: loginTransferTokenSchema }))
+  .handler(async ({ data }) => {
+    return claimLoginTransfer({ token: data.token, request: getRequest() });
+  });
+
 export const lookupLoginTransferFn = createServerFn({ method: "POST" })
-  .validator(z.object({ tokenHex: z.string().min(24).max(24) }))
+  .validator(z.object({ token: loginTransferTokenSchema }))
   .handler(async ({ data }) => {
     const { request } = await requireAuth();
-    return lookupLoginTransferByToken({
-      tokenHex: data.tokenHex,
-      request,
-    });
+    return lookupLoginTransferByToken({ token: data.token, request });
   });
 
 export const approveLoginTransferFn = createServerFn({ method: "POST" })
   .validator(
     z.object({
-      tokenHex: z.string().min(24).max(24),
+      token: loginTransferTokenSchema,
       approve: z.boolean().default(true),
     }),
   )
   .handler(async ({ data }) => {
     const { user, request } = await requireAuth();
     return approveLoginTransferByToken({
-      tokenHex: data.tokenHex,
+      token: data.token,
       approve: data.approve,
       user,
       request,

@@ -34,6 +34,7 @@
     "react-dom": "^19.3.1",
     "tailwind-merge": "^3.3.1",
     "tldts": "^7.6.4",
+    "uqr": "^0.1.3",
     "zod": "^4.6.7"
   },
   "devDependencies": {
@@ -44,6 +45,7 @@
     "@types/react-dom": "^19.2.2",
     "@vitejs/plugin-react": "^6.3.1",
     "drizzle-kit": "^0.31.11",
+    "jsqr": "^1.4.0",
     "tailwindcss": "^4.3.5",
     "typescript": "^5.8.3",
     "vite": "^8.4.1",

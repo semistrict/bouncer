@@ -1,4 +1,5 @@
 import type { PrivateJwk, PublicJwk } from "@/lib/crypto";
+import type { LoginTransferStatus } from "@/lib/login-transfer-core";
 import type { PolicyRoleConfig } from "@/lib/policy";
 
 export const REGISTRY_DO_NAME = "global";
@@ -308,14 +309,14 @@ export interface DevOutboxRecord {
 
 export interface LoginTransferRecord {
   id: string;
-  tokenHash: string;
   pollTokenHash: string;
+  claimedTokenHash: string | null;
   rememberMe: boolean;
   returnTo: string | null;
   appName: string | null;
   targetUserAgent: string | null;
   targetCountry: string | null;
-  status: "pending" | "approved" | "denied" | "consumed";
+  status: LoginTransferStatus;
   approvedUserId: string | null;
   approvedEmail: string | null;
   createdAt: number;
