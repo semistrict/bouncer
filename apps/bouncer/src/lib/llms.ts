@@ -82,7 +82,7 @@ Follow these steps to add Bouncer authentication to a project:
 - Updating \`admins\`, \`allowedDomains\`, or \`roles\` never splits your app bucket or breaks existing tokens — \`refresh()\` sends your new \`config_id\` and seamlessly re-evaluates access.
 - Bouncer never sends user email addresses to apps; \`sub\` is pairwise per \`origin\` (\`usr_...\`), member listings return pairwise \`user_sub\`, and invitation listings return masked \`invited_hint\` (e.g. \`a***@acme.com\`).
 - SDK methods (\`exchangeCode\`, \`refresh\`, \`pollDeviceLogin\`) verify the Post-Quantum ML-DSA-65 JWKS signature, \`iss\`, \`aud\`, \`exp\`, and \`config_id\` automatically before returning.
-- Access tokens are opaque by default (~47-character \`bat_...\` strings, not ~4.6KB ML-DSA JWTs). Resource servers check them with \`POST ${base}/oauth/introspect\` (\`token\` + their own \`resource\`), or \`bouncer.verifyAccessToken()\`. A resource server can opt out to \`at+jwt\` with \`bouncer.access_token_format: "jwt"\` in its RFC 9728 metadata (\`accessTokenFormat: "jwt"\` in \`BouncerClient\`). ID tokens are always ML-DSA-65 JWTs: verify once at sign-in, never store them in cookies.
+- Access tokens are opaque by default (~47-character \`bat_...\` strings, not ~4.6KB ML-DSA JWTs). Resource servers check them with \`bouncer.verifyAccessToken()\` (TypeScript, Go and Rust SDKs), which introspects opaque tokens, verifies JWTs offline, and enforces the audience, scope and config binding; don't hand-roll this. A resource server can opt out to \`at+jwt\` with \`accessTokenFormat: "jwt"\` in \`BouncerClient\`, which publishes \`bouncer.access_token_format: "jwt"\` in its RFC 9728 metadata. ID tokens are always ML-DSA-65 JWTs: verify once at sign-in, never store them in cookies.
 - Refresh tokens are single-use and rotate on every \`refresh\` call; pass \`organization_id\` to switch active org context; revoking, denying, or deactivating (\`status: "inactive"\`) a user immediately fails subsequent refreshes with \`access_denied\`.
 `;
 }
@@ -451,7 +451,7 @@ When verifying \`id_token\` manually:
 
 ### 7. Access Tokens for Resource Servers (MCP) & Introspection
 
-Access tokens are opaque (\`bat_\` + 43 base64url characters) unless the resource server opts out. To check one, the resource server calls:
+Access tokens are opaque (\`bat_\` + 43 base64url characters) unless the resource server opts out. Check them with the SDK's \`verifyAccessToken\` (\`BouncerClient.verifyAccessToken\` in TypeScript, \`Client.VerifyAccessToken\` in Go, \`verify_access_token\` in Rust): it applies every check below. The wire protocol, for languages without an SDK:
 
 \`\`\`
 POST ${base}/oauth/introspect
@@ -466,6 +466,6 @@ token=<access_token>&resource=<your RFC 8707 resource URI, or your origin for to
 - Tokens issued to your own origin as the client (\`client_id\` equal to your origin) carry roles from the \`config_id\` in the authorization request, which anyone can choose: accept them only when \`config_id\` equals your own (as for ID tokens). \`BouncerClient.verifyAccessToken\` and the Go and Rust clients enforce this; the standalone TypeScript \`verifyAccessToken\` refuses such tokens unless you pass \`expectedConfigId\`.
 - Claims are fixed at mint time (like a JWT); role and org changes apply on the next refresh.
 - Results are served from a globally replicated edge cache. Revocation (\`POST /oauth/revoke\`) takes effect for introspection within about a minute.
-- Opt out to ML-DSA-65 \`at+jwt\` tokens by publishing \`"bouncer": { "access_token_format": "jwt" }\` in \`/.well-known/oauth-protected-resource\`. JWT access tokens can also be introspected, but offline JWT verification cannot see revocation.
+- Opt out to ML-DSA-65 \`at+jwt\` tokens with \`new BouncerClient({ ..., accessTokenFormat: "jwt" })\`, whose \`getProtectedResourceMetadata()\` publishes \`"bouncer": { "access_token_format": "jwt" }\` in \`/.well-known/oauth-protected-resource\`. JWT access tokens can also be introspected, but offline JWT verification cannot see revocation.
 `;
 }

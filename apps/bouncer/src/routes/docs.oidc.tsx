@@ -102,7 +102,9 @@ POST ${base}/oauth/config
           <CardDescription>
             Access tokens are opaque by default: ~47-character{" "}
             <code className="font-mono text-foreground">bat_...</code> strings instead of ~4.6KB
-            ML-DSA-65 JWTs, so they fit in cookies and headers.
+            ML-DSA-65 JWTs, so they fit in cookies and headers. Check them with the SDK&apos;s{" "}
+            <code className="font-mono text-foreground">verifyAccessToken</code> (TypeScript, Go,
+            Rust), which does everything below; the wire protocol is for languages without one.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-2 text-xs font-mono leading-relaxed text-muted-foreground">
@@ -121,7 +123,8 @@ token=bat_...&resource=https%3A%2F%2Fmyapp.com%2Fmcp
 //          "config_id"?: "cfg_...", "admin_hash"?: "..." }
 // -> 200 { "active": false }   unknown, expired, revoked, or issued for another resource
 
-// Opt out to ML-DSA-65 at+jwt tokens in /.well-known/oauth-protected-resource:
+// Opt out to ML-DSA-65 at+jwt tokens: new BouncerClient({ ..., accessTokenFormat: "jwt" })
+// makes getProtectedResourceMetadata() publish, in /.well-known/oauth-protected-resource:
 { "resource": "https://myapp.com/mcp", "authorization_servers": ["${base}"],
   "bouncer": { "access_token_format": "jwt" } }`}
           </div>
