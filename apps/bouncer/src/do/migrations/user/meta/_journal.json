@@ -57,6 +57,13 @@
       "when": 1796509736760,
       "tag": "0007_redundant_dagger",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1796512274322,
+      "tag": "0008_refresh_auth_time",
+      "breakpoints": true
     }
   ]
 }

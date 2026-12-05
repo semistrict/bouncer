@@ -11,6 +11,7 @@ import {
   normalizeResourceUri,
   redirectUriMatchesRegistered,
   resourceMatchesAllowed,
+  validateStaticAllowedResources,
 } from "./oauth-clients-core";
 
 describe("oauth-clients validation & SSRF protection", () => {
@@ -249,5 +250,21 @@ describe("oauth-clients validation & SSRF protection", () => {
         client_assertion: "h.p.s",
       }),
     ).toThrow("Use exactly one client authentication method");
+  });
+});
+
+describe("static client allowed_resources", () => {
+  it("accepts only resources on the app's own origin", () => {
+    expect(
+      validateStaticAllowedResources(
+        ["https://app.example.com/mcp", " https://app.example.com/mcp ", "https://app.example.com/api"],
+        "https://app.example.com",
+      ),
+    ).toEqual(["https://app.example.com/mcp", "https://app.example.com/api"]);
+    expect(() =>
+      validateStaticAllowedResources(["https://victim.example.com/mcp"], "https://app.example.com"),
+    ).toThrow(
+      'allowed_resources must be on the app\'s own origin (https://app.example.com): "https://victim.example.com/mcp"',
+    );
   });
 });

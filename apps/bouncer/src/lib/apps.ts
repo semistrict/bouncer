@@ -1,5 +1,6 @@
+import { waitUntil } from "cloudflare:workers";
 import type { AppRecord, MembershipStatus } from "@/do";
-import { loadAppManifest, tryLoadAppManifest } from "./app-manifest";
+import { loadAppManifest, loadOptionalAppManifest, tryLoadAppManifest } from "./app-manifest";
 import {
   type AppPolicy,
   DEFAULT_APP_POLICY,
@@ -45,24 +46,53 @@ async function appKvKey(origin: string): Promise<string> {
   return `${APP_KV_PREFIX}${await sha256Base64Url(origin)}`;
 }
 
-/** The app for `origin` (created on first sight), cached in the isolate and KV. */
+function background(work: Promise<unknown>): void {
+  try {
+    waitUntil(work);
+  } catch {
+    void work; // Outside a request (tests): let it run unattended.
+  }
+}
+
+/**
+ * The app for `origin`, cached in the isolate and KV. Created on first sight, so callers must
+ * first have validated the origin (a usable manifest, a verified client metadata document, or
+ * one of Bouncer's built-in apps): unvalidated origins must never provision apps.
+ */
 export async function getAppForOrigin(origin: string): Promise<AppRecord> {
   const cached = appsByOrigin.get(origin);
   if (cached.hit) return cached.value;
 
   const kv = getEnv().CONFIG_KV;
   const key = await appKvKey(origin);
-  let app = (await kv.get(key, { type: "json" })) as AppRecord | null;
+  let app: AppRecord | null = null;
+  try {
+    app = (await kv.get(key, { type: "json" })) as AppRecord | null;
+  } catch {
+    app = null; // KV unavailable: ask the registry.
+  }
   if (!app || app.origin !== origin) {
     app = await getRegistryStub().ensureAppForOrigin({
       origin,
       name: new URL(origin).hostname,
       ownerEmail: getSuperadminEmail(),
     });
-    await kv.put(key, JSON.stringify(app), { expirationTtl: APP_KV_TTL_SEC });
+    background(
+      kv.put(key, JSON.stringify(app), { expirationTtl: APP_KV_TTL_SEC }).catch(() => {}),
+    );
   }
   appsByOrigin.set(origin, app, Date.now() + APP_ISOLATE_TTL_MS);
   return app;
+}
+
+/**
+ * Whether `app` is still its origin's one app. Grants (codes, refresh tokens) issued to a
+ * legacy per-policy app of the same origin are no longer redeemable once another row became
+ * canonical: they would carry that row's roles and memberships.
+ */
+export async function isCanonicalApp(app: AppRecord): Promise<boolean> {
+  if (app.id === BOUNCER_SELF_APP_ID) return true;
+  return (await getAppForOrigin(app.origin)).id === app.id;
 }
 
 /** Drops cached copies of `app` after it changes. */
@@ -77,9 +107,24 @@ function builtInPolicy(app: AppRecord): AppPolicy | null {
   return null;
 }
 
-/** The app's policy. Throws `AppManifestError` when its bouncer.json is unusable. */
-export async function getAppPolicy(app: AppRecord): Promise<AppPolicy> {
-  return builtInPolicy(app) ?? (await loadAppManifest(app.origin)).policy;
+/**
+ * Whether an app's bouncer.json must exist. It is required for origin clients and RFC 8707
+ * resources; it is optional only for a client metadata document's own origin, which may publish
+ * none (and then gets the default policy). Either way a published-but-broken one is an error.
+ */
+export type ManifestRequirement = "required" | "optional";
+
+/** The app's policy. Throws `AppManifestError` when its bouncer.json is unusable (or missing but required). */
+export async function getAppPolicy(
+  app: AppRecord,
+  requirement: ManifestRequirement = "required",
+): Promise<AppPolicy> {
+  const builtIn = builtInPolicy(app);
+  if (builtIn) return builtIn;
+  if (requirement === "optional") {
+    return (await loadOptionalAppManifest(app.origin))?.policy ?? DEFAULT_APP_POLICY;
+  }
+  return (await loadAppManifest(app.origin)).policy;
 }
 
 /** The app's policy, or the default policy when its bouncer.json is unusable (console views). */

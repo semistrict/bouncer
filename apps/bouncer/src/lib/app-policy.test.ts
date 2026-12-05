@@ -48,17 +48,43 @@ describe("app policy (v1)", () => {
 
   it("rejects invalid policies with a precise message", () => {
     expect(() => parseAppPolicy({ v: 2 })).toThrow('Unsupported policy version (expected "v": 1)');
-    expect(() => parseAppPolicy({ v: 1, admins: ["not-an-email"] })).toThrow(
-      'Invalid admin email: "not-an-email"',
+    expect(() => parseAppPolicy({ v: 1, admins: ["ok@example.com", "secret-typo"] })).toThrow(
+      '"admins" entry 2 is not a valid email address',
     );
     expect(() => parseAppPolicy({ v: 1, allowed_domains: ["com"] })).toThrow(
-      'Invalid allowed domain: "com"',
+      '"allowed_domains" entry 1 is not a registrable domain (e.g. "example.com")',
     );
     expect(() => parseAppPolicy({ v: 1, waitlist: "yes" })).toThrow('"waitlist" must be a boolean');
-    expect(() => parseAppPolicy({ v: 1, min_age: 200 })).toThrow("min_age must be between 1 and 120");
+    expect(() => parseAppPolicy({ v: 1, min_age: 200 })).toThrow(
+      '"min_age" must be an integer between 1 and 120',
+    );
+    expect(() => parseAppPolicy({ v: 1, default_role: "Secret Role" })).toThrow(
+      '"default_role" must be 1-48 lowercase letters, digits, hyphens, or underscores',
+    );
     expect(() => parseAppPolicy({ v: 1, waitlist_mode: "maybe" })).toThrow(
       '"waitlist_mode" must be "bouncer" or "app"',
     );
+  });
+
+  it("never echoes a sealed value in its error messages", () => {
+    const secrets = ["ceo-private@stealth.example", "stealth-customer", "Top Secret", "Roles!"];
+    const attempts: unknown[] = [
+      { v: 1, admins: [secrets[0], secrets[1]] },
+      { v: 1, allowed_domains: [secrets[1]] },
+      { v: 1, default_role: secrets[2] },
+      { v: 1, roles: { [secrets[3]]: ["x"] } },
+      { v: 1, roles: { editor: [secrets[3]] } },
+    ];
+    for (const attempt of attempts) {
+      let message = "";
+      try {
+        parseAppPolicy(attempt);
+      } catch (err) {
+        message = (err as Error).message;
+      }
+      expect(message).not.toBe("");
+      for (const secret of secrets) expect(message).not.toContain(secret);
+    }
   });
 
   it("matches admins and allowed domains case-insensitively", () => {

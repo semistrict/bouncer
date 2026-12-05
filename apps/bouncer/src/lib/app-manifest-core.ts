@@ -30,7 +30,8 @@ export interface AppManifestDocument {
 
 export type ManifestFetchResult =
   | { ok: true; doc: AppManifestDocument; ttlSec: number }
-  | { ok: false; error: string; ttlSec: number };
+  /** `absent`: the origin publishes no bouncer.json (HTTP 404 or 410), as opposed to a broken one. */
+  | { ok: false; error: string; ttlSec: number; absent?: true };
 
 export class ManifestError extends Error {
   constructor(message: string) {
@@ -177,10 +178,11 @@ export async function fetchManifestDocument(
   opts: { fetchImpl: typeof fetch; allowLoopbackHttp: boolean },
 ): Promise<ManifestFetchResult> {
   const url = manifestUrl(origin);
-  const fail = (error: string): ManifestFetchResult => ({
+  const fail = (error: string, absent = false): ManifestFetchResult => ({
     ok: false,
     error: `${url}: ${error}`,
     ttlSec: MANIFEST_FAILURE_TTL_SEC,
+    ...(absent ? { absent: true as const } : {}),
   });
   if (!isManifestOrigin(origin, opts.allowLoopbackHttp)) {
     return fail("origin must be https:// on port 443 and publicly routable");
@@ -201,6 +203,7 @@ export async function fetchManifestDocument(
     await res.body?.cancel();
     return fail(
       res.status >= 300 && res.status < 400 ? "must not redirect" : `returned HTTP ${res.status}`,
+      res.status === 404 || res.status === 410,
     );
   }
   const contentType = (res.headers.get("content-type") || "").toLowerCase();
@@ -208,7 +211,13 @@ export async function fetchManifestDocument(
     await res.body?.cancel();
     return fail(`must be served as application/json (got "${contentType || "none"}")`);
   }
-  const body = await readBodyWithLimit(res, MANIFEST_MAX_BYTES);
+  let body: Uint8Array | null;
+  try {
+    body = await readBodyWithLimit(res, MANIFEST_MAX_BYTES);
+  } catch (err) {
+    // Headers arrived but the body timed out or the connection dropped mid-read.
+    return fail(`body could not be read (${err instanceof Error ? err.message : "network error"})`);
+  }
   if (!body) {
     return fail(`exceeds ${MANIFEST_MAX_BYTES} bytes`);
   }

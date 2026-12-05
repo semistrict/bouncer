@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { type SQL, and, desc, eq, gt, isNull, lte, ne, notInArray } from "drizzle-orm";
+import { type SQL, and, asc, desc, eq, gt, isNull, lte, ne, notInArray } from "drizzle-orm";
 import { type DrizzleSqliteDODatabase, drizzle } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import {
@@ -87,6 +87,15 @@ function parseMetadataMap(raw: string | null | undefined): MetadataMap {
   } catch {
     return {};
   }
+}
+
+function toDeviceCodeRecord(row: typeof schema.deviceCodes.$inferSelect): DeviceCodeRecord {
+  return {
+    ...row,
+    orgId: row.orgId ?? null,
+    resource: row.resource ?? null,
+    shareName: row.shareName === 1,
+  };
 }
 
 function toOAuthClientRecord(row: typeof schema.oauthClients.$inferSelect): OAuthClientRecord {
@@ -499,28 +508,43 @@ export class RegistryDO extends DurableObject<Env> {
   // --- Apps Directory (routes to per-app AppDO via Workers RPC) ---
 
   /**
-   * The app for `origin`, created on first sight (owned by the superadmin). Origins created
-   * before policies moved to bouncer.json may have several legacy rows; the canonical
-   * (`policy_hash = ""`) one wins, else the most recently updated.
+   * The app for `origin`, created on first sight (owned by the superadmin). Idempotent under
+   * concurrent first requests, and repairs an app whose AppDO was never initialized (a create
+   * that failed half-way). Callers must have validated the origin's manifest first.
    */
   async ensureAppForOrigin(input: {
     origin: string;
     name: string;
     ownerEmail: string;
   }): Promise<AppRecord> {
-    const existing = this.findAppByOrigin(input.origin);
-    if (existing) return existing;
+    const existing = this.findCanonicalApp(input.origin);
+    if (existing) return this.initAppDo(existing);
 
+    // Awaiting another Durable Object lets other requests run: re-check afterwards.
     const owner = await this.upsertUserByEmail(input.ownerEmail, {
       defaultName: "Superadmin",
       touchLogin: false,
     });
-    return this.createApp({
-      id: randomId("app_", 10),
-      origin: input.origin,
-      name: input.name,
-      ownerUserId: owner.id,
-    });
+    const now = Date.now();
+    this.db
+      .insert(schema.appsIndex)
+      .values({
+        id: randomId("app_", 10),
+        origin: input.origin,
+        policyHash: "",
+        name: input.name,
+        allowRememberMe: 1,
+        ownerUserId: owner.id,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .onConflictDoNothing()
+      .run();
+    const created = this.findCanonicalApp(input.origin);
+    if (!created) {
+      throw new Error(`Failed to create the app for ${input.origin}`);
+    }
+    return this.initAppDo(created);
   }
 
   /** Creates the app with a fixed id (Bouncer's own app) unless it already exists. */
@@ -531,15 +555,7 @@ export class RegistryDO extends DurableObject<Env> {
     ownerUserId: string;
   }): Promise<AppRecord> {
     const existing = await this.getAppById(input.id);
-    return existing ?? this.createApp(input);
-  }
-
-  private async createApp(input: {
-    id: string;
-    origin: string;
-    name: string;
-    ownerUserId: string;
-  }): Promise<AppRecord> {
+    if (existing) return this.initAppDo(existing);
     const now = Date.now();
     this.db
       .insert(schema.appsIndex)
@@ -553,18 +569,19 @@ export class RegistryDO extends DurableObject<Env> {
         createdAt: now,
         updatedAt: now,
       })
+      .onConflictDoNothing()
       .run();
-    const record: AppRecord = {
-      id: input.id,
-      origin: input.origin,
-      name: input.name,
-      allowRememberMe: true,
-      ownerUserId: input.ownerUserId,
-      createdAt: now,
-      updatedAt: now,
-    };
-    await this.env.APP_DO.getByName(input.id).init(record);
-    return record;
+    const created = await this.getAppById(input.id);
+    if (!created) {
+      throw new Error(`Failed to create app ${input.id} for ${input.origin}`);
+    }
+    return this.initAppDo(created);
+  }
+
+  /** Initializes the app's AppDO (idempotent: a no-op when it already holds the app). */
+  private async initAppDo(app: AppRecord): Promise<AppRecord> {
+    await this.env.APP_DO.getByName(app.id).init(app);
+    return app;
   }
 
   async getAppById(appId: string): Promise<AppRecord | null> {
@@ -577,7 +594,13 @@ export class RegistryDO extends DurableObject<Env> {
     return row ? toAppRecord(row) : null;
   }
 
-  private findAppByOrigin(origin: string): AppRecord | null {
+  /**
+   * The one app for `origin`. Origins created before policies moved to bouncer.json may have
+   * several legacy per-policy rows; the first time such an origin is seen, its oldest row is
+   * promoted to canonical (`policy_hash = ""`) once and for all, so the choice never changes.
+   * Grants bound to the other rows are refused at redemption (see `requireCanonicalApp`).
+   */
+  private findCanonicalApp(origin: string): AppRecord | null {
     const canonical = this.db
       .select()
       .from(schema.appsIndex)
@@ -586,14 +609,25 @@ export class RegistryDO extends DurableObject<Env> {
       .get();
     if (canonical) return toAppRecord(canonical);
 
-    const latest = this.db
+    const oldest = this.db
       .select()
       .from(schema.appsIndex)
       .where(eq(schema.appsIndex.origin, origin))
-      .orderBy(desc(schema.appsIndex.updatedAt))
+      .orderBy(asc(schema.appsIndex.createdAt), asc(schema.appsIndex.id))
       .limit(1)
       .get();
-    return latest ? toAppRecord(latest) : null;
+    if (!oldest) return null;
+    this.db
+      .update(schema.appsIndex)
+      .set({ policyHash: "" })
+      .where(eq(schema.appsIndex.id, oldest.id))
+      .run();
+    return toAppRecord({ ...oldest, policyHash: "" });
+  }
+
+  /** The canonical app id for `origin`, if any app exists for it (never creates one). */
+  async getCanonicalAppId(origin: string): Promise<string | null> {
+    return this.findCanonicalApp(origin)?.id ?? null;
   }
 
   async listApps(): Promise<AppRecord[]> {
@@ -908,6 +942,7 @@ export class RegistryDO extends DurableObject<Env> {
         codeChallenge: input.codeChallenge,
         codeChallengeMethod: input.codeChallengeMethod,
         authTime: input.authTime,
+        shareName: input.shareName ? 1 : 0,
         rememberMe: input.rememberMe ? 1 : 0,
         expiresAt: input.expiresAt,
         consumedAt: null,
@@ -927,6 +962,7 @@ export class RegistryDO extends DurableObject<Env> {
       ...row,
       orgId: row.orgId ?? null,
       resource: row.resource ?? null,
+      shareName: row.shareName === 1,
       rememberMe: row.rememberMe === 1,
     };
   }
@@ -960,6 +996,7 @@ export class RegistryDO extends DurableObject<Env> {
         orgId: input.orgId ?? null,
         resource: input.resource ?? null,
         grantType: input.grantType ?? null,
+        shareName: input.shareName ? 1 : 0,
         userId: input.userId,
         scope: input.scope,
         expiresAt: input.expiresAt,
@@ -989,6 +1026,7 @@ export class RegistryDO extends DurableObject<Env> {
           orgId: row.orgId ?? null,
           resource: row.resource ?? null,
           grantType: row.grantType ?? null,
+          shareName: row.shareName === 1,
         }
       : null;
   }
@@ -1022,6 +1060,7 @@ export class RegistryDO extends DurableObject<Env> {
         status: input.status,
         userId: input.userId,
         authTime: input.authTime,
+        shareName: input.shareName ? 1 : 0,
         expiresAt: input.expiresAt,
         createdAt: input.createdAt,
       })
@@ -1035,13 +1074,7 @@ export class RegistryDO extends DurableObject<Env> {
       .where(eq(schema.deviceCodes.userCode, userCode))
       .limit(1)
       .get();
-    return row
-      ? {
-          ...row,
-          orgId: row.orgId ?? null,
-          resource: row.resource ?? null,
-        }
-      : null;
+    return row ? toDeviceCodeRecord(row) : null;
   }
 
   async getDeviceCodeByHash(deviceCodeHash: string): Promise<DeviceCodeRecord | null> {
@@ -1051,13 +1084,7 @@ export class RegistryDO extends DurableObject<Env> {
       .where(eq(schema.deviceCodes.deviceCodeHash, deviceCodeHash))
       .limit(1)
       .get();
-    return row
-      ? {
-          ...row,
-          orgId: row.orgId ?? null,
-          resource: row.resource ?? null,
-        }
-      : null;
+    return row ? toDeviceCodeRecord(row) : null;
   }
 
   async updateDeviceCodeStatus(input: {
@@ -1066,6 +1093,7 @@ export class RegistryDO extends DurableObject<Env> {
     toStatus: string;
     userId?: string;
     authTime?: number;
+    shareName?: boolean;
   }): Promise<boolean> {
     const existing = this.db
       .select({ status: schema.deviceCodes.status })
@@ -1081,6 +1109,7 @@ export class RegistryDO extends DurableObject<Env> {
         status: input.toStatus,
         ...(input.userId !== undefined ? { userId: input.userId } : {}),
         ...(input.authTime !== undefined ? { authTime: input.authTime } : {}),
+        ...(input.shareName !== undefined ? { shareName: input.shareName ? 1 : 0 } : {}),
       })
       .where(eq(schema.deviceCodes.deviceCodeHash, input.deviceCodeHash))
       .run();

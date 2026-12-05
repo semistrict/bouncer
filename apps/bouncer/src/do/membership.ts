@@ -335,6 +335,35 @@ export class MembershipDO extends DurableObject<Env> {
     return record;
   }
 
+  /**
+   * Lets a user into the app because they accepted an organization invitation. Org roles live on
+   * the org membership only: this never grants (or removes) the app-level admin role, and an app
+   * admin's denial stands. Returns null when the user is denied.
+   */
+  async approveForOrgInvitation(input: {
+    appId: string;
+    email: string;
+    userId: string;
+    note: string;
+  }): Promise<MembershipRecord | null> {
+    const existing = this.db.select().from(schema.membership).limit(1).get();
+    if (existing?.status === "denied") return null;
+    if (existing?.status === "approved") {
+      if (existing.userId !== input.userId) {
+        this.db
+          .update(schema.membership)
+          .set({ userId: input.userId, updatedAt: Date.now() })
+          .where(eq(schema.membership.id, existing.id))
+          .run();
+      }
+      return { ...toRecord(existing), userId: input.userId };
+    }
+    return this.inviteOrApprove({
+      ...input,
+      role: existing?.role === "admin" ? "admin" : "member",
+    });
+  }
+
   async setStatus(status: MembershipStatus): Promise<{
     previousStatus: MembershipStatus;
     record: MembershipRecord;

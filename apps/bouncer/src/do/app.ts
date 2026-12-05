@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { eq } from "drizzle-orm";
+import { eq, lte } from "drizzle-orm";
 import { type DrizzleSqliteDODatabase, drizzle } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import migrations from "./migrations/app/migrations.js";
@@ -24,6 +24,8 @@ function toAppRecord(row: typeof schema.appConfig.$inferSelect): AppRecord {
     updatedAt: row.updatedAt,
   };
 }
+
+const SUBJECT_BACKFILL_KEY = "subjects_backfilled_at";
 
 const STATUS_ORDER: Record<MembershipStatus, number> = {
   waitlisted: 0,
@@ -215,6 +217,50 @@ export class AppDO extends DurableObject<Env> {
     return row?.userId ?? null;
   }
 
+  /**
+   * The users this app's existing members signed in as, for a one-time backfill of the subject
+   * index (subjects issued before the index existed). Null once the backfill has run.
+   */
+  async subjectBackfillCandidates(): Promise<string[] | null> {
+    const done = this.db
+      .select()
+      .from(schema.appMeta)
+      .where(eq(schema.appMeta.key, SUBJECT_BACKFILL_KEY))
+      .get();
+    if (done) return null;
+    const rows = this.db.select({ userId: schema.memberRefs.userId }).from(schema.memberRefs).all();
+    return Array.from(new Set(rows.map((r) => r.userId).filter((id): id is string => Boolean(id))));
+  }
+
+  /** Records the backfilled subjects and marks the backfill done. */
+  async completeSubjectBackfill(entries: Array<{ sub: string; userId: string }>): Promise<void> {
+    await this.recordSubjects(entries);
+    this.db
+      .insert(schema.appMeta)
+      .values({ key: SUBJECT_BACKFILL_KEY, value: String(Date.now()) })
+      .onConflictDoNothing()
+      .run();
+  }
+
+  // --- Single-use client assertions ---
+
+  /**
+   * Records a client assertion's `jti` (hashed) until `expiresAt`. Returns false when it was
+   * already used. Expired entries are purged on the way.
+   */
+  async consumeAssertionJti(jtiHash: string, expiresAt: number): Promise<boolean> {
+    const now = Date.now();
+    this.db.delete(schema.assertionJtis).where(lte(schema.assertionJtis.expiresAt, now)).run();
+    const seen = this.db
+      .select({ jtiHash: schema.assertionJtis.jtiHash })
+      .from(schema.assertionJtis)
+      .where(eq(schema.assertionJtis.jtiHash, jtiHash))
+      .get();
+    if (seen) return false;
+    this.db.insert(schema.assertionJtis).values({ jtiHash, expiresAt }).run();
+    return true;
+  }
+
   // --- Organization Pointer Refs ---
 
   async registerOrgRef(input: AppOrgRefRecord): Promise<void> {
@@ -280,6 +326,8 @@ export class AppDO extends DurableObject<Env> {
     this.db.delete(schema.orgRefs).run();
     this.db.delete(schema.memberRefs).run();
     this.db.delete(schema.subjects).run();
+    this.db.delete(schema.assertionJtis).run();
+    this.db.delete(schema.appMeta).run();
     this.db.delete(schema.appConfig).run();
   }
 }

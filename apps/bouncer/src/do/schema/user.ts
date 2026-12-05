@@ -62,8 +62,12 @@ export const refreshTokens = sqliteTable(
     resource: text("resource"),
     // 1 when issued to a public native client of an origin app (no client authentication).
     publicClient: integer("public_client").notNull().default(0),
-    // 1 when the user consented to share their name with the app when this token was issued.
+    // 1 when the user agreed, at the original authorization, to share their name with the app.
     nameConsent: integer("name_consent").notNull().default(0),
+    // When the user originally authenticated (carried across rotations, OIDC `auth_time`). NULL
+    // only on tokens issued before apps published bouncer.json; those are refused ("Sign in
+    // again") because nothing records whether they went to a public or confidential client.
+    authTime: integer("auth_time"),
     scope: text("scope").notNull(),
     expiresAt: integer("expires_at").notNull(),
     revokedAt: integer("revoked_at"),

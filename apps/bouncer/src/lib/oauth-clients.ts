@@ -5,7 +5,7 @@ import type {
   TokenEndpointAuthMethod,
 } from "@/do";
 import { randomId, randomToken, sha256Base64Url, timingSafeEqual } from "./crypto";
-import { getEnv, getRegistryStub } from "./db";
+import { getAppStub, getEnv, getRegistryStub } from "./db";
 import {
   ALLOWED_DYNAMIC_GRANT_TYPES,
   ALLOWED_STATIC_GRANT_TYPES,
@@ -30,6 +30,7 @@ import {
   resourceMatchesAllowed,
   setCimdInIsolate,
   validateCimdPayload,
+  validateStaticAllowedResources,
 } from "./oauth-clients-core";
 import { sanitizeMetadataMap } from "./orgs";
 import { normalizeRoleSlug } from "./policy";
@@ -376,18 +377,12 @@ export function validateStaticClientRedirectUris(uris: string[]): string[] {
   return out;
 }
 
-export function validateStaticAllowedResources(resources: string[]): string[] {
-  const out: string[] = [];
-  for (const raw of resources) {
-    const trimmed = raw.trim();
-    if (!trimmed) continue;
-    const normalized = normalizeResourceUri(trimmed);
-    if (!normalized) {
-      throw new OAuthClientError("invalid_request", `Invalid resource URI: "${trimmed}"`, 400);
-    }
-    if (!out.includes(normalized)) out.push(normalized);
+async function requireClientAppOrigin(appId: string | null): Promise<string> {
+  const app = appId ? await getAppStub(appId).getConfig() : null;
+  if (!app) {
+    throw new OAuthClientError("invalid_request", "The client's app no longer exists", 400);
   }
-  return out;
+  return app.origin;
 }
 
 export function serializeOAuthClient(
@@ -495,7 +490,10 @@ export async function createStaticOAuthClient(
 
   const responseTypes = grantTypes.includes("authorization_code") ? ["code"] : [];
   const scopes = parseScopeList(input.scopes);
-  const allowedResources = validateStaticAllowedResources(input.allowedResources ?? []);
+  const allowedResources = validateStaticAllowedResources(
+    input.allowedResources ?? [],
+    await requireClientAppOrigin(input.appId),
+  );
 
   const rolesList =
     input.roles && input.roles.length > 0
@@ -621,7 +619,10 @@ export async function updateStaticOAuthClient(
     patch.scopes = parseScopeList(input.scopes);
   }
   if (input.allowedResources !== undefined) {
-    patch.allowedResources = validateStaticAllowedResources(input.allowedResources);
+    patch.allowedResources = validateStaticAllowedResources(
+      input.allowedResources,
+      await requireClientAppOrigin(existing.appId),
+    );
   }
   if (input.roles !== undefined || input.role !== undefined) {
     const rolesList =

@@ -12,7 +12,9 @@ import type { AppPolicy } from "./app-policy";
 import { AppTokenKeyRevokedError, authenticateAppToken } from "./app-token";
 import { AppTokenError } from "./app-token-core";
 import { canManageApp, evaluateAccess, getAppPolicy } from "./apps";
+import { meetsMinAge } from "./age";
 import { computePairwiseSub } from "./crypto";
+import { parseActSubHeader } from "./grant-rules";
 import { isBarePublicSuffix } from "./host-display";
 import {
   getAppStub,
@@ -157,17 +159,26 @@ export async function authenticateApiRequest(request: Request): Promise<ApiAuthC
   }
   const policy = await getAppPolicy(app);
 
-  const actSub = request.headers.get(ACT_SUB_HEADER)?.trim();
-  if (!actSub) {
+  // Only an absent header means "as the app": a present-but-blank one (an app that lost its
+  // user's sub) must not silently escalate to app-wide authority.
+  const actor = parseActSubHeader(request.headers.get(ACT_SUB_HEADER));
+  if (actor.as === "app") {
     return { app, policy, signingKey, user: null, isAppAdmin: true };
   }
 
-  const userId = await getAppStub(app.id).resolveSubject(actSub);
+  const userId = actor.as === "user" ? await resolveActingUserId(app, signingKey, actor.sub) : null;
   const user = userId ? await getUserStub(userId).getProfile() : null;
   if (!user) {
     throw new ApiError(
       "invalid_act_sub",
       `${ACT_SUB_HEADER} names a sub Bouncer has not issued to this app`,
+      403,
+    );
+  }
+  if (policy.minAge && !meetsMinAge(user.dateOfBirth, policy.minAge)) {
+    throw new ApiError(
+      "forbidden",
+      `The acting user does not meet this app's minimum age (${policy.minAge})`,
       403,
     );
   }
@@ -186,6 +197,32 @@ export async function authenticateApiRequest(request: Request): Promise<ApiAuthC
     isSuperadmin: isSuperadminEmail(user.email),
   });
   return { app, policy, signingKey, user, isAppAdmin };
+}
+
+/**
+ * The user behind a pairwise `sub` issued to `app`. Subjects are recorded as tokens are minted;
+ * subjects issued before that index existed are recovered by a one-time backfill from the app's
+ * members, the first time an unknown sub is asked for.
+ */
+async function resolveActingUserId(
+  app: AppRecord,
+  signingKey: SigningKeyRecord,
+  sub: string,
+): Promise<string | null> {
+  const appStub = getAppStub(app.id);
+  const known = await appStub.resolveSubject(sub);
+  if (known) return known;
+
+  const candidates = await appStub.subjectBackfillCandidates();
+  if (candidates === null) return null;
+  const entries = await Promise.all(
+    candidates.map(async (userId) => ({
+      userId,
+      sub: await computePairwiseSub(signingKey.pairwiseSecret, app.origin, userId),
+    })),
+  );
+  await appStub.completeSubjectBackfill(entries);
+  return entries.find((e) => e.sub === sub)?.userId ?? null;
 }
 
 /**

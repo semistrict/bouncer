@@ -133,6 +133,8 @@ export const authCodes = sqliteTable(
     codeChallenge: text("code_challenge"),
     codeChallengeMethod: text("code_challenge_method"),
     authTime: integer("auth_time").notNull(),
+    // 1 when the user agreed, at authorization, to share their name with this app.
+    shareName: integer("share_name").notNull().default(0),
     rememberMe: integer("remember_me").notNull().default(0),
     expiresAt: integer("expires_at").notNull(),
     consumedAt: integer("consumed_at"),
@@ -149,6 +151,8 @@ export const accessTokens = sqliteTable(
     orgId: text("org_id"),
     resource: text("resource"),
     grantType: text("grant_type"),
+    // 1 when the user agreed, at authorization, to share their name with this app.
+    shareName: integer("share_name").notNull().default(0),
     userId: text("user_id").notNull(),
     scope: text("scope").notNull(),
     expiresAt: integer("expires_at").notNull(),
@@ -171,6 +175,8 @@ export const deviceCodes = sqliteTable(
     status: text("status").notNull().default("pending"),
     userId: text("user_id"),
     authTime: integer("auth_time"),
+    // 1 when the user agreed, at authorization, to share their name with this app.
+    shareName: integer("share_name").notNull().default(0),
     expiresAt: integer("expires_at").notNull(),
     createdAt: integer("created_at").notNull(),
   },

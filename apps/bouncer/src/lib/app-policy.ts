@@ -77,9 +77,10 @@ function optionalStringArray(obj: Record<string, unknown>, key: string, max: num
   return value as string[];
 }
 
-function rethrow(err: unknown): never {
-  throw new AppPolicyError(err instanceof Error ? err.message : String(err));
-}
+/*
+ * Error messages name the field and the rule, never the rejected value: the policy is sealed
+ * to Bouncer, and these messages reach whoever tries to sign in to the app.
+ */
 
 /** Validates and normalizes a decrypted v1 policy object. */
 export function parseAppPolicy(raw: unknown): AppPolicy {
@@ -112,19 +113,21 @@ export function parseAppPolicy(raw: unknown): AppPolicy {
   }
 
   const admins = new Set<string>();
-  for (const item of optionalStringArray(obj, "admins", MAX_ADMINS)) {
+  for (const [index, item] of optionalStringArray(obj, "admins", MAX_ADMINS).entries()) {
     const email = normalizeEmail(item);
     if (!isValidEmail(email)) {
-      throw new AppPolicyError(`Invalid admin email: "${item}"`);
+      throw new AppPolicyError(`"admins" entry ${index + 1} is not a valid email address`);
     }
     admins.add(email);
   }
 
   const allowedDomains = new Set<string>();
-  for (const item of optionalStringArray(obj, "allowed_domains", MAX_ALLOWED_DOMAINS)) {
+  for (const [index, item] of optionalStringArray(obj, "allowed_domains", MAX_ALLOWED_DOMAINS).entries()) {
     const domain = item.trim().toLowerCase().replace(/^@+/, "");
     if (!DOMAIN_RE.test(domain) || isBarePublicSuffix(domain)) {
-      throw new AppPolicyError(`Invalid allowed domain: "${item}"`);
+      throw new AppPolicyError(
+        `"allowed_domains" entry ${index + 1} is not a registrable domain (e.g. "example.com")`,
+      );
     }
     allowedDomains.add(domain);
   }
@@ -136,8 +139,10 @@ export function parseAppPolicy(raw: unknown): AppPolicy {
     }
     try {
       defaultRole = normalizeRoleSlug(obj.default_role);
-    } catch (err) {
-      rethrow(err);
+    } catch {
+      throw new AppPolicyError(
+        '"default_role" must be 1-48 lowercase letters, digits, hyphens, or underscores',
+      );
     }
   }
 
@@ -147,24 +152,26 @@ export function parseAppPolicy(raw: unknown): AppPolicy {
       throw new AppPolicyError('"roles" must map role slugs to permission arrays');
     }
     const rawRoles: Record<string, string[]> = {};
-    for (const [slug, perms] of Object.entries(obj.roles as Record<string, unknown>)) {
+    for (const [index, [slug, perms]] of Object.entries(obj.roles as Record<string, unknown>).entries()) {
       if (!Array.isArray(perms) || !perms.every((p) => typeof p === "string")) {
-        throw new AppPolicyError(`Invalid permissions list for role "${slug}"`);
+        throw new AppPolicyError(`"roles" entry ${index + 1} must map to an array of permission strings`);
       }
       rawRoles[slug] = perms as string[];
     }
     try {
       roles = canonicalizeRolesMap(rawRoles) ?? {};
-    } catch (err) {
-      rethrow(err);
+    } catch {
+      throw new AppPolicyError(
+        '"roles" must have at most 50 roles with slugs of 1-48 lowercase letters, digits, hyphens, or underscores, each with at most 100 permissions of lowercase letters, digits, colons, dots, hyphens, or underscores',
+      );
     }
   }
 
   let minAge: number | null;
   try {
     minAge = validateMinAge(obj.min_age);
-  } catch (err) {
-    rethrow(err);
+  } catch {
+    throw new AppPolicyError('"min_age" must be an integer between 1 and 120');
   }
 
   return {

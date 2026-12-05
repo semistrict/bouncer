@@ -72,6 +72,12 @@ describe("app manifest (/.well-known/bouncer.json)", () => {
       ok: false,
       error: `${ORIGIN}/.well-known/bouncer.json: returned HTTP 404`,
       ttlSec: 60,
+      absent: true,
+    });
+    expect(await fail(async () => new Response("oops", { status: 500 }))).toEqual({
+      ok: false,
+      error: `${ORIGIN}/.well-known/bouncer.json: returned HTTP 500`,
+      ttlSec: 60,
     });
     expect(
       await fail(async () => new Response(null, { status: 302, headers: { Location: "/x" } })),
@@ -93,6 +99,26 @@ describe("app manifest (/.well-known/bouncer.json)", () => {
     expect(await fail(jsonFetch({ ...validDoc, origin: "https://other.example.com" }))).toEqual({
       ok: false,
       error: `${ORIGIN}/.well-known/bouncer.json: bouncer.json "origin" must be exactly "${ORIGIN}"`,
+      ttlSec: 60,
+    });
+  });
+
+  it("remembers a body that fails mid-read as a failure, like any other", async () => {
+    const result = await fetchManifestDocument(ORIGIN, {
+      allowLoopbackHttp: false,
+      fetchImpl: async () => {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"origin":'));
+            controller.error(new Error("The operation timed out."));
+          },
+        });
+        return new Response(body, { headers: { "Content-Type": "application/json" } });
+      },
+    });
+    expect(result).toEqual({
+      ok: false,
+      error: `${ORIGIN}/.well-known/bouncer.json: body could not be read (The operation timed out.)`,
       ttlSec: 60,
     });
   });

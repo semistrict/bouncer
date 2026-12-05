@@ -1,4 +1,4 @@
-import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 export const appConfig = sqliteTable("app_config", {
   id: text("id").primaryKey(),
@@ -42,4 +42,23 @@ export const subjects = sqliteTable("subjects", {
   sub: text("sub").primaryKey(),
   userId: text("user_id").notNull(),
   createdAt: integer("created_at").notNull(),
+});
+
+/**
+ * Client-assertion `jti`s this app has used (hashed), kept until the assertion could no longer be
+ * accepted, so each assertion authenticates exactly one token request (RFC 7523 / OIDC Core §9).
+ */
+export const assertionJtis = sqliteTable(
+  "assertion_jtis",
+  {
+    jtiHash: text("jti_hash").primaryKey(),
+    expiresAt: integer("expires_at").notNull(),
+  },
+  (table) => [index("idx_assertion_jtis_expires").on(table.expiresAt)],
+);
+
+/** Small per-app flags (e.g. one-time backfills that have run). */
+export const appMeta = sqliteTable("app_meta", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull(),
 });

@@ -36,6 +36,13 @@
       "when": 1796509736410,
       "tag": "0004_sparkling_blindfold",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1796512128534,
+      "tag": "0005_assertion_jtis_and_meta",
+      "breakpoints": true
     }
   ]
 }

@@ -71,6 +71,7 @@ import {
   type OidcAuthorizeRequest,
   buildRedirectUrl,
   issueAuthorizationCode,
+  resolveRequestedOrg,
   normalizeUserCode,
   resolveOidcClient,
   validateAuthorizeRequest,
@@ -510,6 +511,7 @@ export const getAuthorizeContextFn = createServerFn({ method: "POST" })
 
     let client;
     let effectiveScope: string;
+    let effectiveRequestedOrgId: string | null;
     try {
       await enforceIpRateLimit(request, "oauth-authorize", RATE_LIMITS.oauthAuthorizeIp);
       if (params.redirectUri) {
@@ -531,6 +533,7 @@ export const getAuthorizeContextFn = createServerFn({ method: "POST" })
       client = await resolveOidcClient(params.clientId, params.redirectUri, params.resource);
       const validated = validateAuthorizeRequest(params, client);
       effectiveScope = validated.effectiveScope;
+      effectiveRequestedOrgId = resolveRequestedOrg(params.organizationId, client.pinnedOrgId);
     } catch (err) {
       if (err instanceof RateLimitError) {
         return {
@@ -571,7 +574,6 @@ export const getAuthorizeContextFn = createServerFn({ method: "POST" })
       roles: string[];
     }> = [];
     let requestedOrgBlocked = false;
-    const effectiveRequestedOrgId = params.organizationId ?? client.pinnedOrgId ?? null;
     const { policy } = client;
     if (activeUser && (policy.orgs || Boolean(client.resource) || Boolean(effectiveRequestedOrgId))) {
       const canProvisionOrgs =
@@ -722,7 +724,7 @@ export const approveAuthorizeFn = createServerFn({ method: "POST" })
     }
 
     let selectedOrgId: string | null = null;
-    const effectiveRequestedOrgId = params.organizationId ?? client.pinnedOrgId ?? null;
+    const effectiveRequestedOrgId = resolveRequestedOrg(params.organizationId, client.pinnedOrgId);
     if (
       !access.passthroughWaitlisted &&
       (policy.orgs || Boolean(client.resource) || Boolean(effectiveRequestedOrgId))
@@ -849,7 +851,9 @@ export const acceptInvitationFn = createServerFn({ method: "POST" })
       throw new Error("This invitation is no longer valid.");
     }
 
-    // Activate atomic org membership AND approve app-level access if app has a waitlist
+    // Activate the org membership (with the invited org roles) and let the user into the app.
+    // Org roles never become app-level roles: an org admin can invite people into their org,
+    // not make them admins of the whole app.
     await Promise.all([
       getOrgMembershipStub(app.id, org.id, user.email).upsertOrgMembership({
         appId: app.id,
@@ -859,11 +863,10 @@ export const acceptInvitationFn = createServerFn({ method: "POST" })
         status: "active",
         roles: inv.roleSlugs,
       }),
-      getMembershipStub(app.id, user.email).inviteOrApprove({
+      getMembershipStub(app.id, user.email).approveForOrgInvitation({
         appId: app.id,
         email: user.email,
         userId: user.id,
-        role: inv.roleSlugs.includes("admin") ? "admin" : "member",
         note: `Invited to ${org.name}`,
       }),
     ]);
@@ -1023,6 +1026,8 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
       toStatus: "approved",
       userId: user.id,
       authTime: Math.floor(session.createdAt / 1000),
+      // Approving a device for an app that requests names means sharing them.
+      shareName: policy.requestName,
     });
 
     return { status: "approved" as const, appName };

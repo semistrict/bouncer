@@ -747,6 +747,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     const aliceCtx = await browser.newContext();
     const bobCtx = await browser.newContext();
     const carolCtx = await browser.newContext();
+    const danCtx = await browser.newContext();
     try {
       // 1) Alice signs in with 0 orgs (onboarding state: no org_id yet)
       const alicePage = await aliceCtx.newPage();
@@ -937,10 +938,30 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       expect(aliceInOrg.user.isAdmin).toBe(true);
       const aliceInfo = await client.getUserInfo(aliceInOrg.accessToken);
       expect([aliceInfo.org_id, aliceInfo.app_role]).toEqual([org2.id, "admin"]);
+
+      // 13) An org admin can invite someone as an admin of their org, never of the whole app
+      const danEmail = `dan-${ts}@partner.test`;
+      await clearOutbox(request);
+      const adminInvite = await client.createOrgInvitation(
+        carolOrg.id,
+        { email: danEmail, role_slug: "admin" },
+        { actSub: carolAuth.user.sub },
+      );
+      const danPage = await danCtx.newPage();
+      await signInWithMagicLink(danPage, request, danEmail);
+      await danPage.goto(adminInvite.accept_invitation_url!);
+      await danPage.getByTestId("accept-invitation-button").click();
+      await expect(danPage.getByTestId("invite-accepted-card")).toBeVisible();
+      const danAuth = await signInToApp(danPage, app);
+      expect(danAuth.user.orgId).toBe(carolOrg.id);
+      expect(danAuth.user.role).toBe("admin");
+      expect(danAuth.user.appRole).toBe("member");
+      expect(danAuth.user.isAdmin).toBe(false);
     } finally {
       await aliceCtx.close();
       await bobCtx.close();
       await carolCtx.close();
+      await danCtx.close();
     }
   });
 
@@ -1154,7 +1175,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     await page.goto((await copycat.client.createAuthorizationUrl()).url);
     await expect(page.getByTestId("authorize-invalid")).toContainText("invalid_client");
     await expect(page.getByTestId("authorize-invalid")).toContainText(
-      `${copycat.origin}/.well-known/bouncer.json: policy is invalid`,
+      `${copycat.origin}/.well-known/bouncer.json: policy cannot be decrypted for this origin`,
     );
     await expect(copycat.client.getAppToken()).rejects.toMatchObject({
       code: "invalid_client",
@@ -1787,6 +1808,9 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     const mcpTokens = mcpTokenRes.body as unknown as TokenResponse;
     expect(mcpTokens.token_type).toBe("Bearer");
     expect(mcpTokens.refresh_token).toMatch(/^[A-Za-z0-9_-]{48}$/);
+    // The claims belong to the resource's tenant, not the client's: no ID token addressed to the
+    // client may carry them (the access token is for the resource).
+    expect(mcpTokens).not.toHaveProperty("id_token");
 
     // Verify ML-DSA-65 JWT access token (`typ: "at+jwt"`) via @bouncer/client `verifyAccessToken`!
     const verifiedUserAt = await verifyAccessToken(mcpTokens.access_token, {
@@ -1814,6 +1838,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       client_id: dcrClient.client_id,
     });
     expect(refreshedRes.status).toBe(200);
+    expect(refreshedRes.body).not.toHaveProperty("id_token");
     const verifiedRefreshed = await flamingo.client.verifyAccessToken(
       (refreshedRes.body as unknown as TokenResponse).access_token,
       { resource: mcpResource, requiredScopes: ["mcp:read"] },
@@ -1883,6 +1908,20 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     expect(createdAgent.client_id).toMatch(/^cli_/);
     expect(createdAgent.client_secret).toMatch(/^bcs_/);
     expect(createdAgent.org_id).toBe(org1.id);
+
+    // An app's agents only get tokens for the app's own resources, never another service's
+    await expect(
+      flamingo.client.createClient({
+        client_name: "Impostor",
+        client_type: "confidential",
+        grant_types: ["client_credentials"],
+        allowed_resources: ["https://other-victim.example.com/mcp"],
+      }),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: "invalid_request",
+      message: `allowed_resources must be on the app's own origin (${flamingo.origin}): "https://other-victim.example.com/mcp"`,
+    });
 
     // List org-scoped clients via /api/v1/orgs/:orgId/clients; secrets are never echoed back
     const orgClients = await flamingo.client.listClients(org1.id);
@@ -2014,10 +2053,8 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     const other = await local.app();
 
     // 1) client_credentials with the app's client assertion -> a 10-minute app token
-    const cc = await postToken(request, {
-      grant_type: "client_credentials",
-      ...(await appAssertion(app)),
-    });
+    const assertion = await appAssertion(app);
+    const cc = await postToken(request, { grant_type: "client_credentials", ...assertion });
     expect(cc).toEqual({
       status: 200,
       body: {
@@ -2027,6 +2064,16 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       },
     });
     const appToken = cc.body.access_token as string;
+
+    // Each assertion authenticates exactly one token request: a replay is refused
+    expect(await postToken(request, { grant_type: "client_credentials", ...assertion })).toEqual({
+      status: 401,
+      body: {
+        error: "invalid_client",
+        error_description:
+          "client_assertion has already been used (sign a fresh assertion with a new jti per request)",
+      },
+    });
 
     // App tokens are for Bouncer's own API: no RFC 8707 resource, and never without an assertion
     expect(
@@ -2142,6 +2189,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       await expect(app.client.listOrgs({ actSub: "usr_unknown" })).rejects.toMatchObject(
         invalidActSub,
       );
+
       // The same user's pairwise sub for another app is unknown here
       expect(memberOnOther.user.sub).not.toBe(memberAuth.user.sub);
       await expect(
@@ -2214,12 +2262,24 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     expect(deviceAuth.claims.client_auth).toBe("none");
     const webAuth = await signInToApp(page, toggled);
 
+    // A web app that signs its exchange stays confidential even with a loopback redirect: its
+    // refresh token cannot later be redeemed without the app's key.
+    const signedLoopback = await authorizeInBrowser(page, toggled.client, listener, {
+      redirectUri: `${listener.origin}/callback`,
+    });
+    const signedAuth = await toggled.client.exchangeCode(signedLoopback);
+    expect(signedAuth.claims).not.toHaveProperty("client_auth");
+    await expect(cli.refresh({ refreshToken: signedAuth.refreshToken! })).rejects.toMatchObject({
+      status: 401,
+      code: "invalid_client",
+    });
+
     // 3) The app turns native clients off
     await toggled.rotate(policy);
     await expect(cli.refresh({ refreshToken: deviceAuth.refreshToken! })).rejects.toMatchObject({
       status: 400,
       code: "unauthorized_client",
-      message: `Native clients are no longer enabled for ${toggled.origin}`,
+      message: `Native clients are not enabled for ${toggled.origin} (set native_clients: true in its policy)`,
     });
     await expectNativeRefused(toggled);
 
@@ -2227,5 +2287,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     const webRefreshed = await toggled.client.refresh({ refreshToken: webAuth.refreshToken! });
     expect(webRefreshed.user.sub).toBe(deviceAuth.user.sub);
     expect(webRefreshed.claims).not.toHaveProperty("client_auth");
+    // A refresh is not a new sign-in: auth_time stays when the user actually authenticated
+    expect(webRefreshed.claims.auth_time).toBe(webAuth.claims.auth_time);
   });
 });

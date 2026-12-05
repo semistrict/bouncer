@@ -1,14 +1,16 @@
 import type { AppRecord, OAuthClientRecord, UserProfileRecord } from "@/do";
 import { meetsMinAge } from "./age";
-import { AppManifestError, loadAppManifest, tryLoadAppManifest } from "./app-manifest";
+import { AppManifestError, loadAppManifest, loadOptionalAppManifest } from "./app-manifest";
 import { type AppPolicy, DEFAULT_APP_POLICY } from "./app-policy";
 import { issueAppToken } from "./app-token";
 import {
+  type ManifestRequirement,
   UNBOUND_CLIENTS_ORIGIN,
   appDisplayName,
   evaluateAccess,
   getAppForOrigin,
   getAppPolicy,
+  isCanonicalApp,
 } from "./apps";
 import { authenticateOriginClient } from "./client-assertion";
 import {
@@ -43,11 +45,12 @@ import {
   redirectUriMatchesRegistered,
   resourceMatchesAllowed,
 } from "./oauth-clients";
+import { mayIssueIdToken, resolveRequestedOrg } from "./grant-rules";
 import { OAuthError } from "./oauth-error";
 import { resolveOrgClaimsForToken } from "./orgs";
 import { resolvePermissionsForRoles } from "./policy";
 
-export { OAuthError };
+export { OAuthError, resolveRequestedOrg };
 
 export const AUTH_CODE_TTL_MS = 120 * 1000; // 2 minutes
 export const ACCESS_TOKEN_TTL_SEC = 3600; // 1 hour
@@ -212,31 +215,96 @@ function toOAuthClientError(err: unknown): never {
   throw err;
 }
 
-/** The app and policy for an origin whose bouncer.json is required (client or resource origin). */
+function manifestOAuthError(err: unknown, errorCode: "invalid_client" | "invalid_target"): never {
+  if (err instanceof AppManifestError) {
+    throw new OAuthError(errorCode, err.message, errorCode === "invalid_client" ? 401 : 400);
+  }
+  throw err;
+}
+
+/**
+ * The app and policy for an origin whose bouncer.json is required (an origin client or an
+ * RFC 8707 resource). The app is provisioned only after the manifest proved usable, so requests
+ * naming arbitrary origins never create apps.
+ */
 async function loadOriginApp(
   origin: string,
   errorCode: "invalid_client" | "invalid_target",
 ): Promise<{ app: AppRecord; policy: AppPolicy }> {
+  let policy: AppPolicy;
   try {
-    const [manifest, app] = await Promise.all([loadAppManifest(origin), getAppForOrigin(origin)]);
-    return { app, policy: manifest.policy };
+    policy = (await loadAppManifest(origin)).policy;
   } catch (err) {
-    if (err instanceof AppManifestError) {
-      throw new OAuthError(errorCode, err.message, errorCode === "invalid_client" ? 401 : 400);
-    }
-    throw err;
+    manifestOAuthError(err, errorCode);
+  }
+  return { app: await getAppForOrigin(origin), policy };
+}
+
+/** The client's own origin: an origin client_id, or a CIMD client's URL origin; else null. */
+function clientOwnOrigin(clientId: string): string | null {
+  const originInfo = parseOriginClientId(clientId);
+  if (originInfo) return originInfo.origin;
+  return isCimdClientId(clientId) ? new URL(clientId).origin : null;
+}
+
+/** How a grant's app policy must be loaded: optional only for a CIMD client's own origin. */
+function grantManifestRequirement(
+  clientId: string,
+  app: AppRecord,
+  resource: string | null,
+): ManifestRequirement {
+  return !resource && isCimdClientId(clientId) && new URL(clientId).origin === app.origin
+    ? "optional"
+    : "required";
+}
+
+/** The policy of the app a grant is bound to; its bouncer.json must still be usable. */
+export async function requireAppPolicy(
+  app: AppRecord,
+  requirement: ManifestRequirement = "required",
+): Promise<AppPolicy> {
+  try {
+    return await getAppPolicy(app, requirement);
+  } catch (err) {
+    manifestOAuthError(err, "invalid_client");
   }
 }
 
-/** The policy of an app already bound to a grant; its bouncer.json must still be usable. */
-export async function requireAppPolicy(app: AppRecord): Promise<AppPolicy> {
+/**
+ * The app a grant (code or refresh token) is bound to, still canonical for its origin. Grants
+ * bound to a legacy per-policy app of an origin are refused: they would carry its roles.
+ */
+async function requireGrantApp(appId: string): Promise<AppRecord> {
+  const app = await getAppStub(appId).getConfig();
+  if (!app) {
+    throw new OAuthError("invalid_grant", "App no longer exists");
+  }
+  if (!(await isCanonicalApp(app))) {
+    throw new OAuthError(
+      "invalid_grant",
+      "This sign-in predates the app's /.well-known/bouncer.json — sign in again",
+    );
+  }
+  return app;
+}
+
+/**
+ * Public native clients (loopback redirects, device login) act for the origin named by their
+ * client_id, so that origin's own policy must enable them, at every redemption and refresh,
+ * regardless of which resource the token is for.
+ */
+async function requireNativeClientsEnabled(clientOrigin: string): Promise<void> {
+  let enabled: boolean;
   try {
-    return await getAppPolicy(app);
+    enabled = (await loadAppManifest(clientOrigin)).policy.nativeClients;
   } catch (err) {
-    if (err instanceof AppManifestError) {
-      throw new OAuthError("invalid_client", err.message, 401);
-    }
-    throw err;
+    manifestOAuthError(err, "invalid_client");
+  }
+  if (!enabled) {
+    throw new OAuthError(
+      "unauthorized_client",
+      `Native clients are not enabled for ${clientOrigin} (set native_clients: true in its policy)`,
+    );
   }
 }
 
@@ -343,12 +411,22 @@ export async function resolveOidcClient(
     // With a resource, the resource's app (and its published policy) is the target. Without
     // one, the client signs users into its own origin's app, under its policy if it has one.
     const cimdOrigin = new URL(trimmedClientId).origin;
-    const target = resourceOrigin
-      ? await loadOriginApp(resourceOrigin, "invalid_target")
-      : {
-          app: await getAppForOrigin(cimdOrigin),
-          policy: (await tryLoadAppManifest(cimdOrigin))?.policy ?? DEFAULT_APP_POLICY,
-        };
+    let target: { app: AppRecord; policy: AppPolicy };
+    if (resourceOrigin) {
+      target = await loadOriginApp(resourceOrigin, "invalid_target");
+    } else {
+      let manifest;
+      try {
+        manifest = await loadOptionalAppManifest(cimdOrigin);
+      } catch (err) {
+        manifestOAuthError(err, "invalid_client");
+      }
+      // The metadata document is verified, so provisioning its origin's app is safe.
+      target = {
+        app: await getAppForOrigin(cimdOrigin),
+        policy: manifest?.policy ?? DEFAULT_APP_POLICY,
+      };
+    }
 
     return {
       clientId: trimmedClientId,
@@ -501,6 +579,8 @@ export async function issueAuthorizationCode(params: {
     codeChallenge: params.codeChallenge,
     codeChallengeMethod: params.codeChallengeMethod,
     authTime: params.authTimeSec,
+    // Approving an app that requests names means sharing them (the consent screen asked).
+    shareName: params.client.policy.requestName,
     rememberMe: params.rememberMe,
     expiresAt: Date.now() + AUTH_CODE_TTL_MS,
     consumedAt: null,
@@ -540,8 +620,14 @@ async function mintTokens(params: {
   issueRefreshForResource?: boolean;
   /** Issued to a public native client of an origin app (`client_auth: "none"`). */
   publicClient: boolean;
+  /**
+   * The user agreed, when this grant was authorized, to share their name with the app. Names are
+   * disclosed only with that consent and only while the policy still requests them.
+   */
+  shareName: boolean;
   user: UserProfileRecord;
   scope: string;
+  /** When the user originally authenticated; carried across refreshes. */
   authTime: number;
   nonce?: string | null;
 }): Promise<TokenResponsePayload> {
@@ -567,10 +653,10 @@ async function mintTokens(params: {
       );
     }
   }
-  if (policy.requestName && (!user.firstName?.trim() || !user.lastName?.trim())) {
+  if (policy.requestName && (!params.shareName || !user.firstName?.trim() || !user.lastName?.trim())) {
     throw new OAuthError(
       "interaction_required",
-      "First and last name consent is required — please sign in again",
+      "User consent is required to share first and last name — please sign in again",
       403,
     );
   }
@@ -642,10 +728,11 @@ async function mintTokens(params: {
   }
 
   const scopes = new Set(params.scope.split(/\s+/).filter(Boolean));
-  const sharedName = policy.requestName ? fullName(user) : null;
+  // Checked above: requestName implies consent and both names.
+  const sharedName = policy.requestName && params.shareName ? fullName(user) : null;
 
   let idToken: string | undefined;
-  if (scopes.has("openid")) {
+  if (scopes.has("openid") && mayIssueIdToken(clientOwnOrigin(params.clientId), normalizedResource)) {
     const claims: Record<string, unknown> = {
       iss: issuer,
       sub,
@@ -701,11 +788,10 @@ async function mintTokens(params: {
       claims.org_id = orgId;
       claims.org_name = orgName;
     }
-    const resolvedFullName = fullName(user);
-    if (resolvedFullName) claims.name = resolvedFullName;
     if (sharedName && user.firstName && user.lastName) {
       claims.given_name = user.firstName;
       claims.family_name = user.lastName;
+      claims.name = sharedName;
     }
     if (username) claims.preferred_username = username;
     rawAccessToken = await signJwt(claims, signingKey.privateJwk, "at+jwt");
@@ -722,6 +808,7 @@ async function mintTokens(params: {
       orgId,
       resource: normalizedResource,
       grantType: params.grantType,
+      shareName: Boolean(sharedName),
       userId: user.id,
       scope: params.scope,
       expiresAt: now + ACCESS_TOKEN_TTL_SEC * 1000,
@@ -748,7 +835,8 @@ async function mintTokens(params: {
         orgId,
         resource: normalizedResource,
         publicClient: params.publicClient,
-        nameConsent: policy.requestName,
+        nameConsent: params.shareName,
+        authTime: params.authTime,
         scope: params.scope,
         expiresAt: refreshExpiresAt,
         createdAt: now,
@@ -777,16 +865,17 @@ async function mintTokens(params: {
 /**
  * Authenticates the client presenting a grant issued to `grantClientId`:
  * registered clients by secret, origin apps by client assertion (unless the grant went to a
- * public native client), CIMD clients by re-validating their metadata document.
+ * public native client that sent none), CIMD clients by re-validating their metadata document.
+ * Returns whether the origin app proved itself with a client assertion.
  */
 async function authenticateGrantClient(params: {
   request: Request;
   grantClientId: string;
   clientAuth: ExtractedClientAuth;
-  /** The grant was issued to a public native client of an origin app. */
+  /** The grant may be redeemed by a public native client of an origin app. */
   publicClient: boolean;
   registered: OAuthClientRecord | null;
-}): Promise<void> {
+}): Promise<{ assertedOrigin: boolean }> {
   if (params.clientAuth.clientId && params.clientAuth.clientId !== params.grantClientId) {
     throw new OAuthError("invalid_grant", "client_id does not match the grant");
   }
@@ -796,11 +885,13 @@ async function authenticateGrantClient(params: {
     } catch (err) {
       toOAuthClientError(err);
     }
-    return;
+    return { assertedOrigin: false };
   }
   const originInfo = parseOriginClientId(params.grantClientId);
   if (originInfo) {
-    if (params.publicClient && params.clientAuth.authMethod === "none") return;
+    if (params.publicClient && params.clientAuth.authMethod === "none") {
+      return { assertedOrigin: false };
+    }
     if (params.clientAuth.authMethod !== "private_key_jwt" && params.clientAuth.authMethod !== "none") {
       throw new OAuthError(
         "invalid_client",
@@ -813,7 +904,7 @@ async function authenticateGrantClient(params: {
       clientAssertion: params.clientAuth.clientAssertion,
       issuer: getIssuer(params.request),
     });
-    return;
+    return { assertedOrigin: true };
   }
   if (isCimdClientId(params.grantClientId)) {
     // Re-verify the CIMD client (cached) on token exchange per the MCP spec.
@@ -825,7 +916,7 @@ async function authenticateGrantClient(params: {
       }
       throw new OAuthError("invalid_client", "Failed to validate client metadata document", 401);
     }
-    return;
+    return { assertedOrigin: false };
   }
   throw new OAuthError("invalid_client", "Unknown client", 401);
 }
@@ -885,15 +976,23 @@ export async function exchangeAuthorizationCode(params: {
   }
 
   const originInfo = parseOriginClientId(codeRow.clientId);
-  const publicClient = Boolean(originInfo && isNativeRedirect(originInfo.origin, codeRow.redirectUri));
+  const nativeRedirect = Boolean(
+    originInfo && isNativeRedirect(originInfo.origin, codeRow.redirectUri),
+  );
   const registered = originInfo ? null : await registry.getOAuthClient(codeRow.clientId);
-  await authenticateGrantClient({
+  const { assertedOrigin } = await authenticateGrantClient({
     request: params.request,
     grantClientId: codeRow.clientId,
     clientAuth: params.clientAuth,
-    publicClient,
+    publicClient: nativeRedirect,
     registered,
   });
+  // Public means "the exchange did not authenticate the client": a web app that signed its
+  // exchange stays confidential even with a loopback redirect.
+  const publicClient = nativeRedirect && !assertedOrigin;
+  if (publicClient && originInfo) {
+    await requireNativeClientsEnabled(originInfo.origin);
+  }
 
   if (!codeRow.codeChallenge || !params.codeVerifier) {
     throw new OAuthError("invalid_grant", "PKCE code_verifier is required");
@@ -902,24 +1001,23 @@ export async function exchangeAuthorizationCode(params: {
     throw new OAuthError("invalid_grant", "Invalid PKCE code_verifier");
   }
 
-  const app = await getAppStub(codeRow.appId).getConfig();
-  if (!app) {
-    throw new OAuthError("invalid_grant", "App no longer exists");
-  }
+  const app = await requireGrantApp(codeRow.appId);
   const resource = resolveRequestedResource({
     requested: params.resource,
     granted: codeRow.resource ?? null,
     appOrigin: app.origin,
   });
+  // Resolve the policy the same way authorization did, before using up the code.
+  const policy = await requireAppPolicy(
+    app,
+    grantManifestRequirement(codeRow.clientId, app, resource),
+  );
 
   if (!(await registry.consumeAuthCode(codeHash))) {
     throw new OAuthError("invalid_grant", "Authorization code has already been used");
   }
 
-  const [user, policy] = await Promise.all([
-    getUserStub(codeRow.userId).getProfile(),
-    requireAppPolicy(app),
-  ]);
+  const user = await getUserStub(codeRow.userId).getProfile();
   if (!user) {
     throw new OAuthError("invalid_grant", "User not found");
   }
@@ -937,6 +1035,7 @@ export async function exchangeAuthorizationCode(params: {
       ? registered.grantTypes.includes("refresh_token")
       : isCimdClientId(codeRow.clientId),
     publicClient,
+    shareName: codeRow.shareName,
     user,
     scope: codeRow.scope,
     authTime: codeRow.authTime,
@@ -973,9 +1072,17 @@ export async function exchangeRefreshToken(params: {
   if (!record) {
     throw new OAuthError("invalid_grant", "Refresh token is invalid or expired");
   }
-  const registered = parseOriginClientId(record.clientId)
-    ? null
-    : await registry.getOAuthClient(record.clientId);
+  if (record.authTime === null) {
+    // Issued before apps published bouncer.json: nothing records whether it went to a public
+    // or a confidential client, so it cannot be refreshed safely either way.
+    throw new OAuthError(
+      "invalid_grant",
+      "This sign-in predates the app's /.well-known/bouncer.json — sign in again",
+    );
+  }
+  const authTime = record.authTime;
+  const recordOrigin = parseOriginClientId(record.clientId);
+  const registered = recordOrigin ? null : await registry.getOAuthClient(record.clientId);
   if (registered && !registered.grantTypes.includes("refresh_token")) {
     throw new OAuthError("unauthorized_client", "Client is not authorized for refresh_token grant");
   }
@@ -987,32 +1094,25 @@ export async function exchangeRefreshToken(params: {
     registered,
   });
 
-  const [user, app] = await Promise.all([
-    userStub.getProfile(),
-    getAppStub(record.appId).getConfig(),
-  ]);
-  if (!user || !app) {
-    throw new OAuthError("invalid_grant", "Account or app no longer exists");
+  if (record.publicClient && recordOrigin) {
+    await requireNativeClientsEnabled(recordOrigin.origin);
   }
-  const policy = await requireAppPolicy(app);
-  if (record.publicClient && !policy.nativeClients) {
-    throw new OAuthError(
-      "unauthorized_client",
-      `Native clients are no longer enabled for ${app.origin}`,
-    );
-  }
-  if (policy.requestName && !record.nameConsent) {
-    throw new OAuthError(
-      "interaction_required",
-      "User consent is required to share first and last name — please sign in again",
-      403,
-    );
+  // Org-bound clients stay in their org, whatever the refresh asks for.
+  const requestedOrgId = resolveRequestedOrg(params.organizationId, registered?.orgId);
+
+  const [user, app] = await Promise.all([userStub.getProfile(), requireGrantApp(record.appId)]);
+  if (!user) {
+    throw new OAuthError("invalid_grant", "Account no longer exists");
   }
   const resource = resolveRequestedResource({
     requested: params.resource,
     granted: record.resource ?? null,
     appOrigin: app.origin,
   });
+  const policy = await requireAppPolicy(
+    app,
+    grantManifestRequirement(record.clientId, app, resource),
+  );
 
   const consumed = await userStub.consumeRefreshToken(tokenHash, record.clientId);
   if (!consumed.ok) {
@@ -1022,8 +1122,6 @@ export async function exchangeRefreshToken(params: {
 
   // WorkOS-style org switching & context memory: an explicit organization_id switches the
   // active org; omitting it keeps the last one.
-  const requestedOrgId = params.organizationId?.trim() || null;
-
   return mintTokens({
     request: params.request,
     clientId: record.clientId,
@@ -1037,9 +1135,10 @@ export async function exchangeRefreshToken(params: {
       ? registered.grantTypes.includes("refresh_token")
       : isCimdClientId(record.clientId),
     publicClient: record.publicClient,
+    shareName: record.nameConsent,
     user,
     scope: record.scope,
-    authTime: Math.floor(now / 1000),
+    authTime,
   });
 }
 
@@ -1083,8 +1182,7 @@ export async function exchangeClientCredentials(params: {
       clientAssertion: params.clientAuth.clientAssertion,
       issuer: getIssuer(params.request),
     });
-    const app = await getAppForOrigin(originInfo.origin);
-    return issueAppToken({ app, kid: authenticated.kid });
+    return issueAppToken({ app: authenticated.app, kid: authenticated.kid });
   }
 
   const registry = getRegistryStub();
@@ -1121,22 +1219,23 @@ export async function exchangeClientCredentials(params: {
     if (!normalized) {
       throw new OAuthError("invalid_target", "Invalid RFC 8707 resource URI");
     }
-    if (client.allowedResources.length > 0) {
-      if (!resourceMatchesAllowed(normalized, client.allowedResources)) {
-        throw new OAuthError(
-          "invalid_target",
-          "Requested resource is not in this client's allowed_resources",
-        );
-      }
-    } else if (new URL(normalized).origin !== app.origin) {
+    if (client.allowedResources.length > 0 && !resourceMatchesAllowed(normalized, client.allowedResources)) {
       throw new OAuthError(
         "invalid_target",
-        "Requested resource origin does not match this client's app origin",
+        "Requested resource is not in this client's allowed_resources",
       );
     }
     audience = normalized;
   } else {
     audience = client.allowedResources[0] ?? app.origin;
+  }
+  // An app's agents only ever get tokens for the app's own origin: it cannot speak for another
+  // service's permissions (allowed_resources registered earlier may predate this rule).
+  if (new URL(audience).origin !== app.origin) {
+    throw new OAuthError(
+      "invalid_target",
+      `Agent tokens are only issued for resources on ${app.origin}`,
+    );
   }
 
   let grantedScopes: string[];
@@ -1335,6 +1434,7 @@ export async function startDeviceAuthorization(params: {
     status: "pending",
     userId: null,
     authTime: null,
+    shareName: false,
     expiresAt: now + DEVICE_CODE_TTL_MS,
     createdAt: now,
   });
@@ -1391,12 +1491,16 @@ export async function exchangeDeviceCode(params: {
     throw new OAuthError("invalid_grant", "Device code has already been used");
   }
 
+  const deviceOrigin = parseOriginClientId(row.clientId);
+  if (deviceOrigin) {
+    await requireNativeClientsEnabled(deviceOrigin.origin);
+  }
   const [user, app] = await Promise.all([
     getUserStub(row.userId).getProfile(),
-    getAppStub(row.appId).getConfig(),
+    requireGrantApp(row.appId),
   ]);
-  if (!user || !app) {
-    throw new OAuthError("invalid_grant", "Account or app no longer exists");
+  if (!user) {
+    throw new OAuthError("invalid_grant", "Account no longer exists");
   }
 
   return mintTokens({
@@ -1407,7 +1511,8 @@ export async function exchangeDeviceCode(params: {
     orgId: row.orgId,
     resource: row.resource ?? null,
     grantType: "device_code",
-    publicClient: parseOriginClientId(row.clientId) !== null,
+    publicClient: deviceOrigin !== null,
+    shareName: row.shareName,
     user,
     scope: row.scope,
     authTime: row.authTime ?? Math.floor(now / 1000),
@@ -1460,7 +1565,8 @@ export async function resolveUserInfoFromAccessToken(
   if (!access.allowed && !access.passthroughWaitlisted) return null;
 
   const extraClaims: Partial<UserInfoClaims> = {};
-  if (policy.requestName && user.firstName && user.lastName) {
+  // Names only with the consent this token's grant carried, and only while still requested.
+  if (row.shareName && policy.requestName && user.firstName && user.lastName) {
     extraClaims.given_name = user.firstName;
     extraClaims.family_name = user.lastName;
     extraClaims.name = `${user.firstName} ${user.lastName}`;

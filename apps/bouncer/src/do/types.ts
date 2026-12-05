@@ -156,8 +156,10 @@ export interface RefreshTokenRecord {
   resource?: string | null;
   /** Issued to a public native client of an origin app (refresh needs no client authentication). */
   publicClient: boolean;
-  /** The user consented to share their name with the app when this token was issued. */
+  /** The user agreed, at the original authorization, to share their name with the app. */
   nameConsent: boolean;
+  /** When the user originally authenticated (seconds); null on pre-migration tokens. */
+  authTime: number | null;
   scope: string;
   expiresAt: number;
   createdAt: number;
@@ -191,6 +193,8 @@ export interface AuthCodeRecord {
   codeChallenge: string | null;
   codeChallengeMethod: string | null;
   authTime: number;
+  /** The user agreed at authorization to share their name with the app. */
+  shareName: boolean;
   rememberMe: boolean;
   expiresAt: number;
   consumedAt: number | null;
@@ -203,6 +207,8 @@ export interface AccessTokenRecord {
   orgId: string | null;
   resource?: string | null;
   grantType?: string | null;
+  /** The grant this token came from included consent to share the user's name. */
+  shareName: boolean;
   userId: string;
   scope: string;
   expiresAt: number;
@@ -221,6 +227,8 @@ export interface DeviceCodeRecord {
   status: string;
   userId: string | null;
   authTime: number | null;
+  /** Set at approval: the user agreed to share their name with the app. */
+  shareName: boolean;
   expiresAt: number;
   createdAt: number;
 }

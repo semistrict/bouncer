@@ -1,0 +1,140 @@
+import { describe, expect, it } from "vitest";
+import type { AppManifestDocument, ManifestFetchResult } from "./app-manifest-core";
+import {
+  type ManifestKvEntry,
+  type ManifestOutcome,
+  ManifestStore,
+  type ManifestStoreDeps,
+} from "./app-manifest-store";
+import { DEFAULT_APP_POLICY } from "./app-policy";
+
+const ORIGIN = "https://app.example.com";
+
+function doc(...kids: string[]): AppManifestDocument {
+  return {
+    origin: ORIGIN,
+    keys: kids.map((kid) => ({ kid, alg: "ML-DSA-65" as const, public_key: `pk-${kid}` })),
+    sealedPolicy: null,
+  };
+}
+
+/** A store over in-memory fakes, recording every fetch and KV write. */
+function harness(options: {
+  fetches: ManifestFetchResult[];
+  open?: (d: AppManifestDocument) => Promise<ManifestOutcome>;
+  kvPut?: (entry: ManifestKvEntry) => Promise<void>;
+  kvGet?: () => Promise<ManifestKvEntry | null>;
+}) {
+  const fetched: string[] = [];
+  const kvWrites: ManifestKvEntry[] = [];
+  const pending: Promise<unknown>[] = [];
+  let now = 1_000_000;
+  const kv = new Map<string, ManifestKvEntry>();
+  const deps: ManifestStoreDeps = {
+    fetchDocument: async (origin) => {
+      fetched.push(origin);
+      const next = options.fetches.shift();
+      if (!next) throw new Error("unexpected fetch");
+      return next;
+    },
+    open:
+      options.open ??
+      (async (d) => ({ ok: true, manifest: { origin: d.origin, keys: d.keys, policy: DEFAULT_APP_POLICY } })),
+    kvGet: options.kvGet ?? (async () => kv.get(ORIGIN) ?? null),
+    kvPut: async (_origin, entry) => {
+      kvWrites.push(entry);
+      if (options.kvPut) await options.kvPut(entry);
+      kv.set(ORIGIN, entry);
+    },
+    kvClaimRefresh: async () => true,
+    background: (work) => {
+      pending.push(work);
+    },
+    now: () => now,
+  };
+  return {
+    store: new ManifestStore(deps),
+    fetched,
+    kvWrites,
+    settle: () => Promise.all(pending),
+    advance: (ms: number) => {
+      now += ms;
+    },
+  };
+}
+
+describe("ManifestStore", () => {
+  it("fetches an unavailable origin once per key lookup and remembers the failure", async () => {
+    const h = harness({ fetches: [{ ok: false, error: "returned HTTP 404", ttlSec: 60 }] });
+    expect(await h.store.findKey(ORIGIN, "pq_1")).toBeNull();
+    expect(await h.store.findKey(ORIGIN, "pq_1")).toBeNull();
+    expect(h.fetched).toEqual([ORIGIN]);
+  });
+
+  it("re-fetches live for an unknown kid only when a cached, valid manifest lacks it", async () => {
+    const h = harness({
+      fetches: [
+        { ok: true, doc: doc("pq_old"), ttlSec: 300 },
+        { ok: true, doc: doc("pq_old", "pq_new"), ttlSec: 300 },
+      ],
+    });
+    // First lookup fetches live: a kid missing from a fresh document is not re-fetched again.
+    expect(await h.store.findKey(ORIGIN, "pq_new")).toBeNull();
+    expect(h.fetched).toEqual([ORIGIN]);
+    // From cache, the missing kid triggers one forced re-fetch that finds the rotated key.
+    const found = await h.store.findKey(ORIGIN, "pq_new");
+    expect(found?.key.kid).toBe("pq_new");
+    expect(h.fetched).toEqual([ORIGIN, ORIGIN]);
+    // The forced re-fetch is limited to once a minute.
+    expect(await h.store.findKey(ORIGIN, "pq_unknown")).toBeNull();
+    expect(h.fetched).toEqual([ORIGIN, ORIGIN]);
+  });
+
+  it("stores in KV only documents whose policy opened; others become 60 s failures", async () => {
+    const h = harness({
+      fetches: [{ ok: true, doc: doc("pq_1"), ttlSec: 300 }],
+      open: async () => ({ ok: false, error: "policy cannot be decrypted for this origin" }),
+    });
+    expect(await h.store.load(ORIGIN)).toEqual({
+      ok: false,
+      error: "policy cannot be decrypted for this origin",
+    });
+    await h.settle();
+    expect(h.kvWrites).toEqual([
+      { ok: false, error: "policy cannot be decrypted for this origin", expiresAt: 1_000_000 + 60_000 },
+    ]);
+  });
+
+  it("shares one load between concurrent cold misses", async () => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const h = harness({
+      fetches: [{ ok: true, doc: doc("pq_1"), ttlSec: 300 }],
+      kvGet: async () => {
+        await gate;
+        return null;
+      },
+    });
+    const loads = [h.store.load(ORIGIN), h.store.load(ORIGIN), h.store.findKey(ORIGIN, "pq_1")];
+    release();
+    const [a, b, c] = await Promise.all(loads);
+    expect(h.fetched).toEqual([ORIGIN]);
+    expect(a).toEqual(b);
+    expect((c as { key: { kid: string } }).key.kid).toBe("pq_1");
+  });
+
+  it("never fails a lookup because a KV write failed", async () => {
+    const h = harness({
+      fetches: [{ ok: true, doc: doc("pq_1"), ttlSec: 300 }],
+      kvPut: async () => {
+        throw new Error("KV PUT failed: 429 Too Many Requests");
+      },
+    });
+    const outcome = await h.store.load(ORIGIN);
+    expect(outcome.ok).toBe(true);
+    await h.settle();
+    expect(h.kvWrites.length).toBe(1);
+  });
+});

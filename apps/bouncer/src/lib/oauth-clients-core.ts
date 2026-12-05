@@ -699,3 +699,28 @@ export function extractClientAuth(
     authMethod: "none",
   };
 }
+
+/**
+ * Validates a static client's `allowed_resources`: each must be a resource on the app's own
+ * origin. An app speaks only for itself; it cannot mint agent tokens for another service.
+ */
+export function validateStaticAllowedResources(resources: string[], appOrigin: string): string[] {
+  const out: string[] = [];
+  for (const raw of resources) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const normalized = normalizeResourceUri(trimmed);
+    if (!normalized) {
+      throw new OAuthClientError("invalid_request", `Invalid resource URI: "${trimmed}"`, 400);
+    }
+    if (new URL(normalized).origin !== appOrigin) {
+      throw new OAuthClientError(
+        "invalid_request",
+        `allowed_resources must be on the app's own origin (${appOrigin}): "${trimmed}"`,
+        400,
+      );
+    }
+    if (!out.includes(normalized)) out.push(normalized);
+  }
+  return out;
+}
