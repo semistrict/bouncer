@@ -524,6 +524,12 @@ describe("device login proxy", () => {
       user: null,
       setCookie: [],
     });
+    // A bad query token says nothing about the browser's cookie: it is not cleared
+    expect(
+      await client.getSession(get("/ws?session_token=bws1.forged", { Cookie: "__Host-bouncer_session=whatever" }), {
+        allowQueryToken: true,
+      }),
+    ).toEqual({ user: null, setCookie: [] });
     vi.setSystemTime(NOW + 300_000);
     expect(await client.getSession(get("/", bearer))).toEqual({ user: null, setCookie: [] });
   });
@@ -642,16 +648,19 @@ describe("resource servers", () => {
     });
     expect(await challenge(verify("not.a.jwt"))).toEqual({
       status: 401,
-      header: expect.stringMatching(
-        new RegExp(`^Bearer error="invalid_token", error_description=".+", resource_metadata="${metadataUrl}"$`),
-      ),
+      header: `Bearer error="invalid_token", error_description="The access token is invalid or expired", resource_metadata="${metadataUrl}"`,
+      cors: "WWW-Authenticate",
+    });
+    // A token whose header quotes characters no HTTP header may carry still gets a clean 401
+    const hostileHeader = base64UrlEncode(new TextEncoder().encode(JSON.stringify({ alg: "x\n\u20ac", typ: "at+jwt" })));
+    expect(await challenge(verify(`${hostileHeader}.e30.c2ln`))).toEqual({
+      status: 401,
+      header: `Bearer error="invalid_token", error_description="The access token is invalid or expired", resource_metadata="${metadataUrl}"`,
       cors: "WWW-Authenticate",
     });
     expect(await challenge(verify(await accessToken({}), ["mcp:write"]))).toEqual({
       status: 403,
-      header: expect.stringMatching(
-        /^Bearer error="insufficient_scope", error_description=".+", scope="mcp:write", resource_metadata=/,
-      ),
+      header: `Bearer error="insufficient_scope", error_description="The access token lacks a required scope", scope="mcp:write", resource_metadata="${metadataUrl}"`,
       cors: "WWW-Authenticate",
     });
     expect(await challenge(verify(await accessToken({ waitlisted: true })))).toEqual({

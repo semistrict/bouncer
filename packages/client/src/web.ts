@@ -355,17 +355,26 @@ export class BouncerWeb {
     return now < session.verifiedAt + this.refreshAfterSec && now < session.claimsExp;
   }
 
-  private async readSession(request: Request, options: GetSessionOptions): Promise<SessionSource | null> {
+  /**
+   * The request's session: a token-mode session if it presents one (header, or query with
+   * `allowQueryToken`), else the cookie. `badCookie` says the cookie itself was presented and
+   * did not open, the only case in which clearing it is right: a bad token says nothing about it.
+   */
+  private async readSession(
+    request: Request,
+    options: GetSessionOptions,
+  ): Promise<{ source: SessionSource | null; badCookie: boolean }> {
     const token =
       bearerToken(request) ??
       (options.allowQueryToken ? new URL(request.url).searchParams.get(SESSION_QUERY_PARAM) : null);
     if (token?.startsWith(SEALED_PREFIX)) {
       const session = await this.sealer.open<SessionPayload>("session", token, nowSec());
-      return session ? { mode: "token", session } : null;
+      return { source: session ? { mode: "token", session } : null, badCookie: false };
     }
     const cookie = readCookie(request, this.sessionCookieName);
-    const session = cookie ? await this.sealer.open<SessionPayload>("session", cookie, nowSec()) : null;
-    return session ? { mode: "cookie", session } : null;
+    if (!cookie) return { source: null, badCookie: false };
+    const session = await this.sealer.open<SessionPayload>("session", cookie, nowSec());
+    return { source: session ? { mode: "cookie", session } : null, badCookie: !session };
   }
 
   /**
@@ -389,11 +398,8 @@ export class BouncerWeb {
   }
 
   async getSession(request: Request, options: GetSessionOptions & { refresh?: boolean } = {}): Promise<BouncerSessionResult> {
-    const hadCookie = readCookie(request, this.sessionCookieName) !== null;
-    const source = await this.readSession(request, options);
-    if (!source) {
-      return { user: null, setCookie: hadCookie && !bearerToken(request) ? [this.clearSessionCookie()] : [] };
-    }
+    const { source, badCookie } = await this.readSession(request, options);
+    if (!source) return { user: null, setCookie: badCookie ? [this.clearSessionCookie()] : [] };
     const { mode, session } = source;
     const now = nowSec();
     if (this.isFresh(session, now)) return { user: session.user, setCookie: [] };
@@ -438,7 +444,7 @@ export class BouncerWeb {
   }
 
   private async switchOrg(request: Request): Promise<Response> {
-    const source = await this.readSession(request, {});
+    const { source } = await this.readSession(request, {});
     if (source?.mode === "cookie" && !this.fromOwnPage(request, false)) return json({ error: "forbidden" }, 403);
     const fields = await readFields(request);
     const organizationId = fields.organization_id?.trim();
@@ -460,7 +466,7 @@ export class BouncerWeb {
   }
 
   private async logout(request: Request): Promise<Response> {
-    const source = await this.readSession(request, {});
+    const { source } = await this.readSession(request, {});
     // A browser sign-out clears the cookie and Bouncer's session, so it must come from the
     // origin's own pages even when no cookie came along (a cross-site POST leaves it out).
     if (source?.mode !== "token" && !this.fromOwnPage(request, request.method === "GET")) {
@@ -558,14 +564,25 @@ export class BouncerWeb {
 
   async verifyBearerRequest(request: Request, options: VerifyBearerRequestOptions): Promise<BearerRequestResult> {
     const metadata = this.metadataUrl(options.resource);
-    const deny = (status: 401 | 403, error: string | null, description: string | null, extra = ""): BearerRequestResult => {
+    // The challenge carries only fixed text: a verification error can quote the token itself,
+    // which may hold characters a header cannot (the JSON body gets the details instead).
+    const deny = (
+      status: 401 | 403,
+      error: string | null,
+      description: string | null,
+      extra = "",
+      detail?: string,
+    ): BearerRequestResult => {
       const params = [
         ...(error ? [`error=${quote(error)}`] : []),
         ...(description ? [`error_description=${quote(description)}`] : []),
         ...(extra ? [extra] : []),
         `resource_metadata=${quote(metadata)}`,
       ];
-      const res = json(error ? { error, ...(description ? { error_description: description } : {}) } : { error: "unauthorized" }, status, {
+      const body = error
+        ? { error, ...(description ? { error_description: detail ?? description } : {}) }
+        : { error: "unauthorized" };
+      const res = json(body, status, {
         "WWW-Authenticate": `Bearer ${params.join(", ")}`,
         "Access-Control-Allow-Origin": "*",
         "Access-Control-Expose-Headers": "WWW-Authenticate",
@@ -585,9 +602,9 @@ export class BouncerWeb {
       if (!(err instanceof BouncerError)) throw err;
       if (err.code === "insufficient_scope") {
         const scope = options.requiredScopes?.length ? `scope=${quote(options.requiredScopes.join(" "))}` : "";
-        return deny(403, "insufficient_scope", err.message, scope);
+        return deny(403, "insufficient_scope", "The access token lacks a required scope", scope, err.message);
       }
-      return deny(401, "invalid_token", err.message);
+      return deny(401, "invalid_token", "The access token is invalid or expired", "", err.message);
     }
     const user = claimsToUser(claims);
     if (user.waitlisted) return deny(403, "insufficient_scope", "The user is on the waitlist");
