@@ -3,6 +3,7 @@ name = "bouncer-client"
 version = "0.1.0"
 edition = "2024"
 description = "Rust client for Bouncer (bouncer.semistrict.com) passwordless OIDC, CLIs, and refresh tokens"
+license = "BSD-3-Clause"
 
 [dependencies]
 base64 = "0.22"

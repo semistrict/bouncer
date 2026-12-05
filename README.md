@@ -66,3 +66,7 @@ cd packages/client-go && go test ./...
 # Rust client tests
 cd packages/client-rust && cargo test
 ```
+
+## License
+
+BSD 3-Clause. See [LICENSE](LICENSE).
