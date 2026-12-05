@@ -977,6 +977,10 @@ export class BouncerClient {
     options: ManagementRequestOptions | undefined,
     body?: unknown,
   ): Promise<T> {
+    // An empty actSub (e.g. a missing session subject) must never fall back to acting as the app.
+    if (options?.actSub !== undefined && !options.actSub.trim()) {
+      throw new BouncerError("invalid_request", "actSub must be a non-empty pairwise sub");
+    }
     const serializedBody = body !== undefined ? JSON.stringify(body) : undefined;
     const send = (token: string) =>
       this.fetchImpl(`${this.issuer}${path}`, {
@@ -984,7 +988,7 @@ export class BouncerClient {
         headers: {
           Accept: "application/json",
           Authorization: `Bearer ${token}`,
-          ...(options?.actSub ? { [ACT_SUB_HEADER]: options.actSub } : {}),
+          ...(options?.actSub !== undefined ? { [ACT_SUB_HEADER]: options.actSub } : {}),
           ...(serializedBody !== undefined ? { "Content-Type": "application/json" } : {}),
         },
         ...(serializedBody !== undefined ? { body: serializedBody } : {}),

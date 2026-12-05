@@ -286,10 +286,11 @@ impl Management<'_> {
         path: &str,
         body: Option<&impl Serialize>,
     ) -> Result<String, BouncerError> {
-        if self.act_sub.is_some_and(str::is_empty) {
+        // An empty sub (e.g. a missing session subject) must never fall back to acting as the app.
+        if self.act_sub.is_some_and(|sub| sub.trim().is_empty()) {
             return Err(BouncerError::api(
                 "invalid_request",
-                "act_sub must not be empty",
+                "act_sub must be a non-empty pairwise sub",
             ));
         }
         let body = body.map(serde_json::to_vec).transpose()?;

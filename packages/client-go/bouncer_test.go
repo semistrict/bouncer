@@ -1169,3 +1169,34 @@ func TestUserFromClaimsAdminComesOnlyFromAppRole(t *testing.T) {
 		t.Fatalf("token without app_role = %+v, want AppRole member, IsAdmin false", noAppRole)
 	}
 }
+
+func TestActingUserRejectsBlankSubWithoutCallingBouncer(t *testing.T) {
+	const origin = "https://app.example.com"
+	f := newFakeBouncer(t, origin)
+	key := testOriginKey(t)
+	c := f.newClient(Options{OriginKey: &key})
+	f.api = func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected API call %s %s", r.Method, r.URL.Path)
+	}
+	for _, sub := range []string{"", "   "} {
+		_, err := c.ListOrgs(t.Context(), ActingUser(sub))
+		var be *Error
+		if !errors.As(err, &be) || be.Code != "invalid_request" || be.Description != "ActingUser needs a non-empty pairwise sub" {
+			t.Fatalf("ListOrgs(ActingUser(%q)) error = %v, want invalid_request", sub, err)
+		}
+	}
+}
+
+func TestPolicyKeepsRolesWithoutPermissionsAsEmptyLists(t *testing.T) {
+	policy, err := policyFromOptions(Options{Origin: "https://app.example.com", Roles: map[string][]string{"viewer": {}, "editor": nil}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"v":1,"roles":{"editor":[],"viewer":[]}}`; string(raw) != want {
+		t.Fatalf("policy JSON = %s, want %s", raw, want)
+	}
+}

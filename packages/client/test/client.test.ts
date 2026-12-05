@@ -425,6 +425,19 @@ describe("management API", () => {
     expect(tokenRequests(requests)).toHaveLength(1);
   });
 
+  it("rejects a blank actSub instead of acting as the app", async () => {
+    const { fetchImpl, requests } = managedBouncer({});
+    const client = isolatedClient({ issuer: ISSUER, origin: ORIGIN, originKey: { seed: SEED }, fetch: fetchImpl });
+
+    for (const actSub of ["", "   "]) {
+      await expect(client.listOrgs({ actSub })).rejects.toMatchObject({
+        code: "invalid_request",
+        message: "actSub must be a non-empty pairwise sub",
+      });
+    }
+    expect(requests).toEqual([]);
+  });
+
   it("retries once with a fresh app token after a 401", async () => {
     const { fetchImpl, requests } = managedBouncer({
       "GET /api/v1/orgs": (req) =>

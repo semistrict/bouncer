@@ -275,7 +275,8 @@ func policyFromOptions(opts Options) (Policy, error) {
 	if len(opts.Roles) > 0 {
 		roles = make(map[string][]string, len(opts.Roles))
 		for slug, perms := range opts.Roles {
-			roles[slug] = append([]string(nil), perms...)
+			// A role may grant no permissions: keep it [] on the wire, never null.
+			roles[slug] = append(make([]string, 0, len(perms)), perms...)
 		}
 	}
 	return Policy{

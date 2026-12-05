@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 )
 
@@ -104,13 +105,14 @@ const ActSubHeader = "Bouncer-Act-Sub"
 type CallOption func(*callOptions)
 
 type callOptions struct {
-	actSub string
+	actSub    string
+	hasActSub bool
 }
 
 // ActingUser makes a management call act for the user with this (pairwise) sub instead of as
 // the app itself. Bouncer then applies that user's memberships and roles.
 func ActingUser(sub string) CallOption {
-	return func(o *callOptions) { o.actSub = sub }
+	return func(o *callOptions) { o.actSub, o.hasActSub = sub, true }
 }
 
 // apiJSON calls the management API with the app token, retrying once with a fresh token on 401.
@@ -118,6 +120,10 @@ func (c *Client) apiJSON(ctx context.Context, method, path string, reqBody any, 
 	var co callOptions
 	for _, opt := range opts {
 		opt(&co)
+	}
+	// An empty sub (e.g. a missing session subject) must never fall back to acting as the app.
+	if co.hasActSub && strings.TrimSpace(co.actSub) == "" {
+		return &Error{Code: "invalid_request", Description: "ActingUser needs a non-empty pairwise sub"}
 	}
 	var body []byte
 	if reqBody != nil {
@@ -142,7 +148,7 @@ func (c *Client) apiJSON(ctx context.Context, method, path string, reqBody any, 
 		}
 		req.Header.Set("Authorization", "Bearer "+tok)
 		req.Header.Set("Accept", "application/json")
-		if co.actSub != "" {
+		if co.hasActSub {
 			req.Header.Set(ActSubHeader, co.actSub)
 		}
 		if body != nil {

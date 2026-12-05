@@ -332,3 +332,20 @@ async fn native_clients_cannot_act_as_the_app() {
     }
     assert!(server.requests().is_empty());
 }
+
+#[tokio::test]
+async fn a_blank_act_sub_is_rejected_instead_of_acting_as_the_app() {
+    let server =
+        MockServer::start(|req| panic!("unexpected request {} {}", req.method, req.path)).await;
+    let client = web_client(&server);
+
+    for sub in ["", "   "] {
+        let err = client.management(Some(sub)).list_orgs().await.unwrap_err();
+        assert_eq!(err.code(), Some("invalid_request"));
+        assert_eq!(
+            err.to_string(),
+            "bouncer (invalid_request): act_sub must be a non-empty pairwise sub"
+        );
+    }
+    assert!(server.requests().is_empty());
+}
