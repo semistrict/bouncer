@@ -1,0 +1,32 @@
+{
+  "description": "Policy sealed per docs/app-protocol.md. Every implementation must open `envelope` for `origin` with the ML-KEM-768 key derived from `bouncer_kem_seed` (64 bytes, d||z) and get `policy` back; opening it for any other origin must fail.",
+  "bouncer_kem_seed": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-Pw",
+  "bouncer_kem_kid": "kem_fixture",
+  "bouncer_kem_public_key": "KYqhDUI8jdoGnQK8WebN8DoJa4s9pMq5uAykoUkHZyzO8exPryNKC8W36dRz8rMTOzsmodF1y2engFkZaZwC92UxuZxfiRgHBLtMpFNcW4lyZ5xmCgfF5RS4cAnIYuuPUVdpXvs_xAqd72uBwcwCokmuTwlK0Nm9NIXBwcaAgFIKfIxjIDLO5zgVTlxRdsB9pWAkd2pDD-durPZlo_e4MhAiFbyC8Qk5yDVXBDNqj6wdgeS7BIWqXXx01rWbvlxelyoNi6xBG1W11VV81oChqPcbTrhrxIyaBQlzGlS9nXKQsnlj5DctybGZz9ysCwGs0opiOVES5MQ2SNYixIyCNNAUQOjMN2ySfyOlr8msBHTGYidOQkUlyFUuzjs_4mUW3pAbx9UVveiVWOYmyVyAuTNC-AEABPOebGyUhxxeNEyrOWbINfmpalmv0xxAKGs4scGnhHC6uUdRiTRFPOhnNqkZ8fWm1RCob1RU_DmAy1x2W9K9X3s2sUENZjXIzrR8TdoNdqKOrJOcccMCSASGbHFiZlhEIWPCwiEX5QrO_OY3iphWUjAqTvDCzgzHFrd5bitrLjd336GsPaJZoxtam1MPjLY4qBpirDAYSauvlacwG9owBokJv9t-Z9vMuzilVRolsaOg9oV0itV1PYiA8AFsYnSGFmOExVcf4jZZADZNA4MR4th12zZmhpMrXsYCQwo2noem71wzh4ZleCW9TAV6zrkj6wk15pBeY7TO1_gIV6dz3WSxUNJmEuqawSBS2yAXvxhDzLSzKBtpDccorfqFwAKBuOPAkoczX4VrT8KJL2mi9XkhraAZFMQJiGYtV3aWYqeGNRubZkk9q3lZTZht4hANZboP9OpYuBU40kpENaJY-sJUBKp_QfZYsThQZeFY3LYBFXMnIPQEWaqsFeQGlTqQrFKZfRzNBwBg78ZdueZTNURn-tVuxxPIbnVAxCOs8mafUvpvSsaIjYce8-hHwCmoqvu5LheySqB5sfQZumF1tEKvsRkJ1KVrcKAzWyhzkhiqfJNI4sPC8-s9FaQeZBfA3ZS_6yFBmzEae7E6GAu-gzIYqaaxdEfMhfIlhZWHpzB3BJrLz9RNDwJUOOFdFTgnDVhuG_gxkqlFnPY8DpcvhSl2eYMezxIVCYUcuDQPbxB7D6Gg79GzaoGJvAhcT1y3hOVT9BuRj4A5fOGVb3hb7jd8qaqL5pmK2jDCa3w9jGtVJUzJYgOyDEKu4KxOHrtAjkmp4_h50KsHhetwJUJdEwWiKZwBXhINFjsOGUlM5XJT0CRtGCdFy4GXq3Q4s8G7eXK-xaMG66NWeFXAFGmf72WuVMdwoNhcGEAM9kKu3GYHd7pLE4UCvVp4EvYh-EpIKWuY3UMitvFYKLio8OAKi6RKU8OosUNXGwdAq9Vn2vHN6cecIEttXiWdF2ajG7vLTmoFz0UCF2swHBwvQSR3UBV7zshegJswpNYNd0fN0PW5mqjIJph1F3k6qoCAoLEkqFWN9yu-N7dfTtu2voIW1sYz-ysigOJRE9hpXkNIHD7rOX6xklBSKbZ6IB6ok8PiyzLai8NC-k3qBXg",
+  "origin": "https://app.example.com",
+  "policy": {
+    "v": 1,
+    "name": "Fixture App",
+    "waitlist": true,
+    "admins": [
+      "owner@example.com"
+    ],
+    "allowed_domains": [
+      "example.com"
+    ],
+    "roles": {
+      "editor": [
+        "docs:write"
+      ]
+    },
+    "native_clients": true
+  },
+  "plaintext": "{\"v\":1,\"name\":\"Fixture App\",\"waitlist\":true,\"admins\":[\"owner@example.com\"],\"allowed_domains\":[\"example.com\"],\"roles\":{\"editor\":[\"docs:write\"]},\"native_clients\":true}",
+  "envelope": {
+    "alg": "ML-KEM-768+A256GCM",
+    "kid": "kem_fixture",
+    "ek": "WVZaYHLaYZhSSCZsD1BbRp07CN9gOITweuyYLQ7QBlWhL0rsHcJKOtDZLxupUaefy2a_ypRQv_-ZXCuohMEZRaqym-551Vz5YaN8zbN4K17LEiPhrUYBcf-h_QsdT7V6hNsBFGGp1FfPXZ7CTM-y3vB-8Xb4T5T7wVHFBob61giRviTM7B1i2jmFwbWXb5hWXBIraLaH80crc13zzShNCyCa82eZ7gk2MSceOy2iRATFrURVlT3PQIYLAYdkT7eRwsTGaHFzaFcZkqvJ7mFxleht_1uphWQdXQrXC_C13WqpAOCn_eb6C8qa0d7LQoAO-jXJgHlu6HKOQ5FFDhtjqw6qJmR37csvRsQOtrvp3gWnc6AGIV-x9DVlKMe7UeAJ2XIa8DW7YoNv8w8VYv4sd9mWmgn12NUnE8U_qMInReSPgKuC8naDLPa37gUpiiNP24jtv4wRoe0CwMkwU6M16KsaUsq-et26AG37diK_Uwxlks6E2u3Ujn7pZxkT-57XRhchfVWr8u857y-lqrg4WwITPUoU514uRicO_pD-mHCHp715mKNtYYyXohYS2iHlGd6ax5kK3PTwSvsY2eLi-1giko0GZRvR1HS_OPT206HsfLMfV8wmHirGpVwyZz4KZCsdz0KYuZ-NxkGkAxuehdvrgQVccNjxBmdhJXkfBWuAOZXsvsvdWxaJLcYDSwBO61_Y7ozmu7M42QyPWihEg77yNKYzvqoR4Yw96R0Nzqa0puibzE6dAPrP_5VY0XOvzpt3_55k_oQEBWYWuSP3WTEC0NMCJpKhjAP1hasEePjo1wdK89lypg5eS8Pmn7iKZKSMcb_aPEU2MzAQBjwwcg9eq5etK2TujBTyfr7SADFLNkqYFHqsM2JRaxX0t-kZSM4ixexbcAFtpLD_MXHF76eGRrMQybt1ZkXU8R_rPY-b1hEZbgWdTV4_IlNIou8d94V6PW0nzGYuNJbLZBnyByUo5wRSCBMrtZG4lNW5ltjxkrmjLM-5qrqxp8MV31fNo_-SEznU241SJhh8acQe4EdqMRCrGUfcbAmKU3ZDZzENrNWXeyB2CoInXd6NiO-wwCuq_oHHj0i1g_Z8ZmNvQymd4dnuuu6M2DkxV7qwTCW4mqYZj42C7tQfi5S1AO3GsPmQ6QPuMD1wzwdy6Y2BRIxZ4_gbtI3kGUMX44Pd6Bqgj0YbuXAm3FXXxacqpvRbeBSGbNnYLmoHlCuKDjpALwVbnMYxnWChiAXaWn5LlVp7jrgnqfB6D4cI0qLsnx5f3cEiaaZt_aN8o8JnpbjygzxIY7Jw1HNT426UUm3G7Xxbu4y_7-SSIcpkjpoCqpOBMthbjBGG7BuqN_LCSLsiDhLbmIvO30ILRvHb2YgLkZFYAL-b09mxUkhagvCQQRyl3uQBZ2EiDrp_uxrngpX7qTGCNZTw2yQfGKNpxN1tg8k",
+    "iv": "CQkJCQkJCQkJCQkJ",
+    "ct": "PYFlxB2GArFGpcsBOS91lMksqubBNkAMDSmOdQ_w84xsmfqBIh6J1lvkpKfaMA8eRUOTGOyZAYeg2H1yl--32PPgjTX4gUHfZPd1m2iCnGmB58Mli8o9P78ZoAPa9Qer0_D5BO_Kfyh-Th-Dgl4RwzLU3Vw1dnhwTJvOideBzCCHF7dCaAPQbWKZEVXHjdMw_VzR33xMMVLbdJ-3DEERwa8taePA-AgLxG9-MVrZA8gPr_ZwIw"
+  }
+}
