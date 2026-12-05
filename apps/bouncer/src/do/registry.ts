@@ -1,0 +1,1321 @@
+import { DurableObject } from "cloudflare:workers";
+import { and, desc, eq, gt, isNull } from "drizzle-orm";
+import { type DrizzleSqliteDODatabase, drizzle } from "drizzle-orm/durable-sqlite";
+import { migrate } from "drizzle-orm/durable-sqlite/migrator";
+import {
+  type PrivateJwk,
+  type PublicJwk,
+  generateSigningKeyPair,
+  randomId,
+} from "@/lib/crypto";
+import type { PolicyRoleConfig } from "@/lib/policy";
+import migrations from "./migrations/registry/migrations.js";
+import * as schema from "./schema/registry";
+import {
+  type AccessTokenRecord,
+  type AppConfigRecord,
+  type AppRecord,
+  type AuthCodeRecord,
+  type DevOutboxRecord,
+  type DeviceCodeRecord,
+  type LoginTransferRecord,
+  type MagicChallengeRecord,
+  type SigningKeyRecord,
+  type StoredAppConfigPayload,
+  type UserProfileRecord,
+} from "./types";
+
+const DEFAULT_POLICY_CONFIG: PolicyRoleConfig = {
+  allowedDomainHashes: [],
+  waitlistMode: "bouncer",
+  orgs: false,
+  defaultRole: "member",
+  multipleRoles: false,
+  roles: {},
+};
+
+function parsePolicyConfig(raw: string | null | undefined): PolicyRoleConfig {
+  if (!raw) return DEFAULT_POLICY_CONFIG;
+  try {
+    const parsed = JSON.parse(raw) as Partial<PolicyRoleConfig>;
+    return {
+      allowedDomainHashes: Array.isArray(parsed.allowedDomainHashes)
+        ? parsed.allowedDomainHashes.filter((h): h is string => typeof h === "string")
+        : [],
+      waitlistMode: parsed.waitlistMode === "app" ? "app" : "bouncer",
+      orgs: Boolean(parsed.orgs),
+      defaultRole: parsed.defaultRole || "member",
+      multipleRoles: Boolean(parsed.multipleRoles),
+      roles: parsed.roles && typeof parsed.roles === "object" ? parsed.roles : {},
+    };
+  } catch {
+    return DEFAULT_POLICY_CONFIG;
+  }
+}
+
+function toAppRecord(row: typeof schema.appsIndex.$inferSelect): AppRecord {
+  return {
+    id: row.id,
+    origin: row.origin,
+    policyHash: row.policyHash,
+    activeConfigId: row.activeConfigId ?? null,
+    adminHashes: JSON.parse(row.adminHashes || "[]") as string[],
+    policyConfig: parsePolicyConfig(row.policyJson),
+    name: row.name,
+    accessMode: row.accessMode === "waitlist" ? "waitlist" : "open",
+    allowRememberMe: row.allowRememberMe === 1,
+    ownerUserId: row.ownerUserId,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+function toAppConfigRecord(row: typeof schema.appConfigs.$inferSelect): AppConfigRecord {
+  const parsed = JSON.parse(row.configJson) as Partial<StoredAppConfigPayload>;
+  return {
+    id: row.id,
+    origin: row.origin,
+    contentHash: row.contentHash,
+    config: {
+      waitlist: Boolean(parsed.waitlist),
+      waitlistMode: parsed.waitlistMode === "app" ? "app" : "bouncer",
+      admins: Array.isArray(parsed.admins) ? parsed.admins : [],
+      allowedDomains: Array.isArray(parsed.allowedDomains) ? parsed.allowedDomains : [],
+      orgs: Boolean(parsed.orgs),
+      defaultRole: parsed.defaultRole || "member",
+      multipleRoles: Boolean(parsed.multipleRoles),
+      roles: parsed.roles && typeof parsed.roles === "object" ? parsed.roles : {},
+    },
+    createdAt: row.createdAt,
+  };
+}
+
+/**
+ * Global RegistryDO (singleton keyed by "global").
+ * Holds signing keys, global app & user directories, pending invite links,
+ * token-to-UserDO routing indexes, and short-lived OAuth/magic-link records.
+ */
+export class RegistryDO extends DurableObject<Env> {
+  private readonly db: DrizzleSqliteDODatabase<typeof schema>;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    this.db = drizzle(ctx.storage, { schema });
+    ctx.blockConcurrencyWhile(async () => {
+      await migrate(this.db, migrations);
+    });
+  }
+
+  // --- Signing Keys ---
+
+  async ensureSigningKey(): Promise<SigningKeyRecord> {
+    const existing = this.db
+      .select()
+      .from(schema.signingKeys)
+      .where(eq(schema.signingKeys.active, 1))
+      .orderBy(desc(schema.signingKeys.createdAt))
+      .limit(1)
+      .get();
+
+    if (existing) {
+      return {
+        kid: existing.kid,
+        publicJwk: JSON.parse(existing.publicJwk) as PublicJwk,
+        privateJwk: JSON.parse(existing.privateJwk) as PrivateJwk,
+        pairwiseSecret: existing.pairwiseSecret,
+      };
+    }
+
+    const generated = await generateSigningKeyPair();
+    // Re-check after async keygen in case another call raced during WebCrypto await
+    const raced = this.db
+      .select()
+      .from(schema.signingKeys)
+      .where(eq(schema.signingKeys.active, 1))
+      .orderBy(desc(schema.signingKeys.createdAt))
+      .limit(1)
+      .get();
+    if (raced) {
+      return {
+        kid: raced.kid,
+        publicJwk: JSON.parse(raced.publicJwk) as PublicJwk,
+        privateJwk: JSON.parse(raced.privateJwk) as PrivateJwk,
+        pairwiseSecret: raced.pairwiseSecret,
+      };
+    }
+
+    this.db
+      .insert(schema.signingKeys)
+      .values({
+        kid: generated.kid,
+        algorithm: "ES256",
+        publicJwk: JSON.stringify(generated.publicJwk),
+        privateJwk: JSON.stringify(generated.privateJwk),
+        pairwiseSecret: generated.pairwiseSecret,
+        active: 1,
+        createdAt: Date.now(),
+      })
+      .run();
+
+    return {
+      kid: generated.kid,
+      publicJwk: generated.publicJwk,
+      privateJwk: generated.privateJwk,
+      pairwiseSecret: generated.pairwiseSecret,
+    };
+  }
+
+  async getPublicJwks(): Promise<{ keys: PublicJwk[] }> {
+    await this.ensureSigningKey();
+    const rows = this.db
+      .select({ publicJwk: schema.signingKeys.publicJwk })
+      .from(schema.signingKeys)
+      .orderBy(desc(schema.signingKeys.createdAt))
+      .limit(5)
+      .all();
+
+    return {
+      keys: rows.map((row) => JSON.parse(row.publicJwk) as PublicJwk),
+    };
+  }
+
+  // --- Rate Limits ---
+
+  async checkRateLimit(
+    key: string,
+    maxCount: number,
+    windowMs: number,
+  ): Promise<{ allowed: boolean; retryAfterSec: number }> {
+    const now = Date.now();
+    const row = this.db
+      .select()
+      .from(schema.rateLimits)
+      .where(eq(schema.rateLimits.key, key))
+      .limit(1)
+      .get();
+
+    if (!row || row.resetAt <= now) {
+      this.db
+        .insert(schema.rateLimits)
+        .values({ key, count: 1, resetAt: now + windowMs })
+        .onConflictDoUpdate({
+          target: schema.rateLimits.key,
+          set: { count: 1, resetAt: now + windowMs },
+        })
+        .run();
+      return { allowed: true, retryAfterSec: 0 };
+    }
+
+    if (row.count >= maxCount) {
+      return {
+        allowed: false,
+        retryAfterSec: Math.max(1, Math.ceil((row.resetAt - now) / 1000)),
+      };
+    }
+
+    this.db
+      .update(schema.rateLimits)
+      .set({ count: row.count + 1 })
+      .where(eq(schema.rateLimits.key, key))
+      .run();
+    return { allowed: true, retryAfterSec: 0 };
+  }
+
+  // --- Users Directory (routes to per-user UserDO via Workers RPC) ---
+
+  async findUserByEmail(email: string): Promise<UserProfileRecord | null> {
+    const row = this.db
+      .select()
+      .from(schema.usersIndex)
+      .where(eq(schema.usersIndex.email, email.trim().toLowerCase()))
+      .limit(1)
+      .get();
+    if (!row) return null;
+    return {
+      id: row.id,
+      email: row.email,
+      name: row.name,
+      createdAt: row.createdAt,
+      lastLoginAt: row.lastLoginAt,
+    };
+  }
+
+  async findUserById(userId: string): Promise<UserProfileRecord | null> {
+    const row = this.db
+      .select()
+      .from(schema.usersIndex)
+      .where(eq(schema.usersIndex.id, userId))
+      .limit(1)
+      .get();
+    if (!row) return null;
+    return {
+      id: row.id,
+      email: row.email,
+      name: row.name,
+      createdAt: row.createdAt,
+      lastLoginAt: row.lastLoginAt,
+    };
+  }
+
+  async upsertUserByEmail(
+    email: string,
+    opts?: { defaultName?: string | null; touchLogin?: boolean },
+  ): Promise<UserProfileRecord> {
+    const normalized = email.trim().toLowerCase();
+    const now = Date.now();
+    const touchLogin = opts?.touchLogin ?? true;
+
+    const existing = this.db
+      .select()
+      .from(schema.usersIndex)
+      .where(eq(schema.usersIndex.email, normalized))
+      .limit(1)
+      .get();
+
+    let userId: string;
+    let createdAt: number;
+    let defaultName: string | null = opts?.defaultName ?? null;
+
+    if (existing) {
+      userId = existing.id;
+      createdAt = existing.createdAt;
+      defaultName = existing.name;
+      if (touchLogin) {
+        this.db
+          .update(schema.usersIndex)
+          .set({ lastLoginAt: now })
+          .where(eq(schema.usersIndex.id, existing.id))
+          .run();
+      }
+    } else {
+      userId = randomId("u_", 12);
+      createdAt = now;
+      this.db
+        .insert(schema.usersIndex)
+        .values({
+          id: userId,
+          email: normalized,
+          name: defaultName,
+          createdAt: now,
+          lastLoginAt: now,
+        })
+        .run();
+    }
+
+    // Ensure UserDO has the authoritative profile
+    const profile = await this.env.USER_DO.getByName(userId).upsertProfile({
+      id: userId,
+      email: normalized,
+      name: defaultName,
+      createdAt,
+      touchLogin,
+    });
+
+    // Backfill any pre-invited app & org memberships into MembershipDO + UserDO refs
+    const pending = this.db
+      .select()
+      .from(schema.pendingInvites)
+      .where(eq(schema.pendingInvites.email, normalized))
+      .all();
+
+    const pendingOrgs = this.db
+      .select()
+      .from(schema.pendingOrgMemberships)
+      .where(eq(schema.pendingOrgMemberships.email, normalized))
+      .all();
+
+    if (pending.length > 0 || pendingOrgs.length > 0) {
+      await Promise.all([
+        ...pending.map((inv) =>
+          this.env.MEMBERSHIP_DO.getByName(inv.membershipKey).linkUserId(userId),
+        ),
+        ...pendingOrgs.map((inv) =>
+          this.env.MEMBERSHIP_DO.getByName(inv.membershipKey).linkOrgUserId(userId),
+        ),
+      ]);
+    }
+
+    return profile;
+  }
+
+  async updateUserNameIndex(userId: string, name: string | null): Promise<void> {
+    this.db
+      .update(schema.usersIndex)
+      .set({ name })
+      .where(eq(schema.usersIndex.id, userId))
+      .run();
+  }
+
+  async listUsers(limit = 100): Promise<UserProfileRecord[]> {
+    const rows = this.db
+      .select()
+      .from(schema.usersIndex)
+      .orderBy(desc(schema.usersIndex.lastLoginAt))
+      .limit(limit)
+      .all();
+    return rows.map((row) => ({
+      id: row.id,
+      email: row.email,
+      name: row.name,
+      createdAt: row.createdAt,
+      lastLoginAt: row.lastLoginAt,
+    }));
+  }
+
+  // --- Pending Invites (for pre-invited emails before first sign-in) ---
+
+  async recordPendingInvite(input: {
+    email: string;
+    appId: string;
+    membershipKey: string;
+  }): Promise<void> {
+    const email = input.email.trim().toLowerCase();
+    this.db
+      .insert(schema.pendingInvites)
+      .values({
+        email,
+        appId: input.appId,
+        membershipKey: input.membershipKey,
+        createdAt: Date.now(),
+      })
+      .onConflictDoNothing()
+      .run();
+  }
+
+  async clearPendingInvite(email: string, appId: string): Promise<void> {
+    this.db
+      .delete(schema.pendingInvites)
+      .where(
+        and(
+          eq(schema.pendingInvites.email, email.trim().toLowerCase()),
+          eq(schema.pendingInvites.appId, appId),
+        ),
+      )
+      .run();
+  }
+
+  // --- Apps Directory (routes to per-app AppDO via Workers RPC) ---
+
+  async ensureApp(input: {
+    id?: string;
+    origin: string;
+    policyHash: string;
+    activeConfigId?: string | null;
+    adminHashes: string[];
+    policyConfig?: PolicyRoleConfig;
+    name: string;
+    accessMode: "open" | "waitlist";
+    allowRememberMe: boolean;
+    ownerUserId: string;
+  }): Promise<AppRecord> {
+    const policyConfig = input.policyConfig ?? DEFAULT_POLICY_CONFIG;
+    const existing = input.id
+      ? this.db
+          .select()
+          .from(schema.appsIndex)
+          .where(eq(schema.appsIndex.id, input.id))
+          .limit(1)
+          .get()
+      : this.db
+          .select()
+          .from(schema.appsIndex)
+          .where(
+            and(
+              eq(schema.appsIndex.origin, input.origin),
+              eq(schema.appsIndex.policyHash, input.policyHash),
+            ),
+          )
+          .limit(1)
+          .get();
+
+    if (existing) {
+      const rec = toAppRecord(existing);
+      // Ensure AppDO is hydrated even after any partial init
+      await this.env.APP_DO.getByName(rec.id).init({
+        id: rec.id,
+        origin: rec.origin,
+        policyHash: rec.policyHash,
+        activeConfigId: rec.activeConfigId,
+        adminHashes: rec.adminHashes,
+        policyConfig: rec.policyConfig,
+        name: rec.name,
+        accessMode: rec.accessMode,
+        allowRememberMe: rec.allowRememberMe,
+        ownerUserId: rec.ownerUserId,
+        createdAt: rec.createdAt,
+      });
+      return rec;
+    }
+
+    const now = Date.now();
+    const id = input.id ?? randomId("app_", 10);
+
+    this.db
+      .insert(schema.appsIndex)
+      .values({
+        id,
+        origin: input.origin,
+        policyHash: input.policyHash,
+        activeConfigId: input.activeConfigId ?? null,
+        adminHashes: JSON.stringify(input.adminHashes),
+        policyJson: JSON.stringify(policyConfig),
+        name: input.name,
+        accessMode: input.accessMode,
+        allowRememberMe: input.allowRememberMe ? 1 : 0,
+        ownerUserId: input.ownerUserId,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .run();
+
+    return this.env.APP_DO.getByName(id).init({
+      id,
+      origin: input.origin,
+      policyHash: input.policyHash,
+      activeConfigId: input.activeConfigId ?? null,
+      adminHashes: input.adminHashes,
+      policyConfig,
+      name: input.name,
+      accessMode: input.accessMode,
+      allowRememberMe: input.allowRememberMe,
+      ownerUserId: input.ownerUserId,
+      createdAt: now,
+    });
+  }
+
+  async getAppById(appId: string): Promise<AppRecord | null> {
+    const row = this.db
+      .select()
+      .from(schema.appsIndex)
+      .where(eq(schema.appsIndex.id, appId))
+      .limit(1)
+      .get();
+    return row ? toAppRecord(row) : null;
+  }
+
+  async listApps(): Promise<AppRecord[]> {
+    const rows = this.db
+      .select()
+      .from(schema.appsIndex)
+      .orderBy(desc(schema.appsIndex.createdAt))
+      .all();
+    return rows.map(toAppRecord);
+  }
+
+  async updateAppIndex(input: {
+    appId: string;
+    name: string;
+    allowRememberMe: boolean;
+    updatedAt: number;
+  }): Promise<void> {
+    this.db
+      .update(schema.appsIndex)
+      .set({
+        name: input.name,
+        allowRememberMe: input.allowRememberMe ? 1 : 0,
+        updatedAt: input.updatedAt,
+      })
+      .where(eq(schema.appsIndex.id, input.appId))
+      .run();
+  }
+
+  async updateAppAdminHashes(input: {
+    appId: string;
+    adminHashes: string[];
+    updatedAt: number;
+  }): Promise<void> {
+    this.db
+      .update(schema.appsIndex)
+      .set({
+        adminHashes: JSON.stringify(input.adminHashes),
+        updatedAt: input.updatedAt,
+      })
+      .where(eq(schema.appsIndex.id, input.appId))
+      .run();
+  }
+
+  async updateAppActiveConfigIndex(input: {
+    appId: string;
+    activeConfigId: string;
+    adminHashes: string[];
+    policyConfig: PolicyRoleConfig;
+    accessMode: "open" | "waitlist";
+    updatedAt: number;
+  }): Promise<void> {
+    this.db
+      .update(schema.appsIndex)
+      .set({
+        activeConfigId: input.activeConfigId,
+        adminHashes: JSON.stringify(input.adminHashes),
+        policyJson: JSON.stringify(input.policyConfig),
+        accessMode: input.accessMode,
+        updatedAt: input.updatedAt,
+      })
+      .where(eq(schema.appsIndex.id, input.appId))
+      .run();
+  }
+
+  // --- Server-Stored App Configurations (`POST /oauth/config`) ---
+
+  async findAppConfigByHash(contentHash: string): Promise<AppConfigRecord | null> {
+    const row = this.db
+      .select()
+      .from(schema.appConfigs)
+      .where(eq(schema.appConfigs.contentHash, contentHash))
+      .limit(1)
+      .get();
+    return row ? toAppConfigRecord(row) : null;
+  }
+
+  async getAppConfigById(configId: string): Promise<AppConfigRecord | null> {
+    const row = this.db
+      .select()
+      .from(schema.appConfigs)
+      .where(eq(schema.appConfigs.id, configId))
+      .limit(1)
+      .get();
+    return row ? toAppConfigRecord(row) : null;
+  }
+
+  async createAppConfig(input: {
+    origin: string;
+    contentHash: string;
+    config: StoredAppConfigPayload;
+  }): Promise<{ record: AppConfigRecord; created: boolean }> {
+    const existing = await this.findAppConfigByHash(input.contentHash);
+    if (existing) {
+      return { record: existing, created: false };
+    }
+    const id = randomId("cfg_", 12);
+    const createdAt = Date.now();
+    this.db
+      .insert(schema.appConfigs)
+      .values({
+        id,
+        origin: input.origin,
+        contentHash: input.contentHash,
+        configJson: JSON.stringify(input.config),
+        createdAt,
+      })
+      .run();
+    return {
+      record: {
+        id,
+        origin: input.origin,
+        contentHash: input.contentHash,
+        config: input.config,
+        createdAt,
+      },
+      created: true,
+    };
+  }
+
+  async deleteApp(appId: string): Promise<void> {
+    await this.env.APP_DO.getByName(appId).destroy();
+    this.db.delete(schema.appsIndex).where(eq(schema.appsIndex.id, appId)).run();
+    this.db.delete(schema.pendingInvites).where(eq(schema.pendingInvites.appId, appId)).run();
+  }
+
+  // --- Session Index (routes tokenHash -> UserDO) ---
+
+  async registerSessionIndex(input: {
+    tokenHash: string;
+    sessionId: string;
+    userId: string;
+    userEmail: string;
+    rememberMe: boolean;
+    userAgent: string | null;
+    ipCountry: string | null;
+    createdAt: number;
+    expiresAt: number;
+  }): Promise<void> {
+    this.db
+      .insert(schema.sessionIndex)
+      .values({
+        tokenHash: input.tokenHash,
+        sessionId: input.sessionId,
+        userId: input.userId,
+        userEmail: input.userEmail,
+        rememberMe: input.rememberMe ? 1 : 0,
+        userAgent: input.userAgent,
+        ipCountry: input.ipCountry,
+        createdAt: input.createdAt,
+        lastSeenAt: input.createdAt,
+        expiresAt: input.expiresAt,
+        revokedAt: null,
+      })
+      .run();
+  }
+
+  async lookupSessionByTokenHash(
+    tokenHash: string,
+  ): Promise<{ sessionId: string; userId: string } | null> {
+    const now = Date.now();
+    const row = this.db
+      .select({
+        sessionId: schema.sessionIndex.sessionId,
+        userId: schema.sessionIndex.userId,
+        lastSeenAt: schema.sessionIndex.lastSeenAt,
+      })
+      .from(schema.sessionIndex)
+      .where(
+        and(
+          eq(schema.sessionIndex.tokenHash, tokenHash),
+          isNull(schema.sessionIndex.revokedAt),
+          gt(schema.sessionIndex.expiresAt, now),
+        ),
+      )
+      .limit(1)
+      .get();
+
+    if (!row) return null;
+
+    if (now - row.lastSeenAt > 5 * 60 * 1000) {
+      this.db
+        .update(schema.sessionIndex)
+        .set({ lastSeenAt: now })
+        .where(eq(schema.sessionIndex.sessionId, row.sessionId))
+        .run();
+    }
+
+    return { sessionId: row.sessionId, userId: row.userId };
+  }
+
+  async lookupSessionById(
+    sessionId: string,
+  ): Promise<{ sessionId: string; userId: string } | null> {
+    const row = this.db
+      .select({
+        sessionId: schema.sessionIndex.sessionId,
+        userId: schema.sessionIndex.userId,
+      })
+      .from(schema.sessionIndex)
+      .where(eq(schema.sessionIndex.sessionId, sessionId))
+      .limit(1)
+      .get();
+    return row ?? null;
+  }
+
+  async markSessionRevoked(sessionId: string): Promise<void> {
+    this.db
+      .update(schema.sessionIndex)
+      .set({ revokedAt: Date.now() })
+      .where(
+        and(
+          eq(schema.sessionIndex.sessionId, sessionId),
+          isNull(schema.sessionIndex.revokedAt),
+        ),
+      )
+      .run();
+  }
+
+  async listAllActiveSessions(limit = 100): Promise<
+    Array<{
+      id: string;
+      userEmail: string;
+      rememberMe: boolean;
+      userAgent: string | null;
+      ipCountry: string | null;
+      createdAt: number;
+      lastSeenAt: number;
+      expiresAt: number;
+    }>
+  > {
+    const now = Date.now();
+    const rows = this.db
+      .select()
+      .from(schema.sessionIndex)
+      .where(and(isNull(schema.sessionIndex.revokedAt), gt(schema.sessionIndex.expiresAt, now)))
+      .orderBy(desc(schema.sessionIndex.lastSeenAt))
+      .limit(limit)
+      .all();
+
+    return rows.map((row) => ({
+      id: row.sessionId,
+      userEmail: row.userEmail,
+      rememberMe: row.rememberMe === 1,
+      userAgent: row.userAgent,
+      ipCountry: row.ipCountry,
+      createdAt: row.createdAt,
+      lastSeenAt: row.lastSeenAt,
+      expiresAt: row.expiresAt,
+    }));
+  }
+
+  // --- Refresh Token Routing Index (routes tokenHash -> UserDO) ---
+
+  async registerRefreshTokenIndex(input: {
+    tokenHash: string;
+    userId: string;
+    clientId: string;
+    appId: string;
+    expiresAt: number;
+  }): Promise<void> {
+    this.db
+      .insert(schema.refreshTokenIndex)
+      .values({
+        tokenHash: input.tokenHash,
+        userId: input.userId,
+        clientId: input.clientId,
+        appId: input.appId,
+        expiresAt: input.expiresAt,
+        revokedAt: null,
+      })
+      .run();
+  }
+
+  async lookupRefreshTokenUser(tokenHash: string): Promise<string | null> {
+    const row = this.db
+      .select({ userId: schema.refreshTokenIndex.userId })
+      .from(schema.refreshTokenIndex)
+      .where(eq(schema.refreshTokenIndex.tokenHash, tokenHash))
+      .limit(1)
+      .get();
+    return row?.userId ?? null;
+  }
+
+  async markRefreshTokenRevoked(tokenHash: string): Promise<void> {
+    this.db
+      .update(schema.refreshTokenIndex)
+      .set({ revokedAt: Date.now() })
+      .where(
+        and(
+          eq(schema.refreshTokenIndex.tokenHash, tokenHash),
+          isNull(schema.refreshTokenIndex.revokedAt),
+        ),
+      )
+      .run();
+  }
+
+  // --- Magic Challenges ---
+
+  async createMagicChallenge(input: MagicChallengeRecord): Promise<void> {
+    this.db
+      .insert(schema.magicChallenges)
+      .values({
+        id: input.id,
+        email: input.email,
+        tokenHash: input.tokenHash,
+        codeHash: input.codeHash,
+        pollTokenHash: input.pollTokenHash,
+        rememberMe: input.rememberMe ? 1 : 0,
+        returnTo: input.returnTo,
+        status: input.status,
+        verifiedUserId: input.verifiedUserId,
+        attempts: input.attempts,
+        createdAt: input.createdAt,
+        expiresAt: input.expiresAt,
+      })
+      .run();
+  }
+
+  async getMagicChallengeByTokenHash(tokenHash: string): Promise<MagicChallengeRecord | null> {
+    const row = this.db
+      .select()
+      .from(schema.magicChallenges)
+      .where(eq(schema.magicChallenges.tokenHash, tokenHash))
+      .limit(1)
+      .get();
+    if (!row) return null;
+    return {
+      ...row,
+      rememberMe: row.rememberMe === 1,
+    };
+  }
+
+  async getMagicChallengeById(id: string): Promise<MagicChallengeRecord | null> {
+    const row = this.db
+      .select()
+      .from(schema.magicChallenges)
+      .where(eq(schema.magicChallenges.id, id))
+      .limit(1)
+      .get();
+    if (!row) return null;
+    return {
+      ...row,
+      rememberMe: row.rememberMe === 1,
+    };
+  }
+
+  async incrementMagicAttempts(id: string): Promise<void> {
+    const row = this.db
+      .select({ attempts: schema.magicChallenges.attempts })
+      .from(schema.magicChallenges)
+      .where(eq(schema.magicChallenges.id, id))
+      .limit(1)
+      .get();
+    if (!row) return;
+    this.db
+      .update(schema.magicChallenges)
+      .set({ attempts: row.attempts + 1 })
+      .where(eq(schema.magicChallenges.id, id))
+      .run();
+  }
+
+  async transitionMagicChallenge(input: {
+    id: string;
+    fromStatus: string;
+    toStatus: string;
+    verifiedUserId?: string;
+  }): Promise<boolean> {
+    const existing = this.db
+      .select({ status: schema.magicChallenges.status })
+      .from(schema.magicChallenges)
+      .where(eq(schema.magicChallenges.id, input.id))
+      .limit(1)
+      .get();
+    if (!existing || existing.status !== input.fromStatus) {
+      return false;
+    }
+
+    this.db
+      .update(schema.magicChallenges)
+      .set({
+        status: input.toStatus,
+        ...(input.verifiedUserId ? { verifiedUserId: input.verifiedUserId } : {}),
+      })
+      .where(eq(schema.magicChallenges.id, input.id))
+      .run();
+    return true;
+  }
+
+  // --- Authorization Codes ---
+
+  async createAuthCode(input: AuthCodeRecord): Promise<void> {
+    this.db
+      .insert(schema.authCodes)
+      .values({
+        codeHash: input.codeHash,
+        clientId: input.clientId,
+        appId: input.appId,
+        orgId: input.orgId ?? null,
+        policyHash: input.policyHash,
+        configId: input.configId ?? null,
+        adminHash: input.adminHash ?? null,
+        userId: input.userId,
+        redirectUri: input.redirectUri,
+        scope: input.scope,
+        nonce: input.nonce,
+        codeChallenge: input.codeChallenge,
+        codeChallengeMethod: input.codeChallengeMethod,
+        authTime: input.authTime,
+        rememberMe: input.rememberMe ? 1 : 0,
+        expiresAt: input.expiresAt,
+        consumedAt: null,
+      })
+      .run();
+  }
+
+  async getAuthCode(codeHash: string): Promise<AuthCodeRecord | null> {
+    const row = this.db
+      .select()
+      .from(schema.authCodes)
+      .where(eq(schema.authCodes.codeHash, codeHash))
+      .limit(1)
+      .get();
+    if (!row) return null;
+    return {
+      ...row,
+      orgId: row.orgId ?? null,
+      configId: row.configId ?? null,
+      adminHash: row.adminHash ?? null,
+      rememberMe: row.rememberMe === 1,
+    };
+  }
+
+  async consumeAuthCode(codeHash: string): Promise<boolean> {
+    const existing = this.db
+      .select({ consumedAt: schema.authCodes.consumedAt })
+      .from(schema.authCodes)
+      .where(eq(schema.authCodes.codeHash, codeHash))
+      .limit(1)
+      .get();
+    if (!existing || existing.consumedAt !== null) return false;
+
+    this.db
+      .update(schema.authCodes)
+      .set({ consumedAt: Date.now() })
+      .where(eq(schema.authCodes.codeHash, codeHash))
+      .run();
+    return true;
+  }
+
+  // --- Access Tokens ---
+
+  async createAccessToken(input: AccessTokenRecord): Promise<void> {
+    this.db
+      .insert(schema.accessTokens)
+      .values({
+        tokenHash: input.tokenHash,
+        clientId: input.clientId,
+        appId: input.appId,
+        orgId: input.orgId ?? null,
+        policyHash: input.policyHash,
+        configId: input.configId ?? null,
+        adminHash: input.adminHash ?? null,
+        userId: input.userId,
+        scope: input.scope,
+        expiresAt: input.expiresAt,
+        revokedAt: null,
+        createdAt: input.createdAt,
+      })
+      .run();
+  }
+
+  async getValidAccessToken(tokenHash: string): Promise<AccessTokenRecord | null> {
+    const now = Date.now();
+    const row = this.db
+      .select()
+      .from(schema.accessTokens)
+      .where(
+        and(
+          eq(schema.accessTokens.tokenHash, tokenHash),
+          isNull(schema.accessTokens.revokedAt),
+          gt(schema.accessTokens.expiresAt, now),
+        ),
+      )
+      .limit(1)
+      .get();
+    return row
+      ? { ...row, orgId: row.orgId ?? null, configId: row.configId ?? null, adminHash: row.adminHash ?? null }
+      : null;
+  }
+
+  async revokeAccessToken(tokenHash: string): Promise<void> {
+    this.db
+      .update(schema.accessTokens)
+      .set({ revokedAt: Date.now() })
+      .where(
+        and(
+          eq(schema.accessTokens.tokenHash, tokenHash),
+          isNull(schema.accessTokens.revokedAt),
+        ),
+      )
+      .run();
+  }
+
+  // --- Device Authorization Codes (RFC 8628) ---
+
+  async createDeviceCode(input: DeviceCodeRecord): Promise<void> {
+    this.db
+      .insert(schema.deviceCodes)
+      .values({
+        deviceCodeHash: input.deviceCodeHash,
+        userCode: input.userCode,
+        clientId: input.clientId,
+        appId: input.appId,
+        orgId: input.orgId ?? null,
+        policyHash: input.policyHash,
+        configId: input.configId ?? null,
+        adminHash: input.adminHash ?? null,
+        requestAdminHashesJson: JSON.stringify(input.requestAdminHashes ?? []),
+        scope: input.scope,
+        status: input.status,
+        userId: input.userId,
+        authTime: input.authTime,
+        expiresAt: input.expiresAt,
+        createdAt: input.createdAt,
+      })
+      .run();
+  }
+
+  async getDeviceCodeByUserCode(userCode: string): Promise<DeviceCodeRecord | null> {
+    const row = this.db
+      .select()
+      .from(schema.deviceCodes)
+      .where(eq(schema.deviceCodes.userCode, userCode))
+      .limit(1)
+      .get();
+    return row
+      ? {
+          ...row,
+          orgId: row.orgId ?? null,
+          configId: row.configId ?? null,
+          adminHash: row.adminHash ?? null,
+          requestAdminHashes: JSON.parse(row.requestAdminHashesJson || "[]") as string[],
+        }
+      : null;
+  }
+
+  async getDeviceCodeByHash(deviceCodeHash: string): Promise<DeviceCodeRecord | null> {
+    const row = this.db
+      .select()
+      .from(schema.deviceCodes)
+      .where(eq(schema.deviceCodes.deviceCodeHash, deviceCodeHash))
+      .limit(1)
+      .get();
+    return row
+      ? {
+          ...row,
+          orgId: row.orgId ?? null,
+          configId: row.configId ?? null,
+          adminHash: row.adminHash ?? null,
+          requestAdminHashes: JSON.parse(row.requestAdminHashesJson || "[]") as string[],
+        }
+      : null;
+  }
+
+  async updateDeviceCodeStatus(input: {
+    deviceCodeHash: string;
+    fromStatus: string;
+    toStatus: string;
+    userId?: string;
+    authTime?: number;
+    adminHash?: string | null;
+  }): Promise<boolean> {
+    const existing = this.db
+      .select({ status: schema.deviceCodes.status })
+      .from(schema.deviceCodes)
+      .where(eq(schema.deviceCodes.deviceCodeHash, input.deviceCodeHash))
+      .limit(1)
+      .get();
+    if (!existing || existing.status !== input.fromStatus) return false;
+
+    this.db
+      .update(schema.deviceCodes)
+      .set({
+        status: input.toStatus,
+        ...(input.userId !== undefined ? { userId: input.userId } : {}),
+        ...(input.authTime !== undefined ? { authTime: input.authTime } : {}),
+        ...(input.adminHash !== undefined ? { adminHash: input.adminHash } : {}),
+      })
+      .where(eq(schema.deviceCodes.deviceCodeHash, input.deviceCodeHash))
+      .run();
+    return true;
+  }
+
+  // --- Dev Outbox (DEV_MODE only) ---
+
+  async insertDevOutbox(input: {
+    id: string;
+    toEmail: string;
+    fromEmail: string;
+    subject: string;
+    textBody: string;
+    htmlBody: string;
+    metaJson: string | null;
+    createdAt: number;
+  }): Promise<void> {
+    this.db.insert(schema.devOutbox).values(input).run();
+  }
+
+  async listDevOutbox(email?: string): Promise<DevOutboxRecord[]> {
+    const rows = email
+      ? this.db
+          .select()
+          .from(schema.devOutbox)
+          .where(eq(schema.devOutbox.toEmail, email.trim().toLowerCase()))
+          .orderBy(desc(schema.devOutbox.createdAt))
+          .limit(20)
+          .all()
+      : this.db
+          .select()
+          .from(schema.devOutbox)
+          .orderBy(desc(schema.devOutbox.createdAt))
+          .limit(50)
+          .all();
+
+    return rows.map((m) => ({
+      id: m.id,
+      to: m.toEmail,
+      from: m.fromEmail,
+      subject: m.subject,
+      text: m.textBody,
+      html: m.htmlBody,
+      meta: m.metaJson ? (JSON.parse(m.metaJson) as Record<string, unknown>) : null,
+      createdAt: m.createdAt,
+    }));
+  }
+
+  async clearDevOutbox(): Promise<void> {
+    this.db.delete(schema.devOutbox).run();
+  }
+
+  // --- Visual Login Transfers (Device-to-Device Camera Pairing) ---
+
+  async createLoginTransfer(input: LoginTransferRecord): Promise<void> {
+    this.db
+      .insert(schema.loginTransfers)
+      .values({
+        id: input.id,
+        tokenHash: input.tokenHash,
+        pollTokenHash: input.pollTokenHash,
+        rememberMe: input.rememberMe ? 1 : 0,
+        returnTo: input.returnTo,
+        appName: input.appName,
+        targetUserAgent: input.targetUserAgent,
+        targetCountry: input.targetCountry,
+        status: input.status,
+        approvedUserId: input.approvedUserId,
+        approvedEmail: input.approvedEmail,
+        createdAt: input.createdAt,
+        expiresAt: input.expiresAt,
+      })
+      .run();
+  }
+
+  async getLoginTransferByTokenHash(tokenHash: string): Promise<LoginTransferRecord | null> {
+    const row = this.db
+      .select()
+      .from(schema.loginTransfers)
+      .where(eq(schema.loginTransfers.tokenHash, tokenHash))
+      .limit(1)
+      .get();
+    if (!row) return null;
+    return {
+      ...row,
+      rememberMe: row.rememberMe === 1,
+      status: row.status as LoginTransferRecord["status"],
+    };
+  }
+
+  async getLoginTransferById(id: string): Promise<LoginTransferRecord | null> {
+    const row = this.db
+      .select()
+      .from(schema.loginTransfers)
+      .where(eq(schema.loginTransfers.id, id))
+      .limit(1)
+      .get();
+    if (!row) return null;
+    return {
+      ...row,
+      rememberMe: row.rememberMe === 1,
+      status: row.status as LoginTransferRecord["status"],
+    };
+  }
+
+  async transitionLoginTransfer(input: {
+    id: string;
+    fromStatus: LoginTransferRecord["status"];
+    toStatus: LoginTransferRecord["status"];
+    approvedUserId?: string;
+    approvedEmail?: string;
+  }): Promise<boolean> {
+    const existing = this.db
+      .select({ status: schema.loginTransfers.status })
+      .from(schema.loginTransfers)
+      .where(eq(schema.loginTransfers.id, input.id))
+      .limit(1)
+      .get();
+    if (!existing || existing.status !== input.fromStatus) {
+      return false;
+    }
+
+    this.db
+      .update(schema.loginTransfers)
+      .set({
+        status: input.toStatus,
+        ...(input.approvedUserId !== undefined ? { approvedUserId: input.approvedUserId } : {}),
+        ...(input.approvedEmail !== undefined ? { approvedEmail: input.approvedEmail } : {}),
+      })
+      .where(eq(schema.loginTransfers.id, input.id))
+      .run();
+    return true;
+  }
+
+  async updateLoginTransferRememberMe(id: string, rememberMe: boolean): Promise<void> {
+    this.db
+      .update(schema.loginTransfers)
+      .set({ rememberMe: rememberMe ? 1 : 0 })
+      .where(
+        and(eq(schema.loginTransfers.id, id), eq(schema.loginTransfers.status, "pending")),
+      )
+      .run();
+  }
+
+  // --- Organizations, Invitations & Pending Org Memberships Indexes ---
+
+  async registerOrgIndex(input: {
+    orgId: string;
+    appId: string;
+    name: string;
+    slug: string;
+    createdAt: number;
+  }): Promise<void> {
+    this.db
+      .insert(schema.orgIndex)
+      .values(input)
+      .onConflictDoUpdate({
+        target: schema.orgIndex.orgId,
+        set: { name: input.name, slug: input.slug },
+      })
+      .run();
+  }
+
+  async lookupOrgApp(orgId: string): Promise<{ orgId: string; appId: string } | null> {
+    const row = this.db
+      .select({ orgId: schema.orgIndex.orgId, appId: schema.orgIndex.appId })
+      .from(schema.orgIndex)
+      .where(eq(schema.orgIndex.orgId, orgId))
+      .limit(1)
+      .get();
+    return row ?? null;
+  }
+
+  async deleteOrgIndex(orgId: string): Promise<void> {
+    this.db.delete(schema.orgIndex).where(eq(schema.orgIndex.orgId, orgId)).run();
+    this.db.delete(schema.invitationIndex).where(eq(schema.invitationIndex.orgId, orgId)).run();
+    this.db
+      .delete(schema.pendingOrgMemberships)
+      .where(eq(schema.pendingOrgMemberships.orgId, orgId))
+      .run();
+  }
+
+  async registerInvitationIndex(input: {
+    tokenHash: string;
+    invitationId: string;
+    orgId: string;
+    appId: string;
+    email: string;
+    expiresAt: number;
+  }): Promise<void> {
+    this.db.insert(schema.invitationIndex).values(input).run();
+  }
+
+  async lookupInvitationByTokenHash(tokenHash: string): Promise<{
+    invitationId: string;
+    orgId: string;
+    appId: string;
+    email: string;
+    expiresAt: number;
+  } | null> {
+    const row = this.db
+      .select()
+      .from(schema.invitationIndex)
+      .where(eq(schema.invitationIndex.tokenHash, tokenHash))
+      .limit(1)
+      .get();
+    return row ?? null;
+  }
+
+  async recordPendingOrgMembership(input: {
+    email: string;
+    orgId: string;
+    appId: string;
+    membershipKey: string;
+  }): Promise<void> {
+    this.db
+      .insert(schema.pendingOrgMemberships)
+      .values({
+        email: input.email.trim().toLowerCase(),
+        orgId: input.orgId,
+        appId: input.appId,
+        membershipKey: input.membershipKey,
+        createdAt: Date.now(),
+      })
+      .onConflictDoNothing()
+      .run();
+  }
+
+  async clearPendingOrgMembership(email: string, orgId: string): Promise<void> {
+    this.db
+      .delete(schema.pendingOrgMemberships)
+      .where(
+        and(
+          eq(schema.pendingOrgMemberships.email, email.trim().toLowerCase()),
+          eq(schema.pendingOrgMemberships.orgId, orgId),
+        ),
+      )
+      .run();
+  }
+}

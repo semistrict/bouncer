@@ -1,0 +1,454 @@
+export const DEFAULT_BOUNCER_ISSUER = "https://bouncer.semistrict.com";
+
+export type BouncerMetadata = Record<string, string | number | boolean | null>;
+
+export interface PublicJwk extends JsonWebKey {
+  kty: "EC";
+  crv: "P-256";
+  x: string;
+  y: string;
+  kid?: string;
+  alg?: string;
+  use?: string;
+}
+
+export interface JwksDocument {
+  keys: PublicJwk[];
+}
+
+export interface OidcDiscoveryDocument {
+  issuer: string;
+  authorization_endpoint: string;
+  token_endpoint: string;
+  device_authorization_endpoint?: string;
+  userinfo_endpoint: string;
+  jwks_uri: string;
+  revocation_endpoint: string;
+  end_session_endpoint?: string;
+  response_types_supported: string[];
+  grant_types_supported?: string[];
+  subject_types_supported: string[];
+  id_token_signing_alg_values_supported: string[];
+  scopes_supported: string[];
+  token_endpoint_auth_methods_supported: string[];
+  code_challenge_methods_supported: string[];
+  claims_supported: string[];
+}
+
+export interface BouncerIdTokenClaims {
+  iss: string;
+  sub: string;
+  aud: string | string[];
+  exp: number;
+  iat: number;
+  auth_time?: number;
+  nonce?: string;
+  /** Primary role slug (e.g. `"admin"`, `"member"`, or a custom role slug). */
+  role: string;
+  /** All assigned role slugs for the active context. */
+  roles?: string[];
+  /** Flattened, deduplicated permission slugs granted by `roles`. */
+  permissions?: string[];
+  /** `true` when `waitlist: true` with `waitlistMode: "app"` and the user is still queued. */
+  waitlisted?: boolean;
+  /** Active organization ID (when `orgs: true` and an org is selected). */
+  org_id?: string;
+  /** Active organization display name. */
+  org_name?: string;
+  /** User's first name (present only when `requestName: true`). */
+  given_name?: string;
+  /** User's last name (present only when `requestName: true`). */
+  family_name?: string;
+  /** User's full name (`given_name + " " + family_name`, present only when `requestName: true`). */
+  name?: string;
+  /** Per-app unique username (present only when `requestUsername: true`). */
+  preferred_username?: string;
+  /** `true` when `minAge` was verified via DOB check (raw date of birth is never shared). */
+  age_verified?: boolean;
+  /** Minimum age threshold verified by Bouncer (e.g. `18`), when `minAge` is configured. */
+  min_age_verified?: number;
+  policy_hash?: string;
+  /** Server-stored configuration ID (`cfg_...`) from `POST /oauth/config`. */
+  config_id?: string;
+  /** Individual salted admin hash (legacy `bouncer_policy` mode). */
+  admin_hash?: string;
+  [key: string]: unknown;
+}
+
+export interface BouncerUser {
+  /** Deterministic, app-specific anonymous pairwise subject ID (never an email). */
+  sub: string;
+  /** Primary role slug for the active context (e.g. `"admin"`, `"member"`, `"editor"`). */
+  role: string;
+  /** All assigned role slugs for the active context. */
+  roles: string[];
+  /** Flattened, deduplicated permission slugs resolved from `roles`. */
+  permissions: string[];
+  /** Convenience boolean (`role === "admin"` or `"admin"` in `roles`). */
+  isAdmin: boolean;
+  /** `true` when `waitlistMode: "app"` and the user is currently queued on the waitlist. */
+  waitlisted: boolean;
+  /** Active organization ID when authenticated in an organization context. */
+  orgId?: string;
+  /** Active organization display name when authenticated in an organization context. */
+  orgName?: string;
+  /** First name (present only when `requestName: true`). */
+  firstName?: string;
+  /** Last name (present only when `requestName: true`). */
+  lastName?: string;
+  /** Full name (present only when `requestName: true`). */
+  name?: string;
+  /** Per-app unique username (present only when `requestUsername: true`). */
+  username?: string;
+  /** `true` when `minAge` was verified (raw date of birth is never shared). */
+  ageVerified?: boolean;
+  /** Minimum age threshold verified by Bouncer (e.g. `18`). */
+  minAgeVerified?: number;
+}
+
+export interface TokenResponse {
+  access_token: string;
+  token_type: "Bearer";
+  expires_in: number;
+  scope: string;
+  id_token: string;
+  refresh_token?: string;
+}
+
+export interface BouncerAuthResult {
+  /** Verified anonymous user identity (including org, roles, and permissions). */
+  user: BouncerUser;
+  /** Full cryptographically verified ES256 ID token claims. */
+  claims: BouncerIdTokenClaims;
+  /** Verified ES256 ID token JWT. */
+  idToken: string;
+  /** Opaque access token for `/oauth/userinfo`, `/api/v1/orgs/*`, or `/oauth/revoke`. */
+  accessToken: string;
+  /** Rotating 30-day refresh token (present when `offlineAccess: true`). */
+  refreshToken?: string;
+  /** Access token lifetime in seconds. */
+  expiresIn: number;
+  /** Granted scope string (e.g. `"openid"` or `"openid offline_access"`). */
+  scope: string;
+}
+
+export interface DeviceAuthorizationResponse {
+  device_code: string;
+  user_code: string;
+  verification_uri: string;
+  verification_uri_complete: string;
+  expires_in: number;
+  interval: number;
+}
+
+export interface UserInfoResponse {
+  sub: string;
+  role: string;
+  roles: string[];
+  permissions: string[];
+  waitlisted: boolean;
+  org_id?: string;
+  org_name?: string;
+  given_name?: string;
+  family_name?: string;
+  name?: string;
+  preferred_username?: string;
+  age_verified?: boolean;
+  min_age_verified?: number;
+  config_id?: string;
+  policy_hash: string;
+}
+
+export interface BouncerClientConfig {
+  /**
+   * Your app or CLI origin URL (e.g. `"https://myapp.com"` or `"http://127.0.0.1"`).
+   * Required (can also be passed as `clientId`).
+   */
+  origin?: string;
+  /** Alias for `origin` (OIDC `client_id` equals your origin URL). */
+  clientId?: string;
+  /**
+   * Default callback URL (must match `origin`, or any port on `127.0.0.1`/`localhost`
+   * when `origin` is `"http://127.0.0.1"` or `"http://localhost"`).
+   */
+  redirectUri?: string;
+  /** Require admin approval before issuing tokens (default `false`). */
+  waitlist?: boolean;
+  /**
+   * Admin email addresses (hashed locally with origin-salted SHA-256 before sending).
+   * Admins bypass the waitlist, receive `role: "admin"`, and manage the waitlist in Bouncer.
+   */
+  admins?: string[];
+  /**
+   * Email domains (e.g. `["acme.com"]`) that automatically skip the waitlist queue as `"member"`.
+   * Hashed locally with origin-salted SHA-256 before sending so domains are never exposed in URLs.
+   */
+  allowedDomains?: string[];
+  /**
+   * Controls what happens when a user is waitlisted (`waitlist: true`):
+   * - `"bouncer"` (default): Bouncer shows its own waitlist screen and does not issue tokens.
+   * - `"app"`: User is added to the waitlist AND returned authenticated to your app with
+   *   `user.waitlisted === true` so your app can render its own queued UI.
+   */
+  waitlistMode?: "bouncer" | "app";
+  /** Enable multi-tenant Organizations, org picker on `/authorize`, and org JWT claims. */
+  orgs?: boolean;
+  /** Default role slug assigned to newly invited or auto-joined members (default `"member"`). */
+  defaultRole?: string;
+  /** Allow assigning multiple roles per organization membership (default `false`). */
+  multipleRoles?: boolean;
+  /**
+   * Environment-level RBAC role-to-permissions map committed inside `bouncer_policy`
+   * (e.g. `{ admin: ["org:manage", "posts:write"], editor: ["posts:write"], member: ["posts:read"] }`).
+   */
+  roles?: Record<string, string[]>;
+  /**
+   * Request the user's first and last name during sign-in (default `false`).
+   * Email is still never shared; only `given_name`, `family_name`, and `name` are returned.
+   */
+  requestName?: boolean;
+  /**
+   * Request a unique per-app username during sign-in (default `false`).
+   * Enforced uniquely per app and returned as `user.username` (`preferred_username`).
+   */
+  requestUsername?: boolean;
+  /**
+   * Minimum required age in years (integer `1`–`120`). Triggers a private date-of-birth check
+   * on Bouncer and blocks underage users. Raw DOB is never shared — tokens only receive
+   * `age_verified: true` and `min_age_verified`.
+   */
+  minAge?: number;
+  /** Request rotating 30-day refresh tokens (`offline_access` scope) by default. */
+  offlineAccess?: boolean;
+  /** @internal Override issuer URL (defaults to `https://bouncer.semistrict.com`). */
+  issuer?: string;
+  /** Optional custom `fetch` implementation. */
+  fetch?: typeof fetch;
+  /** In-memory JWKS cache TTL in milliseconds (default 300000 = 5 minutes). */
+  jwksCacheTtlMs?: number;
+}
+
+export interface CreateAuthorizationUrlOptions {
+  /** Override `redirectUri` for this request. */
+  redirectUri?: string;
+  /** Override `offlineAccess` for this request. */
+  offlineAccess?: boolean;
+  /** CSRF state value echoed back to your callback (random if omitted). */
+  state?: string;
+  /** Set `"login"` to force fresh email magic-link verification. */
+  prompt?: "login";
+  /** Pre-fill the email input on the Bouncer login screen. */
+  loginHint?: string;
+  /** Maximum Bouncer session age in seconds before forcing re-authentication. */
+  maxAge?: number;
+  /** Pre-select a specific organization ID during `/oauth/authorize` (skips org picker). */
+  organizationId?: string;
+}
+
+export interface AuthorizationUrlResult {
+  url: string;
+  state: string;
+  codeVerifier: string;
+  codeChallenge: string;
+  configId: string;
+}
+
+export interface ExchangeCodeParams {
+  code: string;
+  codeVerifier: string;
+  redirectUri?: string;
+  maxAge?: number;
+  clockSkewSec?: number;
+}
+
+export interface RefreshTokenParams {
+  refreshToken: string;
+  /** Switch active organization context without re-authenticating (when `orgs: true`). */
+  organizationId?: string;
+  clockSkewSec?: number;
+}
+
+export interface StartDeviceLoginOptions {
+  /** Override `offlineAccess` (defaults to `true` for device login). */
+  offlineAccess?: boolean;
+}
+
+export interface PollDeviceLoginParams {
+  deviceCode: string;
+  /** Override poll interval in seconds (default 2). */
+  intervalSec?: number;
+  /** Optional AbortSignal to cancel polling. */
+  signal?: AbortSignal;
+  clockSkewSec?: number;
+}
+
+export interface CreateLogoutUrlOptions {
+  /**
+   * Optional URL on your app origin to return to after Bouncer clears its session cookie
+   * (e.g. `"https://myapp.com/"` or `"https://myapp.com/signed-out"`).
+   */
+  postLogoutRedirectUri?: string;
+  /** Optional previously issued ES256 ID token JWT for this client (expired tokens are accepted). */
+  idTokenHint?: string;
+  /** Optional opaque state echoed back as `?state=...` on `postLogoutRedirectUri`. */
+  state?: string;
+}
+
+export interface LogoutOptions extends CreateLogoutUrlOptions {
+  /** Optional refresh token to revoke server-side via `/oauth/revoke` before redirecting. */
+  refreshToken?: string;
+  /** Optional access token to revoke server-side via `/oauth/revoke` before redirecting. */
+  accessToken?: string;
+}
+
+export interface LogoutResult {
+  /** Browser redirect URL on Bouncer (`/oauth/logout?...`) that clears Bouncer's session cookie. */
+  url: string;
+}
+
+// ---------------------------------------------------------------------------
+// Organizations, Memberships, Roles & Invitations API Types
+// ---------------------------------------------------------------------------
+
+export type OrgMembershipStatus = "active" | "inactive" | "pending";
+
+export interface BouncerOrganization {
+  object: "organization";
+  id: string;
+  name: string;
+  slug: string;
+  domains: string[];
+  auto_join_domains: boolean;
+  metadata: BouncerMetadata;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface BouncerOrgMembershipSummary {
+  object: "organization_membership";
+  id: string;
+  organization_id: string;
+  status: OrgMembershipStatus;
+  role: { slug: string };
+  roles: Array<{ slug: string }>;
+  permissions?: string[];
+  custom_attributes?: BouncerMetadata;
+}
+
+export interface BouncerUserOrgEntry {
+  organization: BouncerOrganization;
+  membership: BouncerOrgMembershipSummary;
+}
+
+export interface BouncerOrgWithMembership extends BouncerOrganization {
+  membership: BouncerOrgMembershipSummary | null;
+}
+
+export interface BouncerOrgMember {
+  object: "organization_membership";
+  id: string;
+  organization_id: string;
+  /** Pairwise anonymous user subject (`usr_...`), or `null` if user hasn't signed up yet. */
+  user_sub: string | null;
+  status: OrgMembershipStatus;
+  role: { slug: string };
+  roles: Array<{ slug: string }>;
+  permissions: string[];
+  custom_attributes: BouncerMetadata;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface BouncerRole {
+  object: "role";
+  slug: string;
+  name: string;
+  description?: string | null;
+  type: "environment" | "organization";
+  is_default?: boolean;
+  permissions: string[];
+  created_at?: number;
+  updated_at?: number;
+}
+
+export interface BouncerOrgRolesList {
+  default_role: string;
+  multiple_roles: boolean;
+  roles: BouncerRole[];
+}
+
+export interface BouncerOrgInvitation {
+  object: "invitation";
+  id: string;
+  organization_id: string;
+  /** Privacy-preserving masked email hint (e.g. `"a***@acme.com"`). */
+  invited_hint: string;
+  role_slug: string;
+  role_slugs: string[];
+  state: "pending" | "accepted" | "revoked" | "expired";
+  /** Returned only on creation so apps can share or link directly. */
+  accept_invitation_url?: string;
+  expires_at: number;
+  created_at: number;
+  accepted_at: number | null;
+}
+
+export interface CreateOrgParams {
+  name: string;
+  slug?: string;
+  domains?: string[];
+  auto_join_domains?: boolean;
+  metadata?: BouncerMetadata;
+}
+
+export interface UpdateOrgParams {
+  name?: string;
+  slug?: string;
+  domains?: string[];
+  auto_join_domains?: boolean;
+  metadata?: BouncerMetadata;
+}
+
+export interface AddOrgMemberParams {
+  email: string;
+  role_slug?: string;
+  role_slugs?: string[];
+  status?: OrgMembershipStatus;
+  custom_attributes?: BouncerMetadata;
+}
+
+export interface UpdateOrgMemberParams {
+  role_slug?: string;
+  role_slugs?: string[];
+  status?: OrgMembershipStatus;
+  custom_attributes?: BouncerMetadata;
+}
+
+export interface UpsertOrgRoleParams {
+  /** Role slug (automatically prefixed with `org-` if omitted). */
+  slug: string;
+  name?: string;
+  description?: string | null;
+  permissions: string[];
+}
+
+export interface CreateOrgInvitationParams {
+  email: string;
+  role_slug?: string;
+  role_slugs?: string[];
+  expires_in_days?: number;
+  /** Set `false` to skip sending the Bouncer email and deliver `accept_invitation_url` yourself. */
+  send_email?: boolean;
+}
+
+export class BouncerError extends Error {
+  constructor(
+    public readonly code: string,
+    message: string,
+    public readonly status?: number,
+    public readonly details?: unknown,
+  ) {
+    super(message);
+    this.name = "BouncerError";
+  }
+}

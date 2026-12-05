@@ -1,0 +1,396 @@
+package bouncer
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+)
+
+func signTestJWT(t *testing.T, priv *ecdsa.PrivateKey, kid string, claims map[string]any) string {
+	t.Helper()
+	hBytes, _ := json.Marshal(map[string]string{"alg": "ES256", "typ": "JWT", "kid": kid})
+	pBytes, _ := json.Marshal(claims)
+	h := base64.RawURLEncoding.EncodeToString(hBytes)
+	p := base64.RawURLEncoding.EncodeToString(pBytes)
+	digest := sha256.Sum256([]byte(h + "." + p))
+	r, s, err := ecdsa.Sign(rand.Reader, priv, digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig := make([]byte, 64)
+	r.FillBytes(sig[:32])
+	s.FillBytes(sig[32:])
+	return h + "." + p + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func pubJWK(priv *ecdsa.PrivateKey, kid string) jwkKey {
+	x := make([]byte, 32)
+	y := make([]byte, 32)
+	priv.PublicKey.X.FillBytes(x)
+	priv.PublicKey.Y.FillBytes(y)
+	return jwkKey{
+		Kty: "EC",
+		Crv: "P-256",
+		X:   base64.RawURLEncoding.EncodeToString(x),
+		Y:   base64.RawURLEncoding.EncodeToString(y),
+		Kid: kid,
+		Alg: "ES256",
+	}
+}
+
+func TestComputePolicyAndAdminHashes(t *testing.T) {
+	p1 := ComputePolicy("https://app.example.com", true, []string{"bob@example.com", "Alice@Example.com "})
+	p2 := ComputePolicy("https://app.example.com", true, []string{"alice@example.com", "bob@example.com"})
+	if p1.PolicyHash != p2.PolicyHash {
+		t.Fatalf("expected identical policy hashes, got %s vs %s", p1.PolicyHash, p2.PolicyHash)
+	}
+	if strings.Contains(p1.CanonicalJSON, "alice@example.com") {
+		t.Fatalf("plaintext admin email leaked into canonical JSON")
+	}
+	if len(p1.Policy.AdminHashes) != 2 {
+		t.Fatalf("expected 2 unique admin hashes, got %d", len(p1.Policy.AdminHashes))
+	}
+}
+
+func TestExchangeRefreshDeviceAndPolicyMismatch(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const origin = "http://127.0.0.1"
+	const kid = "k1"
+	goodPolicy := ComputePolicy(origin, true, []string{"alice@example.com"})
+	badPolicy := ComputePolicy(origin, false, nil)
+
+	var srvURL string
+	devicePolls := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oauth/config":
+			_ = json.NewEncoder(w).Encode(map[string]any{"config_id": "cfg_go_good", "created": false})
+		case "/.well-known/jwks.json":
+			_ = json.NewEncoder(w).Encode(jwksDoc{Keys: []jwkKey{pubJWK(priv, kid)}})
+		case "/oauth/device_authorization":
+			_ = json.NewEncoder(w).Encode(DeviceAuth{
+				DeviceCode:              "dev_1",
+				UserCode:                "ABCD-2345",
+				VerificationURI:         srvURL + "/device",
+				VerificationURIComplete: srvURL + "/device?code=ABCD-2345",
+				ExpiresIn:               600,
+				Interval:                1,
+			})
+		case "/oauth/token":
+			_ = r.ParseForm()
+			grant := r.FormValue("grant_type")
+			code := r.FormValue("code")
+			if grant == "urn:ietf:params:oauth:grant-type:device_code" {
+				devicePolls++
+				if devicePolls == 1 {
+					w.WriteHeader(http.StatusBadRequest)
+					_ = json.NewEncoder(w).Encode(oauthErrorResponse{
+						Error:            "authorization_pending",
+						ErrorDescription: "waiting",
+					})
+					return
+				}
+			}
+			cfgID := "cfg_go_good"
+			if code == "tampered" {
+				cfgID = "cfg_go_bad"
+			}
+			now := time.Now().Unix()
+			idTok := signTestJWT(t, priv, kid, map[string]any{
+				"iss":         srvURL,
+				"sub":         "usr_go_123",
+				"aud":         origin,
+				"iat":         now,
+				"exp":         now + 3600,
+				"role":        "admin",
+				"config_id":   cfgID,
+				"policy_hash": goodPolicy.PolicyHash,
+			})
+			_ = json.NewEncoder(w).Encode(tokenResponse{
+				AccessToken:  "at_go",
+				TokenType:    "Bearer",
+				ExpiresIn:    3600,
+				Scope:        "openid offline_access",
+				IDToken:      idTok,
+				RefreshToken: "rt_go_next",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	client, err := New(Options{
+		Issuer:        srvURL,
+		Origin:        origin,
+		Waitlist:      true,
+		Admins:        []string{"alice@example.com"},
+		OfflineAccess: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Test LoginCLI loopback callback end-to-end
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cliAuth, err := client.LoginCLI(ctx, func(authURL string) {
+		u, err := url.Parse(authURL)
+		if err != nil {
+			t.Errorf("invalid auth URL: %v", err)
+			return
+		}
+		cb := u.Query().Get("redirect_uri") + "?code=good_code&state=" + url.QueryEscape(u.Query().Get("state"))
+		go func() {
+			resp, err := http.Get(cb)
+			if err == nil {
+				_ = resp.Body.Close()
+			}
+		}()
+	})
+	if err != nil {
+		t.Fatalf("LoginCLI failed: %v", err)
+	}
+	if cliAuth.User.Sub != "usr_go_123" || !cliAuth.User.IsAdmin || cliAuth.RefreshToken != "rt_go_next" {
+		t.Fatalf("unexpected CLI auth result: %+v", cliAuth)
+	}
+
+	// Test Refresh
+	refreshed, err := client.Refresh(ctx, cliAuth.RefreshToken)
+	if err != nil {
+		t.Fatalf("Refresh failed: %v", err)
+	}
+	if refreshed.User.Sub != "usr_go_123" {
+		t.Fatalf("unexpected refreshed sub: %s", refreshed.User.Sub)
+	}
+
+	// Test Device flow polling
+	devAuth, err := client.PollDeviceLogin(ctx, "dev_1", 10*time.Millisecond)
+	if err != nil {
+		t.Fatalf("PollDeviceLogin failed: %v", err)
+	}
+	if devicePolls != 2 || devAuth.User.Sub != "usr_go_123" {
+		t.Fatalf("unexpected device flow result: polls=%d sub=%s", devicePolls, devAuth.User.Sub)
+	}
+
+	// Test config tampering rejection
+	_, err = client.ExchangeCode(ctx, "tampered", "verifier", "http://127.0.0.1:9999/cb")
+	var bErr *Error
+	if !errors.As(err, &bErr) || bErr.Code != "config_mismatch" {
+		t.Fatalf("expected config_mismatch error, got %v", err)
+	}
+	_ = badPolicy
+}
+
+func TestOrgsPolicyParityAndAPI(t *testing.T) {
+	legacy := ComputePolicy("https://app.example.com", false, nil)
+	if legacy.CanonicalJSON != `{"v":1,"waitlist":false,"admin_hashes":[]}` {
+		t.Fatalf("unexpected legacy canonical JSON: %s", legacy.CanonicalJSON)
+	}
+
+	rbac := ComputePolicyWithOptions(PolicyOptions{
+		Origin:        "https://app.example.com",
+		Orgs:          true,
+		DefaultRole:   "Viewer",
+		MultipleRoles: true,
+		Roles: map[string][]string{
+			"Editor": {"posts:write", "posts:read", "posts:read"},
+			"viewer": {"posts:read"},
+		},
+	})
+	want := `{"v":1,"waitlist":false,"admin_hashes":[],"orgs":true,"default_role":"viewer","multiple_roles":true,"roles":{"editor":["posts:read","posts:write"],"viewer":["posts:read"]}}`
+	if rbac.CanonicalJSON != want {
+		t.Fatalf("canonical JSON mismatch:\n got: %s\nwant: %s", rbac.CanonicalJSON, want)
+	}
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const origin = "https://app.example.com"
+	const kid = "k1"
+	var srvURL string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oauth/config":
+			_ = json.NewEncoder(w).Encode(map[string]any{"config_id": "cfg_org_1", "created": false})
+		case "/.well-known/jwks.json":
+			_ = json.NewEncoder(w).Encode(jwksDoc{Keys: []jwkKey{pubJWK(priv, kid)}})
+		case "/oauth/token":
+			_ = r.ParseForm()
+			orgID := r.FormValue("organization_id")
+			now := time.Now().Unix()
+			idTok := signTestJWT(t, priv, kid, map[string]any{
+				"iss":         srvURL,
+				"sub":         "usr_org_1",
+				"aud":         origin,
+				"iat":         now,
+				"exp":         now + 3600,
+				"role":        "editor",
+				"roles":       []string{"editor", "org-billing"},
+				"permissions": []string{"billing:read", "posts:read", "posts:write"},
+				"org_id":      orgID,
+				"org_name":    "Beta",
+				"config_id":   "cfg_org_1",
+				"policy_hash": rbac.PolicyHash,
+			})
+			_ = json.NewEncoder(w).Encode(tokenResponse{
+				AccessToken:  "at_org",
+				TokenType:    "Bearer",
+				ExpiresIn:    3600,
+				Scope:        "openid offline_access",
+				IDToken:      idTok,
+				RefreshToken: "rt_next",
+			})
+		case "/api/v1/orgs":
+			if r.Header.Get("Authorization") != "Bearer at_org" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"object":            "organization",
+				"id":                "org_beta",
+				"name":              "Beta",
+				"slug":              "beta",
+				"domains":           []string{"beta.test"},
+				"auto_join_domains": true,
+				"metadata":          map[string]any{},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	client, err := New(Options{
+		Issuer:        srvURL,
+		Origin:        origin,
+		RedirectURI:   origin + "/cb",
+		Orgs:          true,
+		DefaultRole:   "viewer",
+		MultipleRoles: true,
+		Roles: map[string][]string{
+			"editor": {"posts:read", "posts:write"},
+			"viewer": {"posts:read"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	authURL, err := client.AuthorizationURL(AuthURLOptions{OrganizationID: "org_beta"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, _ := url.Parse(authURL.URL)
+	if parsed.Query().Get("organization_id") != "org_beta" {
+		t.Fatalf("expected organization_id in auth URL, got %s", authURL.URL)
+	}
+
+	res, err := client.RefreshWithOrg(context.Background(), "rt_1", "org_beta")
+	if err != nil {
+		t.Fatalf("RefreshWithOrg failed: %v", err)
+	}
+	if res.User.OrgID != "org_beta" || res.User.OrgName != "Beta" || len(res.User.Permissions) != 3 {
+		t.Fatalf("unexpected org user claims: %+v", res.User)
+	}
+
+	created, err := client.CreateOrg(context.Background(), res.AccessToken, CreateOrgParams{
+		Name:            "Beta",
+		Domains:         []string{"beta.test"},
+		AutoJoinDomains: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateOrg failed: %v", err)
+	}
+	if created.ID != "org_beta" {
+		t.Fatalf("unexpected created org: %+v", created)
+	}
+
+	// Verify allowedDomains hashing and waitlistMode canonicalization
+	domPol := ComputePolicyWithOptions(PolicyOptions{
+		Origin:         "https://app.example.com",
+		Waitlist:       true,
+		AllowedDomains: []string{"@Acme.com", "acme.com"},
+		WaitlistMode:   "app",
+	})
+	if strings.Contains(domPol.CanonicalJSON, "acme.com") {
+		t.Fatalf("plaintext domain leaked into canonical JSON: %s", domPol.CanonicalJSON)
+	}
+	if len(domPol.Policy.AllowedDomainHashes) != 1 || domPol.Policy.WaitlistMode != "app" {
+		t.Fatalf("unexpected allowed domain policy: %+v", domPol.Policy)
+	}
+
+	// Adding or removing admins must NOT change PolicyHash
+	pOne := ComputePolicy("https://app.example.com", true, []string{"alice@acme.com"})
+	pTwo := ComputePolicy("https://app.example.com", true, []string{"alice@acme.com", "bob@acme.com"})
+	if pOne.PolicyHash != pTwo.PolicyHash {
+		t.Fatalf("expected PolicyHash to stay stable when admins change: %s vs %s", pOne.PolicyHash, pTwo.PolicyHash)
+	}
+}
+
+func TestLogoutHelpers(t *testing.T) {
+	var revoked []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/oauth/revoke" {
+			_ = r.ParseForm()
+			revoked = append(revoked, r.FormValue("token"))
+			_ = json.NewEncoder(w).Encode(map[string]any{"revoked": true})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	client, err := New(Options{
+		Issuer: srv.URL,
+		Origin: "https://browsish.semistrict.com",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	logoutURL, err := client.Logout(context.Background(), LogoutOptions{
+		PostLogoutRedirectURI: "https://browsish.semistrict.com/signed-out",
+		IDTokenHint:           "id.jwt.hint",
+		State:                 "bye_go",
+		RefreshToken:          "rt_go",
+		AccessToken:           "at_go",
+	})
+	if err != nil {
+		t.Fatalf("Logout failed: %v", err)
+	}
+	if len(revoked) != 2 || revoked[0] != "rt_go" || revoked[1] != "at_go" {
+		t.Fatalf("expected both tokens revoked, got %v", revoked)
+	}
+	u, err := url.Parse(logoutURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Path != "/oauth/logout" ||
+		u.Query().Get("client_id") != "https://browsish.semistrict.com" ||
+		u.Query().Get("post_logout_redirect_uri") != "https://browsish.semistrict.com/signed-out" ||
+		u.Query().Get("id_token_hint") != "id.jwt.hint" ||
+		u.Query().Get("state") != "bye_go" {
+		t.Fatalf("unexpected logout URL: %s", logoutURL)
+	}
+}

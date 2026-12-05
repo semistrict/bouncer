@@ -1,0 +1,389 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { createFileRoute } from "@tanstack/react-router";
+import {
+  AtSign,
+  Calendar,
+  CheckCircle2,
+  Clock,
+  EyeOff,
+  Globe,
+  Loader2,
+  ShieldAlert,
+  Terminal,
+  User,
+} from "lucide-react";
+import { useEffect, useState } from "react";
+import { z } from "zod";
+import { BouncerLogo } from "@/components/BouncerLogo";
+import { HostUrlDisplay } from "@/components/HostUrlDisplay";
+import { MagicLoginCard } from "@/components/MagicLoginCard";
+import { ThemeToggle } from "@/components/ThemeToggle";
+import { Alert } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { parseHostDisplay } from "@/lib/host-display";
+import {
+  approveDeviceCodeFn,
+  getDeviceCodeContextFn,
+  getMeFn,
+} from "@/lib/server-fns";
+
+const deviceSearchSchema = z.object({
+  code: z.string().optional().default(""),
+});
+
+export const Route = createFileRoute("/device")({
+  validateSearch: (search) => deviceSearchSchema.parse(search),
+  component: DevicePage,
+});
+
+function DevicePage() {
+  const { code: initialCode } = Route.useSearch();
+  const queryClient = useQueryClient();
+  const [userCodeInput, setUserCodeInput] = useState(initialCode);
+  const [submittedCode, setSubmittedCode] = useState(initialCode);
+  const [firstName, setFirstName] = useState("");
+  const [lastName, setLastName] = useState("");
+  const [username, setUsername] = useState("");
+  const [dateOfBirth, setDateOfBirth] = useState("");
+  const [result, setResult] = useState<
+    | { status: "approved"; appName: string }
+    | { status: "waitlisted"; appName: string }
+    | { status: "age_restricted"; appName: string; minAge: number }
+    | { status: "denied"; appName?: string }
+    | null
+  >(null);
+
+  const meQuery = useQuery({
+    queryKey: ["me"],
+    queryFn: () => getMeFn(),
+  });
+
+  const codeQuery = useQuery({
+    queryKey: ["device-context", submittedCode],
+    queryFn: () => getDeviceCodeContextFn({ data: { userCode: submittedCode } }),
+    enabled: submittedCode.trim().length >= 4,
+  });
+
+  const decisionMutation = useMutation({
+    mutationFn: (approve: boolean) =>
+      approveDeviceCodeFn({
+        data: {
+          userCode: submittedCode,
+          approve,
+          ...(approve && ctx?.valid && ctx.requestName
+            ? { first_name: firstName.trim(), last_name: lastName.trim() }
+            : {}),
+          ...(approve && ctx?.valid && ctx.requestUsername
+            ? { username: username.trim() }
+            : {}),
+          ...(approve && ctx?.valid && ctx.minAge && !ctx.userHasDateOfBirth
+            ? { date_of_birth: dateOfBirth.trim() }
+            : {}),
+        },
+      }),
+    onSuccess: (res) => {
+      if (res.status === "approved") {
+        setResult({ status: "approved", appName: res.appName });
+      } else if (res.status === "waitlisted") {
+        setResult({ status: "waitlisted", appName: res.appName });
+      } else if (res.status === "age_restricted") {
+        setResult({ status: "age_restricted", appName: res.appName, minAge: res.minAge });
+      } else {
+        setResult({ status: "denied" });
+      }
+    },
+  });
+
+  const me = meQuery.data;
+  const ctx = codeQuery.data;
+
+  useEffect(() => {
+    if (!ctx?.valid) return;
+    if (ctx.userFirstName) setFirstName((prev) => prev || ctx.userFirstName || "");
+    if (ctx.userLastName) setLastName((prev) => prev || ctx.userLastName || "");
+    if (ctx.userUsername) setUsername((prev) => prev || ctx.userUsername || "");
+  }, [ctx]);
+
+  return (
+    <div className="relative min-h-screen flex flex-col items-center justify-center px-4 py-12">
+      <div className="absolute right-4 top-4">
+        <ThemeToggle />
+      </div>
+      <div className="w-full max-w-md space-y-5">
+        <div className="flex items-center justify-center gap-2.5">
+          <BouncerLogo size="md" />
+          <span className="font-display tracking-tight text-lg uppercase">Bouncer</span>
+        </div>
+
+        {result ? (
+          <Card className="brutal-card-accent" data-testid={`device-${result.status}`}>
+            <CardHeader className="text-center space-y-2">
+              <div className="mx-auto flex size-11 items-center justify-center rounded-md border-2 border-border bg-highlight text-highlight-foreground">
+                {result.status === "approved" ? (
+                  <CheckCircle2 className="size-5" />
+                ) : result.status === "waitlisted" ? (
+                  <Clock className="size-5" />
+                ) : (
+                  <ShieldAlert className="size-5" />
+                )}
+              </div>
+              <CardTitle>
+                {result.status === "approved"
+                  ? "Device approved"
+                  : result.status === "waitlisted"
+                    ? `Waitlisted for ${result.appName}`
+                    : result.status === "age_restricted"
+                      ? `Age requirement not met`
+                      : "Request denied"}
+              </CardTitle>
+              <CardDescription>
+                {result.status === "approved"
+                  ? `You can return to your terminal — ${result.appName} is now signed in.`
+                  : result.status === "waitlisted"
+                    ? `You're on the waitlist for ${result.appName}. An admin will email you once approved.`
+                    : result.status === "age_restricted"
+                      ? `${result.appName} requires users to be at least ${result.minAge} years old. Your date of birth was not shared.`
+                      : "The CLI login request was denied."}
+              </CardDescription>
+            </CardHeader>
+          </Card>
+        ) : !submittedCode || (ctx && !ctx.valid) ? (
+          <Card className="brutal-card-accent" data-testid="device-code-form">
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <Terminal className="size-4" />
+                Authorize CLI / Device
+              </CardTitle>
+              <CardDescription>
+                Enter the code shown in your terminal.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <form
+                className="space-y-3"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  setSubmittedCode(userCodeInput.trim());
+                }}
+              >
+                <div className="space-y-1.5">
+                  <Label htmlFor="device-user-code">Device code</Label>
+                  <Input
+                    id="device-user-code"
+                    data-testid="device-code-input"
+                    placeholder="ABCD-1234"
+                    value={userCodeInput}
+                    onChange={(e) => setUserCodeInput(e.target.value.toUpperCase())}
+                    className="text-center font-mono text-lg tracking-[0.2em] uppercase"
+                    required
+                  />
+                </div>
+                {ctx && !ctx.valid && <Alert variant="destructive">{ctx.error}</Alert>}
+                <Button type="submit" className="w-full" data-testid="device-code-continue">
+                  Continue
+                </Button>
+              </form>
+            </CardContent>
+          </Card>
+        ) : codeQuery.isPending || meQuery.isPending ? (
+          <Card>
+            <CardContent className="flex items-center justify-center gap-2 py-12 text-sm text-muted-foreground">
+              <Loader2 className="size-4 animate-spin" />
+              Checking code…
+            </CardContent>
+          </Card>
+        ) : ctx && ctx.valid ? (() => {
+          const deviceHost = parseHostDisplay(ctx.origin);
+          return (
+          <Card className="brutal-card-accent" data-testid="device-approve-card">
+            <CardHeader className="space-y-3">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Badge variant="secondary">CLI</Badge>
+                {ctx.accessMode === "waitlist" && <Badge variant="warning">Waitlist</Badge>}
+                {ctx.requestName && (
+                  <Badge variant="outline" className="gap-1">
+                    <User className="size-3" />
+                    Name requested
+                  </Badge>
+                )}
+                {ctx.requestUsername && (
+                  <Badge variant="outline" className="gap-1">
+                    <AtSign className="size-3" />
+                    Username requested
+                  </Badge>
+                )}
+                {ctx.minAge && (
+                  <Badge variant="warning" className="gap-1">
+                    <Calendar className="size-3" />
+                    {ctx.minAge}+ Age Check
+                  </Badge>
+                )}
+                {deviceHost.isPrivatePublicSuffix && deviceHost.publicSuffix && (
+                  <Badge variant="outline" className="gap-1 font-mono text-[11px]">
+                    <Globe className="size-3 shrink-0" />
+                    Shared host · {deviceHost.publicSuffix}
+                  </Badge>
+                )}
+              </div>
+              <div className="space-y-1.5 min-w-0">
+                <CardTitle className="leading-snug break-words">
+                  Authorize <span className="break-all">{deviceHost.fullHostname}</span>
+                </CardTitle>
+                <div className="rounded-md border border-border/70 bg-muted/60 px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2">
+                  <HostUrlDisplay url={ctx.origin} />
+                  <span className="font-mono text-[11px] text-muted-foreground shrink-0">
+                    Code {ctx.userCode}
+                  </span>
+                </div>
+              </div>
+              <Alert variant="info" className="text-xs">
+                <EyeOff className="size-4 shrink-0 mt-0.5 text-muted-foreground" />
+                <span>
+                  Your <strong>email address will NOT be shared</strong> —{" "}
+                  {ctx.requestName && ctx.requestUsername
+                    ? "your first & last name, your chosen username, and an anonymous app-specific ID"
+                    : ctx.requestName
+                      ? "your first & last name and an anonymous app-specific ID"
+                      : ctx.requestUsername
+                        ? "your chosen username (unique to this app) and an anonymous app-specific ID"
+                        : "only an anonymous app-specific ID"}
+                  {ctx.minAge
+                    ? `, plus confirmation that you are ${ctx.minAge}+ (your date of birth is never shared)`
+                    : ""}
+                  {ctx.offlineAccess ? " and offline refresh token" : ""}.
+                </span>
+              </Alert>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              {me?.authenticated && me.user ? (
+                <div className="space-y-3">
+                  <div className="rounded-md border-2 border-border bg-muted px-3 py-2 text-xs font-mono break-all">
+                    Signed in as {me.user.email}
+                  </div>
+                  {ctx.minAge && ctx.userHasDateOfBirth && ctx.ageRequirementMet === false ? (
+                    <Alert variant="destructive">
+                      {deviceHost.fullHostname} requires users to be at least {ctx.minAge} years
+                      old. Your date of birth was not shared.
+                    </Alert>
+                  ) : (
+                    <>
+                      {ctx.requestName && (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <div className="space-y-1">
+                            <Label htmlFor="device-first-name" className="text-xs">
+                              First name
+                            </Label>
+                            <Input
+                              id="device-first-name"
+                              value={firstName}
+                              onChange={(e) => setFirstName(e.target.value)}
+                              placeholder="Ada"
+                              required
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label htmlFor="device-last-name" className="text-xs">
+                              Last name
+                            </Label>
+                            <Input
+                              id="device-last-name"
+                              value={lastName}
+                              onChange={(e) => setLastName(e.target.value)}
+                              placeholder="Lovelace"
+                              required
+                            />
+                          </div>
+                        </div>
+                      )}
+                      {ctx.requestUsername && (
+                        <div className="space-y-1">
+                          <Label htmlFor="device-username" className="text-xs">
+                            Username (unique to {deviceHost.fullHostname})
+                          </Label>
+                          <Input
+                            id="device-username"
+                            value={username}
+                            onChange={(e) => setUsername(e.target.value)}
+                            placeholder="ada_lovelace"
+                            className="font-mono"
+                            required
+                          />
+                        </div>
+                      )}
+                      {ctx.minAge && !ctx.userHasDateOfBirth && (
+                        <div className="space-y-1">
+                          <Label htmlFor="device-dob" className="text-xs">
+                            Date of birth ({ctx.minAge}+ required)
+                          </Label>
+                          <Input
+                            id="device-dob"
+                            type="date"
+                            value={dateOfBirth}
+                            onChange={(e) => setDateOfBirth(e.target.value)}
+                            max={new Date().toISOString().slice(0, 10)}
+                            required
+                          />
+                        </div>
+                      )}
+                      {decisionMutation.error && (
+                        <Alert variant="destructive">
+                          {decisionMutation.error instanceof Error
+                            ? decisionMutation.error.message
+                            : "Failed to authorize device"}
+                        </Alert>
+                      )}
+                      <div className="flex gap-2">
+                        <Button
+                          className="flex-1"
+                          onClick={() => decisionMutation.mutate(true)}
+                          disabled={
+                            decisionMutation.isPending ||
+                            (ctx.requestName && (!firstName.trim() || !lastName.trim())) ||
+                            (ctx.requestUsername && !username.trim()) ||
+                            (Boolean(ctx.minAge) && !ctx.userHasDateOfBirth && !dateOfBirth.trim())
+                          }
+                          data-testid="device-approve-button"
+                        >
+                          Approve
+                        </Button>
+                        <Button
+                          variant="outline"
+                          onClick={() => decisionMutation.mutate(false)}
+                          disabled={decisionMutation.isPending}
+                          data-testid="device-deny-button"
+                        >
+                          Deny
+                        </Button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              ) : (
+                <MagicLoginCard
+                  returnTo={`/device?code=${encodeURIComponent(ctx.userCode)}`}
+                  appName={deviceHost.fullHostname}
+                  allowRememberMe={ctx.allowRememberMe}
+                  onAuthenticated={async () => {
+                    await queryClient.invalidateQueries({ queryKey: ["me"] });
+                    await queryClient.invalidateQueries({ queryKey: ["device-context"] });
+                  }}
+                />
+              )}
+            </CardContent>
+          </Card>
+          );
+        })() : null}
+      </div>
+    </div>
+  );
+}

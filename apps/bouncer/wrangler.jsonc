@@ -1,0 +1,70 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "bouncer",
+  "compatibility_date": "2026-11-30",
+  "compatibility_flags": ["nodejs_compat"],
+  "main": "./src/server.ts",
+  "routes": [
+    {
+      "pattern": "bouncer.semistrict.com",
+      "custom_domain": true
+    }
+  ],
+  "vars": {
+    "ISSUER_URL": "https://bouncer.semistrict.com",
+    "EMAIL_FROM": "bouncer@mail.semistrict.com",
+    "EMAIL_FROM_NAME": "Bouncer",
+    "SUPERADMIN_EMAIL": "ramon@echophase.com"
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "REGISTRY",
+        "class_name": "RegistryDO"
+      },
+      {
+        "name": "APP_DO",
+        "class_name": "AppDO"
+      },
+      {
+        "name": "USER_DO",
+        "class_name": "UserDO"
+      },
+      {
+        "name": "MEMBERSHIP_DO",
+        "class_name": "MembershipDO"
+      },
+      {
+        "name": "ORG_DO",
+        "class_name": "OrgDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["RegistryDO", "AppDO", "UserDO", "MembershipDO"]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["OrgDO"]
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "CONFIG_KV",
+      "id": "b405912498ee4c6d88f9100c21b1db12"
+    }
+  ],
+  "send_email": [
+    {
+      "name": "EMAIL"
+    }
+  ],
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  }
+}

@@ -1,0 +1,819 @@
+import { DurableObject } from "cloudflare:workers";
+import { eq } from "drizzle-orm";
+import { type DrizzleSqliteDODatabase, drizzle } from "drizzle-orm/durable-sqlite";
+import { migrate } from "drizzle-orm/durable-sqlite/migrator";
+import { randomId } from "@/lib/crypto";
+import migrations from "./migrations/membership/migrations.js";
+import * as schema from "./schema/membership";
+import {
+  type AccessDecision,
+  type MembershipRecord,
+  type MembershipRole,
+  type MembershipStatus,
+  type MetadataMap,
+  type OrgMembershipRecord,
+  type OrgMembershipStatus,
+  REGISTRY_DO_NAME,
+  membershipDoKey,
+  orgMembershipDoKey,
+  usernameClaimDoKey,
+} from "./types";
+
+function toRecord(row: typeof schema.membership.$inferSelect): MembershipRecord {
+  return {
+    id: row.id,
+    appId: row.appId,
+    orgId: row.orgId ?? null,
+    email: row.email,
+    userId: row.userId,
+    status: (row.status as MembershipStatus) || "waitlisted",
+    role: row.role === "admin" ? "admin" : "member",
+    note: row.note,
+    username: row.username ?? null,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+function toOrgRecord(row: typeof schema.membership.$inferSelect): OrgMembershipRecord | null {
+  if (!row.orgId) return null;
+  let roles = JSON.parse(row.rolesJson || "[]") as string[];
+  if (!Array.isArray(roles) || roles.length === 0) {
+    roles = [row.role || "member"];
+  }
+  const status: OrgMembershipStatus =
+    row.status === "active" || row.status === "pending" || row.status === "inactive"
+      ? row.status
+      : "active";
+  return {
+    id: row.id,
+    appId: row.appId,
+    orgId: row.orgId,
+    email: row.email,
+    userId: row.userId,
+    status,
+    role: roles[0],
+    roles,
+    customAttributes: JSON.parse(row.customAttributesJson || "{}") as MetadataMap,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+/**
+ * Common MembershipDO keyed by:
+ *  - `${appId}:${email}` for app-level waitlist membership (pointed to by AppDO & UserDO)
+ *  - `${appId}:${orgId}:${email}` for org membership (pointed to by OrgDO & UserDO)
+ */
+export class MembershipDO extends DurableObject<Env> {
+  private readonly db: DrizzleSqliteDODatabase<typeof schema>;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    this.db = drizzle(ctx.storage, { schema });
+    ctx.blockConcurrencyWhile(async () => {
+      await migrate(this.db, migrations);
+    });
+  }
+
+  async get(): Promise<MembershipRecord | null> {
+    const row = this.db.select().from(schema.membership).limit(1).get();
+    return row ? toRecord(row) : null;
+  }
+
+  private async syncPointers(record: MembershipRecord): Promise<void> {
+    const key = membershipDoKey(record.appId, record.email);
+    const ops: Promise<unknown>[] = [
+      this.env.APP_DO.getByName(record.appId).registerMemberRef({
+        email: record.email,
+        membershipKey: key,
+        userId: record.userId,
+      }),
+    ];
+    if (record.userId) {
+      ops.push(
+        this.env.USER_DO.getByName(record.userId).registerAppRef({
+          appId: record.appId,
+          membershipKey: key,
+        }),
+      );
+      ops.push(
+        this.env.REGISTRY.getByName(REGISTRY_DO_NAME).clearPendingInvite(
+          record.email,
+          record.appId,
+        ),
+      );
+    } else {
+      ops.push(
+        this.env.REGISTRY.getByName(REGISTRY_DO_NAME).recordPendingInvite({
+          email: record.email,
+          appId: record.appId,
+          membershipKey: key,
+        }),
+      );
+    }
+    await Promise.all(ops);
+  }
+
+  async evaluateAccess(input: {
+    appId: string;
+    email: string;
+    userId: string;
+    accessMode: "open" | "waitlist";
+    isPolicyAdmin: boolean;
+    isDomainAllowed?: boolean;
+  }): Promise<AccessDecision> {
+    const email = input.email.trim().toLowerCase();
+    const now = Date.now();
+    const existing = this.db.select().from(schema.membership).limit(1).get();
+
+    let record: MembershipRecord;
+    let allowed: boolean;
+
+    if (input.isPolicyAdmin) {
+      if (existing) {
+        const preservedRole: MembershipRole = existing.role === "admin" ? "admin" : "member";
+        this.db
+          .update(schema.membership)
+          .set({
+            userId: input.userId,
+            status: "approved",
+            updatedAt: now,
+          })
+          .where(eq(schema.membership.id, existing.id))
+          .run();
+        record = {
+          ...toRecord(existing),
+          userId: input.userId,
+          status: "approved",
+          role: preservedRole,
+          updatedAt: now,
+        };
+      } else {
+        const id = randomId("mem_", 10);
+        this.db
+          .insert(schema.membership)
+          .values({
+            id,
+            appId: input.appId,
+            orgId: null,
+            email,
+            userId: input.userId,
+            status: "approved",
+            role: "member",
+            rolesJson: '["member"]',
+            customAttributesJson: "{}",
+            note: null,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .run();
+        record = {
+          id,
+          appId: input.appId,
+          orgId: null,
+          email,
+          userId: input.userId,
+          status: "approved",
+          role: "member",
+          note: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+      }
+      allowed = true;
+    } else if (existing) {
+      let nextStatus = existing.status as MembershipStatus;
+      let nextRole: MembershipRole = existing.role === "admin" ? "admin" : "member";
+
+      if (nextStatus === "denied") {
+        allowed = false;
+        nextRole = "member";
+      } else if (nextStatus === "approved") {
+        allowed = true;
+      } else if (input.accessMode === "open" || input.isDomainAllowed) {
+        nextStatus = "approved";
+        allowed = true;
+      } else {
+        nextStatus = "waitlisted";
+        allowed = false;
+      }
+
+      this.db
+        .update(schema.membership)
+        .set({
+          userId: input.userId,
+          status: nextStatus,
+          updatedAt: now,
+        })
+        .where(eq(schema.membership.id, existing.id))
+        .run();
+
+      record = {
+        ...toRecord(existing),
+        userId: input.userId,
+        status: nextStatus,
+        role: nextRole,
+        updatedAt: now,
+      };
+    } else {
+      const id = randomId("mem_", 10);
+      const status: MembershipStatus =
+        input.accessMode === "waitlist" && !input.isDomainAllowed ? "waitlisted" : "approved";
+      allowed = status === "approved";
+
+      this.db
+        .insert(schema.membership)
+        .values({
+          id,
+          appId: input.appId,
+          orgId: null,
+          email,
+          userId: input.userId,
+          status,
+          role: "member",
+          rolesJson: '["member"]',
+          customAttributesJson: "{}",
+          note: null,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .run();
+
+      record = {
+        id,
+        appId: input.appId,
+        orgId: null,
+        email,
+        userId: input.userId,
+        status,
+        role: "member",
+        note: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+    }
+
+    await this.syncPointers(record);
+    return {
+      allowed,
+      status: record.status,
+      role: record.role,
+      membership: record,
+    };
+  }
+
+  async inviteOrApprove(input: {
+    appId: string;
+    email: string;
+    userId: string | null;
+    role: MembershipRole;
+    note?: string | null;
+  }): Promise<MembershipRecord> {
+    const email = input.email.trim().toLowerCase();
+    const now = Date.now();
+    const existing = this.db.select().from(schema.membership).limit(1).get();
+
+    let record: MembershipRecord;
+    if (existing) {
+      const nextUserId = input.userId ?? existing.userId;
+      const nextNote = input.note !== undefined ? input.note : existing.note;
+      this.db
+        .update(schema.membership)
+        .set({
+          status: "approved",
+          role: input.role,
+          rolesJson: JSON.stringify([input.role]),
+          note: nextNote,
+          userId: nextUserId,
+          updatedAt: now,
+        })
+        .where(eq(schema.membership.id, existing.id))
+        .run();
+      record = {
+        ...toRecord(existing),
+        status: "approved",
+        role: input.role,
+        note: nextNote,
+        userId: nextUserId,
+        updatedAt: now,
+      };
+    } else {
+      const id = randomId("mem_", 10);
+      this.db
+        .insert(schema.membership)
+        .values({
+          id,
+          appId: input.appId,
+          orgId: null,
+          email,
+          userId: input.userId,
+          status: "approved",
+          role: input.role,
+          rolesJson: JSON.stringify([input.role]),
+          customAttributesJson: "{}",
+          note: input.note ?? null,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .run();
+      record = {
+        id,
+        appId: input.appId,
+        orgId: null,
+        email,
+        userId: input.userId,
+        status: "approved",
+        role: input.role,
+        note: input.note ?? null,
+        createdAt: now,
+        updatedAt: now,
+      };
+    }
+
+    await this.syncPointers(record);
+    return record;
+  }
+
+  async setStatus(status: MembershipStatus): Promise<{
+    previousStatus: MembershipStatus;
+    record: MembershipRecord;
+  } | null> {
+    const existing = this.db.select().from(schema.membership).limit(1).get();
+    if (!existing) return null;
+
+    const previousStatus = existing.status as MembershipStatus;
+    const now = Date.now();
+    this.db
+      .update(schema.membership)
+      .set({ status, updatedAt: now })
+      .where(eq(schema.membership.id, existing.id))
+      .run();
+
+    const record: MembershipRecord = {
+      ...toRecord(existing),
+      status,
+      updatedAt: now,
+    };
+    return { previousStatus, record };
+  }
+
+  async linkUserId(userId: string): Promise<MembershipRecord | null> {
+    const existing = this.db.select().from(schema.membership).limit(1).get();
+    if (!existing) return null;
+
+    const now = Date.now();
+    this.db
+      .update(schema.membership)
+      .set({ userId, updatedAt: now })
+      .where(eq(schema.membership.id, existing.id))
+      .run();
+
+    const record: MembershipRecord = {
+      ...toRecord(existing),
+      userId,
+      updatedAt: now,
+    };
+    await this.syncPointers(record);
+    return record;
+  }
+
+  async remove(): Promise<{ removed: boolean; appId?: string; email?: string; userId?: string | null }> {
+    const existing = this.db.select().from(schema.membership).limit(1).get();
+    if (!existing) {
+      return { removed: false };
+    }
+
+    this.db.delete(schema.membership).where(eq(schema.membership.id, existing.id)).run();
+
+    const ops: Promise<unknown>[] = [
+      this.env.APP_DO.getByName(existing.appId).removeMemberRef(existing.email),
+      this.env.REGISTRY.getByName(REGISTRY_DO_NAME).clearPendingInvite(
+        existing.email,
+        existing.appId,
+      ),
+    ];
+    if (existing.username && existing.userId) {
+      ops.push(
+        this.env.MEMBERSHIP_DO.getByName(
+          usernameClaimDoKey(existing.appId, existing.username),
+        ).releaseUsernameClaim(existing.userId),
+      );
+      ops.push(this.env.CONFIG_KV.delete(`uname:${existing.appId}:${existing.username}`));
+    }
+    if (existing.userId) {
+      ops.push(this.env.USER_DO.getByName(existing.userId).removeAppRef(existing.appId));
+    }
+    await Promise.all(ops);
+
+    return {
+      removed: true,
+      appId: existing.appId,
+      email: existing.email,
+      userId: existing.userId,
+    };
+  }
+
+  // --- Organization Membership (WorkOS-style atomic membership DO) ---
+
+  async getOrgMembership(): Promise<OrgMembershipRecord | null> {
+    const row = this.db.select().from(schema.membership).limit(1).get();
+    return row ? toOrgRecord(row) : null;
+  }
+
+  private async syncOrgPointers(record: OrgMembershipRecord): Promise<void> {
+    const key = orgMembershipDoKey(record.appId, record.orgId, record.email);
+    const ops: Promise<unknown>[] = [
+      this.env.ORG_DO.getByName(record.orgId).registerMemberRef({
+        email: record.email,
+        membershipKey: key,
+        userId: record.userId,
+      }),
+    ];
+    if (record.userId) {
+      ops.push(
+        this.env.USER_DO.getByName(record.userId).registerOrgRef({
+          orgId: record.orgId,
+          appId: record.appId,
+          membershipKey: key,
+        }),
+      );
+      ops.push(
+        this.env.REGISTRY.getByName(REGISTRY_DO_NAME).clearPendingOrgMembership(
+          record.email,
+          record.orgId,
+        ),
+      );
+    } else {
+      ops.push(
+        this.env.REGISTRY.getByName(REGISTRY_DO_NAME).recordPendingOrgMembership({
+          email: record.email,
+          orgId: record.orgId,
+          appId: record.appId,
+          membershipKey: key,
+        }),
+      );
+    }
+    await Promise.all(ops);
+  }
+
+  async upsertOrgMembership(input: {
+    appId: string;
+    orgId: string;
+    email: string;
+    userId: string | null;
+    status: OrgMembershipStatus;
+    roles: string[];
+    customAttributes?: MetadataMap;
+  }): Promise<OrgMembershipRecord> {
+    const email = input.email.trim().toLowerCase();
+    const roles = input.roles.length > 0 ? Array.from(new Set(input.roles)) : ["member"];
+    const primaryRole = roles[0];
+    const now = Date.now();
+    const existing = this.db.select().from(schema.membership).limit(1).get();
+
+    let record: OrgMembershipRecord;
+    if (existing) {
+      const nextUserId = input.userId ?? existing.userId;
+      const nextAttrs =
+        input.customAttributes ??
+        (JSON.parse(existing.customAttributesJson || "{}") as MetadataMap);
+      this.db
+        .update(schema.membership)
+        .set({
+          orgId: input.orgId,
+          userId: nextUserId,
+          status: input.status,
+          role: primaryRole,
+          rolesJson: JSON.stringify(roles),
+          customAttributesJson: JSON.stringify(nextAttrs),
+          updatedAt: now,
+        })
+        .where(eq(schema.membership.id, existing.id))
+        .run();
+      record = {
+        id: existing.id,
+        appId: input.appId,
+        orgId: input.orgId,
+        email,
+        userId: nextUserId,
+        status: input.status,
+        role: primaryRole,
+        roles,
+        customAttributes: nextAttrs,
+        createdAt: existing.createdAt,
+        updatedAt: now,
+      };
+    } else {
+      const id = randomId("om_", 12);
+      const attrs = input.customAttributes ?? {};
+      this.db
+        .insert(schema.membership)
+        .values({
+          id,
+          appId: input.appId,
+          orgId: input.orgId,
+          email,
+          userId: input.userId,
+          status: input.status,
+          role: primaryRole,
+          rolesJson: JSON.stringify(roles),
+          customAttributesJson: JSON.stringify(attrs),
+          note: null,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .run();
+      record = {
+        id,
+        appId: input.appId,
+        orgId: input.orgId,
+        email,
+        userId: input.userId,
+        status: input.status,
+        role: primaryRole,
+        roles,
+        customAttributes: attrs,
+        createdAt: now,
+        updatedAt: now,
+      };
+    }
+
+    await this.syncOrgPointers(record);
+    return record;
+  }
+
+  async updateOrgMembership(input: {
+    status?: OrgMembershipStatus;
+    roles?: string[];
+    customAttributes?: MetadataMap;
+  }): Promise<OrgMembershipRecord | null> {
+    const existing = this.db.select().from(schema.membership).limit(1).get();
+    if (!existing) return null;
+    const current = toOrgRecord(existing);
+    if (!current) return null;
+
+    const nextStatus = input.status ?? current.status;
+    const nextRoles =
+      input.roles && input.roles.length > 0 ? Array.from(new Set(input.roles)) : current.roles;
+    const nextPrimary = nextRoles[0];
+    const nextAttrs = input.customAttributes ?? current.customAttributes;
+    const now = Date.now();
+
+    this.db
+      .update(schema.membership)
+      .set({
+        status: nextStatus,
+        role: nextPrimary,
+        rolesJson: JSON.stringify(nextRoles),
+        customAttributesJson: JSON.stringify(nextAttrs),
+        updatedAt: now,
+      })
+      .where(eq(schema.membership.id, existing.id))
+      .run();
+
+    return {
+      ...current,
+      status: nextStatus,
+      role: nextPrimary,
+      roles: nextRoles,
+      customAttributes: nextAttrs,
+      updatedAt: now,
+    };
+  }
+
+  async stripRoleSlug(slug: string, fallbackRole: string): Promise<void> {
+    const existing = this.db.select().from(schema.membership).limit(1).get();
+    if (!existing || !existing.orgId) return;
+    const current = toOrgRecord(existing);
+    if (!current || !current.roles.includes(slug)) return;
+
+    const remaining = current.roles.filter((r) => r !== slug);
+    const nextRoles = remaining.length > 0 ? remaining : [fallbackRole];
+    this.db
+      .update(schema.membership)
+      .set({
+        role: nextRoles[0],
+        rolesJson: JSON.stringify(nextRoles),
+        updatedAt: Date.now(),
+      })
+      .where(eq(schema.membership.id, existing.id))
+      .run();
+  }
+
+  async linkOrgUserId(userId: string): Promise<OrgMembershipRecord | null> {
+    const existing = this.db.select().from(schema.membership).limit(1).get();
+    if (!existing || !existing.orgId) return null;
+    const current = toOrgRecord(existing);
+    if (!current) return null;
+
+    const now = Date.now();
+    this.db
+      .update(schema.membership)
+      .set({ userId, updatedAt: now })
+      .where(eq(schema.membership.id, existing.id))
+      .run();
+
+    const updated: OrgMembershipRecord = { ...current, userId, updatedAt: now };
+    await this.syncOrgPointers(updated);
+    return updated;
+  }
+
+  async removeOrgMembership(): Promise<{ removed: boolean }> {
+    const existing = this.db.select().from(schema.membership).limit(1).get();
+    if (!existing || !existing.orgId) return { removed: false };
+
+    this.db.delete(schema.membership).where(eq(schema.membership.id, existing.id)).run();
+
+    const ops: Promise<unknown>[] = [
+      this.env.ORG_DO.getByName(existing.orgId).removeMemberRef(existing.email),
+      this.env.REGISTRY.getByName(REGISTRY_DO_NAME).clearPendingOrgMembership(
+        existing.email,
+        existing.orgId,
+      ),
+    ];
+    if (existing.userId) {
+      ops.push(this.env.USER_DO.getByName(existing.userId).removeOrgRef(existing.orgId));
+    }
+    await Promise.all(ops);
+    return { removed: true };
+  }
+
+  // --- Per-App Unique Usernames (strongly-consistent claim DO + user+app MembershipDO) ---
+
+  async getUsernameClaim(): Promise<{
+    username: string;
+    appId: string;
+    userId: string;
+    claimedAt: number;
+  } | null> {
+    const row = this.db.select().from(schema.usernameClaims).limit(1).get();
+    if (!row) return null;
+    return {
+      username: row.username,
+      appId: row.appId,
+      userId: row.userId,
+      claimedAt: row.claimedAt,
+    };
+  }
+
+  /**
+   * Atomically claims `(appId, username)` inside the claim DO (`${appId}:uname:${username}`).
+   * Succeeds if unclaimed or already owned by the same `userId`; returns `{ claimed: false }`
+   * if owned by any other user.
+   */
+  async claimUsername(input: {
+    appId: string;
+    username: string;
+    userId: string;
+    email: string;
+  }): Promise<{ claimed: boolean; ownerUserId: string }> {
+    const normalized = input.username.trim().toLowerCase();
+    const existing = this.db
+      .select()
+      .from(schema.usernameClaims)
+      .where(eq(schema.usernameClaims.username, normalized))
+      .limit(1)
+      .get();
+    if (existing) {
+      return {
+        claimed: existing.userId === input.userId,
+        ownerUserId: existing.userId,
+      };
+    }
+
+    const now = Date.now();
+    this.db
+      .insert(schema.usernameClaims)
+      .values({
+        username: normalized,
+        appId: input.appId,
+        userId: input.userId,
+        email: input.email.trim().toLowerCase(),
+        claimedAt: now,
+      })
+      .run();
+
+    return { claimed: true, ownerUserId: input.userId };
+  }
+
+  async releaseUsernameClaim(userId: string): Promise<void> {
+    const existing = this.db.select().from(schema.usernameClaims).limit(1).get();
+    if (!existing || existing.userId !== userId) return;
+    this.db
+      .delete(schema.usernameClaims)
+      .where(eq(schema.usernameClaims.username, existing.username))
+      .run();
+  }
+
+  /**
+   * Sets/updates a user's per-app username inside their user+app MembershipDO (`${appId}:${email}`),
+   * coordinating atomically with the username claim DO (`${appId}:uname:${username}`) so no two
+   * users can ever hold the same username on the same app.
+   */
+  async setUsername(input: {
+    appId: string;
+    email: string;
+    userId: string;
+    username: string;
+  }): Promise<{ ok: true; username: string; previousUsername: string | null } | { ok: false; error: "username_taken" }> {
+    const normalized = input.username.trim().toLowerCase();
+    const email = input.email.trim().toLowerCase();
+    const existing = this.db.select().from(schema.membership).limit(1).get();
+    const previousUsername = existing?.username ?? null;
+
+    if (previousUsername === normalized && existing?.userId === input.userId) {
+      // Ensure claim DO is synced even on idempotent repeat
+      const claimRes = await this.env.MEMBERSHIP_DO.getByName(
+        usernameClaimDoKey(input.appId, normalized),
+      ).claimUsername({
+        appId: input.appId,
+        username: normalized,
+        userId: input.userId,
+        email,
+      });
+      if (!claimRes.claimed) {
+        return { ok: false, error: "username_taken" };
+      }
+      return { ok: true, username: normalized, previousUsername };
+    }
+
+    // Strongly-consistent uniqueness lock on (appId, normalizedUsername)
+    const claimRes = await this.env.MEMBERSHIP_DO.getByName(
+      usernameClaimDoKey(input.appId, normalized),
+    ).claimUsername({
+      appId: input.appId,
+      username: normalized,
+      userId: input.userId,
+      email,
+    });
+    if (!claimRes.claimed) {
+      return { ok: false, error: "username_taken" };
+    }
+
+    const now = Date.now();
+    let record: MembershipRecord;
+    if (existing) {
+      this.db
+        .update(schema.membership)
+        .set({
+          userId: input.userId,
+          username: normalized,
+          updatedAt: now,
+        })
+        .where(eq(schema.membership.id, existing.id))
+        .run();
+      record = {
+        ...toRecord(existing),
+        userId: input.userId,
+        username: normalized,
+        updatedAt: now,
+      };
+    } else {
+      const id = randomId("mem_", 10);
+      this.db
+        .insert(schema.membership)
+        .values({
+          id,
+          appId: input.appId,
+          orgId: null,
+          email,
+          userId: input.userId,
+          status: "approved",
+          role: "member",
+          rolesJson: '["member"]',
+          customAttributesJson: "{}",
+          note: null,
+          username: normalized,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .run();
+      record = {
+        id,
+        appId: input.appId,
+        orgId: null,
+        email,
+        userId: input.userId,
+        status: "approved",
+        role: "member",
+        note: null,
+        username: normalized,
+        createdAt: now,
+        updatedAt: now,
+      };
+    }
+
+    const cleanupOps: Promise<unknown>[] = [this.syncPointers(record)];
+    if (previousUsername && previousUsername !== normalized) {
+      cleanupOps.push(
+        this.env.MEMBERSHIP_DO.getByName(
+          usernameClaimDoKey(input.appId, previousUsername),
+        ).releaseUsernameClaim(input.userId),
+      );
+    }
+    await Promise.all(cleanupOps);
+
+    return { ok: true, username: normalized, previousUsername };
+  }
+}

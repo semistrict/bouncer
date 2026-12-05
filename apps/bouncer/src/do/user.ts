@@ -1,0 +1,473 @@
+import { DurableObject } from "cloudflare:workers";
+import { and, desc, eq, gt, isNull } from "drizzle-orm";
+import { type DrizzleSqliteDODatabase, drizzle } from "drizzle-orm/durable-sqlite";
+import { migrate } from "drizzle-orm/durable-sqlite/migrator";
+import migrations from "./migrations/user/migrations.js";
+import * as schema from "./schema/user";
+import {
+  type MembershipRecord,
+  type OrgMembershipRecord,
+  type RefreshTokenRecord,
+  type SessionRecord,
+  type UserProfileRecord,
+} from "./types";
+
+function toProfile(row: typeof schema.profile.$inferSelect): UserProfileRecord {
+  return {
+    id: row.id,
+    email: row.email,
+    name: row.name,
+    firstName: row.firstName ?? null,
+    lastName: row.lastName ?? null,
+    dateOfBirth: row.dateOfBirth ?? null,
+    createdAt: row.createdAt,
+    lastLoginAt: row.lastLoginAt,
+  };
+}
+
+function toSession(
+  userId: string,
+  row: typeof schema.sessions.$inferSelect,
+): SessionRecord {
+  return {
+    id: row.id,
+    userId,
+    rememberMe: row.rememberMe === 1,
+    userAgent: row.userAgent,
+    ipCountry: row.ipCountry,
+    createdAt: row.createdAt,
+    lastSeenAt: row.lastSeenAt,
+    expiresAt: row.expiresAt,
+  };
+}
+
+/**
+ * Per-user Durable Object keyed by `userId`.
+ * Holds the user's global profile across all apps, their sessions,
+ * their refresh tokens (with remembered active orgId), and pointer references
+ * (`appRefs`, `orgRefs`) to shared MembershipDO instances.
+ */
+export class UserDO extends DurableObject<Env> {
+  private readonly db: DrizzleSqliteDODatabase<typeof schema>;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    this.db = drizzle(ctx.storage, { schema });
+    ctx.blockConcurrencyWhile(async () => {
+      await migrate(this.db, migrations);
+    });
+  }
+
+  async upsertProfile(input: {
+    id: string;
+    email: string;
+    name?: string | null;
+    createdAt?: number;
+    touchLogin?: boolean;
+  }): Promise<UserProfileRecord> {
+    const email = input.email.trim().toLowerCase();
+    const now = Date.now();
+    const existing = this.db.select().from(schema.profile).limit(1).get();
+
+    if (existing) {
+      const nextLastLogin = input.touchLogin ? now : existing.lastLoginAt;
+      if (input.touchLogin) {
+        this.db
+          .update(schema.profile)
+          .set({ lastLoginAt: nextLastLogin })
+          .where(eq(schema.profile.id, existing.id))
+          .run();
+      }
+      return {
+        ...toProfile(existing),
+        lastLoginAt: nextLastLogin,
+      };
+    }
+
+    const createdAt = input.createdAt ?? now;
+    this.db
+      .insert(schema.profile)
+      .values({
+        id: input.id,
+        email,
+        name: input.name ?? null,
+        createdAt,
+        lastLoginAt: now,
+      })
+      .run();
+
+    return {
+      id: input.id,
+      email,
+      name: input.name ?? null,
+      firstName: null,
+      lastName: null,
+      dateOfBirth: null,
+      createdAt,
+      lastLoginAt: now,
+    };
+  }
+
+  async getProfile(): Promise<UserProfileRecord | null> {
+    const row = this.db.select().from(schema.profile).limit(1).get();
+    return row ? toProfile(row) : null;
+  }
+
+  async updateName(name: string | null): Promise<UserProfileRecord | null> {
+    const existing = this.db.select().from(schema.profile).limit(1).get();
+    if (!existing) return null;
+    this.db
+      .update(schema.profile)
+      .set({ name })
+      .where(eq(schema.profile.id, existing.id))
+      .run();
+    return { ...toProfile(existing), name };
+  }
+
+  /**
+   * Updates first/last name and (one-time) date of birth on the user's private profile.
+   * Date of birth is locked once saved so an underage user cannot alter it to bypass an age gate.
+   */
+  async updateProfileDetails(input: {
+    firstName?: string | null;
+    lastName?: string | null;
+    dateOfBirth?: string | null;
+  }): Promise<UserProfileRecord | null> {
+    const existing = this.db.select().from(schema.profile).limit(1).get();
+    if (!existing) return null;
+
+    const nextFirstName =
+      input.firstName !== undefined ? input.firstName : (existing.firstName ?? null);
+    const nextLastName =
+      input.lastName !== undefined ? input.lastName : (existing.lastName ?? null);
+
+    let nextDob = existing.dateOfBirth ?? null;
+    if (input.dateOfBirth !== undefined && input.dateOfBirth !== null) {
+      if (existing.dateOfBirth && existing.dateOfBirth !== input.dateOfBirth) {
+        // Ignore attempts to overwrite an already-recorded DOB
+        nextDob = existing.dateOfBirth;
+      } else if (!existing.dateOfBirth) {
+        nextDob = input.dateOfBirth;
+      }
+    }
+
+    const fullName = [nextFirstName, nextLastName].filter(Boolean).join(" ").trim();
+    const nextName = fullName || existing.name;
+
+    this.db
+      .update(schema.profile)
+      .set({
+        firstName: nextFirstName,
+        lastName: nextLastName,
+        name: nextName,
+        dateOfBirth: nextDob,
+      })
+      .where(eq(schema.profile.id, existing.id))
+      .run();
+
+    return {
+      ...toProfile(existing),
+      firstName: nextFirstName,
+      lastName: nextLastName,
+      name: nextName,
+      dateOfBirth: nextDob,
+    };
+  }
+
+  async registerAppRef(input: { appId: string; membershipKey: string }): Promise<void> {
+    const now = Date.now();
+    this.db
+      .insert(schema.appRefs)
+      .values({
+        appId: input.appId,
+        membershipKey: input.membershipKey,
+        addedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: schema.appRefs.appId,
+        set: { membershipKey: input.membershipKey },
+      })
+      .run();
+  }
+
+  async removeAppRef(appId: string): Promise<void> {
+    this.db.delete(schema.appRefs).where(eq(schema.appRefs.appId, appId)).run();
+  }
+
+  async listAppMemberships(): Promise<MembershipRecord[]> {
+    const refs = this.db.select().from(schema.appRefs).all();
+    if (refs.length === 0) return [];
+    const results = await Promise.all(
+      refs.map((ref) => this.env.MEMBERSHIP_DO.getByName(ref.membershipKey).get()),
+    );
+    const active: MembershipRecord[] = [];
+    for (const r of results) {
+      if (r !== null) {
+        active.push({
+          id: r.id,
+          appId: r.appId,
+          orgId: r.orgId ?? null,
+          email: r.email,
+          userId: r.userId,
+          status: r.status,
+          role: r.role,
+          note: r.note,
+          createdAt: r.createdAt,
+          updatedAt: r.updatedAt,
+        });
+      }
+    }
+    return active;
+  }
+
+  // --- Organization Membership Pointer Refs ---
+
+  async registerOrgRef(input: {
+    orgId: string;
+    appId: string;
+    membershipKey: string;
+  }): Promise<void> {
+    this.db
+      .insert(schema.orgRefs)
+      .values({
+        orgId: input.orgId,
+        appId: input.appId,
+        membershipKey: input.membershipKey,
+        addedAt: Date.now(),
+      })
+      .onConflictDoUpdate({
+        target: schema.orgRefs.orgId,
+        set: { membershipKey: input.membershipKey },
+      })
+      .run();
+  }
+
+  async removeOrgRef(orgId: string): Promise<void> {
+    this.db.delete(schema.orgRefs).where(eq(schema.orgRefs.orgId, orgId)).run();
+  }
+
+  async listOrgMemberships(appId?: string): Promise<OrgMembershipRecord[]> {
+    const refs = appId
+      ? this.db.select().from(schema.orgRefs).where(eq(schema.orgRefs.appId, appId)).all()
+      : this.db.select().from(schema.orgRefs).all();
+    if (refs.length === 0) return [];
+    const results = await Promise.all(
+      refs.map((ref) => this.env.MEMBERSHIP_DO.getByName(ref.membershipKey).getOrgMembership()),
+    );
+    const out: OrgMembershipRecord[] = [];
+    for (const r of results) {
+      if (r !== null) {
+        out.push({
+          id: r.id,
+          appId: r.appId,
+          orgId: r.orgId,
+          email: r.email,
+          userId: r.userId,
+          status: r.status,
+          role: r.role,
+          roles: [...r.roles],
+          customAttributes: { ...r.customAttributes },
+          createdAt: r.createdAt,
+          updatedAt: r.updatedAt,
+        });
+      }
+    }
+    out.sort((a, b) => a.createdAt - b.createdAt);
+    return out;
+  }
+
+  async createSession(input: {
+    id: string;
+    tokenHash: string;
+    rememberMe: boolean;
+    userAgent: string | null;
+    ipCountry: string | null;
+    createdAt: number;
+    expiresAt: number;
+  }): Promise<SessionRecord> {
+    const prof = this.db.select().from(schema.profile).limit(1).get();
+    if (!prof) {
+      throw new Error("User profile not initialized");
+    }
+
+    this.db
+      .insert(schema.sessions)
+      .values({
+        id: input.id,
+        tokenHash: input.tokenHash,
+        rememberMe: input.rememberMe ? 1 : 0,
+        userAgent: input.userAgent,
+        ipCountry: input.ipCountry,
+        createdAt: input.createdAt,
+        lastSeenAt: input.createdAt,
+        expiresAt: input.expiresAt,
+        revokedAt: null,
+      })
+      .run();
+
+    return {
+      id: input.id,
+      userId: prof.id,
+      rememberMe: input.rememberMe,
+      userAgent: input.userAgent,
+      ipCountry: input.ipCountry,
+      createdAt: input.createdAt,
+      lastSeenAt: input.createdAt,
+      expiresAt: input.expiresAt,
+    };
+  }
+
+  async verifySession(
+    tokenHash: string,
+  ): Promise<{ session: SessionRecord; profile: UserProfileRecord } | null> {
+    const now = Date.now();
+    const prof = this.db.select().from(schema.profile).limit(1).get();
+    if (!prof) return null;
+
+    const row = this.db
+      .select()
+      .from(schema.sessions)
+      .where(
+        and(
+          eq(schema.sessions.tokenHash, tokenHash),
+          isNull(schema.sessions.revokedAt),
+          gt(schema.sessions.expiresAt, now),
+        ),
+      )
+      .limit(1)
+      .get();
+
+    if (!row) return null;
+
+    let lastSeenAt = row.lastSeenAt;
+    if (now - row.lastSeenAt > 5 * 60 * 1000) {
+      lastSeenAt = now;
+      this.db
+        .update(schema.sessions)
+        .set({ lastSeenAt: now })
+        .where(eq(schema.sessions.id, row.id))
+        .run();
+    }
+
+    return {
+      session: { ...toSession(prof.id, row), lastSeenAt },
+      profile: toProfile(prof),
+    };
+  }
+
+  async listActiveSessions(): Promise<SessionRecord[]> {
+    const prof = this.db.select().from(schema.profile).limit(1).get();
+    if (!prof) return [];
+    const now = Date.now();
+    const rows = this.db
+      .select()
+      .from(schema.sessions)
+      .where(and(isNull(schema.sessions.revokedAt), gt(schema.sessions.expiresAt, now)))
+      .orderBy(desc(schema.sessions.lastSeenAt))
+      .all();
+
+    return rows.map((row) => toSession(prof.id, row));
+  }
+
+  async revokeSession(sessionId: string): Promise<boolean> {
+    const existing = this.db
+      .select()
+      .from(schema.sessions)
+      .where(and(eq(schema.sessions.id, sessionId), isNull(schema.sessions.revokedAt)))
+      .limit(1)
+      .get();
+    if (!existing) return false;
+
+    this.db
+      .update(schema.sessions)
+      .set({ revokedAt: Date.now() })
+      .where(eq(schema.sessions.id, sessionId))
+      .run();
+    return true;
+  }
+
+  async createRefreshToken(input: RefreshTokenRecord): Promise<void> {
+    this.db
+      .insert(schema.refreshTokens)
+      .values({
+        tokenHash: input.tokenHash,
+        clientId: input.clientId,
+        appId: input.appId,
+        orgId: input.orgId ?? null,
+        policyHash: input.policyHash,
+        configId: input.configId ?? null,
+        adminHash: input.adminHash ?? null,
+        scope: input.scope,
+        expiresAt: input.expiresAt,
+        revokedAt: null,
+        createdAt: input.createdAt,
+      })
+      .run();
+  }
+
+  async consumeRefreshToken(
+    tokenHash: string,
+    clientId: string | null,
+  ): Promise<
+    | { ok: true; record: RefreshTokenRecord }
+    | { ok: false; error: "invalid_grant"; description: string }
+  > {
+    const now = Date.now();
+    const row = this.db
+      .select()
+      .from(schema.refreshTokens)
+      .where(eq(schema.refreshTokens.tokenHash, tokenHash))
+      .limit(1)
+      .get();
+
+    if (!row || row.revokedAt !== null || row.expiresAt <= now) {
+      return {
+        ok: false,
+        error: "invalid_grant",
+        description: "Refresh token is invalid or expired",
+      };
+    }
+    if (clientId && clientId !== row.clientId) {
+      return {
+        ok: false,
+        error: "invalid_grant",
+        description: "client_id does not match refresh token",
+      };
+    }
+
+    this.db
+      .update(schema.refreshTokens)
+      .set({ revokedAt: now })
+      .where(eq(schema.refreshTokens.tokenHash, tokenHash))
+      .run();
+
+    return {
+      ok: true,
+      record: {
+        tokenHash: row.tokenHash,
+        clientId: row.clientId,
+        appId: row.appId,
+        orgId: row.orgId ?? null,
+        policyHash: row.policyHash,
+        configId: row.configId ?? null,
+        adminHash: row.adminHash ?? null,
+        scope: row.scope,
+        expiresAt: row.expiresAt,
+        createdAt: row.createdAt,
+      },
+    };
+  }
+
+  async revokeRefreshToken(tokenHash: string): Promise<void> {
+    this.db
+      .update(schema.refreshTokens)
+      .set({ revokedAt: Date.now() })
+      .where(
+        and(
+          eq(schema.refreshTokens.tokenHash, tokenHash),
+          isNull(schema.refreshTokens.revokedAt),
+        ),
+      )
+      .run();
+  }
+}

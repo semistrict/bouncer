@@ -1,0 +1,16 @@
+node_modules
+dist
+.output
+.vinxi
+.wrangler
+.tanstack
+.dev.vars
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+apps/bouncer/src/routeTree.gen.ts
+test-results
+playwright-report
+packages/client-rust/target

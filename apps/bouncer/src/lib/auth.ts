@@ -1,0 +1,758 @@
+import {
+  randomBytes,
+  randomId,
+  randomNumericCode,
+  randomToken,
+  sha256Base64Url,
+  timingSafeEqual,
+} from "./crypto";
+import {
+  getIssuer,
+  getRegistryStub,
+  getUserStub,
+  isSuperadminEmail,
+} from "./db";
+import { sendMagicLinkEmail } from "./email";
+import {
+  RATE_LIMITS,
+  enforceIpRateLimit,
+  enforceRateLimit,
+} from "./rate-limit";
+import { VISUAL_TOKEN_BYTES, bytesToHex } from "./visual-code";
+
+export const SESSION_COOKIE_NAME = "bouncer_session";
+export const REMEMBER_ME_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+export const EPHEMERAL_SESSION_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+export const MAGIC_LINK_TTL_MS = 15 * 60 * 1000; // 15 minutes
+export const LOGIN_TRANSFER_TTL_MS = 5 * 60 * 1000; // 5 minutes
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  name: string | null;
+  firstName: string | null;
+  lastName: string | null;
+  dateOfBirth: string | null;
+  isSuperadmin: boolean;
+  createdAt: number;
+  lastLoginAt: number;
+}
+
+export interface AuthSession {
+  id: string;
+  userId: string;
+  rememberMe: boolean;
+  userAgent: string | null;
+  ipCountry: string | null;
+  createdAt: number;
+  lastSeenAt: number;
+  expiresAt: number;
+}
+
+export interface SessionWithUser {
+  session: AuthSession;
+  user: AuthUser;
+}
+
+export function normalizeEmail(email: string): string {
+  return email.trim().toLowerCase();
+}
+
+export function isValidEmail(email: string): boolean {
+  const normalized = normalizeEmail(email);
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized) && normalized.length <= 254;
+}
+
+/**
+ * Only allow relative internal paths for returnTo to prevent open redirects.
+ */
+export function sanitizeReturnTo(returnTo?: string | null): string {
+  if (!returnTo) return "/";
+  if (!returnTo.startsWith("/") || returnTo.startsWith("//")) {
+    return "/";
+  }
+  return returnTo;
+}
+
+export function parseCookieHeader(cookieHeader: string | null): Record<string, string> {
+  const map: Record<string, string> = {};
+  if (!cookieHeader) return map;
+  for (const part of cookieHeader.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    try {
+      map[key] = decodeURIComponent(val);
+    } catch {
+      map[key] = val;
+    }
+  }
+  return map;
+}
+
+export function isSecureRequest(request?: Request): boolean {
+  if (!request) return true;
+  try {
+    const url = new URL(request.url);
+    return url.protocol === "https:";
+  } catch {
+    return true;
+  }
+}
+
+export function buildSessionCookieHeader(
+  rawToken: string,
+  rememberMe: boolean,
+  request?: Request,
+): string {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}`,
+    "Path=/",
+    "HttpOnly",
+    "SameSite=Lax",
+  ];
+  if (isSecureRequest(request)) {
+    parts.push("Secure");
+  }
+  // When rememberMe is true, persist cookie for 30 days.
+  // When false, omit Max-Age so the browser treats it as a session-only cookie.
+  if (rememberMe) {
+    parts.push(`Max-Age=${Math.floor(REMEMBER_ME_TTL_MS / 1000)}`);
+  }
+  return parts.join("; ");
+}
+
+export function buildClearSessionCookieHeader(request?: Request): string {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    "Path=/",
+    "HttpOnly",
+    "SameSite=Lax",
+    "Max-Age=0",
+    "Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+  ];
+  if (isSecureRequest(request)) {
+    parts.push("Secure");
+  }
+  return parts.join("; ");
+}
+
+export async function upsertUserByEmail(email: string): Promise<AuthUser> {
+  const profile = await getRegistryStub().upsertUserByEmail(normalizeEmail(email), {
+    touchLogin: true,
+  });
+  return {
+    id: profile.id,
+    email: profile.email,
+    name: profile.name,
+    firstName: profile.firstName ?? null,
+    lastName: profile.lastName ?? null,
+    dateOfBirth: profile.dateOfBirth ?? null,
+    isSuperadmin: isSuperadminEmail(profile.email),
+    createdAt: profile.createdAt,
+    lastLoginAt: profile.lastLoginAt,
+  };
+}
+
+export async function createSession(params: {
+  user: AuthUser;
+  rememberMe: boolean;
+  request?: Request;
+}): Promise<{ session: AuthSession; rawToken: string; cookieHeader: string }> {
+  const now = Date.now();
+  const ttl = params.rememberMe ? REMEMBER_ME_TTL_MS : EPHEMERAL_SESSION_TTL_MS;
+  const expiresAt = now + ttl;
+  const id = randomId("ses_", 12);
+  const rawToken = randomToken(32);
+  const tokenHash = await sha256Base64Url(rawToken);
+  const userAgent = params.request?.headers.get("user-agent")?.slice(0, 240) ?? null;
+  const ipCountry =
+    params.request?.headers.get("cf-ipcountry") ??
+    (params.request as { cf?: { country?: string } } | undefined)?.cf?.country ??
+    null;
+
+  const session = await getUserStub(params.user.id).createSession({
+    id,
+    tokenHash,
+    rememberMe: params.rememberMe,
+    userAgent,
+    ipCountry,
+    createdAt: now,
+    expiresAt,
+  });
+
+  await getRegistryStub().registerSessionIndex({
+    tokenHash,
+    sessionId: id,
+    userId: params.user.id,
+    userEmail: params.user.email,
+    rememberMe: params.rememberMe,
+    userAgent,
+    ipCountry,
+    createdAt: now,
+    expiresAt,
+  });
+
+  return {
+    session,
+    rawToken,
+    cookieHeader: buildSessionCookieHeader(rawToken, params.rememberMe, params.request),
+  };
+}
+
+export async function getSessionFromRequest(
+  request: Request,
+): Promise<SessionWithUser | null> {
+  const cookies = parseCookieHeader(request.headers.get("cookie"));
+  const rawToken = cookies[SESSION_COOKIE_NAME];
+  if (!rawToken) return null;
+
+  const tokenHash = await sha256Base64Url(rawToken);
+  const idx = await getRegistryStub().lookupSessionByTokenHash(tokenHash);
+  if (!idx) return null;
+
+  const verified = await getUserStub(idx.userId).verifySession(tokenHash);
+  if (!verified) return null;
+
+  return {
+    session: verified.session,
+    user: {
+      id: verified.profile.id,
+      email: verified.profile.email,
+      name: verified.profile.name,
+      firstName: verified.profile.firstName ?? null,
+      lastName: verified.profile.lastName ?? null,
+      dateOfBirth: verified.profile.dateOfBirth ?? null,
+      isSuperadmin: isSuperadminEmail(verified.profile.email),
+      createdAt: verified.profile.createdAt,
+      lastLoginAt: verified.profile.lastLoginAt,
+    },
+  };
+}
+
+export async function revokeSessionById(userId: string, sessionId: string): Promise<void> {
+  await Promise.all([
+    getUserStub(userId).revokeSession(sessionId),
+    getRegistryStub().markSessionRevoked(sessionId),
+  ]);
+}
+
+export async function startMagicLinkChallenge(params: {
+  email: string;
+  rememberMe: boolean;
+  returnTo?: string | null;
+  appName?: string | null;
+  request: Request;
+}): Promise<{
+  challengeId: string;
+  pollToken: string;
+  email: string;
+  expiresAt: number;
+}> {
+  const email = normalizeEmail(params.email);
+  if (!isValidEmail(email)) {
+    throw new Error("Please enter a valid email address.");
+  }
+
+  await enforceRateLimit({
+    request: params.request,
+    key: `rl:magic:email:${email}`,
+    maxCount: RATE_LIMITS.magicSendEmail.max,
+    windowMs: RATE_LIMITS.magicSendEmail.windowMs,
+    message: "Too many sign-in emails sent to this address. Try again shortly.",
+  });
+  await enforceIpRateLimit(
+    params.request,
+    "magic-send",
+    RATE_LIMITS.magicSendIp,
+    "Too many sign-in requests from this IP. Try again shortly.",
+  );
+
+  const challengeId = randomId("chg_", 12);
+  const rawToken = randomToken(32);
+  const rawCode = randomNumericCode(6);
+  const pollToken = randomToken(24);
+  const now = Date.now();
+  const expiresAt = now + MAGIC_LINK_TTL_MS;
+  const returnTo = sanitizeReturnTo(params.returnTo);
+
+  const [tokenHash, codeHash, pollTokenHash] = await Promise.all([
+    sha256Base64Url(rawToken),
+    sha256Base64Url(rawCode),
+    sha256Base64Url(pollToken),
+  ]);
+
+  await getRegistryStub().createMagicChallenge({
+    id: challengeId,
+    email,
+    tokenHash,
+    codeHash,
+    pollTokenHash,
+    rememberMe: params.rememberMe,
+    returnTo,
+    status: "pending",
+    verifiedUserId: null,
+    attempts: 0,
+    createdAt: now,
+    expiresAt,
+  });
+
+  const issuer = getIssuer(params.request);
+  const magicLink = `${issuer}/magic?token=${encodeURIComponent(rawToken)}`;
+
+  await sendMagicLinkEmail({
+    to: email,
+    magicLink,
+    code: rawCode,
+    appName: params.appName,
+    rememberMe: params.rememberMe,
+  });
+
+  return {
+    challengeId,
+    pollToken,
+    email,
+    expiresAt,
+  };
+}
+
+export async function verifyMagicLinkToken(params: {
+  token: string;
+  request: Request;
+}): Promise<{
+  user: AuthUser;
+  session: AuthSession;
+  cookieHeader: string;
+  returnTo: string;
+}> {
+  await enforceIpRateLimit(
+    params.request,
+    "magic-verify",
+    RATE_LIMITS.magicVerifyIp,
+    "Too many verification attempts. Try again shortly.",
+  );
+  const registry = getRegistryStub();
+  const now = Date.now();
+  const tokenHash = await sha256Base64Url(params.token);
+
+  const challenge = await registry.getMagicChallengeByTokenHash(tokenHash);
+  if (!challenge) {
+    throw new Error("Invalid or unknown magic link.");
+  }
+  if (challenge.expiresAt <= now) {
+    throw new Error("This magic link has expired. Please request a new one.");
+  }
+  if (challenge.status !== "pending") {
+    throw new Error("This magic link has already been used.");
+  }
+
+  const user = await upsertUserByEmail(challenge.email);
+
+  const transitioned = await registry.transitionMagicChallenge({
+    id: challenge.id,
+    fromStatus: "pending",
+    toStatus: "verified",
+    verifiedUserId: user.id,
+  });
+  if (!transitioned) {
+    throw new Error("This magic link has already been used.");
+  }
+
+  const { session, cookieHeader } = await createSession({
+    user,
+    rememberMe: challenge.rememberMe,
+    request: params.request,
+  });
+
+  return {
+    user,
+    session,
+    cookieHeader,
+    returnTo: sanitizeReturnTo(challenge.returnTo),
+  };
+}
+
+export async function verifyMagicCode(params: {
+  challengeId: string;
+  pollToken: string;
+  code: string;
+  request: Request;
+}): Promise<{
+  user: AuthUser;
+  session: AuthSession;
+  cookieHeader: string;
+  returnTo: string;
+}> {
+  await enforceIpRateLimit(
+    params.request,
+    "magic-verify",
+    RATE_LIMITS.magicVerifyIp,
+    "Too many verification attempts. Try again shortly.",
+  );
+  const registry = getRegistryStub();
+  const now = Date.now();
+  const cleanedCode = params.code.replace(/\s+/g, "");
+  if (!/^\d{6}$/.test(cleanedCode)) {
+    throw new Error("Please enter the 6-digit code from your email.");
+  }
+
+  const challenge = await registry.getMagicChallengeById(params.challengeId);
+  if (!challenge) {
+    throw new Error("Sign-in session not found. Please start again.");
+  }
+
+  const pollHash = await sha256Base64Url(params.pollToken);
+  if (!timingSafeEqual(pollHash, challenge.pollTokenHash)) {
+    throw new Error("Invalid sign-in session.");
+  }
+  if (challenge.expiresAt <= now) {
+    throw new Error("This code has expired. Please request a new magic link.");
+  }
+  if (challenge.status !== "pending") {
+    throw new Error("This sign-in code has already been used.");
+  }
+  if (challenge.attempts >= 5) {
+    throw new Error("Too many incorrect attempts. Please request a new magic link.");
+  }
+
+  const providedHash = await sha256Base64Url(cleanedCode);
+  if (!timingSafeEqual(providedHash, challenge.codeHash)) {
+    await registry.incrementMagicAttempts(challenge.id);
+    throw new Error("Incorrect code. Please check your email and try again.");
+  }
+
+  const user = await upsertUserByEmail(challenge.email);
+  const transitioned = await registry.transitionMagicChallenge({
+    id: challenge.id,
+    fromStatus: "pending",
+    toStatus: "consumed",
+    verifiedUserId: user.id,
+  });
+  if (!transitioned) {
+    throw new Error("This sign-in code has already been used.");
+  }
+
+  const { session, cookieHeader } = await createSession({
+    user,
+    rememberMe: challenge.rememberMe,
+    request: params.request,
+  });
+
+  return {
+    user,
+    session,
+    cookieHeader,
+    returnTo: sanitizeReturnTo(challenge.returnTo),
+  };
+}
+
+export async function pollMagicChallengeStatus(params: {
+  challengeId: string;
+  pollToken: string;
+  request: Request;
+}): Promise<
+  | { status: "pending" }
+  | { status: "expired" }
+  | { status: "consumed" }
+  | { status: "authenticated"; returnTo: string; cookieHeader: string; user: AuthUser }
+> {
+  const registry = getRegistryStub();
+  const now = Date.now();
+  const challenge = await registry.getMagicChallengeById(params.challengeId);
+
+  if (!challenge) {
+    return { status: "expired" };
+  }
+
+  const pollHash = await sha256Base64Url(params.pollToken);
+  if (!timingSafeEqual(pollHash, challenge.pollTokenHash)) {
+    return { status: "expired" };
+  }
+
+  if (challenge.status === "consumed") {
+    return { status: "consumed" };
+  }
+
+  if (challenge.expiresAt <= now) {
+    return { status: "expired" };
+  }
+
+  if (challenge.status === "verified" && challenge.verifiedUserId) {
+    const claimed = await registry.transitionMagicChallenge({
+      id: challenge.id,
+      fromStatus: "verified",
+      toStatus: "consumed",
+    });
+    if (!claimed) {
+      return { status: "consumed" };
+    }
+
+    const user = await upsertUserByEmail(challenge.email);
+    const { cookieHeader } = await createSession({
+      user,
+      rememberMe: challenge.rememberMe,
+      request: params.request,
+    });
+
+    return {
+      status: "authenticated",
+      returnTo: sanitizeReturnTo(challenge.returnTo),
+      cookieHeader,
+      user,
+    };
+  }
+
+  return { status: "pending" };
+}
+
+// --- Visual Device-to-Device Login Transfer ---
+
+export function summarizeUserAgent(ua: string | null | undefined): string {
+  if (!ua) return "Unknown browser";
+  const os = /iPhone|iPad/i.test(ua)
+    ? "iOS"
+    : /Android/i.test(ua)
+      ? "Android"
+      : /Mac OS X|Macintosh/i.test(ua)
+        ? "macOS"
+        : /Windows/i.test(ua)
+          ? "Windows"
+          : /Linux/i.test(ua)
+            ? "Linux"
+            : "Device";
+  const browser = /Edg\//i.test(ua)
+    ? "Edge"
+    : /Firefox\//i.test(ua)
+      ? "Firefox"
+      : /Chrome\//i.test(ua)
+        ? "Chrome"
+        : /Safari\//i.test(ua)
+          ? "Safari"
+          : "Browser";
+  return `${os} · ${browser}`;
+}
+
+export async function startLoginTransfer(params: {
+  rememberMe: boolean;
+  returnTo?: string | null;
+  appName?: string | null;
+  request: Request;
+}): Promise<{
+  transferId: string;
+  transferTokenHex: string;
+  pollToken: string;
+  expiresAt: number;
+}> {
+  await enforceIpRateLimit(
+    params.request,
+    "transfer-create",
+    RATE_LIMITS.transferCreateIp,
+    "Too many visual sign-in codes requested. Try again shortly.",
+  );
+
+  const transferId = randomId("xfr_", 12);
+  const rawTokenBytes = randomBytes(VISUAL_TOKEN_BYTES);
+  const transferTokenHex = bytesToHex(rawTokenBytes);
+  const pollToken = randomToken(24);
+  const now = Date.now();
+  const expiresAt = now + LOGIN_TRANSFER_TTL_MS;
+  const returnTo = sanitizeReturnTo(params.returnTo);
+  const targetUserAgent = params.request.headers.get("user-agent")?.slice(0, 240) ?? null;
+  const targetCountry =
+    params.request.headers.get("cf-ipcountry") ??
+    (params.request as { cf?: { country?: string } }).cf?.country ??
+    null;
+
+  const [tokenHash, pollTokenHash] = await Promise.all([
+    sha256Base64Url(transferTokenHex),
+    sha256Base64Url(pollToken),
+  ]);
+
+  await getRegistryStub().createLoginTransfer({
+    id: transferId,
+    tokenHash,
+    pollTokenHash,
+    rememberMe: params.rememberMe,
+    returnTo,
+    appName: params.appName ?? null,
+    targetUserAgent,
+    targetCountry,
+    status: "pending",
+    approvedUserId: null,
+    approvedEmail: null,
+    createdAt: now,
+    expiresAt,
+  });
+
+  return {
+    transferId,
+    transferTokenHex,
+    pollToken,
+    expiresAt,
+  };
+}
+
+export async function updateLoginTransferRememberMe(params: {
+  transferId: string;
+  pollToken: string;
+  rememberMe: boolean;
+}): Promise<void> {
+  const registry = getRegistryStub();
+  const transfer = await registry.getLoginTransferById(params.transferId);
+  if (!transfer || transfer.status !== "pending") return;
+  const pollHash = await sha256Base64Url(params.pollToken);
+  if (!timingSafeEqual(pollHash, transfer.pollTokenHash)) return;
+  await registry.updateLoginTransferRememberMe(transfer.id, params.rememberMe);
+}
+
+export async function lookupLoginTransferByToken(params: {
+  tokenHex: string;
+  request: Request;
+}): Promise<
+  | {
+      valid: true;
+      transferId: string;
+      appName: string | null;
+      targetDevice: string;
+      targetCountry: string | null;
+      rememberMe: boolean;
+      expiresAt: number;
+    }
+  | { valid: false; error: string }
+> {
+  await enforceIpRateLimit(
+    params.request,
+    "transfer-action",
+    RATE_LIMITS.transferActionIp,
+    "Too many scan attempts. Try again shortly.",
+  );
+
+  const normalized = params.tokenHex.trim().toLowerCase();
+  if (!/^[0-9a-f]{24}$/.test(normalized)) {
+    return { valid: false, error: "Invalid visual code." };
+  }
+
+  const tokenHash = await sha256Base64Url(normalized);
+  const transfer = await getRegistryStub().getLoginTransferByTokenHash(tokenHash);
+  if (!transfer) {
+    return { valid: false, error: "Sign-in code not found or already expired." };
+  }
+  if (transfer.expiresAt <= Date.now()) {
+    return { valid: false, error: "This sign-in code has expired. Refresh it on the other device." };
+  }
+  if (transfer.status !== "pending") {
+    return { valid: false, error: "This sign-in code has already been used." };
+  }
+
+  return {
+    valid: true,
+    transferId: transfer.id,
+    appName: transfer.appName,
+    targetDevice: summarizeUserAgent(transfer.targetUserAgent),
+    targetCountry: transfer.targetCountry,
+    rememberMe: transfer.rememberMe,
+    expiresAt: transfer.expiresAt,
+  };
+}
+
+export async function approveLoginTransferByToken(params: {
+  tokenHex: string;
+  approve: boolean;
+  user: AuthUser;
+  request: Request;
+}): Promise<{ status: "approved" | "denied" }> {
+  await enforceIpRateLimit(
+    params.request,
+    "transfer-action",
+    RATE_LIMITS.transferActionIp,
+    "Too many scan attempts. Try again shortly.",
+  );
+
+  const normalized = params.tokenHex.trim().toLowerCase();
+  if (!/^[0-9a-f]{24}$/.test(normalized)) {
+    throw new Error("Invalid visual code.");
+  }
+
+  const registry = getRegistryStub();
+  const tokenHash = await sha256Base64Url(normalized);
+  const transfer = await registry.getLoginTransferByTokenHash(tokenHash);
+  if (!transfer || transfer.expiresAt <= Date.now() || transfer.status !== "pending") {
+    throw new Error("This sign-in code is invalid, expired, or already used.");
+  }
+
+  const nextStatus = params.approve ? "approved" : "denied";
+  const ok = await registry.transitionLoginTransfer({
+    id: transfer.id,
+    fromStatus: "pending",
+    toStatus: nextStatus,
+    approvedUserId: params.user.id,
+    approvedEmail: params.user.email,
+  });
+  if (!ok) {
+    throw new Error("This sign-in code has already been used.");
+  }
+
+  return { status: nextStatus };
+}
+
+export async function pollLoginTransferStatus(params: {
+  transferId: string;
+  pollToken: string;
+  request: Request;
+}): Promise<
+  | { status: "pending" }
+  | { status: "denied" }
+  | { status: "expired" }
+  | { status: "consumed" }
+  | { status: "authenticated"; returnTo: string; cookieHeader: string; user: AuthUser }
+> {
+  const registry = getRegistryStub();
+  const now = Date.now();
+  const transfer = await registry.getLoginTransferById(params.transferId);
+  if (!transfer) {
+    return { status: "expired" };
+  }
+
+  const pollHash = await sha256Base64Url(params.pollToken);
+  if (!timingSafeEqual(pollHash, transfer.pollTokenHash)) {
+    return { status: "expired" };
+  }
+
+  if (transfer.status === "consumed") {
+    return { status: "consumed" };
+  }
+  if (transfer.status === "denied") {
+    return { status: "denied" };
+  }
+  if (transfer.expiresAt <= now) {
+    return { status: "expired" };
+  }
+
+  if (transfer.status === "approved" && transfer.approvedEmail) {
+    const claimed = await registry.transitionLoginTransfer({
+      id: transfer.id,
+      fromStatus: "approved",
+      toStatus: "consumed",
+    });
+    if (!claimed) {
+      return { status: "consumed" };
+    }
+
+    const user = await upsertUserByEmail(transfer.approvedEmail);
+    const { cookieHeader } = await createSession({
+      user,
+      rememberMe: transfer.rememberMe,
+      request: params.request,
+    });
+
+    return {
+      status: "authenticated",
+      returnTo: sanitizeReturnTo(transfer.returnTo),
+      cookieHeader,
+      user,
+    };
+  }
+
+  return { status: "pending" };
+}

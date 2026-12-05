@@ -1,0 +1,8 @@
+packages:
+  - "apps/*"
+  - "packages/client"
+  - "examples/*"
+
+onlyBuiltDependencies:
+  - esbuild
+  - workerd

@@ -1,0 +1,843 @@
+import { verifyIdTokenWithJwks } from "./jwt";
+import { generatePkcePair, generateRandomString } from "./pkce";
+import { type ComputedBouncerPolicy, computeBouncerPolicy } from "./policy";
+import {
+  type AddOrgMemberParams,
+  type AuthorizationUrlResult,
+  type BouncerAuthResult,
+  type BouncerClientConfig,
+  BouncerError,
+  type BouncerIdTokenClaims,
+  type BouncerOrgInvitation,
+  type BouncerOrgMember,
+  type BouncerOrgRolesList,
+  type BouncerOrgWithMembership,
+  type BouncerOrganization,
+  type BouncerRole,
+  type BouncerUserOrgEntry,
+  type CreateAuthorizationUrlOptions,
+  type CreateLogoutUrlOptions,
+  type CreateOrgInvitationParams,
+  type CreateOrgParams,
+  DEFAULT_BOUNCER_ISSUER,
+  type DeviceAuthorizationResponse,
+  type ExchangeCodeParams,
+  type JwksDocument,
+  type LogoutOptions,
+  type LogoutResult,
+  type OidcDiscoveryDocument,
+  type PollDeviceLoginParams,
+  type RefreshTokenParams,
+  type StartDeviceLoginOptions,
+  type TokenResponse,
+  type UpdateOrgMemberParams,
+  type UpdateOrgParams,
+  type UpsertOrgRoleParams,
+  type UserInfoResponse,
+} from "./types";
+
+function normalizeOrigin(input: string): string {
+  const trimmed = input.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new BouncerError("invalid_config", `Invalid origin URL: "${input}"`);
+  }
+  if (parsed.origin !== trimmed) {
+    throw new BouncerError(
+      "invalid_config",
+      `origin must be an exact origin without path or trailing slash (e.g. "${parsed.origin}")`,
+    );
+  }
+  return parsed.origin;
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new BouncerError("aborted", "Polling aborted"));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new BouncerError("aborted", "Polling aborted"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * Zero-dependency Bouncer OpenID Connect & Organizations client for servers and CLIs.
+ *
+ * Every token-returning method (`exchangeCode`, `refresh`, `pollDeviceLogin`)
+ * automatically verifies the ES256 JWKS signature, `iss`, `aud`, `exp`, and
+ * cryptographic `policy_hash` before returning.
+ */
+export class BouncerClient {
+  readonly issuer: string;
+  readonly origin: string;
+  readonly clientId: string;
+  readonly redirectUri?: string;
+  readonly waitlist: boolean;
+  readonly admins: string[];
+  readonly allowedDomains: string[];
+  readonly waitlistMode: "bouncer" | "app";
+  readonly orgs: boolean;
+  readonly defaultRole?: string;
+  readonly multipleRoles: boolean;
+  readonly roles?: Record<string, string[]>;
+  readonly requestName: boolean;
+  readonly requestUsername: boolean;
+  readonly minAge?: number;
+  readonly offlineAccess: boolean;
+
+  private readonly fetchImpl: typeof fetch;
+  private readonly jwksCacheTtlMs: number;
+  private jwksCache: { doc: JwksDocument; fetchedAt: number } | null = null;
+  private discoveryCache: OidcDiscoveryDocument | null = null;
+  private policyPromise: Promise<ComputedBouncerPolicy> | null = null;
+  private configIdCache: string | null = null;
+  private configIdInflight: Promise<string> | null = null;
+
+  constructor(config: BouncerClientConfig) {
+    const rawOrigin = config.origin ?? config.clientId;
+    if (!rawOrigin) {
+      throw new BouncerError(
+        "invalid_config",
+        'BouncerClient requires an "origin" (e.g. "https://myapp.com" or "http://127.0.0.1")',
+      );
+    }
+
+    this.origin = normalizeOrigin(rawOrigin);
+    this.clientId = this.origin;
+    this.issuer = (config.issuer ?? DEFAULT_BOUNCER_ISSUER).replace(/\/+$/, "");
+    this.redirectUri = config.redirectUri;
+    this.waitlist = Boolean(config.waitlist);
+    this.admins = [...(config.admins ?? [])];
+    this.allowedDomains = [...(config.allowedDomains ?? [])];
+    this.waitlistMode = config.waitlistMode === "app" ? "app" : "bouncer";
+    this.orgs = Boolean(config.orgs);
+    this.defaultRole = config.defaultRole;
+    this.multipleRoles = Boolean(config.multipleRoles);
+    this.roles = config.roles ? { ...config.roles } : undefined;
+    this.requestName = Boolean(config.requestName);
+    this.requestUsername = Boolean(config.requestUsername);
+    if (config.minAge !== undefined) {
+      if (!Number.isInteger(config.minAge) || config.minAge < 1 || config.minAge > 120) {
+        throw new BouncerError("invalid_config", "minAge must be an integer between 1 and 120");
+      }
+      this.minAge = config.minAge;
+    }
+    this.offlineAccess = Boolean(config.offlineAccess);
+    this.fetchImpl = config.fetch ?? globalThis.fetch.bind(globalThis);
+    this.jwksCacheTtlMs = config.jwksCacheTtlMs ?? 5 * 60 * 1000;
+  }
+
+  /**
+   * Registers (idempotently) this client's configuration with Bouncer via `POST /oauth/config`
+   * and caches the resulting opaque `config_id` (`cfg_...`) in memory.
+   */
+  async getConfigId(): Promise<string> {
+    if (this.configIdCache) return this.configIdCache;
+    if (this.configIdInflight) return this.configIdInflight;
+
+    this.configIdInflight = (async () => {
+      const payload: Record<string, unknown> = {
+        origin: this.origin,
+        waitlist: this.waitlist,
+      };
+      if (this.waitlistMode !== "bouncer") payload.waitlist_mode = this.waitlistMode;
+      if (this.admins.length > 0) payload.admins = this.admins;
+      if (this.allowedDomains.length > 0) payload.allowed_domains = this.allowedDomains;
+      if (this.orgs) payload.orgs = true;
+      if (this.defaultRole && this.defaultRole !== "member") payload.default_role = this.defaultRole;
+      if (this.multipleRoles) payload.multiple_roles = true;
+      if (this.roles && Object.keys(this.roles).length > 0) payload.roles = this.roles;
+      if (this.requestName) payload.request_name = true;
+      if (this.requestUsername) payload.request_username = true;
+      if (this.minAge !== undefined) payload.min_age = this.minAge;
+
+      const res = await this.fetchImpl(`${this.issuer}/oauth/config`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify(payload),
+      });
+      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!res.ok || typeof data.config_id !== "string" || !data.config_id) {
+        throw new BouncerError(
+          typeof data.error === "string" ? data.error : "config_failed",
+          typeof data.error_description === "string"
+            ? data.error_description
+            : `Failed to register Bouncer config (${res.status})`,
+          res.status,
+          data,
+        );
+      }
+      this.configIdCache = data.config_id;
+      return data.config_id;
+    })().finally(() => {
+      this.configIdInflight = null;
+    });
+
+    return this.configIdInflight;
+  }
+
+  /**
+   * @deprecated Legacy helper for local `bouncer_policy` hashing. `BouncerClient` now uses `getConfigId()`.
+   */
+  getPolicy(): Promise<ComputedBouncerPolicy> {
+    if (!this.policyPromise) {
+      this.policyPromise = computeBouncerPolicy({
+        origin: this.origin,
+        waitlist: this.waitlist,
+        admins: this.admins,
+        allowedDomains: this.allowedDomains,
+        waitlistMode: this.waitlistMode,
+        orgs: this.orgs,
+        defaultRole: this.defaultRole,
+        multipleRoles: this.multipleRoles,
+        roles: this.roles,
+      });
+    }
+    return this.policyPromise;
+  }
+
+  async getDiscovery(): Promise<OidcDiscoveryDocument> {
+    if (this.discoveryCache) return this.discoveryCache;
+    const res = await this.fetchImpl(`${this.issuer}/.well-known/openid-configuration`, {
+      headers: { Accept: "application/json" },
+    });
+    if (!res.ok) {
+      throw new BouncerError(
+        "discovery_failed",
+        `Failed to fetch OpenID configuration (${res.status})`,
+        res.status,
+      );
+    }
+    this.discoveryCache = (await res.json()) as OidcDiscoveryDocument;
+    return this.discoveryCache;
+  }
+
+  async getJwks(forceRefresh = false): Promise<JwksDocument> {
+    const now = Date.now();
+    if (!forceRefresh && this.jwksCache && now - this.jwksCache.fetchedAt < this.jwksCacheTtlMs) {
+      return this.jwksCache.doc;
+    }
+    const res = await this.fetchImpl(`${this.issuer}/.well-known/jwks.json`, {
+      headers: { Accept: "application/json" },
+    });
+    if (!res.ok) {
+      throw new BouncerError("jwks_failed", `Failed to fetch JWKS (${res.status})`, res.status);
+    }
+    const doc = (await res.json()) as JwksDocument;
+    this.jwksCache = { doc, fetchedAt: now };
+    return doc;
+  }
+
+  /**
+   * Builds a PKCE S256 `/oauth/authorize` URL carrying the cached `config_id`.
+   */
+  async createAuthorizationUrl(
+    options: CreateAuthorizationUrlOptions = {},
+  ): Promise<AuthorizationUrlResult> {
+    const redirectUri = options.redirectUri ?? this.redirectUri;
+    if (!redirectUri) {
+      throw new BouncerError(
+        "missing_redirect_uri",
+        "redirectUri must be set in BouncerClient config or createAuthorizationUrl options",
+      );
+    }
+
+    const [pkce, configId] = await Promise.all([generatePkcePair(), this.getConfigId()]);
+    const state = options.state ?? generateRandomString(24);
+    const useOffline = options.offlineAccess ?? this.offlineAccess;
+    const scope = useOffline ? "openid offline_access" : "openid";
+
+    const url = new URL(`${this.issuer}/oauth/authorize`);
+    url.searchParams.set("response_type", "code");
+    url.searchParams.set("client_id", this.clientId);
+    url.searchParams.set("redirect_uri", redirectUri);
+    url.searchParams.set("scope", scope);
+    url.searchParams.set("state", state);
+    url.searchParams.set("code_challenge", pkce.codeChallenge);
+    url.searchParams.set("code_challenge_method", pkce.codeChallengeMethod);
+    url.searchParams.set("config_id", configId);
+
+    if (options.prompt) url.searchParams.set("prompt", options.prompt);
+    if (options.loginHint) url.searchParams.set("login_hint", options.loginHint);
+    if (options.maxAge !== undefined) url.searchParams.set("max_age", String(options.maxAge));
+    if (options.organizationId) url.searchParams.set("organization_id", options.organizationId);
+
+    return {
+      url: url.toString(),
+      state,
+      codeVerifier: pkce.codeVerifier,
+      codeChallenge: pkce.codeChallenge,
+      configId,
+    };
+  }
+
+  /**
+   * Exchanges an authorization code AND automatically verifies the returned
+   * ES256 `id_token` signature, `iss`, `aud`, `exp`, and `config_id`.
+   */
+  async exchangeCode(params: ExchangeCodeParams): Promise<BouncerAuthResult> {
+    const redirectUri = params.redirectUri ?? this.redirectUri;
+    if (!redirectUri) {
+      throw new BouncerError(
+        "missing_redirect_uri",
+        "redirectUri must be set in BouncerClient config or exchangeCode params",
+      );
+    }
+
+    const body = new URLSearchParams();
+    body.set("grant_type", "authorization_code");
+    body.set("code", params.code);
+    body.set("redirect_uri", redirectUri);
+    body.set("client_id", this.clientId);
+    body.set("code_verifier", params.codeVerifier);
+
+    const [configId, tokenRes] = await Promise.all([
+      this.getConfigId(),
+      this.postTokenEndpoint(body),
+    ]);
+    return this.verifyAndBuildAuthResult(tokenRes, {
+      expectedConfigId: configId,
+      maxAge: params.maxAge,
+      clockSkewSec: params.clockSkewSec,
+    });
+  }
+
+  /**
+   * Rotates a single-use refresh token against this client's current `config_id`
+   * AND automatically verifies the freshly minted ES256 `id_token`.
+   * Updating admins, allowedDomains, or roles never breaks existing refresh tokens.
+   */
+  async refresh(params: RefreshTokenParams): Promise<BouncerAuthResult> {
+    const configId = await this.getConfigId();
+    const body = new URLSearchParams();
+    body.set("grant_type", "refresh_token");
+    body.set("refresh_token", params.refreshToken);
+    body.set("client_id", this.clientId);
+    body.set("config_id", configId);
+    if (params.organizationId) {
+      body.set("organization_id", params.organizationId);
+    }
+
+    const tokenRes = await this.postTokenEndpoint(body);
+    return this.verifyAndBuildAuthResult(tokenRes, {
+      expectedConfigId: configId,
+      clockSkewSec: params.clockSkewSec,
+    });
+  }
+
+  /**
+   * Starts RFC 8628 Device Authorization Flow (for CLIs and headless devices).
+   */
+  async startDeviceLogin(
+    options: StartDeviceLoginOptions = {},
+  ): Promise<DeviceAuthorizationResponse> {
+    const configId = await this.getConfigId();
+    const useOffline = options.offlineAccess ?? true;
+    const scope = useOffline ? "openid offline_access" : "openid";
+
+    const body = new URLSearchParams();
+    body.set("client_id", this.clientId);
+    body.set("scope", scope);
+    body.set("config_id", configId);
+
+    const res = await this.fetchImpl(`${this.issuer}/oauth/device_authorization`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Accept: "application/json",
+      },
+      body: body.toString(),
+    });
+
+    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!res.ok) {
+      throw new BouncerError(
+        typeof data.error === "string" ? data.error : "device_authorization_failed",
+        typeof data.error_description === "string"
+          ? data.error_description
+          : `Device authorization failed (${res.status})`,
+        res.status,
+        data,
+      );
+    }
+
+    return data as unknown as DeviceAuthorizationResponse;
+  }
+
+  /**
+   * Polls `/oauth/token` for a Device Authorization Grant until the user completes
+   * approval in their browser, then verifies the ES256 `id_token` and `policy_hash`.
+   */
+  async pollDeviceLogin(params: PollDeviceLoginParams): Promise<BouncerAuthResult> {
+    let intervalMs = Math.max(1, params.intervalSec ?? 2) * 1000;
+
+    while (true) {
+      if (params.signal?.aborted) {
+        throw new BouncerError("aborted", "Device login polling aborted");
+      }
+
+      const body = new URLSearchParams();
+      body.set("grant_type", "urn:ietf:params:oauth:grant-type:device_code");
+      body.set("device_code", params.deviceCode);
+      body.set("client_id", this.clientId);
+
+      const res = await this.fetchImpl(`${this.issuer}/oauth/token`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Accept: "application/json",
+        },
+        body: body.toString(),
+        signal: params.signal,
+      });
+
+      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      if (res.ok) {
+        const configId = await this.getConfigId();
+        return this.verifyAndBuildAuthResult(data as unknown as TokenResponse, {
+          expectedConfigId: configId,
+          clockSkewSec: params.clockSkewSec,
+        });
+      }
+
+      const errCode = typeof data.error === "string" ? data.error : "token_exchange_failed";
+      if (errCode === "authorization_pending") {
+        await sleep(intervalMs, params.signal);
+        continue;
+      }
+      if (errCode === "slow_down") {
+        intervalMs += 2000;
+        await sleep(intervalMs, params.signal);
+        continue;
+      }
+
+      throw new BouncerError(
+        errCode,
+        typeof data.error_description === "string"
+          ? data.error_description
+          : `Device login failed (${res.status})`,
+        res.status,
+        data,
+      );
+    }
+  }
+
+  /**
+   * Verifies an ES256 ID token offline via cached JWKS (`iss`, `aud`, `exp`).
+   * Stored ID tokens remain valid across config updates unless `expectedConfigId` is passed;
+   * `exchangeCode`, `refresh`, and `pollDeviceLogin` enforce `config_id` automatically.
+   */
+  async verifyIdToken(
+    idToken: string,
+    options: { expectedConfigId?: string; maxAge?: number; clockSkewSec?: number } = {},
+  ): Promise<BouncerIdTokenClaims> {
+    const jwks = await this.getJwks(false);
+    try {
+      return await verifyIdTokenWithJwks(idToken, jwks, {
+        issuer: this.issuer,
+        audience: this.clientId,
+        expectedConfigId: options.expectedConfigId,
+        maxAge: options.maxAge,
+        clockSkewSec: options.clockSkewSec,
+      });
+    } catch (err) {
+      if (err instanceof BouncerError && err.code === "unknown_kid") {
+        const refreshed = await this.getJwks(true);
+        return verifyIdTokenWithJwks(idToken, refreshed, {
+          issuer: this.issuer,
+          audience: this.clientId,
+          expectedConfigId: options.expectedConfigId,
+          maxAge: options.maxAge,
+          clockSkewSec: options.clockSkewSec,
+        });
+      }
+      throw err;
+    }
+  }
+
+  async getUserInfo(accessToken: string): Promise<UserInfoResponse> {
+    const res = await this.fetchImpl(`${this.issuer}/oauth/userinfo`, {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: "application/json",
+      },
+    });
+    if (!res.ok) {
+      throw new BouncerError(
+        "userinfo_failed",
+        `Failed to fetch userinfo (${res.status})`,
+        res.status,
+      );
+    }
+    return (await res.json()) as UserInfoResponse;
+  }
+
+  async revokeToken(token: string): Promise<void> {
+    const body = new URLSearchParams();
+    body.set("token", token);
+    const res = await this.fetchImpl(`${this.issuer}/oauth/revoke`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: body.toString(),
+    });
+    if (!res.ok) {
+      throw new BouncerError("revoke_failed", `Failed to revoke token (${res.status})`, res.status);
+    }
+  }
+
+  /**
+   * Builds an OIDC RP-Initiated Logout URL (`/oauth/logout`) that clears Bouncer's
+   * remembered browser session cookie and redirects back to `postLogoutRedirectUri`.
+   */
+  createLogoutUrl(options: CreateLogoutUrlOptions = {}): string {
+    const url = new URL(`${this.issuer}/oauth/logout`);
+    url.searchParams.set("client_id", this.clientId);
+    if (options.postLogoutRedirectUri) {
+      url.searchParams.set("post_logout_redirect_uri", options.postLogoutRedirectUri);
+    }
+    if (options.idTokenHint) {
+      url.searchParams.set("id_token_hint", options.idTokenHint);
+    }
+    if (options.state) {
+      url.searchParams.set("state", options.state);
+    }
+    return url.toString();
+  }
+
+  /**
+   * Server-side signout helper: revokes any provided `refreshToken` / `accessToken`
+   * via `/oauth/revoke` and returns the browser `/oauth/logout` URL to redirect to
+   * so Bouncer's remembered session cookie is also cleared.
+   */
+  async logout(options: LogoutOptions = {}): Promise<LogoutResult> {
+    const tokens = Array.from(
+      new Set([options.refreshToken, options.accessToken].filter((t): t is string => Boolean(t))),
+    );
+    if (tokens.length > 0) {
+      await Promise.all(tokens.map((t) => this.revokeToken(t)));
+    }
+    return {
+      url: this.createLogoutUrl({
+        postLogoutRedirectUri: options.postLogoutRedirectUri,
+        idTokenHint: options.idTokenHint,
+        state: options.state,
+      }),
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Organizations, Memberships, Roles & Invitations API (Bearer accessToken)
+  // -------------------------------------------------------------------------
+
+  /** Lists all organizations the authenticated user belongs to in this app. */
+  async listOrgs(accessToken: string): Promise<BouncerUserOrgEntry[]> {
+    const res = await this.apiJson<{ data: BouncerUserOrgEntry[] }>(
+      accessToken,
+      "GET",
+      "/api/v1/orgs",
+    );
+    return res.data;
+  }
+
+  /** Creates a new organization and makes the caller its active `admin`. */
+  async createOrg(
+    accessToken: string,
+    params: CreateOrgParams,
+  ): Promise<BouncerOrgWithMembership> {
+    return this.apiJson<BouncerOrgWithMembership>(accessToken, "POST", "/api/v1/orgs", params);
+  }
+
+  /** Fetches an organization and the caller's membership details. */
+  async getOrg(accessToken: string, orgId: string): Promise<BouncerOrgWithMembership> {
+    return this.apiJson<BouncerOrgWithMembership>(
+      accessToken,
+      "GET",
+      `/api/v1/orgs/${encodeURIComponent(orgId)}`,
+    );
+  }
+
+  /** Updates organization settings (`name`, `slug`, `domains`, `auto_join_domains`, `metadata`). */
+  async updateOrg(
+    accessToken: string,
+    orgId: string,
+    params: UpdateOrgParams,
+  ): Promise<BouncerOrganization> {
+    return this.apiJson<BouncerOrganization>(
+      accessToken,
+      "PATCH",
+      `/api/v1/orgs/${encodeURIComponent(orgId)}`,
+      params,
+    );
+  }
+
+  /** Permanently deletes an organization and its memberships/invitations. */
+  async deleteOrg(accessToken: string, orgId: string): Promise<{ deleted: true; id: string }> {
+    return this.apiJson<{ deleted: true; id: string }>(
+      accessToken,
+      "DELETE",
+      `/api/v1/orgs/${encodeURIComponent(orgId)}`,
+    );
+  }
+
+  /** Lists organization memberships (returns pairwise `user_sub`, never raw emails). */
+  async listOrgMembers(accessToken: string, orgId: string): Promise<BouncerOrgMember[]> {
+    const res = await this.apiJson<{ data: BouncerOrgMember[] }>(
+      accessToken,
+      "GET",
+      `/api/v1/orgs/${encodeURIComponent(orgId)}/members`,
+    );
+    return res.data;
+  }
+
+  /** Adds or updates a member by email (requires `org:members:manage`). */
+  async addOrgMember(
+    accessToken: string,
+    orgId: string,
+    params: AddOrgMemberParams,
+  ): Promise<BouncerOrgMember> {
+    return this.apiJson<BouncerOrgMember>(
+      accessToken,
+      "POST",
+      `/api/v1/orgs/${encodeURIComponent(orgId)}/members`,
+      params,
+    );
+  }
+
+  /** Updates a member's roles, status (`active`/`inactive`/`pending`), or custom attributes. */
+  async updateOrgMember(
+    accessToken: string,
+    orgId: string,
+    memberId: string,
+    params: UpdateOrgMemberParams,
+  ): Promise<BouncerOrgMember> {
+    return this.apiJson<BouncerOrgMember>(
+      accessToken,
+      "PATCH",
+      `/api/v1/orgs/${encodeURIComponent(orgId)}/members/${encodeURIComponent(memberId)}`,
+      params,
+    );
+  }
+
+  /** Removes a member from an organization. */
+  async removeOrgMember(
+    accessToken: string,
+    orgId: string,
+    memberId: string,
+  ): Promise<{ deleted: true; id: string }> {
+    return this.apiJson<{ deleted: true; id: string }>(
+      accessToken,
+      "DELETE",
+      `/api/v1/orgs/${encodeURIComponent(orgId)}/members/${encodeURIComponent(memberId)}`,
+    );
+  }
+
+  /** Lists environment roles (from `bouncer_policy`) plus org-scoped custom `org-*` roles. */
+  async listOrgRoles(accessToken: string, orgId: string): Promise<BouncerOrgRolesList> {
+    return this.apiJson<BouncerOrgRolesList>(
+      accessToken,
+      "GET",
+      `/api/v1/orgs/${encodeURIComponent(orgId)}/roles`,
+    );
+  }
+
+  /** Creates or updates an organization-scoped custom role (`org-*`). */
+  async upsertOrgRole(
+    accessToken: string,
+    orgId: string,
+    params: UpsertOrgRoleParams,
+  ): Promise<BouncerRole> {
+    return this.apiJson<BouncerRole>(
+      accessToken,
+      "POST",
+      `/api/v1/orgs/${encodeURIComponent(orgId)}/roles`,
+      params,
+    );
+  }
+
+  /** Deletes an org-scoped custom role (`org-*`); affected members fall back to `defaultRole`. */
+  async deleteOrgRole(
+    accessToken: string,
+    orgId: string,
+    slug: string,
+  ): Promise<{ deleted: true; slug: string }> {
+    return this.apiJson<{ deleted: true; slug: string }>(
+      accessToken,
+      "DELETE",
+      `/api/v1/orgs/${encodeURIComponent(orgId)}/roles/${encodeURIComponent(slug)}`,
+    );
+  }
+
+  /** Lists organization invitations (returns masked `invited_hint`, never raw emails). */
+  async listOrgInvitations(
+    accessToken: string,
+    orgId: string,
+  ): Promise<BouncerOrgInvitation[]> {
+    const res = await this.apiJson<{ data: BouncerOrgInvitation[] }>(
+      accessToken,
+      "GET",
+      `/api/v1/orgs/${encodeURIComponent(orgId)}/invitations`,
+    );
+    return res.data;
+  }
+
+  /** Creates an email invitation to join the organization (sends email unless `send_email: false`). */
+  async createOrgInvitation(
+    accessToken: string,
+    orgId: string,
+    params: CreateOrgInvitationParams,
+  ): Promise<BouncerOrgInvitation> {
+    return this.apiJson<BouncerOrgInvitation>(
+      accessToken,
+      "POST",
+      `/api/v1/orgs/${encodeURIComponent(orgId)}/invitations`,
+      params,
+    );
+  }
+
+  /** Revokes a pending organization invitation. */
+  async revokeOrgInvitation(
+    accessToken: string,
+    orgId: string,
+    invitationId: string,
+  ): Promise<{ revoked: true; id: string }> {
+    return this.apiJson<{ revoked: true; id: string }>(
+      accessToken,
+      "DELETE",
+      `/api/v1/orgs/${encodeURIComponent(orgId)}/invitations/${encodeURIComponent(invitationId)}`,
+    );
+  }
+
+  private async apiJson<T>(
+    accessToken: string,
+    method: "GET" | "POST" | "PATCH" | "DELETE",
+    path: string,
+    body?: unknown,
+  ): Promise<T> {
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${accessToken}`,
+      Accept: "application/json",
+    };
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+    }
+    const res = await this.fetchImpl(`${this.issuer}${path}`, {
+      method,
+      headers,
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!res.ok) {
+      throw new BouncerError(
+        typeof data.error === "string" ? data.error : "api_error",
+        typeof data.error_description === "string"
+          ? data.error_description
+          : `Bouncer API request failed (${res.status})`,
+        res.status,
+        data,
+      );
+    }
+    return data as unknown as T;
+  }
+
+  private async postTokenEndpoint(body: URLSearchParams): Promise<TokenResponse> {
+    const res = await this.fetchImpl(`${this.issuer}/oauth/token`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Accept: "application/json",
+      },
+      body: body.toString(),
+    });
+
+    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!res.ok) {
+      throw new BouncerError(
+        typeof data.error === "string" ? data.error : "token_exchange_failed",
+        typeof data.error_description === "string"
+          ? data.error_description
+          : `Token endpoint failed (${res.status})`,
+        res.status,
+        data,
+      );
+    }
+    return data as unknown as TokenResponse;
+  }
+
+  private async verifyAndBuildAuthResult(
+    tokenRes: TokenResponse,
+    opts: { expectedConfigId?: string; maxAge?: number; clockSkewSec?: number },
+  ): Promise<BouncerAuthResult> {
+    const claims = await this.verifyIdToken(tokenRes.id_token, opts);
+    const role = typeof claims.role === "string" && claims.role ? claims.role : "member";
+    const roles = Array.isArray(claims.roles)
+      ? claims.roles.filter((r): r is string => typeof r === "string")
+      : [role];
+    const permissions = Array.isArray(claims.permissions)
+      ? claims.permissions.filter((p): p is string => typeof p === "string")
+      : [];
+    const orgId = typeof claims.org_id === "string" && claims.org_id ? claims.org_id : undefined;
+    const orgName =
+      typeof claims.org_name === "string" && claims.org_name ? claims.org_name : undefined;
+    const firstName =
+      typeof claims.given_name === "string" && claims.given_name ? claims.given_name : undefined;
+    const lastName =
+      typeof claims.family_name === "string" && claims.family_name ? claims.family_name : undefined;
+    const name = typeof claims.name === "string" && claims.name ? claims.name : undefined;
+    const username =
+      typeof claims.preferred_username === "string" && claims.preferred_username
+        ? claims.preferred_username
+        : undefined;
+    const ageVerified = claims.age_verified === true ? true : undefined;
+    const minAgeVerified =
+      typeof claims.min_age_verified === "number" ? claims.min_age_verified : undefined;
+
+    if (
+      this.minAge !== undefined &&
+      (!ageVerified || minAgeVerified === undefined || minAgeVerified < this.minAge)
+    ) {
+      throw new BouncerError(
+        "age_not_verified",
+        `ID token did not verify required minimum age (${this.minAge}+)`,
+      );
+    }
+
+    return {
+      user: {
+        sub: claims.sub,
+        role,
+        roles,
+        permissions,
+        isAdmin: role === "admin" || roles.includes("admin"),
+        waitlisted: Boolean(claims.waitlisted),
+        ...(orgId ? { orgId } : {}),
+        ...(orgName ? { orgName } : {}),
+        ...(firstName ? { firstName } : {}),
+        ...(lastName ? { lastName } : {}),
+        ...(name ? { name } : {}),
+        ...(username ? { username } : {}),
+        ...(ageVerified !== undefined ? { ageVerified } : {}),
+        ...(minAgeVerified !== undefined ? { minAgeVerified } : {}),
+      },
+      claims,
+      idToken: tokenRes.id_token,
+      accessToken: tokenRes.access_token,
+      ...(tokenRes.refresh_token ? { refreshToken: tokenRes.refresh_token } : {}),
+      expiresIn: tokenRes.expires_in,
+      scope: tokenRes.scope,
+    };
+  }
+}

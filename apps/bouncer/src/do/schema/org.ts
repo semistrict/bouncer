@@ -1,0 +1,52 @@
+import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+
+export const orgConfig = sqliteTable("org_config", {
+  id: text("id").primaryKey(),
+  appId: text("app_id").notNull(),
+  name: text("name").notNull(),
+  slug: text("slug").notNull(),
+  domainsJson: text("domains_json").notNull().default("[]"),
+  autoJoinDomains: integer("auto_join_domains").notNull().default(0),
+  metadataJson: text("metadata_json").notNull().default("{}"),
+  createdAt: integer("created_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
+
+export const orgCustomRoles = sqliteTable("org_custom_roles", {
+  slug: text("slug").primaryKey(),
+  name: text("name").notNull(),
+  description: text("description"),
+  permissionsJson: text("permissions_json").notNull().default("[]"),
+  createdAt: integer("created_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
+
+/**
+ * Pointer table inside each OrgDO referencing the common MembershipDO
+ * (`${appId}:${orgId}:${email}`) that atomically owns org membership state.
+ */
+export const orgMemberRefs = sqliteTable("org_member_refs", {
+  email: text("email").primaryKey(),
+  membershipKey: text("membership_key").notNull().unique(),
+  userId: text("user_id"),
+  addedAt: integer("added_at").notNull(),
+});
+
+export const orgInvitations = sqliteTable(
+  "org_invitations",
+  {
+    id: text("id").primaryKey(),
+    tokenHash: text("token_hash").notNull().unique(),
+    email: text("email").notNull(),
+    roleSlugsJson: text("role_slugs_json").notNull().default('["member"]'),
+    state: text("state").notNull().default("pending"), // 'pending' | 'accepted' | 'expired' | 'revoked'
+    invitedByUserId: text("invited_by_user_id"),
+    expiresAt: integer("expires_at").notNull(),
+    createdAt: integer("created_at").notNull(),
+    acceptedAt: integer("accepted_at"),
+  },
+  (table) => [
+    index("idx_org_invitations_email").on(table.email),
+    index("idx_org_invitations_state").on(table.state),
+  ],
+);

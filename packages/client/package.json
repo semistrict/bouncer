@@ -1,0 +1,28 @@
+{
+  "name": "@bouncer/client",
+  "version": "0.1.0",
+  "description": "Zero-dependency TypeScript client library for Bouncer (bouncer.semistrict.com) OpenID Connect & magic-link auth",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3",
+    "vitest": "^4.0.0"
+  }
+}

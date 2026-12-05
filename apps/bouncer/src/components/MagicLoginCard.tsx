@@ -1,0 +1,486 @@
+import { useMutation, useQuery } from "@tanstack/react-query";
+import { ArrowLeft, Loader2, Mail, RefreshCw, ScanLine } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { VisualTransferCode } from "@/components/VisualTransferCode";
+import { Alert } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  pollLoginTransferFn,
+  pollMagicChallengeFn,
+  startLoginTransferFn,
+  startMagicLoginFn,
+  updateLoginTransferRememberMeFn,
+  verifyMagicCodeFn,
+} from "@/lib/server-fns";
+
+export function MagicLoginCard({
+  returnTo = "/",
+  appName = null,
+  allowRememberMe = true,
+  defaultEmail = "",
+  allowScanTransfer = true,
+  autoFocusEmail = true,
+  onAuthenticated,
+}: {
+  returnTo?: string;
+  appName?: string | null;
+  allowRememberMe?: boolean;
+  defaultEmail?: string;
+  allowScanTransfer?: boolean;
+  autoFocusEmail?: boolean;
+  onAuthenticated: (returnTo: string) => void | Promise<void>;
+}) {
+  const [mode, setMode] = useState<"email" | "scan">("email");
+  const [email, setEmail] = useState(defaultEmail);
+  const [hydrated, setHydrated] = useState(false);
+  const emailInputRef = useRef<HTMLInputElement>(null);
+  const [rememberMe, setRememberMe] = useState(false);
+
+  useEffect(() => {
+    setHydrated(true);
+    if (emailInputRef.current && emailInputRef.current.value && !email) {
+      setEmail(emailInputRef.current.value);
+    }
+  }, []);
+
+  const [code, setCode] = useState("");
+  const lastSubmittedCodeRef = useRef<string | null>(null);
+  const [challenge, setChallenge] = useState<{
+    challengeId: string;
+    pollToken: string;
+    email: string;
+    expiresAt: number;
+  } | null>(null);
+
+  const [transfer, setTransfer] = useState<{
+    transferId: string;
+    transferTokenHex: string;
+    pollToken: string;
+    expiresAt: number;
+  } | null>(null);
+
+  const startMutation = useMutation({
+    mutationFn: () =>
+      startMagicLoginFn({
+        data: {
+          email,
+          rememberMe: allowRememberMe ? rememberMe : false,
+          returnTo,
+          appName,
+        },
+      }),
+    onSuccess: (res) => {
+      setChallenge(res);
+      setCode("");
+      lastSubmittedCodeRef.current = null;
+    },
+  });
+
+  const startTransferMutation = useMutation({
+    mutationFn: () =>
+      startLoginTransferFn({
+        data: {
+          rememberMe: allowRememberMe ? rememberMe : false,
+          returnTo,
+          appName,
+        },
+      }),
+    onSuccess: (res) => {
+      setTransfer(res);
+    },
+  });
+
+  const handleSelectMode = (next: "email" | "scan") => {
+    setMode(next);
+    if (next === "scan" && !transfer && !startTransferMutation.isPending) {
+      startTransferMutation.mutate();
+    }
+  };
+
+  const handleRememberMeChange = (checked: boolean) => {
+    setRememberMe(checked);
+    if (mode === "scan" && transfer) {
+      void updateLoginTransferRememberMeFn({
+        data: {
+          transferId: transfer.transferId,
+          pollToken: transfer.pollToken,
+          rememberMe: checked,
+        },
+      });
+    }
+  };
+
+  const verifyCodeMutation = useMutation({
+    mutationFn: (codeToVerify?: string) => {
+      if (!challenge) throw new Error("No active challenge");
+      return verifyMagicCodeFn({
+        data: {
+          challengeId: challenge.challengeId,
+          pollToken: challenge.pollToken,
+          code: codeToVerify ?? code,
+        },
+      });
+    },
+    onSuccess: async (res) => {
+      await onAuthenticated(res.returnTo);
+    },
+  });
+
+  const handleCodeChange = (raw: string) => {
+    const digits = raw.replace(/\D/g, "").slice(0, 6);
+    setCode(digits);
+    if (digits.length < 6) {
+      lastSubmittedCodeRef.current = null;
+      if (verifyCodeMutation.isError) {
+        verifyCodeMutation.reset();
+      }
+      return;
+    }
+    if (
+      digits.length === 6 &&
+      !verifyCodeMutation.isPending &&
+      lastSubmittedCodeRef.current !== digits
+    ) {
+      lastSubmittedCodeRef.current = digits;
+      verifyCodeMutation.mutate(digits);
+    }
+  };
+
+  const pollQuery = useQuery({
+    queryKey: ["magic-poll", challenge?.challengeId],
+    queryFn: async () => {
+      if (!challenge) return { status: "pending" as const };
+      return pollMagicChallengeFn({
+        data: {
+          challengeId: challenge.challengeId,
+          pollToken: challenge.pollToken,
+        },
+      });
+    },
+    enabled: Boolean(challenge),
+    refetchInterval: (query) => {
+      const status = query.state.data?.status;
+      if (status === "authenticated" || status === "expired" || status === "consumed") {
+        return false;
+      }
+      return 2000;
+    },
+    refetchIntervalInBackground: false,
+  });
+
+  const transferPollQuery = useQuery({
+    queryKey: ["transfer-poll", transfer?.transferId],
+    queryFn: async () => {
+      if (!transfer) return { status: "pending" as const };
+      return pollLoginTransferFn({
+        data: {
+          transferId: transfer.transferId,
+          pollToken: transfer.pollToken,
+        },
+      });
+    },
+    enabled: mode === "scan" && Boolean(transfer),
+    refetchInterval: (query) => {
+      const status = query.state.data?.status;
+      if (
+        status === "authenticated" ||
+        status === "denied" ||
+        status === "expired" ||
+        status === "consumed"
+      ) {
+        return false;
+      }
+      return 1200;
+    },
+    refetchIntervalInBackground: false,
+  });
+
+  useEffect(() => {
+    if (pollQuery.data?.status === "authenticated") {
+      void onAuthenticated(pollQuery.data.returnTo);
+    }
+  }, [pollQuery.data, onAuthenticated]);
+
+  useEffect(() => {
+    if (transferPollQuery.data?.status === "authenticated") {
+      void onAuthenticated(transferPollQuery.data.returnTo);
+    }
+  }, [transferPollQuery.data, onAuthenticated]);
+
+  if (challenge) {
+    return (
+      <div className="space-y-5" data-testid="magic-check-email">
+        <div className="rounded-lg border-2 border-border bg-muted p-4 text-center space-y-2">
+          <div className="mx-auto flex size-10 items-center justify-center rounded-md border-2 border-border bg-highlight text-highlight-foreground">
+            <Mail className="size-5" />
+          </div>
+          <div className="font-display text-sm text-foreground">Check your email</div>
+          <p className="text-xs text-muted-foreground leading-relaxed break-words">
+            We sent a magic link and a 6-digit code to{" "}
+            <span className="font-mono font-medium text-foreground break-all">{challenge.email}</span>.
+            Click the link in your email or enter the code below.
+          </p>
+          <div className="flex items-center justify-center gap-1.5 pt-1 text-xs text-muted-foreground">
+            <Loader2 className="size-3 animate-spin" />
+            Waiting for confirmation…
+          </div>
+        </div>
+
+        <form
+          className="space-y-3"
+          onSubmit={(e) => {
+            e.preventDefault();
+            const digits = code.replace(/\D/g, "");
+            if (digits.length === 6 && !verifyCodeMutation.isPending) {
+              lastSubmittedCodeRef.current = digits;
+              verifyCodeMutation.mutate(digits);
+            }
+          }}
+        >
+          <div className="space-y-1.5">
+            <Label htmlFor="magic-code">6-digit code</Label>
+            <Input
+              id="magic-code"
+              data-testid="magic-code-input"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              autoFocus
+              placeholder="123456"
+              maxLength={7}
+              value={code}
+              onChange={(e) => handleCodeChange(e.target.value)}
+              disabled={verifyCodeMutation.isPending}
+              className="text-center font-mono text-lg tracking-[0.25em]"
+              required
+            />
+          </div>
+
+          {verifyCodeMutation.isPending && (
+            <div className="flex items-center justify-center gap-2 text-xs text-muted-foreground">
+              <Loader2 className="size-3.5 animate-spin" />
+              Verifying code…
+            </div>
+          )}
+
+          {verifyCodeMutation.error && (
+            <Alert variant="destructive" data-testid="magic-code-error">
+              {verifyCodeMutation.error instanceof Error
+                ? verifyCodeMutation.error.message
+                : "Invalid code"}
+            </Alert>
+          )}
+
+          {pollQuery.data?.status === "expired" && (
+            <Alert variant="warning">
+              That magic link expired. Go back to send a fresh one.
+            </Alert>
+          )}
+        </form>
+
+        <div className="flex items-center justify-between pt-1">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={() => {
+              setChallenge(null);
+              verifyCodeMutation.reset();
+            }}
+          >
+            <ArrowLeft className="size-3.5" />
+            Use another email
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            disabled={startMutation.isPending}
+            onClick={() => startMutation.mutate()}
+          >
+            Resend email
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-4">
+      {allowScanTransfer && (
+        <div
+          className="grid grid-cols-2 gap-1.5 rounded-md border-2 border-border bg-muted p-1"
+          role="tablist"
+          aria-label="Sign-in method"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === "email"}
+            data-testid="tab-email-login"
+            onClick={() => handleSelectMode("email")}
+            className={`inline-flex items-center justify-center gap-1.5 rounded px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+              mode === "email"
+                ? "bg-card text-foreground border-2 border-border shadow-[2px_2px_0_0_var(--shadow-color)]"
+                : "text-muted-foreground hover:text-foreground border-2 border-transparent"
+            }`}
+          >
+            <Mail className="size-3.5" />
+            Email link
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === "scan"}
+            data-testid="tab-scan-login"
+            onClick={() => handleSelectMode("scan")}
+            className={`inline-flex items-center justify-center gap-1.5 rounded px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+              mode === "scan"
+                ? "bg-card text-foreground border-2 border-border shadow-[2px_2px_0_0_var(--shadow-color)]"
+                : "text-muted-foreground hover:text-foreground border-2 border-transparent"
+            }`}
+          >
+            <ScanLine className="size-3.5" />
+            Scan with phone
+          </button>
+        </div>
+      )}
+
+      {mode === "scan" ? (
+        <div className="space-y-4" data-testid="scan-login-panel">
+          {startTransferMutation.isPending && !transfer ? (
+            <div className="flex flex-col items-center justify-center py-12 gap-2 text-xs text-muted-foreground">
+              <Loader2 className="size-5 animate-spin" />
+              Preparing visual code…
+            </div>
+          ) : startTransferMutation.error ? (
+            <Alert variant="destructive">
+              {startTransferMutation.error instanceof Error
+                ? startTransferMutation.error.message
+                : "Could not start visual sign-in"}
+            </Alert>
+          ) : transfer ? (
+            <div className="flex flex-col items-center gap-3">
+              <VisualTransferCode tokenHex={transfer.transferTokenHex} />
+
+              <p className="text-center text-xs text-muted-foreground leading-relaxed max-w-xs">
+                Open <span className="font-mono font-semibold text-foreground">/scan</span> on a
+                signed-in phone and hold the camera over this circle.
+              </p>
+
+              {transferPollQuery.data?.status === "denied" ? (
+                <Alert variant="destructive" className="w-full" data-testid="transfer-denied-alert">
+                  Sign-in was declined on the other device.
+                </Alert>
+              ) : transferPollQuery.data?.status === "expired" ? (
+                <Alert variant="warning" className="w-full">
+                  Code expired. Generate a fresh one below.
+                </Alert>
+              ) : (
+                <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                  <Loader2 className="size-3 animate-spin" />
+                  Waiting for scan…
+                </div>
+              )}
+
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => startTransferMutation.mutate()}
+                disabled={startTransferMutation.isPending}
+                data-testid="refresh-visual-code-button"
+              >
+                <RefreshCw className="size-3.5" />
+                New code
+              </Button>
+            </div>
+          ) : null}
+
+          {allowRememberMe && (
+            <div className="flex items-center gap-2.5 rounded-md border-2 border-border bg-muted px-3 py-2.5">
+              <Checkbox
+                id="remember-me-scan"
+                data-testid="remember-me-checkbox"
+                checked={rememberMe}
+                onCheckedChange={(checked) => handleRememberMeChange(checked === true)}
+              />
+              <Label htmlFor="remember-me-scan" className="cursor-pointer font-medium text-sm">
+                Remember me on this computer
+              </Label>
+            </div>
+          )}
+        </div>
+      ) : (
+        <form
+          className="space-y-4"
+          data-hydrated={hydrated ? "true" : "false"}
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!email.trim()) return;
+            startMutation.mutate();
+          }}
+        >
+          <div className="space-y-1.5">
+            <Label htmlFor="bouncer-email">Email address</Label>
+            <Input
+              ref={emailInputRef}
+              id="bouncer-email"
+              data-testid="email-input"
+              type="email"
+              placeholder="you@example.com"
+              autoComplete="email"
+              autoFocus={autoFocusEmail}
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              required
+            />
+          </div>
+
+          {allowRememberMe && (
+            <div className="flex items-center gap-2.5 rounded-md border-2 border-border bg-muted px-3 py-2.5">
+              <Checkbox
+                id="remember-me"
+                data-testid="remember-me-checkbox"
+                checked={rememberMe}
+                onCheckedChange={(checked) => handleRememberMeChange(checked === true)}
+              />
+              <Label htmlFor="remember-me" className="cursor-pointer font-medium text-sm">
+                Remember me on this computer
+              </Label>
+            </div>
+          )}
+
+          {startMutation.error && (
+            <Alert variant="destructive" data-testid="magic-start-error">
+              {startMutation.error instanceof Error
+                ? startMutation.error.message
+                : "Could not send magic link"}
+            </Alert>
+          )}
+
+          <Button
+            type="submit"
+            className="w-full"
+            disabled={startMutation.isPending}
+            data-testid="send-magic-link-button"
+          >
+            {startMutation.isPending ? (
+              <>
+                <Loader2 className="size-4 animate-spin" />
+                Sending link…
+              </>
+            ) : (
+              <>
+                <Mail className="size-4" />
+                Continue with email
+              </>
+            )}
+          </Button>
+        </form>
+      )}
+    </div>
+  );
+}

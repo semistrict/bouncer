@@ -1,0 +1,41 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1796251526216,
+      "tag": "0000_robust_skin",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1796305742099,
+      "tag": "0001_omniscient_siren",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1796308511972,
+      "tag": "0002_equal_reaper",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1796309290138,
+      "tag": "0003_next_ultron",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1796320123621,
+      "tag": "0004_last_major_mapleleaf",
+      "breakpoints": true
+    }
+  ]
+}

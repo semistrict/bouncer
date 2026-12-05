@@ -1,0 +1,520 @@
+import { DurableObject } from "cloudflare:workers";
+import { desc, eq } from "drizzle-orm";
+import { type DrizzleSqliteDODatabase, drizzle } from "drizzle-orm/durable-sqlite";
+import { migrate } from "drizzle-orm/durable-sqlite/migrator";
+import migrations from "./migrations/org/migrations.js";
+import * as schema from "./schema/org";
+import {
+  type MetadataMap,
+  type OrgCustomRoleRecord,
+  type OrgInvitationRecord,
+  type OrgInvitationState,
+  type OrgMembershipRecord,
+  type OrgRecord,
+  REGISTRY_DO_NAME,
+} from "./types";
+
+function toOrgRecord(row: typeof schema.orgConfig.$inferSelect): OrgRecord {
+  return {
+    id: row.id,
+    appId: row.appId,
+    name: row.name,
+    slug: row.slug,
+    domains: JSON.parse(row.domainsJson || "[]") as string[],
+    autoJoinDomains: row.autoJoinDomains === 1,
+    metadata: JSON.parse(row.metadataJson || "{}") as MetadataMap,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+function toCustomRole(row: typeof schema.orgCustomRoles.$inferSelect): OrgCustomRoleRecord {
+  return {
+    slug: row.slug,
+    name: row.name,
+    description: row.description,
+    permissions: JSON.parse(row.permissionsJson || "[]") as string[],
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+function toInvitation(
+  orgId: string,
+  appId: string,
+  row: typeof schema.orgInvitations.$inferSelect,
+): OrgInvitationRecord {
+  let state = row.state as OrgInvitationState;
+  if (state === "pending" && row.expiresAt <= Date.now()) {
+    state = "expired";
+  }
+  return {
+    id: row.id,
+    orgId,
+    appId,
+    email: row.email,
+    roleSlugs: JSON.parse(row.roleSlugsJson || '["member"]') as string[],
+    state,
+    invitedByUserId: row.invitedByUserId,
+    expiresAt: row.expiresAt,
+    createdAt: row.createdAt,
+    acceptedAt: row.acceptedAt,
+  };
+}
+
+/**
+ * Per-organization Durable Object keyed by `orgId` (`org_...`).
+ * Scoped to an app/origin bucket. Holds org config, org-scoped custom roles,
+ * invitations, and `orgMemberRefs` pointing to shared MembershipDO instances.
+ */
+export class OrgDO extends DurableObject<Env> {
+  private readonly db: DrizzleSqliteDODatabase<typeof schema>;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    this.db = drizzle(ctx.storage, { schema });
+    ctx.blockConcurrencyWhile(async () => {
+      await migrate(this.db, migrations);
+    });
+  }
+
+  async init(input: {
+    id: string;
+    appId: string;
+    name: string;
+    slug: string;
+    domains: string[];
+    autoJoinDomains: boolean;
+    metadata: MetadataMap;
+    createdAt: number;
+  }): Promise<OrgRecord> {
+    const existing = this.db.select().from(schema.orgConfig).limit(1).get();
+    if (existing) {
+      return toOrgRecord(existing);
+    }
+
+    this.db
+      .insert(schema.orgConfig)
+      .values({
+        id: input.id,
+        appId: input.appId,
+        name: input.name,
+        slug: input.slug,
+        domainsJson: JSON.stringify(input.domains),
+        autoJoinDomains: input.autoJoinDomains ? 1 : 0,
+        metadataJson: JSON.stringify(input.metadata),
+        createdAt: input.createdAt,
+        updatedAt: input.createdAt,
+      })
+      .run();
+
+    await Promise.all([
+      this.env.APP_DO.getByName(input.appId).registerOrgRef({
+        orgId: input.id,
+        name: input.name,
+        slug: input.slug,
+        domains: input.domains,
+        autoJoinDomains: input.autoJoinDomains,
+        createdAt: input.createdAt,
+      }),
+      this.env.REGISTRY.getByName(REGISTRY_DO_NAME).registerOrgIndex({
+        orgId: input.id,
+        appId: input.appId,
+        name: input.name,
+        slug: input.slug,
+        createdAt: input.createdAt,
+      }),
+    ]);
+
+    return {
+      ...input,
+      updatedAt: input.createdAt,
+    };
+  }
+
+  async getConfig(): Promise<OrgRecord | null> {
+    const row = this.db.select().from(schema.orgConfig).limit(1).get();
+    return row ? toOrgRecord(row) : null;
+  }
+
+  async updateConfig(input: {
+    name?: string;
+    slug?: string;
+    domains?: string[];
+    autoJoinDomains?: boolean;
+    metadata?: MetadataMap;
+  }): Promise<OrgRecord | null> {
+    const existing = this.db.select().from(schema.orgConfig).limit(1).get();
+    if (!existing) return null;
+
+    const current = toOrgRecord(existing);
+    const nextName = input.name ?? current.name;
+    const nextSlug = input.slug ?? current.slug;
+    const nextDomains = input.domains ?? current.domains;
+    const nextAutoJoin = input.autoJoinDomains ?? current.autoJoinDomains;
+    const nextMetadata = input.metadata ?? current.metadata;
+    const now = Date.now();
+
+    this.db
+      .update(schema.orgConfig)
+      .set({
+        name: nextName,
+        slug: nextSlug,
+        domainsJson: JSON.stringify(nextDomains),
+        autoJoinDomains: nextAutoJoin ? 1 : 0,
+        metadataJson: JSON.stringify(nextMetadata),
+        updatedAt: now,
+      })
+      .where(eq(schema.orgConfig.id, existing.id))
+      .run();
+
+    await Promise.all([
+      this.env.APP_DO.getByName(current.appId).registerOrgRef({
+        orgId: current.id,
+        name: nextName,
+        slug: nextSlug,
+        domains: nextDomains,
+        autoJoinDomains: nextAutoJoin,
+        createdAt: current.createdAt,
+      }),
+      this.env.REGISTRY.getByName(REGISTRY_DO_NAME).registerOrgIndex({
+        orgId: current.id,
+        appId: current.appId,
+        name: nextName,
+        slug: nextSlug,
+        createdAt: current.createdAt,
+      }),
+    ]);
+
+    return {
+      ...current,
+      name: nextName,
+      slug: nextSlug,
+      domains: nextDomains,
+      autoJoinDomains: nextAutoJoin,
+      metadata: nextMetadata,
+      updatedAt: now,
+    };
+  }
+
+  // --- Member Pointer Refs ---
+
+  async registerMemberRef(input: {
+    email: string;
+    membershipKey: string;
+    userId: string | null;
+  }): Promise<void> {
+    const email = input.email.trim().toLowerCase();
+    this.db
+      .insert(schema.orgMemberRefs)
+      .values({
+        email,
+        membershipKey: input.membershipKey,
+        userId: input.userId,
+        addedAt: Date.now(),
+      })
+      .onConflictDoUpdate({
+        target: schema.orgMemberRefs.email,
+        set: {
+          membershipKey: input.membershipKey,
+          userId: input.userId,
+        },
+      })
+      .run();
+  }
+
+  async removeMemberRef(email: string): Promise<void> {
+    this.db
+      .delete(schema.orgMemberRefs)
+      .where(eq(schema.orgMemberRefs.email, email.trim().toLowerCase()))
+      .run();
+  }
+
+  async listMembers(): Promise<OrgMembershipRecord[]> {
+    const refs = this.db.select().from(schema.orgMemberRefs).all();
+    if (refs.length === 0) return [];
+    const results = await Promise.all(
+      refs.map((ref) => this.env.MEMBERSHIP_DO.getByName(ref.membershipKey).getOrgMembership()),
+    );
+    const active: OrgMembershipRecord[] = [];
+    for (const r of results) {
+      if (r !== null) {
+        active.push({
+          id: r.id,
+          appId: r.appId,
+          orgId: r.orgId,
+          email: r.email,
+          userId: r.userId,
+          status: r.status,
+          role: r.role,
+          roles: [...r.roles],
+          customAttributes: { ...r.customAttributes },
+          createdAt: r.createdAt,
+          updatedAt: r.updatedAt,
+        });
+      }
+    }
+    active.sort((a, b) => a.createdAt - b.createdAt);
+    return active;
+  }
+
+  async findMemberById(memberId: string): Promise<OrgMembershipRecord | null> {
+    const members = await this.listMembers();
+    return members.find((m) => m.id === memberId) ?? null;
+  }
+
+  async findMemberByUserId(userId: string): Promise<OrgMembershipRecord | null> {
+    const ref = this.db
+      .select()
+      .from(schema.orgMemberRefs)
+      .where(eq(schema.orgMemberRefs.userId, userId))
+      .limit(1)
+      .get();
+    if (!ref) return null;
+    const rec = await this.env.MEMBERSHIP_DO.getByName(ref.membershipKey).getOrgMembership();
+    if (!rec) return null;
+    return {
+      id: rec.id,
+      appId: rec.appId,
+      orgId: rec.orgId,
+      email: rec.email,
+      userId: rec.userId,
+      status: rec.status,
+      role: rec.role,
+      roles: [...rec.roles],
+      customAttributes: { ...rec.customAttributes },
+      createdAt: rec.createdAt,
+      updatedAt: rec.updatedAt,
+    };
+  }
+
+  // --- Org-Scoped Custom Roles ---
+
+  async listCustomRoles(): Promise<OrgCustomRoleRecord[]> {
+    const rows = this.db
+      .select()
+      .from(schema.orgCustomRoles)
+      .orderBy(schema.orgCustomRoles.slug)
+      .all();
+    return rows.map(toCustomRole);
+  }
+
+  async getCustomRolesMap(): Promise<Record<string, string[]>> {
+    const rows = this.db.select().from(schema.orgCustomRoles).all();
+    const map: Record<string, string[]> = {};
+    for (const r of rows) {
+      map[r.slug] = JSON.parse(r.permissionsJson || "[]") as string[];
+    }
+    return map;
+  }
+
+  async upsertCustomRole(input: {
+    slug: string;
+    name: string;
+    description: string | null;
+    permissions: string[];
+  }): Promise<OrgCustomRoleRecord> {
+    const now = Date.now();
+    const existing = this.db
+      .select()
+      .from(schema.orgCustomRoles)
+      .where(eq(schema.orgCustomRoles.slug, input.slug))
+      .limit(1)
+      .get();
+
+    if (existing) {
+      this.db
+        .update(schema.orgCustomRoles)
+        .set({
+          name: input.name,
+          description: input.description,
+          permissionsJson: JSON.stringify(input.permissions),
+          updatedAt: now,
+        })
+        .where(eq(schema.orgCustomRoles.slug, input.slug))
+        .run();
+      return {
+        slug: input.slug,
+        name: input.name,
+        description: input.description,
+        permissions: input.permissions,
+        createdAt: existing.createdAt,
+        updatedAt: now,
+      };
+    }
+
+    this.db
+      .insert(schema.orgCustomRoles)
+      .values({
+        slug: input.slug,
+        name: input.name,
+        description: input.description,
+        permissionsJson: JSON.stringify(input.permissions),
+        createdAt: now,
+        updatedAt: now,
+      })
+      .run();
+
+    return {
+      slug: input.slug,
+      name: input.name,
+      description: input.description,
+      permissions: input.permissions,
+      createdAt: now,
+      updatedAt: now,
+    };
+  }
+
+  async deleteCustomRole(slug: string, fallbackRole: string): Promise<boolean> {
+    const existing = this.db
+      .select()
+      .from(schema.orgCustomRoles)
+      .where(eq(schema.orgCustomRoles.slug, slug))
+      .limit(1)
+      .get();
+    if (!existing) return false;
+
+    this.db.delete(schema.orgCustomRoles).where(eq(schema.orgCustomRoles.slug, slug)).run();
+
+    // Exact WorkOS behavior: strip deleted role from memberships; fall back to defaultRole only if 0 roles remain
+    const refs = this.db.select().from(schema.orgMemberRefs).all();
+    await Promise.all(
+      refs.map((ref) =>
+        this.env.MEMBERSHIP_DO.getByName(ref.membershipKey).stripRoleSlug(slug, fallbackRole),
+      ),
+    );
+    return true;
+  }
+
+  // --- Invitations ---
+
+  async createInvitation(input: {
+    id: string;
+    tokenHash: string;
+    email: string;
+    roleSlugs: string[];
+    invitedByUserId: string | null;
+    expiresAt: number;
+  }): Promise<OrgInvitationRecord> {
+    const cfg = await this.getConfig();
+    if (!cfg) throw new Error("Organization not initialized");
+
+    const now = Date.now();
+    const email = input.email.trim().toLowerCase();
+    this.db
+      .insert(schema.orgInvitations)
+      .values({
+        id: input.id,
+        tokenHash: input.tokenHash,
+        email,
+        roleSlugsJson: JSON.stringify(input.roleSlugs),
+        state: "pending",
+        invitedByUserId: input.invitedByUserId,
+        expiresAt: input.expiresAt,
+        createdAt: now,
+        acceptedAt: null,
+      })
+      .run();
+
+    await this.env.REGISTRY.getByName(REGISTRY_DO_NAME).registerInvitationIndex({
+      tokenHash: input.tokenHash,
+      invitationId: input.id,
+      orgId: cfg.id,
+      appId: cfg.appId,
+      email,
+      expiresAt: input.expiresAt,
+    });
+
+    return {
+      id: input.id,
+      orgId: cfg.id,
+      appId: cfg.appId,
+      email,
+      roleSlugs: input.roleSlugs,
+      state: "pending",
+      invitedByUserId: input.invitedByUserId,
+      expiresAt: input.expiresAt,
+      createdAt: now,
+      acceptedAt: null,
+    };
+  }
+
+  async listInvitations(): Promise<OrgInvitationRecord[]> {
+    const cfg = await this.getConfig();
+    if (!cfg) return [];
+    const rows = this.db
+      .select()
+      .from(schema.orgInvitations)
+      .orderBy(desc(schema.orgInvitations.createdAt))
+      .all();
+    return rows.map((r) => toInvitation(cfg.id, cfg.appId, r));
+  }
+
+  async getInvitationByTokenHash(tokenHash: string): Promise<OrgInvitationRecord | null> {
+    const cfg = await this.getConfig();
+    if (!cfg) return null;
+    const row = this.db
+      .select()
+      .from(schema.orgInvitations)
+      .where(eq(schema.orgInvitations.tokenHash, tokenHash))
+      .limit(1)
+      .get();
+    return row ? toInvitation(cfg.id, cfg.appId, row) : null;
+  }
+
+  async acceptInvitation(invitationId: string): Promise<OrgInvitationRecord | null> {
+    const cfg = await this.getConfig();
+    if (!cfg) return null;
+    const row = this.db
+      .select()
+      .from(schema.orgInvitations)
+      .where(eq(schema.orgInvitations.id, invitationId))
+      .limit(1)
+      .get();
+    if (!row || row.state !== "pending" || row.expiresAt <= Date.now()) {
+      return null;
+    }
+    const now = Date.now();
+    this.db
+      .update(schema.orgInvitations)
+      .set({ state: "accepted", acceptedAt: now })
+      .where(eq(schema.orgInvitations.id, invitationId))
+      .run();
+
+    return toInvitation(cfg.id, cfg.appId, { ...row, state: "accepted", acceptedAt: now });
+  }
+
+  async revokeInvitation(invitationId: string): Promise<boolean> {
+    const row = this.db
+      .select()
+      .from(schema.orgInvitations)
+      .where(eq(schema.orgInvitations.id, invitationId))
+      .limit(1)
+      .get();
+    if (!row || row.state !== "pending") return false;
+    this.db
+      .update(schema.orgInvitations)
+      .set({ state: "revoked" })
+      .where(eq(schema.orgInvitations.id, invitationId))
+      .run();
+    return true;
+  }
+
+  async destroy(): Promise<void> {
+    const cfg = await this.getConfig();
+    const refs = this.db.select().from(schema.orgMemberRefs).all();
+    await Promise.all(
+      refs.map((ref) => this.env.MEMBERSHIP_DO.getByName(ref.membershipKey).removeOrgMembership()),
+    );
+    if (cfg) {
+      await Promise.all([
+        this.env.APP_DO.getByName(cfg.appId).removeOrgRef(cfg.id),
+        this.env.REGISTRY.getByName(REGISTRY_DO_NAME).deleteOrgIndex(cfg.id),
+      ]);
+    }
+    this.db.delete(schema.orgInvitations).run();
+    this.db.delete(schema.orgCustomRoles).run();
+    this.db.delete(schema.orgMemberRefs).run();
+    this.db.delete(schema.orgConfig).run();
+  }
+}

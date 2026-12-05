@@ -1,0 +1,41 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1796251525431,
+      "tag": "0000_odd_eternals",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1796258346603,
+      "tag": "0001_friendly_dark_beast",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1796305741767,
+      "tag": "0002_white_thunderbolts",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1796308511660,
+      "tag": "0003_salty_doctor_doom",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1796309289813,
+      "tag": "0004_brave_stardust",
+      "breakpoints": true
+    }
+  ]
+}

@@ -1,0 +1,92 @@
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link, createFileRoute, useNavigate } from "@tanstack/react-router";
+import { CheckCircle2 } from "lucide-react";
+import { useEffect } from "react";
+import { z } from "zod";
+import { BouncerLogo } from "@/components/BouncerLogo";
+import { MagicLoginCard } from "@/components/MagicLoginCard";
+import { ThemeToggle } from "@/components/ThemeToggle";
+import { Alert } from "@/components/ui/alert";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { getMeFn } from "@/lib/server-fns";
+
+const searchSchema = z.object({
+  returnTo: z.string().optional(),
+  logged_out: z.union([z.string(), z.number(), z.boolean()]).optional(),
+});
+
+export const Route = createFileRoute("/login")({
+  validateSearch: (search) => searchSchema.parse(search),
+  component: LoginPage,
+});
+
+function LoginPage() {
+  const { returnTo, logged_out } = Route.useSearch();
+  const showLoggedOut = Boolean(logged_out && logged_out !== "0" && logged_out !== "false");
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+
+  const meQuery = useQuery({
+    queryKey: ["me"],
+    queryFn: () => getMeFn(),
+  });
+
+  useEffect(() => {
+    if (meQuery.data?.authenticated) {
+      const dest = returnTo && returnTo.startsWith("/") ? returnTo : "/";
+      if (dest.startsWith("/authorize")) {
+        window.location.assign(dest);
+      } else {
+        void navigate({ to: "/" });
+      }
+    }
+  }, [meQuery.data, navigate, returnTo]);
+
+  return (
+    <div className="relative min-h-screen flex flex-col items-center justify-center px-4 py-12">
+      <div className="absolute right-4 top-4">
+        <ThemeToggle />
+      </div>
+      <div className="w-full max-w-md space-y-6">
+        <div className="flex flex-col items-center text-center space-y-2">
+          <Link to="/" className="inline-flex items-center gap-2.5">
+            <BouncerLogo size="lg" />
+          </Link>
+          <h1 className="font-display text-2xl tracking-tight">Sign in</h1>
+          <p className="text-sm text-muted-foreground">
+            Magic-link login via email.
+          </p>
+        </div>
+
+        {showLoggedOut && !meQuery.data?.authenticated && (
+          <Alert data-testid="logged-out-banner" className="flex items-center gap-2">
+            <CheckCircle2 className="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+            <span>You&apos;ve been signed out.</span>
+          </Alert>
+        )}
+
+        <Card className="brutal-card-accent">
+          <CardHeader className="pb-4">
+            <CardTitle className="text-base">Enter your email</CardTitle>
+            <CardDescription>
+              We&apos;ll send a one-time link and a 6-digit code to verify it&apos;s you.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <MagicLoginCard
+              returnTo={returnTo || "/"}
+              onAuthenticated={async (dest) => {
+                await queryClient.invalidateQueries({ queryKey: ["me"] });
+                if (dest.startsWith("/authorize")) {
+                  window.location.assign(dest);
+                } else {
+                  await navigate({ to: "/" });
+                }
+              }}
+            />
+          </CardContent>
+        </Card>
+      </div>
+    </div>
+  );
+}
