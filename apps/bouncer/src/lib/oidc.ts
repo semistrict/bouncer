@@ -316,6 +316,20 @@ export async function evaluateUserAgainstStoredConfig(
   };
 }
 
+/**
+ * The `admin_hash` claim for `email` under a stored config: present only when the config's
+ * `admins` list names the email (Bouncer superadmins are not listed admins), so it matches
+ * one of the `admin_hashes` the app's own admins list hashes to.
+ */
+export async function storedConfigAdminHash(
+  origin: string,
+  cfg: StoredAppConfigPayload,
+  email: string,
+): Promise<string | null> {
+  const normalized = email.trim().toLowerCase();
+  return cfg.admins.includes(normalized) ? hashAdminEmail(origin, normalized) : null;
+}
+
 async function loadAppWithVerifiedResourcePolicy(
   resourceOrigin: string,
   resourceUri?: string | null,
@@ -839,12 +853,23 @@ async function mintTokens(params: {
       : getUserStub(params.userId).getProfile(),
   ]);
   const activeCfg = params.storedConfig ?? fetchedConfig?.config ?? null;
+  // The token will carry config_id, so it must be evaluated under that config: fail closed
+  // rather than fall back to app-level authorization.
+  if (params.configId && !activeCfg) {
+    throw new OAuthError("invalid_grant", "Unknown config_id");
+  }
   const userProfile = loadedUserProfile;
   const issuer = getIssuer(params.request);
   const iat = Math.floor(now / 1000);
   const exp = iat + ID_TOKEN_TTL_SEC;
 
-  const claimedAdminHash = params.adminHash ?? null;
+  // A stored config is re-evaluated on every mint, so its admins list is authoritative;
+  // otherwise the hash carried from the legacy `bouncer_policy` grant applies.
+  const claimedAdminHash = activeCfg
+    ? app
+      ? await storedConfigAdminHash(app.origin, activeCfg, params.userEmail)
+      : null
+    : (params.adminHash ?? null);
   const normalizedResource = params.resource ? normalizeResourceUri(params.resource) : null;
   const resourceOrigin = normalizedResource ? new URL(normalizedResource).origin : null;
 
@@ -1046,7 +1071,16 @@ async function mintTokens(params: {
       role: effectiveRole,
       roles: effectiveRoles,
       permissions: effectivePermissions,
+      policy_hash: params.policyHash,
     };
+    // Same binding claims as the ID token: the config is chosen by whoever started the
+    // grant, so resource servers bind role/admin_hash to their own config_id.
+    if (params.configId) {
+      accessTokenPayload.config_id = params.configId;
+    }
+    if (claimedAdminHash) {
+      accessTokenPayload.admin_hash = claimedAdminHash;
+    }
     if (isWaitlisted) {
       accessTokenPayload.waitlisted = true;
     }
@@ -1439,7 +1473,6 @@ export async function exchangeRefreshToken(params: {
       policyHash: computedPol.policyHash,
       configId: cfgRec.id,
       storedConfig: cfgRec.config,
-      adminHash: null,
       resource: effectiveResource,
       grantType: "refresh_token",
       allowRefreshToken: true,
@@ -1953,6 +1986,8 @@ export async function resolveUserInfoFromAccessToken(rawAccessToken: string): Pr
     row.configId ? getAppConfigByIdCached(row.configId) : Promise.resolve(null),
   ]);
   if (!user || !app) return null;
+  // A token issued under a config is only as good as that config: fail closed without it.
+  if (row.configId && !cfgRec) return null;
 
   const requiredMinAge = cfgRec?.config.minAge ?? null;
   if (requiredMinAge && !meetsMinAge(user.dateOfBirth, requiredMinAge)) {
@@ -1982,6 +2017,10 @@ export async function resolveUserInfoFromAccessToken(rawAccessToken: string): Pr
     extraClaims.min_age_verified = requiredMinAge;
   }
 
+  const adminHash = cfgRec
+    ? await storedConfigAdminHash(app.origin, cfgRec.config, user.email)
+    : row.adminHash;
+
   let isWaitlisted = false;
   let configRole: "admin" | "member" | null = null;
   if (cfgRec) {
@@ -1990,7 +2029,7 @@ export async function resolveUserInfoFromAccessToken(rawAccessToken: string): Pr
     if (!decision.allowed && !decision.passthroughWaitlisted) return null;
     isWaitlisted = decision.passthroughWaitlisted;
     configRole = decision.role;
-  } else if (app.accessMode === "waitlist" && !row.adminHash) {
+  } else if (app.accessMode === "waitlist" && !adminHash) {
     const decision = await getAppStub(app.id).evaluateAccess({
       userId: user.id,
       email: user.email,
@@ -2045,14 +2084,14 @@ export async function resolveUserInfoFromAccessToken(rawAccessToken: string): Pr
       waitlisted: false,
       policy_hash: row.policyHash,
       ...(row.configId ? { config_id: row.configId } : {}),
-      ...(row.adminHash ? { admin_hash: row.adminHash } : {}),
+      ...(adminHash ? { admin_hash: adminHash } : {}),
       ...extraClaims,
     };
   }
 
   const appRole = configRole
     ? configRole
-    : row.adminHash
+    : adminHash
       ? "admin"
       : await getAppStub(row.appId).getExplicitMemberRole(user.email, isSuperadminEmail(user.email));
   const roles = [appRole];
@@ -2065,7 +2104,7 @@ export async function resolveUserInfoFromAccessToken(rawAccessToken: string): Pr
     waitlisted: false,
     policy_hash: row.policyHash,
     ...(row.configId ? { config_id: row.configId } : {}),
-    ...(row.adminHash ? { admin_hash: row.adminHash } : {}),
+    ...(adminHash ? { admin_hash: adminHash } : {}),
     ...extraClaims,
   };
 }

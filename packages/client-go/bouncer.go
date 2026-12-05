@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -132,12 +133,25 @@ type AccessTokenClaims struct {
 	PreferredUsername string   `json:"preferred_username,omitempty"`
 	AgentName         string   `json:"agent_name,omitempty"`
 	AgentKind         string   `json:"agent_kind,omitempty"`
+	PolicyHash        string   `json:"policy_hash,omitempty"`
+	ConfigID          string   `json:"config_id,omitempty"`
+	// AdminHash is present when the user is an admin in the config the token was issued under.
+	// Whoever starts a login chooses that config, so trust Role only after ExpectedConfigID, and
+	// AdminHash only after ExpectedConfigID or ExpectedAdminHashes.
+	AdminHash string `json:"admin_hash,omitempty"`
 }
 
 type VerifyAccessTokenOptions struct {
 	Audience       []string
 	Resource       string
 	RequiredScopes []string
+	// ExpectedConfigID is your own config_id; the token's config_id must equal it. Use it before
+	// trusting Role or Permissions on user tokens.
+	ExpectedConfigID string
+	// ExpectedAdminHashes are your admins' hashes (HashAdminEmail); a present admin_hash must be
+	// one of them. A token without admin_hash still passes, so this does not bind Role: to treat a
+	// user as a listed admin, also require AdminHash != "".
+	ExpectedAdminHashes []string
 }
 
 type PolicyOptions struct {
@@ -1879,6 +1893,15 @@ func verifyMLDSA65AccessToken(
 	}
 	if claims.Sub == "" || claims.ClientID == "" {
 		return nil, &Error{Code: "invalid_token", Description: "Access token missing sub or client_id"}
+	}
+	if opts.ExpectedConfigID != "" && claims.ConfigID != opts.ExpectedConfigID {
+		return nil, &Error{
+			Code:        "config_mismatch",
+			Description: fmt.Sprintf("Access token config_id mismatch: expected %q, got %q", opts.ExpectedConfigID, claims.ConfigID),
+		}
+	}
+	if opts.ExpectedAdminHashes != nil && claims.AdminHash != "" && !slices.Contains(opts.ExpectedAdminHashes, claims.AdminHash) {
+		return nil, &Error{Code: "policy_mismatch", Description: "Access token admin_hash is not in this client's configured admins list"}
 	}
 
 	nowSec := now.Unix()

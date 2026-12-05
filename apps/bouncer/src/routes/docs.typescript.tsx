@@ -193,9 +193,10 @@ const METHODS: OptionRow[] = [
     description: "Re-verifies a stored id_token JWT offline via cached JWKS.",
   },
   {
-    name: "verifyAccessToken(accessToken, { resource?, audience?, requiredScopes? })",
+    name: "verifyAccessToken(accessToken, { resource?, audience?, requiredScopes?, expectedConfigId?, expectedPolicyHash?, expectedAdminHashes? })",
     type: "Promise<BouncerAccessTokenClaims>",
-    description: "Verifies an ML-DSA-65 at+jwt access token (e.g. in an MCP server). Pair with claimsToUser(claims).",
+    description:
+      "Verifies an ML-DSA-65 at+jwt access token (e.g. in an MCP server). Pair with claimsToUser(claims). Anyone can start a login for your client_id with a config listing themselves as admin, so before trusting role or permissions on user tokens pass expectedConfigId: await client.getConfigId(). expectedAdminHashes only checks a present admin_hash, so to treat a user as a listed admin also require claims.admin_hash. expectedPolicyHash does not cover admins or allowedDomains.",
   },
   {
     name: "getProtectedResourceMetadata({ resource, scopesSupported?, includeConfigId?, requirePqAppAuth?, extraKeys? })",

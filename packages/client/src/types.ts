@@ -73,7 +73,11 @@ export interface BouncerIdTokenClaims {
   policy_hash?: string;
   /** Server-stored configuration ID (`cfg_...`) from `POST /oauth/config`. */
   config_id?: string;
-  /** Individual salted admin hash (legacy `bouncer_policy` mode). */
+  /**
+   * Salted hash of the user's email, present when the user is one of the `admins` in the config
+   * or policy this token was issued under. That config is chosen by whoever started the login, so
+   * trust it only after binding: `expectedConfigId` (your own `config_id`) or `expectedAdminHashes`.
+   */
   admin_hash?: string;
   [key: string]: unknown;
 }
@@ -117,11 +121,47 @@ export interface BouncerAccessTokenClaims {
   agent_name?: string;
   /** Optional agent kind / runtime (e.g. `"pi-durable"`). */
   agent_kind?: string;
+  /** Public policy hash of the config or policy this user token was issued under. */
+  policy_hash?: string;
+  /** Server-stored configuration ID (`cfg_...`) this user token was issued under. */
+  config_id?: string;
+  /**
+   * Salted hash of the user's email, present when the user is one of the `admins` in the config
+   * or policy this token was issued under. That config is chosen by whoever started the login, so
+   * trust `role` only after `expectedConfigId`, and `admin_hash` only after `expectedConfigId` or
+   * `expectedAdminHashes`.
+   */
+  admin_hash?: string;
   waitlisted?: boolean;
   [key: string]: unknown;
 }
 
-export interface VerifyAccessTokenOptions {
+/**
+ * Binds a Bouncer token to the config it was issued under. Anyone can start a login for any
+ * `client_id` with a config of their choosing, so `role`, `permissions`, and `admin_hash` mean
+ * something only once the token is bound to your own config.
+ */
+export interface TokenBindingOptions {
+  /**
+   * Your own `config_id` (`BouncerClient.getConfigId()`); the token's `config_id` must equal it.
+   * This is the binding to use before trusting `role` or `permissions`.
+   */
+  expectedConfigId?: string;
+  /**
+   * The token's `policy_hash` must equal it. `policy_hash` covers the public settings (waitlist,
+   * orgs, roles, ...) but deliberately not `admins` or `allowedDomains`, so it does not bind
+   * who is an admin or a member: use `expectedConfigId` or `expectedAdminHashes` for that.
+   */
+  expectedPolicyHash?: string;
+  /**
+   * Your admins' hashes (`hashAdminEmail(origin, email)`); a present `admin_hash` must be one of
+   * them. A token without `admin_hash` still passes, so this does not bind `role`: to treat a
+   * user as one of your listed admins, also require `admin_hash` to be present.
+   */
+  expectedAdminHashes?: string[];
+}
+
+export interface VerifyAccessTokenOptions extends TokenBindingOptions {
   /** Expected audience (`aud`) or list of accepted audiences. */
   audience?: string | string[];
   /** Alias for `audience` (RFC 8707 resource URI, e.g. `"https://flamingo.semistrict.com/mcp"`). */
@@ -332,6 +372,8 @@ export interface UserInfoResponse {
   min_age_verified?: number;
   config_id?: string;
   policy_hash: string;
+  /** Salted hash of the user's email, present when the user is one of the app's configured `admins`. */
+  admin_hash?: string;
 }
 
 export interface BouncerClientConfig {

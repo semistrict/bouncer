@@ -81,6 +81,7 @@ export {
   type RefreshTokenParams,
   type StandaloneVerifyAccessTokenOptions,
   type StartDeviceLoginOptions,
+  type TokenBindingOptions,
   type TokenResponse,
   type UpdateOrgMemberParams,
   type UpdateOrgParams,

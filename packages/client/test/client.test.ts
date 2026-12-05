@@ -778,6 +778,105 @@ describe("@bouncer/client", () => {
     ).rejects.toThrow(/at\+jwt/);
   });
 
+  it("binds at+jwt access tokens to the resource's own config_id, policy_hash, and admin hashes", async () => {
+    const { publicJwk, privateKey } = await generateTestKeyPair();
+    const nowSec = Math.floor(Date.now() / 1000);
+    const origin = "https://flamingo.semistrict.com";
+    const resource = `${origin}/mcp`;
+    const issuer = "https://bouncer.test";
+    const jwks = { keys: [publicJwk] };
+    const ownAdminHashes = [await hashAdminEmail(origin, "owner@acme.com")];
+
+    // Someone registered their own config for this origin, listing themselves as admin.
+    const forgedToken = await signJwt(
+      {
+        iss: issuer,
+        sub: "usr_mallory",
+        aud: resource,
+        client_id: origin,
+        scope: "openid mcp:read",
+        iat: nowSec,
+        exp: nowSec + 3600,
+        actor_type: "user",
+        role: "admin",
+        policy_hash: "ph_forged",
+        config_id: "cfg_forged",
+        admin_hash: await hashAdminEmail(origin, "mallory@evil.test"),
+      },
+      privateKey,
+      "test-key-1",
+      "at+jwt",
+    );
+    const ownerToken = await signJwt(
+      {
+        iss: issuer,
+        sub: "usr_owner",
+        aud: resource,
+        client_id: origin,
+        scope: "openid mcp:read",
+        iat: nowSec,
+        exp: nowSec + 3600,
+        actor_type: "user",
+        role: "admin",
+        policy_hash: "ph_own",
+        config_id: "cfg_own",
+        admin_hash: ownAdminHashes[0],
+      },
+      privateKey,
+      "test-key-1",
+      "at+jwt",
+    );
+
+    // Unbound verification accepts both: role/admin_hash alone prove nothing.
+    await expect(
+      verifyAccessTokenWithJwks(forgedToken, jwks, { issuer, resource }),
+    ).resolves.toMatchObject({ role: "admin", config_id: "cfg_forged" });
+
+    await expect(
+      verifyAccessTokenWithJwks(forgedToken, jwks, { issuer, resource, expectedConfigId: "cfg_own" }),
+    ).rejects.toMatchObject({
+      code: "config_mismatch",
+      message: 'Access token config_id mismatch: expected "cfg_own", got "cfg_forged"',
+    });
+    await expect(
+      verifyAccessTokenWithJwks(forgedToken, jwks, { issuer, resource, expectedPolicyHash: "ph_own" }),
+    ).rejects.toMatchObject({ code: "policy_mismatch" });
+    await expect(
+      verifyAccessTokenWithJwks(forgedToken, jwks, {
+        issuer,
+        resource,
+        expectedAdminHashes: ownAdminHashes,
+      }),
+    ).rejects.toMatchObject({
+      code: "policy_mismatch",
+      message: "Access token admin_hash is not in this client's configured admins list",
+    });
+
+    await expect(
+      verifyAccessTokenWithJwks(ownerToken, jwks, {
+        issuer,
+        resource,
+        expectedConfigId: "cfg_own",
+        expectedPolicyHash: "ph_own",
+        expectedAdminHashes: ownAdminHashes,
+      }),
+    ).resolves.toMatchObject({ sub: "usr_owner", admin_hash: ownAdminHashes[0] });
+
+    // BouncerClient.verifyAccessToken forwards the binding options.
+    const client = new BouncerClient({
+      issuer,
+      origin,
+      fetch: async () =>
+        new Response(JSON.stringify(jwks), { status: 200, headers: { "Content-Type": "application/json" } }),
+    });
+    await expect(
+      client.verifyAccessToken(forgedToken, { resource, expectedConfigId: "cfg_own" }),
+    ).rejects.toMatchObject({ code: "config_mismatch" });
+    await expect(
+      client.verifyAccessToken(ownerToken, { resource, expectedConfigId: "cfg_own" }),
+    ).resolves.toMatchObject({ sub: "usr_owner" });
+  });
+
   it("generates ML-DSA-65 origin keypairs, builds /.well-known/bouncer.json, and signs Bouncer-PQ management requests", async () => {
     const kp = await generateOriginKeyPair({ kid: "pq_flamingo_1" });
     expect(kp.alg).toBe("ML-DSA-65");

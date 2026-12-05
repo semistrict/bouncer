@@ -8,6 +8,7 @@ import {
   type JwksDocument,
   type PublicJwk,
   type StandaloneVerifyAccessTokenOptions,
+  type TokenBindingOptions,
   type VerifyAccessTokenOptions,
 } from "./types.js";
 
@@ -119,13 +120,44 @@ function isAccessTokenTyp(typ: unknown): boolean {
   return normalized === "at+jwt" || normalized === "application/at+jwt";
 }
 
-export interface VerifyIdTokenOptions {
+/** Throws unless the token's `config_id`, `policy_hash`, and `admin_hash` match `options`. */
+function assertTokenBinding(
+  payload: { config_id?: unknown; policy_hash?: unknown; admin_hash?: unknown },
+  options: TokenBindingOptions,
+  label: string,
+): void {
+  if (options.expectedConfigId !== undefined && payload.config_id !== options.expectedConfigId) {
+    throw new BouncerError(
+      "config_mismatch",
+      `${label} config_id mismatch: expected "${options.expectedConfigId}", got "${String(payload.config_id ?? "")}"`,
+    );
+  }
+  if (
+    options.expectedPolicyHash !== undefined &&
+    payload.policy_hash !== options.expectedPolicyHash
+  ) {
+    throw new BouncerError(
+      "policy_mismatch",
+      `${label} policy_hash mismatch: expected "${options.expectedPolicyHash}", got "${String(payload.policy_hash ?? "")}"`,
+    );
+  }
+  if (
+    options.expectedAdminHashes !== undefined &&
+    typeof payload.admin_hash === "string" &&
+    payload.admin_hash.length > 0 &&
+    !options.expectedAdminHashes.includes(payload.admin_hash)
+  ) {
+    throw new BouncerError(
+      "policy_mismatch",
+      `${label} admin_hash is not in this client's configured admins list`,
+    );
+  }
+}
+
+export interface VerifyIdTokenOptions extends TokenBindingOptions {
   issuer: string;
   /** Expected audience (your `client_id`), or a list of accepted audiences. */
   audience: string | string[];
-  expectedConfigId?: string;
-  expectedPolicyHash?: string;
-  expectedAdminHashes?: string[];
   maxAge?: number;
   clockSkewSec?: number;
   nowSec?: number;
@@ -170,37 +202,7 @@ export async function verifyIdTokenWithJwks(
     throw new BouncerError("invalid_token", "ID token is missing sub claim");
   }
 
-  if (
-    options.expectedConfigId !== undefined &&
-    payload.config_id !== options.expectedConfigId
-  ) {
-    throw new BouncerError(
-      "config_mismatch",
-      `ID token config_id mismatch: expected "${options.expectedConfigId}", got "${payload.config_id ?? ""}"`,
-    );
-  }
-
-  if (
-    options.expectedPolicyHash !== undefined &&
-    payload.policy_hash !== options.expectedPolicyHash
-  ) {
-    throw new BouncerError(
-      "policy_mismatch",
-      `ID token policy_hash mismatch: expected "${options.expectedPolicyHash}", got "${payload.policy_hash ?? ""}"`,
-    );
-  }
-
-  if (
-    options.expectedAdminHashes !== undefined &&
-    typeof payload.admin_hash === "string" &&
-    payload.admin_hash.length > 0 &&
-    !options.expectedAdminHashes.includes(payload.admin_hash)
-  ) {
-    throw new BouncerError(
-      "policy_mismatch",
-      "ID token admin_hash is not in this client's configured admins list",
-    );
-  }
+  assertTokenBinding(payload, options, "ID token");
 
   const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
   const skew = options.clockSkewSec ?? 60;
@@ -228,7 +230,8 @@ export interface VerifyAccessTokenWithJwksOptions extends VerifyAccessTokenOptio
 /**
  * Verifies a Post-Quantum ML-DSA-65 JWT access token (`typ: "at+jwt"`) issued by Bouncer against a JWKS document.
  * Enforces `alg === "ML-DSA-65"`, `typ === "at+jwt"`, cryptographic signature, `iss`, `aud` / `resource`,
- * `exp`, `iat`, `sub`, `client_id`, and any `requiredScopes`.
+ * `exp`, `iat`, `sub`, `client_id`, any `requiredScopes`, and any `expectedConfigId` /
+ * `expectedPolicyHash` / `expectedAdminHashes` binding.
  */
 export async function verifyAccessTokenWithJwks(
   accessToken: string,
@@ -276,6 +279,8 @@ export async function verifyAccessTokenWithJwks(
   if (typeof payload.client_id !== "string" || !payload.client_id) {
     throw new BouncerError("invalid_token", "Access token is missing client_id claim");
   }
+
+  assertTokenBinding(payload, options, "Access token");
 
   const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
   const skew = options.clockSkewSec ?? 60;

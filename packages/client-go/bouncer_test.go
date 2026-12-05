@@ -487,4 +487,62 @@ func TestPostQuantumOriginAuthAndAccessToken(t *testing.T) {
 	if claims.Sub != "agt_go_1" || claims.ActorType != "agent" {
 		t.Fatalf("unexpected access token claims: %+v", claims)
 	}
+
+	// A user token issued under someone else's config for this origin must not bind to ours.
+	ownAdminHashes := []string{HashAdminEmail(origin, "owner@acme.com")}
+	forged := signTestJWTWithTyp(t, priv, "k1", "at+jwt", map[string]any{
+		"iss":         srvURL,
+		"sub":         "usr_mallory",
+		"aud":         origin + "/mcp",
+		"client_id":   origin,
+		"scope":       "openid",
+		"iat":         now,
+		"exp":         now + 3600,
+		"actor_type":  "user",
+		"role":        "admin",
+		"policy_hash": "ph_forged",
+		"config_id":   "cfg_forged",
+		"admin_hash":  HashAdminEmail(origin, "mallory@evil.test"),
+	})
+	_, err = client.VerifyAccessToken(context.Background(), forged, VerifyAccessTokenOptions{
+		Resource:         origin + "/mcp",
+		ExpectedConfigID: "cfg_own",
+	})
+	var bErr *Error
+	if !errors.As(err, &bErr) || bErr.Code != "config_mismatch" {
+		t.Fatalf("expected config_mismatch, got %v", err)
+	}
+	_, err = client.VerifyAccessToken(context.Background(), forged, VerifyAccessTokenOptions{
+		Resource:            origin + "/mcp",
+		ExpectedAdminHashes: ownAdminHashes,
+	})
+	if !errors.As(err, &bErr) || bErr.Code != "policy_mismatch" {
+		t.Fatalf("expected policy_mismatch, got %v", err)
+	}
+
+	owner := signTestJWTWithTyp(t, priv, "k1", "at+jwt", map[string]any{
+		"iss":         srvURL,
+		"sub":         "usr_owner",
+		"aud":         origin + "/mcp",
+		"client_id":   origin,
+		"scope":       "openid",
+		"iat":         now,
+		"exp":         now + 3600,
+		"actor_type":  "user",
+		"role":        "admin",
+		"policy_hash": "ph_own",
+		"config_id":   "cfg_own",
+		"admin_hash":  ownAdminHashes[0],
+	})
+	ownerClaims, err := client.VerifyAccessToken(context.Background(), owner, VerifyAccessTokenOptions{
+		Resource:            origin + "/mcp",
+		ExpectedConfigID:    "cfg_own",
+		ExpectedAdminHashes: ownAdminHashes,
+	})
+	if err != nil {
+		t.Fatalf("VerifyAccessToken(owner) failed: %v", err)
+	}
+	if ownerClaims.ConfigID != "cfg_own" || ownerClaims.PolicyHash != "ph_own" || ownerClaims.AdminHash != ownAdminHashes[0] {
+		t.Fatalf("unexpected owner claims: %+v", ownerClaims)
+	}
 }

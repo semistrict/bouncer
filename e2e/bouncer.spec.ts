@@ -3,8 +3,12 @@ import { type APIRequestContext, type Page, expect, test } from "@playwright/tes
 import {
   BouncerClient,
   BouncerError,
+  type DeviceAuthorizationResponse,
+  type TokenResponse,
+  computeBouncerPolicy,
   generateOriginKeyPair,
   generatePkcePair,
+  hashAdminEmail,
   signAppAuthToken,
   verifyAccessToken,
 } from "../packages/client/src";
@@ -2474,5 +2478,113 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     } finally {
       originServer.close();
     }
+  });
+
+  test("17. admin_hash for configured admins in ID tokens, RFC 8707 at+jwt access tokens, and userinfo, bound to the owner's config (config_id and bouncer_policy device grants)", async ({
+    page,
+    request,
+  }) => {
+    const ts = Date.now();
+    const adminEmail = `admin-hash-${ts}@example.com`;
+    await signInWithMagicLink(page, request, adminEmail);
+
+    async function approveDeviceGrant(form: Record<string, string>): Promise<TokenResponse> {
+      const startRes = await request.post(`${BASE}/oauth/device_authorization`, { form });
+      expect(startRes.status()).toBe(200);
+      const start = (await startRes.json()) as DeviceAuthorizationResponse;
+      await page.goto(start.verification_uri_complete);
+      await page.getByTestId("device-approve-button").click();
+      await expect(page.getByTestId("device-approved")).toBeVisible();
+      const tokenRes = await request.post(`${BASE}/oauth/token`, {
+        form: {
+          grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+          device_code: start.device_code,
+          client_id: form.client_id,
+        },
+      });
+      expect(tokenRes.status()).toBe(200);
+      return (await tokenRes.json()) as TokenResponse;
+    }
+
+    // 17a. config_id device grant for a same-origin MCP resource
+    const cfgOrigin = `https://admin-hash-cfg-${ts}.example.com`;
+    const cfgResource = `${cfgOrigin}/mcp`;
+    const cfgAdminHash = await hashAdminEmail(cfgOrigin, adminEmail);
+    const cfgClient = new BouncerClient({ issuer: BASE, origin: cfgOrigin, admins: [adminEmail] });
+    const configId = await cfgClient.getConfigId();
+
+    const cfgTokens = await approveDeviceGrant({
+      client_id: cfgOrigin,
+      scope: "openid offline_access",
+      config_id: configId,
+      resource: cfgResource,
+    });
+    const cfgIdClaims = await cfgClient.verifyIdToken(cfgTokens.id_token, {
+      expectedConfigId: configId,
+    });
+    expect(cfgIdClaims.admin_hash).toBe(cfgAdminHash);
+    const cfgAtClaims = await cfgClient.verifyAccessToken(cfgTokens.access_token, {
+      resource: cfgResource,
+    });
+    expect(cfgAtClaims.admin_hash).toBe(cfgAdminHash);
+    expect(cfgAtClaims.config_id).toBe(configId);
+    expect(cfgAtClaims.policy_hash).toBe(cfgIdClaims.policy_hash);
+    expect((await cfgClient.getUserInfo(cfgTokens.access_token)).admin_hash).toBe(cfgAdminHash);
+
+    // 17b. Refreshing against a config that no longer lists the admin drops admin_hash
+    const demotedClient = new BouncerClient({ issuer: BASE, origin: cfgOrigin });
+    const demoted = await demotedClient.refresh({ refreshToken: cfgTokens.refresh_token! });
+    expect(demoted.claims.config_id).toBe(await demotedClient.getConfigId());
+    expect(demoted.claims.admin_hash).toBeUndefined();
+    const demotedAtClaims = await demotedClient.verifyAccessToken(demoted.accessToken, {
+      resource: cfgResource,
+    });
+    expect(demotedAtClaims.admin_hash).toBeUndefined();
+    expect((await demotedClient.getUserInfo(demoted.accessToken)).admin_hash).toBeUndefined();
+
+    // 17c. Legacy bouncer_policy device grant for a same-origin MCP resource
+    const policyOrigin = `https://admin-hash-policy-${ts}.example.com`;
+    const policyResource = `${policyOrigin}/mcp`;
+    const policyAdminHash = await hashAdminEmail(policyOrigin, adminEmail);
+    const policy = await computeBouncerPolicy({ origin: policyOrigin, admins: [adminEmail] });
+    const policyClient = new BouncerClient({ issuer: BASE, origin: policyOrigin });
+
+    const policyTokens = await approveDeviceGrant({
+      client_id: policyOrigin,
+      scope: "openid offline_access",
+      bouncer_policy: policy.encoded,
+      resource: policyResource,
+    });
+    const policyIdClaims = await policyClient.verifyIdToken(policyTokens.id_token);
+    expect(policyIdClaims.admin_hash).toBe(policyAdminHash);
+    const policyAtClaims = await policyClient.verifyAccessToken(policyTokens.access_token, {
+      resource: policyResource,
+    });
+    expect(policyAtClaims.admin_hash).toBe(policyAdminHash);
+    expect(policyAtClaims.policy_hash).toBe(policy.policyHash);
+    expect((await policyClient.getUserInfo(policyTokens.access_token)).admin_hash).toBe(
+      policyAdminHash,
+    );
+
+    // 17d. The 17a config was registered by the signed-in user, listing themselves as admin.
+    // The origin's real owner binds tokens to its own config and admins, and rejects it.
+    const ownerEmail = `admin-hash-owner-${ts}@example.com`;
+    const ownerClient = new BouncerClient({ issuer: BASE, origin: cfgOrigin, admins: [ownerEmail] });
+    const ownerConfigId = await ownerClient.getConfigId();
+    await expect(
+      ownerClient.verifyAccessToken(cfgTokens.access_token, {
+        resource: cfgResource,
+        expectedConfigId: ownerConfigId,
+      }),
+    ).rejects.toMatchObject({ code: "config_mismatch" });
+    await expect(
+      ownerClient.verifyAccessToken(cfgTokens.access_token, {
+        resource: cfgResource,
+        expectedAdminHashes: [await hashAdminEmail(cfgOrigin, ownerEmail)],
+      }),
+    ).rejects.toMatchObject({ code: "policy_mismatch" });
+    await expect(
+      ownerClient.verifyIdToken(cfgTokens.id_token, { expectedConfigId: ownerConfigId }),
+    ).rejects.toMatchObject({ code: "config_mismatch" });
   });
 });

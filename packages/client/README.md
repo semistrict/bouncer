@@ -64,7 +64,11 @@ const metadata = await bouncer.getProtectedResourceMetadata({
   scopesSupported: ["mcp:read"],
 });
 
-// Verify an incoming at+jwt and map it to a user (or agent)
+// Verify an incoming at+jwt and map it to a user (or agent).
+// Anyone can start a login for your client_id with a config of their own, so before trusting a
+// user token's role or permissions also pass expectedConfigId: await bouncer.getConfigId().
+// To treat a user as one of your listed admins, require claims.admin_hash to be one of
+// hashAdminEmail(origin, email) for your admins (expectedAdminHashes alone allows no hash).
 const claims = await bouncer.verifyAccessToken(token, {
   resource: "https://myapp.com/mcp",
   requiredScopes: ["mcp:read"],

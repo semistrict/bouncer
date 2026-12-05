@@ -170,6 +170,15 @@ pub struct AccessTokenClaims {
     pub agent_name: Option<String>,
     #[serde(default)]
     pub agent_kind: Option<String>,
+    #[serde(default)]
+    pub policy_hash: Option<String>,
+    #[serde(default)]
+    pub config_id: Option<String>,
+    /// Present when the user is an admin in the config the token was issued under. Whoever starts
+    /// a login chooses that config, so trust `role` only after `expected_config_id`, and
+    /// `admin_hash` only after `expected_config_id` or `expected_admin_hashes`.
+    #[serde(default)]
+    pub admin_hash: Option<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -177,6 +186,13 @@ pub struct VerifyAccessTokenOptions {
     pub audience: Vec<String>,
     pub resource: Option<String>,
     pub required_scopes: Vec<String>,
+    /// Your own `config_id`; the token's `config_id` must equal it. Use it before trusting
+    /// `role` or `permissions` on user tokens.
+    pub expected_config_id: Option<String>,
+    /// Your admins' hashes (`hash_admin_email`); a present `admin_hash` must be one of them. A
+    /// token without `admin_hash` still passes, so this does not bind `role`: to treat a user as a
+    /// listed admin, also require `admin_hash` to be present.
+    pub expected_admin_hashes: Option<Vec<String>>,
 }
 
 impl Default for BouncerOptions {
@@ -2190,6 +2206,27 @@ fn verify_mldsa65_access_token(
             None,
         ));
     }
+    if let Some(want_cfg) = options.expected_config_id.as_deref() {
+        if claims.config_id.as_deref() != Some(want_cfg) {
+            return Err(BouncerError::api(
+                "config_mismatch",
+                format!(
+                    "Access token config_id mismatch: expected {want_cfg:?}, got {:?}",
+                    claims.config_id.as_deref().unwrap_or("")
+                ),
+                None,
+            ));
+        }
+    }
+    if let (Some(allowed), Some(hash)) = (&options.expected_admin_hashes, &claims.admin_hash) {
+        if !hash.is_empty() && !allowed.contains(hash) {
+            return Err(BouncerError::api(
+                "policy_mismatch",
+                "Access token admin_hash is not in this client's configured admins list",
+                None,
+            ));
+        }
+    }
 
     let now_sec = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2366,6 +2403,77 @@ mod tests {
         .expect("valid ML-DSA-65 at+jwt should verify");
         assert_eq!(at_claims.sub, "agt_rust_1");
         assert_eq!(at_claims.actor_type.as_deref(), Some("agent"));
+
+        // A user token issued under someone else's config for this origin must not bind to ours.
+        let origin = "https://api.example.com";
+        let own_admin_hashes = vec![hash_admin_email(origin, "owner@acme.com")];
+        let user_at = |sub: &str, config_id: &str, admin_hash: &str| {
+            sign_test_jwt(
+                &sk,
+                "k1",
+                "at+jwt",
+                &serde_json::json!({
+                    "iss": DEFAULT_ISSUER,
+                    "sub": sub,
+                    "aud": "https://api.example.com/mcp",
+                    "client_id": origin,
+                    "scope": "openid",
+                    "iat": now,
+                    "exp": now + 3600,
+                    "actor_type": "user",
+                    "role": "admin",
+                    "policy_hash": "ph",
+                    "config_id": config_id,
+                    "admin_hash": admin_hash,
+                }),
+            )
+        };
+        let forged = user_at(
+            "usr_mallory",
+            "cfg_forged",
+            &hash_admin_email(origin, "mallory@evil.test"),
+        );
+        let owner = user_at("usr_owner", "cfg_own", &own_admin_hashes[0]);
+        let bound = |expected_config_id: Option<&str>,
+                     expected_admin_hashes: Option<Vec<String>>| {
+            VerifyAccessTokenOptions {
+                resource: Some("https://api.example.com/mcp".into()),
+                expected_config_id: expected_config_id.map(str::to_owned),
+                expected_admin_hashes,
+                ..Default::default()
+            }
+        };
+
+        let err = verify_mldsa65_access_token(
+            &forged,
+            &jwks,
+            DEFAULT_ISSUER,
+            &bound(Some("cfg_own"), None),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), Some("config_mismatch"));
+        let err = verify_mldsa65_access_token(
+            &forged,
+            &jwks,
+            DEFAULT_ISSUER,
+            &bound(None, Some(own_admin_hashes.clone())),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), Some("policy_mismatch"));
+
+        let owner_claims = verify_mldsa65_access_token(
+            &owner,
+            &jwks,
+            DEFAULT_ISSUER,
+            &bound(Some("cfg_own"), Some(own_admin_hashes.clone())),
+        )
+        .expect("owner token bound to our config should verify");
+        assert_eq!(owner_claims.config_id.as_deref(), Some("cfg_own"));
+        assert_eq!(owner_claims.policy_hash.as_deref(), Some("ph"));
+        assert_eq!(
+            owner_claims.admin_hash.as_deref(),
+            Some(own_admin_hashes[0].as_str())
+        );
     }
 
     #[test]

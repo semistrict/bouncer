@@ -432,7 +432,8 @@ When verifying \`id_token\` manually:
 4. Assert \`claims.aud === <your origin>\`.
 5. On \`exchangeCode\`, \`refresh\`, and \`pollDeviceLogin\`, assert \`claims.config_id === <your cached config_id>\` (prevents waitlist/admin/RBAC tampering). Stored \`id_token\`s remain valid across config updates.
 6. Assert \`claims.exp\` is in the future (60s clock skew allowed).
-7. Read \`claims.sub\` (\`usr_...\`), \`claims.role\`, \`claims.roles\`, \`claims.permissions\`, \`claims.waitlisted\` (\`true\` when queued under \`waitlistMode: "app"\`), and (when \`orgs: true\`) \`claims.org_id\` and \`claims.org_name\`.
+7. Read \`claims.sub\` (\`usr_...\`), \`claims.role\`, \`claims.roles\`, \`claims.permissions\`, \`claims.waitlisted\` (\`true\` when queued under \`waitlistMode: "app"\`), and (when \`orgs: true\`) \`claims.org_id\` and \`claims.org_name\`. When the user is one of the token's config \`admins\`, \`claims.admin_hash\` is \`base64url(SHA-256("bouncer:admin:v1:<origin>:<lowercased email>"))\`; the same claim is in RFC 8707 \`at+jwt\` access tokens and \`/oauth/userinfo\`.
+8. Bind before you authorize on \`role\` or \`admin_hash\`: anyone can start a login (notably a device grant) for your \`client_id\` with a config or policy of their own that lists themselves as admin. Before trusting \`role\` or \`permissions\`, check \`claims.config_id === <your config_id>\`. To treat a user as one of your listed admins, you may instead require \`claims.admin_hash\` to be present and one of your own admins' hashes. \`policy_hash\` deliberately excludes \`admins\` and \`allowedDomains\`, so it binds neither. RFC 8707 \`at+jwt\` access tokens carry the same \`config_id\` / \`policy_hash\` / \`admin_hash\`; with \`@bouncer/client\` pass \`verifyAccessToken(token, { resource, expectedConfigId: await client.getConfigId() })\`.
 
 ### 6. UserInfo, Revocation & RP-Initiated Logout (End Session)
 
