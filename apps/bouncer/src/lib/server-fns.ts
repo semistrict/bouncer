@@ -51,6 +51,7 @@ import {
   type AccessResult,
   SELF_APP_POLICY,
   appDisplayName,
+  loadAppDisplayName,
   canManageApp,
   evaluateAccess,
   getAppPolicy,
@@ -137,9 +138,13 @@ async function findManagedAppsForUser(user: AuthUser): Promise<
 
   return Promise.all(
     managed.map(async (app) => {
-      const counts = await getAppStub(app.id).getCounts();
+      const [counts, name] = await Promise.all([
+        getAppStub(app.id).getCounts(),
+        loadAppDisplayName(app),
+      ]);
       return {
         ...app,
+        name,
         waitlistCount: counts.waitlistCount,
         approvedCount: counts.approvedCount,
       };
@@ -812,7 +817,7 @@ export const getInvitationContextFn = createServerFn({ method: "POST" })
       email: inv.email,
       orgId: org.id,
       orgName: org.name,
-      appName: app.name,
+      appName: await loadAppDisplayName(app),
       appOrigin: app.origin,
       roleSlugs: inv.roleSlugs,
       expiresAt: inv.expiresAt,
@@ -875,7 +880,7 @@ export const acceptInvitationFn = createServerFn({ method: "POST" })
       ok: true,
       orgId: org.id,
       orgName: org.name,
-      appName: app.name,
+      appName: await loadAppDisplayName(app),
       appOrigin: app.origin,
       roleSlugs: inv.roleSlugs,
     };

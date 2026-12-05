@@ -1,7 +1,8 @@
 import { DurableObject } from "cloudflare:workers";
-import { and, desc, eq, gt, isNull } from "drizzle-orm";
+import { and, desc, eq, gt, isNull, or } from "drizzle-orm";
 import { type DrizzleSqliteDODatabase, drizzle } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
+import { decideRefreshRotation } from "@/lib/refresh-rotation";
 import migrations from "./migrations/user/migrations.js";
 import * as schema from "./schema/user";
 import {
@@ -51,6 +52,8 @@ function toRefreshTokenRecord(row: typeof schema.refreshTokens.$inferSelect): Re
     publicClient: row.publicClient === 1,
     nameConsent: row.nameConsent === 1,
     authTime: row.authTime ?? null,
+    familyId: row.familyId ?? row.tokenHash,
+    rotatedAt: row.rotatedAt ?? null,
     scope: row.scope,
     expiresAt: row.expiresAt,
     createdAt: row.createdAt,
@@ -402,7 +405,7 @@ export class UserDO extends DurableObject<Env> {
     return true;
   }
 
-  async createRefreshToken(input: RefreshTokenRecord): Promise<void> {
+  async createRefreshToken(input: Omit<RefreshTokenRecord, "rotatedAt">): Promise<void> {
     this.db
       .insert(schema.refreshTokens)
       .values({
@@ -414,6 +417,8 @@ export class UserDO extends DurableObject<Env> {
         publicClient: input.publicClient ? 1 : 0,
         nameConsent: input.nameConsent ? 1 : 0,
         authTime: input.authTime,
+        familyId: input.familyId,
+        rotatedAt: null,
         scope: input.scope,
         expiresAt: input.expiresAt,
         revokedAt: null,
@@ -422,7 +427,11 @@ export class UserDO extends DurableObject<Env> {
       .run();
   }
 
-  /** The refresh token if it is still valid (not revoked, not expired), without consuming it. */
+  /**
+   * The refresh token if it is not revoked or expired, without consuming it. A rotated token is
+   * returned too: {@link consumeRefreshToken} decides between overlap and reuse, after the
+   * caller has authenticated the client.
+   */
   async getRefreshToken(tokenHash: string): Promise<RefreshTokenRecord | null> {
     const row = this.db
       .select()
@@ -457,21 +466,49 @@ export class UserDO extends DurableObject<Env> {
       };
     }
 
-    this.db
-      .update(schema.refreshTokens)
-      .set({ revokedAt: Date.now() })
-      .where(eq(schema.refreshTokens.tokenHash, tokenHash))
-      .run();
-    return { ok: true, record };
+    const now = Date.now();
+    switch (decideRefreshRotation(record.rotatedAt, now)) {
+      case "rotate":
+        this.db
+          .update(schema.refreshTokens)
+          .set({ rotatedAt: now })
+          .where(eq(schema.refreshTokens.tokenHash, tokenHash))
+          .run();
+        return { ok: true, record };
+      case "overlap":
+        return { ok: true, record };
+      case "reused":
+        this.revokeRefreshFamily(record.familyId, now);
+        return {
+          ok: false,
+          error: "invalid_grant",
+          description: "Refresh token was already used; the session was revoked — sign in again",
+        };
+    }
   }
 
+  /** Revokes the token and every token in its family (siblings minted during an overlap too). */
   async revokeRefreshToken(tokenHash: string): Promise<void> {
+    const row = this.db
+      .select({ tokenHash: schema.refreshTokens.tokenHash, familyId: schema.refreshTokens.familyId })
+      .from(schema.refreshTokens)
+      .where(eq(schema.refreshTokens.tokenHash, tokenHash))
+      .limit(1)
+      .get();
+    if (!row) return;
+    this.revokeRefreshFamily(row.familyId ?? row.tokenHash, Date.now());
+  }
+
+  private revokeRefreshFamily(familyId: string, now: number): void {
     this.db
       .update(schema.refreshTokens)
-      .set({ revokedAt: Date.now() })
+      .set({ revokedAt: now })
       .where(
         and(
-          eq(schema.refreshTokens.tokenHash, tokenHash),
+          or(
+            eq(schema.refreshTokens.familyId, familyId),
+            eq(schema.refreshTokens.tokenHash, familyId),
+          ),
           isNull(schema.refreshTokens.revokedAt),
         ),
       )

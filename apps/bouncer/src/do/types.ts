@@ -160,6 +160,10 @@ export interface RefreshTokenRecord {
   nameConsent: boolean;
   /** When the user originally authenticated (seconds); null on pre-migration tokens. */
   authTime: number | null;
+  /** Shared by every token descended from one authorization (see lib/refresh-rotation.ts). */
+  familyId: string;
+  /** When rotation consumed this token; null while unused. */
+  rotatedAt: number | null;
   scope: string;
   expiresAt: number;
   createdAt: number;

@@ -71,7 +71,15 @@ export const refreshTokens = sqliteTable(
     scope: text("scope").notNull(),
     expiresAt: integer("expires_at").notNull(),
     revokedAt: integer("revoked_at"),
+    // When this token was consumed by rotation (it stays usable for the rotation overlap).
+    rotatedAt: integer("rotated_at"),
+    // Every token descended from one authorization shares a family; reuse of a rotated token
+    // after the overlap, and explicit revocation, revoke the whole family. NULL = its own hash.
+    familyId: text("family_id"),
     createdAt: integer("created_at").notNull(),
   },
-  (table) => [index("idx_user_refresh_app").on(table.appId)],
+  (table) => [
+    index("idx_user_refresh_app").on(table.appId),
+    index("idx_user_refresh_family").on(table.familyId),
+  ],
 );

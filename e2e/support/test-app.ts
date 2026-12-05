@@ -46,6 +46,9 @@ export class LocalServer {
     const server = createServer((req, res) => {
       const url = new URL(req.url ?? "/", self!.origin);
       self!.requests.push(`${url.pathname}${url.search}`);
+      // No keep-alive: Node drops idle sockets after 5 s while the dev server's fetch pool may
+      // reuse them, which fails a later bouncer.json fetch with "Network connection lost".
+      res.setHeader("Connection", "close");
       handle(req, res, url).catch((err: unknown) => {
         res.writeHead(500, { "Content-Type": "text/plain" });
         res.end(err instanceof Error ? (err.stack ?? err.message) : String(err));

@@ -136,6 +136,11 @@ export function appDisplayName(app: AppRecord, policy: AppPolicy): string {
   return policy.name ?? app.name;
 }
 
+/** The name to show for an app on Bouncer's own pages: its policy `name`, else its hostname. */
+export async function loadAppDisplayName(app: AppRecord): Promise<string> {
+  return appDisplayName(app, await getAppPolicyOrDefault(app));
+}
+
 export interface AccessResult {
   allowed: boolean;
   status: MembershipStatus;

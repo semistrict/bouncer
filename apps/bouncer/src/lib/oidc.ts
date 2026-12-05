@@ -616,6 +616,8 @@ async function mintTokens(params: {
   orgId?: string | null;
   resource?: string | null;
   grantType: "authorization_code" | "refresh_token" | "device_code";
+  /** The family of the refresh token being rotated; a new grant starts its own family. */
+  refreshFamilyId?: string;
   allowRefreshToken?: boolean;
   issueRefreshForResource?: boolean;
   /** Issued to a public native client of an origin app (`client_auth: "none"`). */
@@ -837,6 +839,7 @@ async function mintTokens(params: {
         publicClient: params.publicClient,
         nameConsent: params.shareName,
         authTime: params.authTime,
+        familyId: params.refreshFamilyId ?? refreshHash,
         scope: params.scope,
         expiresAt: refreshExpiresAt,
         createdAt: now,
@@ -1072,16 +1075,20 @@ export async function exchangeRefreshToken(params: {
   if (!record) {
     throw new OAuthError("invalid_grant", "Refresh token is invalid or expired");
   }
-  if (record.authTime === null) {
-    // Issued before apps published bouncer.json: nothing records whether it went to a public
-    // or a confidential client, so it cannot be refreshed safely either way.
+  const recordOrigin = parseOriginClientId(record.clientId);
+  // Issued before apps published bouncer.json: nothing records whether an origin app's token
+  // went to its web backend or to a native client. Only a refresh proving the app (a client
+  // assertion) may continue it; a native client, which cannot hold the key, signs in again.
+  const legacy = record.authTime === null;
+  if (legacy && recordOrigin && params.clientAuth.authMethod !== "private_key_jwt") {
     throw new OAuthError(
       "invalid_grant",
       "This sign-in predates the app's /.well-known/bouncer.json — sign in again",
     );
   }
-  const authTime = record.authTime;
-  const recordOrigin = parseOriginClientId(record.clientId);
+  // A legacy token's original authentication time is unknown: report 0 so any max_age check
+  // demands a fresh sign-in instead of treating the session as recent.
+  const authTime = record.authTime ?? 0;
   const registered = recordOrigin ? null : await registry.getOAuthClient(record.clientId);
   if (registered && !registered.grantTypes.includes("refresh_token")) {
     throw new OAuthError("unauthorized_client", "Client is not authorized for refresh_token grant");
@@ -1113,12 +1120,25 @@ export async function exchangeRefreshToken(params: {
     app,
     grantManifestRequirement(record.clientId, app, resource),
   );
+  // A failed org switch must not consume the token: otherwise the client's next refresh, past
+  // the rotation overlap, would look like reuse and revoke the whole session.
+  if (
+    requestedOrgId &&
+    !(await resolveOrgClaimsForToken(app, policy, user.email, requestedOrgId))
+  ) {
+    throw new OAuthError(
+      "access_denied",
+      "User does not have an active membership in the requested organization",
+      403,
+    );
+  }
 
+  // Rotation, with a short overlap for concurrent refreshes (lib/refresh-rotation.ts). The
+  // rotated token is not revoked, so the registry's routing index stays as it is.
   const consumed = await userStub.consumeRefreshToken(tokenHash, record.clientId);
   if (!consumed.ok) {
     throw new OAuthError(consumed.error, consumed.description);
   }
-  await registry.markRefreshTokenRevoked(tokenHash);
 
   // WorkOS-style org switching & context memory: an explicit organization_id switches the
   // active org; omitting it keeps the last one.
@@ -1139,6 +1159,7 @@ export async function exchangeRefreshToken(params: {
     user,
     scope: record.scope,
     authTime,
+    refreshFamilyId: record.familyId,
   });
 }
 

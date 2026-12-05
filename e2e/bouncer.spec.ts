@@ -352,14 +352,16 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       expect(memberAuth.user.isAdmin).toBe(false);
       expect(memberAuth.refreshToken).toMatch(/^[A-Za-z0-9_-]{48}$/);
 
-      // 6) Refresh token rotation & single-use enforcement
-      const rotated = await app.client.refresh({ refreshToken: memberAuth.refreshToken! });
-      expect(rotated.user.sub).toBe(memberAuth.user.sub);
-      expect(rotated.refreshToken).toMatch(/^[A-Za-z0-9_-]{48}$/);
-      expect(rotated.refreshToken).not.toBe(memberAuth.refreshToken);
-      await expect(
+      // 6) Refresh token rotation with a short overlap: a concurrent request presenting the
+      // same (just rotated) token still gets its own fresh pair instead of signing the user out.
+      const [rotated, concurrent] = await Promise.all([
         app.client.refresh({ refreshToken: memberAuth.refreshToken! }),
-      ).rejects.toMatchObject({ code: "invalid_grant" });
+        app.client.refresh({ refreshToken: memberAuth.refreshToken! }),
+      ]);
+      expect(rotated.user.sub).toBe(memberAuth.user.sub);
+      expect(concurrent.user.sub).toBe(memberAuth.user.sub);
+      expect(rotated.refreshToken).toMatch(/^[A-Za-z0-9_-]{48}$/);
+      expect(new Set([memberAuth.refreshToken, rotated.refreshToken, concurrent.refreshToken]).size).toBe(3);
 
       // 7) Admin denies member -> future refresh MUST fail immediately with access_denied
       await adminPage.getByTestId(`deny-member-${memberEmail}`).click();
@@ -374,6 +376,18 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
         code: "userinfo_failed",
         status: 401,
       });
+
+      // 9) Revoking a refresh token revokes its whole family at once, including a sibling minted
+      // during the rotation overlap, so logout leaves no stray session behind.
+      const adminFirst = await app.client.refresh({ refreshToken: adminAuth.refreshToken! });
+      const adminSibling = await app.client.refresh({ refreshToken: adminAuth.refreshToken! });
+      await app.client.revokeToken(adminSibling.refreshToken!);
+      for (const refreshToken of [adminFirst.refreshToken!, adminSibling.refreshToken!, adminAuth.refreshToken!]) {
+        await expect(app.client.refresh({ refreshToken })).rejects.toMatchObject({
+          code: "invalid_grant",
+          message: "Refresh token is invalid or expired",
+        });
+      }
     } finally {
       await memberCtx.close();
       await adminCtx.close();
@@ -423,6 +437,8 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
 
     await page.goto(device.verification_uri_complete);
     await expect(page.getByTestId("device-approve-card")).toBeVisible();
+    // The heading names the app by its policy name, like the approved screen does
+    await expect(page.getByRole("heading", { name: "Authorize CLI Demo" })).toBeVisible();
     await page.getByTestId("device-approve-button").click();
     await expect(page.getByTestId("device-approved")).toBeVisible();
 
@@ -731,6 +747,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     const acmeDomain = `acme-${ts}.test`;
 
     const app = await local.app({
+      name: "Org Suite",
       admins: [aliceEmail],
       orgs: true,
       defaultRole: "member",
@@ -823,6 +840,8 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       await signInWithMagicLink(bobPage, request, bobEmail);
       await bobPage.goto(invitation.accept_invitation_url!);
       await expect(bobPage.getByTestId("invite-card")).toBeVisible();
+      // The invitation names the app by its policy name, not its hostname
+      await expect(bobPage.getByTestId("invite-card")).toContainText("Org Suite");
       await bobPage.getByTestId("accept-invitation-button").click();
       await expect(bobPage.getByTestId("invite-accepted-card")).toBeVisible();
 
@@ -885,6 +904,14 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       const bobRemembered = await client.refresh({ refreshToken: bobSwitched.refreshToken! });
       expect(bobRemembered.user.orgId).toBe(org1.id);
       expect(bobRemembered.user.roles).toEqual(["editor", "org-billing-auditor"]);
+
+      // A switch to an org Bob is not in is refused without consuming his refresh token
+      await expect(
+        client.refresh({ refreshToken: bobRemembered.refreshToken!, organizationId: "org_notamember00000" }),
+      ).rejects.toMatchObject({
+        code: "access_denied",
+        message: "User does not have an active membership in the requested organization",
+      });
 
       // 9) Deleting custom role "org-billing-auditor" strips it cleanly from Bob on next refresh
       await client.deleteOrgRole(org1.id, "org-billing-auditor", asAlice);

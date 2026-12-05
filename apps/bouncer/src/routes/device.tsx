@@ -237,7 +237,7 @@ function DevicePage() {
               </div>
               <div className="space-y-1.5 min-w-0">
                 <CardTitle className="leading-snug break-words">
-                  Authorize <span className="break-all">{deviceHost.fullHostname}</span>
+                  Authorize <span className="break-all">{ctx.appName}</span>
                 </CardTitle>
                 <div className="rounded-md border border-border/70 bg-muted/60 px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2">
                   <HostUrlDisplay url={ctx.origin} />
@@ -272,7 +272,7 @@ function DevicePage() {
                   </div>
                   {ctx.minAge && ctx.userHasDateOfBirth && ctx.ageRequirementMet === false ? (
                     <Alert variant="destructive">
-                      {deviceHost.fullHostname} requires users to be at least {ctx.minAge} years
+                      {ctx.appName} requires users to be at least {ctx.minAge} years
                       old. Your date of birth was not shared.
                     </Alert>
                   ) : (
@@ -308,7 +308,7 @@ function DevicePage() {
                       {ctx.requestUsername && (
                         <div className="space-y-1">
                           <Label htmlFor="device-username" className="text-xs">
-                            Username (unique to {deviceHost.fullHostname})
+                            Username (unique to {ctx.appName})
                           </Label>
                           <Input
                             id="device-username"
@@ -371,7 +371,7 @@ function DevicePage() {
               ) : (
                 <MagicLoginCard
                   returnTo={`/device?code=${encodeURIComponent(ctx.userCode)}`}
-                  appName={deviceHost.fullHostname}
+                  appName={ctx.appName}
                   allowRememberMe={ctx.allowRememberMe}
                   onAuthenticated={async () => {
                     await queryClient.invalidateQueries({ queryKey: ["me"] });
