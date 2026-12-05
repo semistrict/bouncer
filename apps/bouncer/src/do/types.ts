@@ -261,8 +261,6 @@ export interface PqOriginPublicKeyRecord {
 export interface OriginVerificationRecord {
   origin: string;
   appId: string;
-  verificationMethod: "well_known" | "dns_txt";
-  sourceUrl: string;
   keys: PqOriginPublicKeyRecord[];
   requirePqAppAuth: boolean;
   verifiedAt: number;

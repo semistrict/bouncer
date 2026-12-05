@@ -1,5 +1,5 @@
 import type { AppRecord, OriginVerificationRecord, PqOriginPublicKeyRecord } from "@/do";
-import { base64UrlDecode, sha256Base64Url } from "./crypto";
+import { sha256Base64Url } from "./crypto";
 import {
   ensureResourceApp,
   ensureSigningKey,
@@ -10,7 +10,6 @@ import {
 } from "./db";
 import {
   type DiscoveredOriginPqConfig,
-  ML_DSA_65_PUBLIC_KEY_BYTES,
   PQ_ALG,
   PQ_AUTH_SCHEME,
   PqAuthError,
@@ -21,11 +20,12 @@ import {
   sha256BytesBase64Url,
   validatePqAppAuthClaims,
   verifyMlDsa65Signature,
+  wellKnownBouncerUrl,
 } from "./pq-origin-core";
 
 export { PqAuthError, PQ_ALG, PQ_AUTH_SCHEME };
 
-const PQ_ORIGIN_KV_PREFIX = "pqorigin:v1:";
+const PQ_ORIGIN_KV_PREFIX = "pqorigin:v2:";
 
 export async function discoverOriginPqKeys(
   origin: string,
@@ -84,82 +84,27 @@ export interface VerifiedPqAppRequest {
   origin: string;
   app: AppRecord;
   kid: string;
-  verificationMethod: "well_known" | "dns_txt" | "pinned";
-  sourceUrl: string;
   actSub: string | null;
   rawBody: string;
   verificationRecord: OriginVerificationRecord;
 }
 
+/** Finds the published key for `kid` in the origin's `/.well-known/bouncer.json`. */
 async function resolveMatchingKey(params: {
   origin: string;
   kid: string;
-  headerPk?: string;
   forceRefresh: boolean;
-}): Promise<{
-  publicKeyB64Url: string;
-  pkRecord: PqOriginPublicKeyRecord;
-  verificationMethod: "well_known" | "dns_txt";
-  sourceUrl: string;
-  allKeys: PqOriginPublicKeyRecord[];
-  requirePqAppAuth: boolean;
-} | null> {
+}): Promise<{ key: PqOriginPublicKeyRecord; discovered: DiscoveredOriginPqConfig } | null> {
   const discovered = await discoverOriginPqKeys(params.origin, {
     forceRefresh: params.forceRefresh,
   });
-  if (!discovered) return null;
-
-  // Case 1: Well-known JSON published ML-DSA-65 public keys
-  const direct = discovered.keys.find((k) => k.kid === params.kid);
-  if (direct) {
-    return {
-      publicKeyB64Url: direct.public_key,
-      pkRecord: direct,
-      verificationMethod: "well_known",
-      sourceUrl: discovered.sourceUrl,
-      allKeys: discovered.keys,
-      requirePqAppAuth: discovered.requirePqAppAuth,
-    };
-  }
-
-  // Case 2: DNS TXT `_bouncer.<host>` commitment (`pk_sha256`) matched against `header.pk`
-  if (discovered.dnsCommitments.length > 0 && params.headerPk) {
-    const commitment = discovered.dnsCommitments.find((c) => c.kid === params.kid);
-    if (commitment) {
-      let pkBytes: Uint8Array;
-      try {
-        pkBytes = base64UrlDecode(params.headerPk);
-      } catch {
-        return null;
-      }
-      if (pkBytes.length === ML_DSA_65_PUBLIC_KEY_BYTES) {
-        const computedHash = await sha256BytesBase64Url(pkBytes);
-        if (computedHash === commitment.pk_sha256) {
-          const pkRecord: PqOriginPublicKeyRecord = {
-            kid: commitment.kid,
-            alg: PQ_ALG,
-            public_key: params.headerPk,
-            pk_sha256: computedHash,
-          };
-          return {
-            publicKeyB64Url: params.headerPk,
-            pkRecord,
-            verificationMethod: "dns_txt",
-            sourceUrl: discovered.sourceUrl,
-            allKeys: [pkRecord],
-            requirePqAppAuth: discovered.requirePqAppAuth,
-          };
-        }
-      }
-    }
-  }
-
-  return null;
+  const key = discovered?.keys.find((k) => k.kid === params.kid);
+  return discovered && key ? { key, discovered } : null;
 }
 
 /**
  * Verifies an incoming `Authorization: Bouncer-PQ <jws>` (or `X-Bouncer-App-Auth: <jws>`)
- * FIPS 204 ML-DSA-65 request-bound assertion against the origin's published well-known or DNS TXT keys,
+ * FIPS 204 ML-DSA-65 request-bound assertion against the keys published at `<origin>/.well-known/bouncer.json`,
  * enforces body hash + method + URL + single-use `jti` replay protection, and persists the verified
  * origin claim in RegistryDO.
  */
@@ -186,7 +131,6 @@ export async function verifyPqAppAuthRequest(
   let matched = await resolveMatchingKey({
     origin: claims.origin,
     kid: parsed.header.kid,
-    headerPk: parsed.header.pk,
     forceRefresh: Boolean(opts?.forceLiveDiscovery),
   });
 
@@ -195,7 +139,6 @@ export async function verifyPqAppAuthRequest(
     matched = await resolveMatchingKey({
       origin: claims.origin,
       kid: parsed.header.kid,
-      headerPk: parsed.header.pk,
       forceRefresh: true,
     });
   }
@@ -203,7 +146,7 @@ export async function verifyPqAppAuthRequest(
   if (!matched) {
     throw new PqAuthError(
       "unknown_kid",
-      `No ML-DSA-65 public key with kid "${parsed.header.kid}" found at ${claims.origin}/.well-known/bouncer.json or _bouncer DNS TXT`,
+      `No ML-DSA-65 public key with kid "${parsed.header.kid}" found at ${wellKnownBouncerUrl(claims.origin)}`,
       401,
     );
   }
@@ -211,7 +154,7 @@ export async function verifyPqAppAuthRequest(
   const validSig = await verifyMlDsa65Signature({
     signingInput: parsed.signingInput,
     signatureBytes: parsed.signatureBytes,
-    publicKeyB64Url: matched.publicKeyB64Url,
+    publicKeyB64Url: matched.key.public_key,
   });
   if (!validSig) {
     throw new PqAuthError("invalid_signature", "ML-DSA-65 signature verification failed", 401);
@@ -234,10 +177,8 @@ export async function verifyPqAppAuthRequest(
   const verificationRecord = await registry.upsertOriginVerification({
     origin: claims.origin,
     appId: app.id,
-    verificationMethod: matched.verificationMethod,
-    sourceUrl: matched.sourceUrl,
-    keys: matched.allKeys,
-    requirePqAppAuth: matched.requirePqAppAuth,
+    keys: matched.discovered.keys,
+    requirePqAppAuth: matched.discovered.requirePqAppAuth,
     verifiedAt: now,
     updatedAt: now,
   });
@@ -246,8 +187,6 @@ export async function verifyPqAppAuthRequest(
     origin: claims.origin,
     app,
     kid: parsed.header.kid,
-    verificationMethod: matched.verificationMethod,
-    sourceUrl: matched.sourceUrl,
     actSub: claims.actSub,
     rawBody: rawBodyText,
     verificationRecord,

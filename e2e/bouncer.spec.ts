@@ -2325,7 +2325,6 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       expect(verified.algorithm).toBe("ML-DSA-65");
       expect(verified.origin).toBe(origin);
       expect(verified.kid).toBe(kp.kid);
-      expect(verified.verification_method).toBe("well_known");
 
       // 2. Replay protection: reusing the exact same Bouncer-PQ token must be rejected
       const replayBody = JSON.stringify({ name: "Replay Org" });

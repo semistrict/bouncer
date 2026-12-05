@@ -48,15 +48,15 @@ type Options struct {
 	Admins         []string
 	AllowedDomains []string
 	// WaitlistMode: "bouncer" (default, Bouncer shows waitlist UI) or "app" (returns waitlisted user to app).
-	WaitlistMode  string
-	Orgs          bool
-	DefaultRole   string
-	MultipleRoles bool
+	WaitlistMode    string
+	Orgs            bool
+	DefaultRole     string
+	MultipleRoles   bool
 	Roles           map[string][]string
 	RequestName     bool
 	RequestUsername bool
 	MinAge          int
-	OfflineAccess bool
+	OfflineAccess   bool
 	// Issuer defaults to https://bouncer.semistrict.com
 	Issuer       string
 	HTTPClient   *http.Client
@@ -68,10 +68,9 @@ type Options struct {
 // OriginKeyConfig configures a Post-Quantum NIST FIPS 204 ML-DSA-65 keypair for authenticating
 // headless management requests (`Authorization: Bouncer-PQ <jws>`) and claiming an origin.
 type OriginKeyConfig struct {
-	Kid                    string
-	Seed                   string
-	IncludePublicKeyHeader bool
-	RequirePQAppAuth       bool
+	Kid              string
+	Seed             string
+	RequirePQAppAuth bool
 }
 
 // WellKnownPQKey is a public key entry published in `/.well-known/bouncer.json`.
@@ -90,20 +89,17 @@ type OriginKeyPair struct {
 	PublicKey       string
 	PublicKeySHA256 string
 	WellKnownKey    WellKnownPQKey
-	DNSTxtRecord    string
 }
 
 // OriginVerificationResult is returned by `POST /api/v1/origin/verify`.
 type OriginVerificationResult struct {
-	Verified           bool   `json:"verified"`
-	Origin             string `json:"origin"`
-	AppID              string `json:"app_id"`
-	Algorithm          string `json:"algorithm"`
-	VerificationMethod string `json:"verification_method"`
-	SourceURL          string `json:"source_url"`
-	RequirePQAppAuth   bool   `json:"require_pq_app_auth"`
-	VerifiedAt         int64  `json:"verified_at"`
-	Keys               []struct {
+	Verified         bool   `json:"verified"`
+	Origin           string `json:"origin"`
+	AppID            string `json:"app_id"`
+	Algorithm        string `json:"algorithm"`
+	RequirePQAppAuth bool   `json:"require_pq_app_auth"`
+	VerifiedAt       int64  `json:"verified_at"`
+	Keys             []struct {
 		Kid      string `json:"kid"`
 		Alg      string `json:"alg"`
 		PkSHA256 string `json:"pk_sha256"`
@@ -198,12 +194,12 @@ type ComputedPolicy struct {
 }
 
 type User struct {
-	Sub         string   `json:"sub"`
-	Role        string   `json:"role"`
-	Roles       []string `json:"roles"`
-	Permissions []string `json:"permissions"`
-	IsAdmin     bool     `json:"is_admin"`
-	Waitlisted  bool     `json:"waitlisted"`
+	Sub            string   `json:"sub"`
+	Role           string   `json:"role"`
+	Roles          []string `json:"roles"`
+	Permissions    []string `json:"permissions"`
+	IsAdmin        bool     `json:"is_admin"`
+	Waitlisted     bool     `json:"waitlisted"`
 	OrgID          string   `json:"org_id,omitempty"`
 	OrgName        string   `json:"org_name,omitempty"`
 	FirstName      string   `json:"given_name,omitempty"`
@@ -215,20 +211,20 @@ type User struct {
 }
 
 type IDTokenClaims struct {
-	Iss            string   `json:"iss"`
-	Sub            string   `json:"sub"`
-	Aud            any      `json:"aud"`
-	Exp            int64    `json:"exp"`
-	Iat            int64    `json:"iat"`
-	AuthTime       int64    `json:"auth_time,omitempty"`
-	Nonce          string   `json:"nonce,omitempty"`
-	Role           string   `json:"role"`
-	Roles          []string `json:"roles,omitempty"`
-	Permissions    []string `json:"permissions,omitempty"`
-	Waitlisted     bool     `json:"waitlisted,omitempty"`
-	OrgID          string   `json:"org_id,omitempty"`
-	OrgName        string   `json:"org_name,omitempty"`
-	GivenName      string   `json:"given_name,omitempty"`
+	Iss               string   `json:"iss"`
+	Sub               string   `json:"sub"`
+	Aud               any      `json:"aud"`
+	Exp               int64    `json:"exp"`
+	Iat               int64    `json:"iat"`
+	AuthTime          int64    `json:"auth_time,omitempty"`
+	Nonce             string   `json:"nonce,omitempty"`
+	Role              string   `json:"role"`
+	Roles             []string `json:"roles,omitempty"`
+	Permissions       []string `json:"permissions,omitempty"`
+	Waitlisted        bool     `json:"waitlisted,omitempty"`
+	OrgID             string   `json:"org_id,omitempty"`
+	OrgName           string   `json:"org_name,omitempty"`
+	GivenName         string   `json:"given_name,omitempty"`
 	FamilyName        string   `json:"family_name,omitempty"`
 	Name              string   `json:"name,omitempty"`
 	PreferredUsername string   `json:"preferred_username,omitempty"`
@@ -291,13 +287,13 @@ type DeviceAuth struct {
 }
 
 type UserInfo struct {
-	Sub            string   `json:"sub"`
-	Role           string   `json:"role"`
-	Roles          []string `json:"roles"`
-	Permissions    []string `json:"permissions"`
-	Waitlisted     bool     `json:"waitlisted"`
-	OrgID          string   `json:"org_id,omitempty"`
-	OrgName        string   `json:"org_name,omitempty"`
+	Sub               string   `json:"sub"`
+	Role              string   `json:"role"`
+	Roles             []string `json:"roles"`
+	Permissions       []string `json:"permissions"`
+	Waitlisted        bool     `json:"waitlisted"`
+	OrgID             string   `json:"org_id,omitempty"`
+	OrgName           string   `json:"org_name,omitempty"`
 	GivenName         string   `json:"given_name,omitempty"`
 	FamilyName        string   `json:"family_name,omitempty"`
 	Name              string   `json:"name,omitempty"`
@@ -305,8 +301,8 @@ type UserInfo struct {
 	AgeVerified       bool     `json:"age_verified,omitempty"`
 	MinAgeVerified    int      `json:"min_age_verified,omitempty"`
 	ConfigID          string   `json:"config_id,omitempty"`
-	PolicyHash  string   `json:"policy_hash,omitempty"`
-	AdminHash   string   `json:"admin_hash,omitempty"`
+	PolicyHash        string   `json:"policy_hash,omitempty"`
+	AdminHash         string   `json:"admin_hash,omitempty"`
 }
 
 type RoleSlugRef struct {
@@ -465,15 +461,15 @@ type oauthErrorResponse struct {
 }
 
 type Client struct {
-	Origin         string
-	RedirectURI    string
-	Waitlist       bool
-	Admins         []string
-	AllowedDomains []string
-	WaitlistMode   string
-	Orgs           bool
-	DefaultRole    string
-	MultipleRoles  bool
+	Origin          string
+	RedirectURI     string
+	Waitlist        bool
+	Admins          []string
+	AllowedDomains  []string
+	WaitlistMode    string
+	Orgs            bool
+	DefaultRole     string
+	MultipleRoles   bool
 	Roles           map[string][]string
 	RequestName     bool
 	RequestUsername bool
@@ -673,25 +669,25 @@ func New(opts Options) (*Client, error) {
 	}
 
 	return &Client{
-		Origin:         origin,
-		RedirectURI:    opts.RedirectURI,
-		Waitlist:       opts.Waitlist,
-		Admins:         admins,
-		AllowedDomains: append([]string(nil), opts.AllowedDomains...),
-		WaitlistMode:   opts.WaitlistMode,
-		Orgs:           opts.Orgs,
-		DefaultRole:    opts.DefaultRole,
-		MultipleRoles:  opts.MultipleRoles,
-		Roles:          opts.Roles,
+		Origin:          origin,
+		RedirectURI:     opts.RedirectURI,
+		Waitlist:        opts.Waitlist,
+		Admins:          admins,
+		AllowedDomains:  append([]string(nil), opts.AllowedDomains...),
+		WaitlistMode:    opts.WaitlistMode,
+		Orgs:            opts.Orgs,
+		DefaultRole:     opts.DefaultRole,
+		MultipleRoles:   opts.MultipleRoles,
+		Roles:           opts.Roles,
 		RequestName:     opts.RequestName,
 		RequestUsername: opts.RequestUsername,
 		MinAge:          opts.MinAge,
-		OfflineAccess:  opts.OfflineAccess,
-		Issuer:         issuer,
-		OriginKey:      opts.OriginKey,
-		policy:         pol,
-		httpClient:     httpClient,
-		jwksCacheTTL:   ttl,
+		OfflineAccess:   opts.OfflineAccess,
+		Issuer:          issuer,
+		OriginKey:       opts.OriginKey,
+		policy:          pol,
+		httpClient:      httpClient,
+		jwksCacheTTL:    ttl,
 	}, nil
 }
 
@@ -1218,14 +1214,13 @@ func (c *Client) apiJSON(ctx context.Context, accessToken, method, path string, 
 		req.Header.Set("Authorization", "Bearer "+accessToken)
 	} else if c.OriginKey != nil {
 		pqToken, err := SignAppAuthToken(SignAppAuthTokenParams{
-			Origin:                 c.Origin,
-			Issuer:                 c.Issuer,
-			Kid:                    c.OriginKey.Kid,
-			Seed:                   c.OriginKey.Seed,
-			Method:                 method,
-			URL:                    fullURL,
-			Body:                   bodyBytes,
-			IncludePublicKeyHeader: c.OriginKey.IncludePublicKeyHeader,
+			Origin: c.Origin,
+			Issuer: c.Issuer,
+			Kid:    c.OriginKey.Kid,
+			Seed:   c.OriginKey.Seed,
+			Method: method,
+			URL:    fullURL,
+			Body:   bodyBytes,
 		})
 		if err != nil {
 			return err
@@ -1438,21 +1433,19 @@ func DeriveOriginKeyPair(seedStr, kid string) (*OriginKeyPair, error) {
 			Use:       "sig",
 			PublicKey: pubB64,
 		},
-		DNSTxtRecord: fmt.Sprintf("v=bouncer1; alg=%s; kid=%s; pk_sha256=%s", PQAlg, resolvedKid, pubSHA),
 	}, nil
 }
 
 type SignAppAuthTokenParams struct {
-	Origin                 string
-	Issuer                 string
-	Kid                    string
-	Seed                   string
-	Method                 string
-	URL                    string
-	Body                   []byte
-	ActSub                 string
-	IncludePublicKeyHeader bool
-	TTLSec                 int64
+	Origin string
+	Issuer string
+	Kid    string
+	Seed   string
+	Method string
+	URL    string
+	Body   []byte
+	ActSub string
+	TTLSec int64
 }
 
 // SignAppAuthToken signs a short-lived, single-use, request-bound NIST FIPS 204 ML-DSA-65
@@ -1491,9 +1484,6 @@ func SignAppAuthToken(params SignAppAuthTokenParams) (string, error) {
 		"alg": PQAlg,
 		"typ": "bouncer-app-auth+jwt",
 		"kid": params.Kid,
-	}
-	if params.IncludePublicKeyHeader {
-		header["pk"] = base64.RawURLEncoding.EncodeToString(sk.PublicKey().Bytes())
 	}
 	payload := map[string]any{
 		"iss": params.Origin,

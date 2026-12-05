@@ -1,5 +1,5 @@
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen as _, SerDes as _, Signer as _, Verifier as _};
 use rand::RngCore as _;
@@ -85,7 +85,6 @@ pub struct BouncerOptions {
 pub struct OriginKeyConfig {
     pub kid: String,
     pub seed: String,
-    pub include_public_key_header: bool,
     pub require_pq_app_auth: bool,
 }
 
@@ -106,7 +105,6 @@ pub struct OriginKeyPair {
     pub public_key: String,
     pub public_key_sha256: String,
     pub well_known_key: WellKnownPqKey,
-    pub dns_txt_record: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -122,8 +120,6 @@ pub struct OriginVerificationResult {
     pub origin: String,
     pub app_id: String,
     pub algorithm: String,
-    pub verification_method: String,
-    pub source_url: String,
     #[serde(default)]
     pub require_pq_app_auth: bool,
     #[serde(default)]
@@ -798,7 +794,9 @@ fn normalize_origin(raw: &str) -> Result<String, BouncerError> {
     if origin != trimmed || origin == "null" {
         return Err(BouncerError::api(
             "invalid_config",
-            format!("origin must be an exact origin without path or trailing slash (use \"{origin}\")"),
+            format!(
+                "origin must be an exact origin without path or trailing slash (use \"{origin}\")"
+            ),
             None,
         ));
     }
@@ -1230,14 +1228,22 @@ impl BouncerClient {
                     body
                 );
                 let _ = stream.write_all(resp.as_bytes()).await;
-                return Err(BouncerError::api(ec, err_desc.unwrap_or_default(), Some(400)));
+                return Err(BouncerError::api(
+                    ec,
+                    err_desc.unwrap_or_default(),
+                    Some(400),
+                ));
             }
 
             if state.as_deref() != Some(auth_req.state.as_str()) {
                 let _ = stream
                     .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 14\r\nConnection: close\r\n\r\nState mismatch")
                     .await;
-                return Err(BouncerError::api("state_mismatch", "OAuth state mismatch", Some(400)));
+                return Err(BouncerError::api(
+                    "state_mismatch",
+                    "OAuth state mismatch",
+                    Some(400),
+                ));
             }
 
             let Some(auth_code) = code else {
@@ -1251,7 +1257,8 @@ impl BouncerClient {
                 ));
             };
 
-            let html = "<h1>Signed in</h1><p>You can close this tab and return to your terminal.</p>";
+            let html =
+                "<h1>Signed in</h1><p>You can close this tab and return to your terminal.</p>";
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 html.len(),
@@ -1378,7 +1385,6 @@ impl BouncerClient {
                 &full_url,
                 raw_body.as_deref().unwrap_or(&[]),
                 None,
-                ok.include_public_key_header,
                 60,
             )?;
             format!("{PQ_AUTH_SCHEME} {pq_tok}")
@@ -1396,9 +1402,7 @@ impl BouncerClient {
             .header("Authorization", auth_header)
             .header("Accept", "application/json");
         if let Some(bytes) = raw_body {
-            req = req
-                .header("Content-Type", "application/json")
-                .body(bytes);
+            req = req.header("Content-Type", "application/json").body(bytes);
         }
         let res = req.send().await?;
         let status = res.status();
@@ -1700,8 +1704,13 @@ impl BouncerClient {
             ));
         }
         let empty = serde_json::json!({});
-        self.api_json("", reqwest::Method::POST, "/api/v1/origin/verify", Some(&empty))
-            .await
+        self.api_json(
+            "",
+            reqwest::Method::POST,
+            "/api/v1/origin/verify",
+            Some(&empty),
+        )
+        .await
     }
 
     pub async fn verify_id_token(&self, id_token: &str) -> Result<IdTokenClaims, BouncerError> {
@@ -1730,7 +1739,13 @@ impl BouncerClient {
         expected_config_id: Option<&str>,
     ) -> Result<IdTokenClaims, BouncerError> {
         let jwks = self.get_jwks(false).await?;
-        match verify_mldsa65_jwt(id_token, &jwks, &self.issuer, &self.origin, expected_config_id) {
+        match verify_mldsa65_jwt(
+            id_token,
+            &jwks,
+            &self.issuer,
+            &self.origin,
+            expected_config_id,
+        ) {
             Ok(claims) => Ok(claims),
             Err(BouncerError::Api { ref code, .. }) if code == "unknown_kid" => {
                 let refreshed = self.get_jwks(true).await?;
@@ -1802,9 +1817,7 @@ impl BouncerClient {
             {
                 return Err(BouncerError::api(
                     "age_not_verified",
-                    format!(
-                        "ID token did not verify required minimum age ({required_age}+)"
-                    ),
+                    format!("ID token did not verify required minimum age ({required_age}+)"),
                     None,
                 ));
             }
@@ -1884,10 +1897,18 @@ fn decode_pq_seed(raw: &str) -> Result<[u8; 32], BouncerError> {
     let trimmed = raw.trim();
     let b64 = trimmed.strip_prefix(PQ_SEED_PREFIX).unwrap_or(trimmed);
     let bytes = URL_SAFE_NO_PAD.decode(b64).map_err(|_| {
-        BouncerError::api("invalid_config", "Invalid ML-DSA-65 seed base64url encoding", None)
+        BouncerError::api(
+            "invalid_config",
+            "Invalid ML-DSA-65 seed base64url encoding",
+            None,
+        )
     })?;
     let seed: [u8; 32] = bytes.try_into().map_err(|_| {
-        BouncerError::api("invalid_config", "ML-DSA-65 seed must be exactly 32 bytes", None)
+        BouncerError::api(
+            "invalid_config",
+            "ML-DSA-65 seed must be exactly 32 bytes",
+            None,
+        )
     })?;
     Ok(seed)
 }
@@ -1928,9 +1949,6 @@ pub fn derive_origin_key_pair(
             key_use: "sig".to_string(),
             public_key: pk_b64,
         },
-        dns_txt_record: format!(
-            "v=bouncer1; alg={PQ_ALG}; kid={resolved_kid}; pk_sha256={pk_sha256}"
-        ),
     })
 }
 
@@ -1945,11 +1963,10 @@ pub fn sign_app_auth_token(
     request_url: &str,
     body: &[u8],
     act_sub: Option<&str>,
-    include_public_key_header: bool,
     ttl_sec: i64,
 ) -> Result<String, BouncerError> {
     let seed = decode_pq_seed(seed_str)?;
-    let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&seed);
+    let (_, sk) = ml_dsa_65::KG::keygen_from_seed(&seed);
     let parsed_url = Url::parse(request_url)?;
     let htu = format!(
         "{}{}",
@@ -1970,12 +1987,6 @@ pub fn sign_app_auth_token(
     header.insert("alg".into(), serde_json::json!(PQ_ALG));
     header.insert("typ".into(), serde_json::json!("bouncer-app-auth+jwt"));
     header.insert("kid".into(), serde_json::json!(kid));
-    if include_public_key_header {
-        header.insert(
-            "pk".into(),
-            serde_json::json!(URL_SAFE_NO_PAD.encode(pk.into_bytes())),
-        );
-    }
 
     let mut payload = serde_json::Map::new();
     payload.insert("iss".into(), serde_json::json!(origin));
@@ -1998,16 +2009,13 @@ pub fn sign_app_auth_token(
     let h_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&serde_json::Value::Object(header))?);
     let p_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&serde_json::Value::Object(payload))?);
     let signing_input = format!("{h_b64}.{p_b64}");
-    let sig = sk.try_sign(signing_input.as_bytes(), &[]).map_err(|_| {
-        BouncerError::api("sign_failed", "ML-DSA-65 signing failed", None)
-    })?;
+    let sig = sk
+        .try_sign(signing_input.as_bytes(), &[])
+        .map_err(|_| BouncerError::api("sign_failed", "ML-DSA-65 signing failed", None))?;
     Ok(format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig)))
 }
 
-fn verify_mldsa65_jws(
-    token: &str,
-    jwks: &JwksDoc,
-) -> Result<(JwtHeader, Vec<u8>), BouncerError> {
+fn verify_mldsa65_jws(token: &str, jwks: &JwksDoc) -> Result<(JwtHeader, Vec<u8>), BouncerError> {
     let parts: Vec<&str> = token.split('.').collect();
     if parts.len() != 3 {
         return Err(BouncerError::api("invalid_token", "Malformed JWT", None));
@@ -2028,11 +2036,13 @@ fn verify_mldsa65_jws(
     let jwk_val = jwks
         .keys
         .iter()
-        .find(|k| match (&header.kid, k.get("kid").and_then(|v| v.as_str())) {
-            (Some(want), Some(have)) => want == have,
-            (None, _) => true,
-            _ => false,
-        })
+        .find(
+            |k| match (&header.kid, k.get("kid").and_then(|v| v.as_str())) {
+                (Some(want), Some(have)) => want == have,
+                (None, _) => true,
+                _ => false,
+            },
+        )
         .ok_or_else(|| BouncerError::api("unknown_kid", "Signing key not found in JWKS", None))?;
 
     let kty = jwk_val.get("kty").and_then(|v| v.as_str()).unwrap_or("");
@@ -2055,15 +2065,18 @@ fn verify_mldsa65_jws(
     let pub_arr: [u8; ml_dsa_65::PK_LEN] = pub_vec.try_into().map_err(|_| {
         BouncerError::api("invalid_token", "Invalid ML-DSA-65 public key length", None)
     })?;
-    let pk = ml_dsa_65::PublicKey::try_from_bytes(pub_arr).map_err(|_| {
-        BouncerError::api("invalid_token", "Invalid ML-DSA-65 public key", None)
-    })?;
+    let pk = ml_dsa_65::PublicKey::try_from_bytes(pub_arr)
+        .map_err(|_| BouncerError::api("invalid_token", "Invalid ML-DSA-65 public key", None))?;
 
     let sig_vec = URL_SAFE_NO_PAD
         .decode(parts[2])
         .map_err(|_| BouncerError::api("invalid_signature", "Invalid signature encoding", None))?;
     let sig_arr: [u8; ml_dsa_65::SIG_LEN] = sig_vec.try_into().map_err(|_| {
-        BouncerError::api("invalid_signature", "Invalid ML-DSA-65 signature length", None)
+        BouncerError::api(
+            "invalid_signature",
+            "Invalid ML-DSA-65 signature length",
+            None,
+        )
     })?;
 
     let signing_input = format!("{}.{}", parts[0], parts[1]);
@@ -2101,9 +2114,7 @@ fn verify_mldsa65_jwt(
 
     let aud_ok = match &claims.aud {
         serde_json::Value::String(s) => s == expected_audience,
-        serde_json::Value::Array(arr) => arr
-            .iter()
-            .any(|v| v.as_str() == Some(expected_audience)),
+        serde_json::Value::Array(arr) => arr.iter().any(|v| v.as_str() == Some(expected_audience)),
         _ => false,
     };
     if !aud_ok {
@@ -2334,14 +2345,8 @@ mod tests {
                 "policy_hash": pol.policy_hash,
             }),
         );
-        let claims = verify_mldsa65_jwt(
-            &good_jwt,
-            &jwks,
-            DEFAULT_ISSUER,
-            origin,
-            Some("cfg_good"),
-        )
-        .expect("valid ML-DSA-65 jwt should verify");
+        let claims = verify_mldsa65_jwt(&good_jwt, &jwks, DEFAULT_ISSUER, origin, Some("cfg_good"))
+            .expect("valid ML-DSA-65 jwt should verify");
         assert_eq!(claims.sub, "usr_rust_1");
         assert_eq!(claims.role, "admin");
 
@@ -2487,9 +2492,6 @@ mod tests {
             vec_kp.public_key_sha256,
             "6TNpf3o9ZxuMKURSRlIw1NQz0zev0luZ26iEF1VBqFU"
         );
-        assert!(vec_kp
-            .dns_txt_record
-            .contains("v=bouncer1; alg=ML-DSA-65; kid=vec_1; pk_sha256="));
 
         let fresh = generate_origin_key_pair(Some("pq_rs_1")).unwrap();
         assert_eq!(fresh.alg, PQ_ALG);
@@ -2501,7 +2503,6 @@ mod tests {
             origin_key: Some(OriginKeyConfig {
                 kid: fresh.kid.clone(),
                 seed: fresh.seed.clone(),
-                include_public_key_header: false,
                 require_pq_app_auth: true,
             }),
             ..Default::default()
@@ -2569,9 +2570,7 @@ mod tests {
 
         let logout_url = client
             .logout_url(LogoutUrlOptions {
-                post_logout_redirect_uri: Some(
-                    "https://browsish.semistrict.com/signed-out".into(),
-                ),
+                post_logout_redirect_uri: Some("https://browsish.semistrict.com/signed-out".into()),
                 id_token_hint: Some("id.jwt.hint".into()),
                 state: Some("bye_rs".into()),
             })

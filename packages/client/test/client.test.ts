@@ -1032,7 +1032,6 @@ describe("@bouncer/client", () => {
     const kp = await generateOriginKeyPair({ kid: "pq_flamingo_1" });
     expect(kp.alg).toBe("ML-DSA-65");
     expect(kp.seed).toMatch(/^bqs_/);
-    expect(kp.dnsTxtRecord).toContain("v=bouncer1; alg=ML-DSA-65; kid=pq_flamingo_1; pk_sha256=");
 
     // Deterministic derivation from the compact 32-byte seed
     const derived = await generateOriginKeyPair({ seed: kp.seed, kid: "pq_flamingo_1" });

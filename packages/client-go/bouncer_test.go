@@ -422,12 +422,10 @@ func TestPostQuantumOriginAuthAndAccessToken(t *testing.T) {
 				sawPQAuth = true
 			}
 			_ = json.NewEncoder(w).Encode(OriginVerificationResult{
-				Verified:           true,
-				Origin:             origin,
-				AppID:              "app_go_1",
-				Algorithm:          PQAlg,
-				VerificationMethod: "well-known-bouncer",
-				SourceURL:          origin + "/.well-known/bouncer.json",
+				Verified:  true,
+				Origin:    origin,
+				AppID:     "app_go_1",
+				Algorithm: PQAlg,
 			})
 		default:
 			http.NotFound(w, r)

@@ -53,8 +53,6 @@ export interface ApiAuthContext {
   pqAuth?: {
     origin: string;
     kid: string;
-    verificationMethod: "well_known" | "dns_txt" | "pinned";
-    sourceUrl: string;
     actSub: string | null;
   };
 }
@@ -144,8 +142,6 @@ export async function authenticateApiRequest(request: Request): Promise<ApiAuthC
       pqAuth: {
         origin: verified.origin,
         kid: verified.kid,
-        verificationMethod: verified.verificationMethod,
-        sourceUrl: verified.sourceUrl,
         actSub: verified.actSub,
       },
     };

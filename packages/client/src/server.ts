@@ -787,7 +787,7 @@ export class BouncerClient {
 
   /**
    * Cryptographically claims and verifies this origin with Bouncer using an ML-DSA-65 signed
-   * `POST /api/v1/origin/verify` request against `/.well-known/bouncer.json` or `_bouncer` DNS TXT.
+   * `POST /api/v1/origin/verify` request against the keys published at `/.well-known/bouncer.json`.
    */
   async verifyOrigin(options?: { name?: string }): Promise<OriginVerificationResult> {
     if (!this.originKey) {

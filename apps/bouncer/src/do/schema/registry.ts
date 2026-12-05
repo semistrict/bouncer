@@ -327,15 +327,13 @@ export const oauthClients = sqliteTable(
 );
 
 /**
- * Post-quantum (FIPS 204 ML-DSA-65) verified origin claims & pinned public keys.
+ * Post-quantum (FIPS 204 ML-DSA-65) verified origin claims & their `/.well-known/bouncer.json` keys.
  */
 export const originVerifications = sqliteTable(
   "origin_verifications",
   {
     origin: text("origin").primaryKey(),
     appId: text("app_id").notNull(),
-    verificationMethod: text("verification_method").notNull(), // 'well_known' | 'dns_txt'
-    sourceUrl: text("source_url").notNull(),
     keysJson: text("keys_json").notNull().default("[]"),
     requirePqAppAuth: integer("require_pq_app_auth").notNull().default(0),
     verifiedAt: integer("verified_at").notNull(),

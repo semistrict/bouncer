@@ -37,8 +37,6 @@ export interface PqAppAuthHeader {
   alg: string;
   typ: string;
   kid: string;
-  /** Optional raw base64url ML-DSA-65 public key (for DNS TXT pk_sha256 commitment verification). */
-  pk?: string;
 }
 
 export interface PqAppAuthPayload {
@@ -60,18 +58,9 @@ export interface ParsedPqAppAuthToken {
   signatureBytes: Uint8Array;
 }
 
-export interface DnsTxtKeyCommitment {
-  kid: string;
-  alg: "ML-DSA-65";
-  pk_sha256: string;
-}
-
 export interface DiscoveredOriginPqConfig {
   origin: string;
-  verificationMethod: "well_known" | "dns_txt";
-  sourceUrl: string;
   keys: PqOriginPublicKeyRecord[];
-  dnsCommitments: DnsTxtKeyCommitment[];
   requirePqAppAuth: boolean;
   expiresAt: number;
 }
@@ -162,12 +151,7 @@ export function parsePqAppAuthToken(rawToken: string): ParsedPqAppAuthToken {
   }
 
   return {
-    header: {
-      alg: header.alg,
-      typ: header.typ,
-      kid: header.kid.trim(),
-      ...(typeof header.pk === "string" && header.pk.trim() ? { pk: header.pk.trim() } : {}),
-    },
+    header: { alg: header.alg, typ: header.typ, kid: header.kid.trim() },
     payload,
     signingInput: `${headerB64}.${payloadB64}`,
     signatureBytes,
@@ -303,27 +287,42 @@ export async function parsePqKeyEntries(rawKeys: unknown): Promise<PqOriginPubli
   return out;
 }
 
-/**
- * Parses `_bouncer.<host>` DNS TXT record value:
- * `v=bouncer1; alg=ML-DSA-65; kid=<kid>; pk_sha256=<b64url>`
- */
-export function parseDnsTxtCommitment(rawTxt: string): DnsTxtKeyCommitment | null {
-  const cleaned = rawTxt.replace(/^"+|"+$/g, "").replace(/"\s+"/g, "").trim();
-  const pairs = cleaned.split(";").map((s) => s.trim()).filter(Boolean);
-  const map = new Map<string, string>();
-  for (const pair of pairs) {
-    const eq = pair.indexOf("=");
-    if (eq <= 0) continue;
-    map.set(pair.slice(0, eq).trim().toLowerCase(), pair.slice(eq + 1).trim());
-  }
-  if (map.get("v") !== "bouncer1") return null;
-  if (map.get("alg") !== PQ_ALG) return null;
-  const kid = map.get("kid");
-  const pkSha256 = map.get("pk_sha256");
-  if (!kid || kid.length > 128 || !pkSha256 || pkSha256.length < 32 || pkSha256.length > 64) {
+/** The single location an origin publishes its ML-DSA-65 public keys at. */
+export function wellKnownBouncerUrl(origin: string): string {
+  return `${origin}/.well-known/bouncer.json`;
+}
+
+/** Fetches `<origin>/.well-known/bouncer.json`; returns `null` when it is missing or unusable. */
+async function fetchWellKnownBouncerJson(
+  url: string,
+  fetchImpl: typeof fetch,
+): Promise<{ doc: Record<string, unknown>; cacheControl: string | null } | null> {
+  let res: Response;
+  try {
+    res = await fetchImpl(url, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      redirect: "manual",
+      signal: AbortSignal.timeout(CIMD_FETCH_TIMEOUT_MS),
+    });
+  } catch {
     return null;
   }
-  return { kid, alg: PQ_ALG, pk_sha256: pkSha256 };
+  if (!res.ok) return null;
+  const ct = (res.headers.get("content-type") || "").toLowerCase();
+  if (ct && !ct.includes("json")) return null;
+
+  const rawText = await res.text();
+  if (rawText.length > MAX_CIMD_BYTES) return null;
+
+  let doc: unknown;
+  try {
+    doc = JSON.parse(rawText);
+  } catch {
+    return null;
+  }
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return null;
+  return { doc: doc as Record<string, unknown>, cacheControl: res.headers.get("cache-control") };
 }
 
 export async function discoverOriginPqKeysCore(
@@ -331,7 +330,6 @@ export async function discoverOriginPqKeysCore(
   opts: {
     fetchImpl: typeof fetch;
     allowLoopbackHttp: boolean;
-    dohEndpoint?: string;
     forceRefresh?: boolean;
   },
 ): Promise<{ config: DiscoveredOriginPqConfig | null; ttlSec: number; noStore: boolean }> {
@@ -376,118 +374,29 @@ export async function discoverOriginPqKeysCore(
     }
   }
 
-  // 1. Primary: /.well-known/bouncer.json, Secondary: /.well-known/oauth-protected-resource
-  const wellKnownUrls = [
-    `${origin}/.well-known/bouncer.json`,
-    `${origin}/.well-known/oauth-protected-resource`,
-  ];
+  const fetched = await fetchWellKnownBouncerJson(wellKnownBouncerUrl(origin), opts.fetchImpl);
+  const keys =
+    fetched &&
+    (typeof fetched.doc.origin !== "string" || fetched.doc.origin.trim() === origin)
+      ? await parsePqKeyEntries(fetched.doc.keys)
+      : [];
 
-  for (const url of wellKnownUrls) {
-    let res: Response;
-    try {
-      res = await opts.fetchImpl(url, {
-        method: "GET",
-        headers: { Accept: "application/json" },
-        redirect: "manual",
-        signal: AbortSignal.timeout(CIMD_FETCH_TIMEOUT_MS),
-      });
-    } catch {
-      continue;
-    }
-    if (!res.ok || (res.status >= 300 && res.status < 400)) continue;
-    const ct = (res.headers.get("content-type") || "").toLowerCase();
-    if (ct && !ct.includes("json")) continue;
-
-    const rawText = await res.text();
-    if (rawText.length > MAX_CIMD_BYTES) continue;
-
-    let doc: unknown;
-    try {
-      doc = JSON.parse(rawText);
-    } catch {
-      continue;
-    }
-    if (!doc || typeof doc !== "object" || Array.isArray(doc)) continue;
-    const record = doc as Record<string, unknown>;
-
-    const container =
-      url.endsWith("/.well-known/bouncer.json")
-        ? record
-        : record.bouncer && typeof record.bouncer === "object" && !Array.isArray(record.bouncer)
-          ? (record.bouncer as Record<string, unknown>)
-          : null;
-    if (!container) continue;
-
-    if (typeof container.origin === "string" && container.origin.trim() !== origin) {
-      continue;
-    }
-
-    const keys = await parsePqKeyEntries(container.keys);
-    if (keys.length === 0) continue;
-
-    const { ttlSec, noStore } = parseCacheTtlSec(res.headers.get("cache-control"));
-    const config: DiscoveredOriginPqConfig = {
-      origin,
-      verificationMethod: "well_known",
-      sourceUrl: url,
-      keys,
-      dnsCommitments: [],
-      requirePqAppAuth: Boolean(container.require_pq_app_auth),
-      expiresAt: Date.now() + ttlSec * 1000,
-    };
-
-    if (!noStore && ttlSec > 0) {
-      setPqOriginInIsolate(origin, config);
-    }
-    return { config, ttlSec, noStore };
+  if (!fetched || keys.length === 0) {
+    setPqOriginInIsolate(origin, null);
+    return { config: null, ttlSec: 60, noStore: false };
   }
 
-  // 2. Tertiary: DNS TXT `_bouncer.<hostname>` over DNS-over-HTTPS (public HTTPS hostnames only)
-  if (isHttps && !/^\d+\.\d+\.\d+\.\d+$/.test(parsedOrigin.hostname)) {
-    const dohBase = opts.dohEndpoint ?? "https://cloudflare-dns.com/dns-query";
-    const txtName = `_bouncer.${parsedOrigin.hostname}`;
-    const dohUrl = `${dohBase}?name=${encodeURIComponent(txtName)}&type=TXT`;
-    try {
-      const res = await opts.fetchImpl(dohUrl, {
-        method: "GET",
-        headers: { Accept: "application/dns-json" },
-        redirect: "manual",
-        signal: AbortSignal.timeout(CIMD_FETCH_TIMEOUT_MS),
-      });
-      if (res.ok && res.status < 300) {
-        const json = (await res.json()) as {
-          Status?: number;
-          Answer?: Array<{ type?: number; data?: string }>;
-        };
-        const commitments: DnsTxtKeyCommitment[] = [];
-        for (const ans of json.Answer ?? []) {
-          if (ans.type === 16 && typeof ans.data === "string") {
-            const parsed = parseDnsTxtCommitment(ans.data);
-            if (parsed) commitments.push(parsed);
-          }
-        }
-        if (commitments.length > 0) {
-          const ttlSec = 300;
-          const config: DiscoveredOriginPqConfig = {
-            origin,
-            verificationMethod: "dns_txt",
-            sourceUrl: `dns:${txtName}`,
-            keys: [],
-            dnsCommitments: commitments,
-            requirePqAppAuth: false,
-            expiresAt: Date.now() + ttlSec * 1000,
-          };
-          setPqOriginInIsolate(origin, config);
-          return { config, ttlSec, noStore: false };
-        }
-      }
-    } catch {
-      // ignore DNS lookup error
-    }
+  const { ttlSec, noStore } = parseCacheTtlSec(fetched.cacheControl);
+  const config: DiscoveredOriginPqConfig = {
+    origin,
+    keys,
+    requirePqAppAuth: Boolean(fetched.doc.require_pq_app_auth),
+    expiresAt: Date.now() + ttlSec * 1000,
+  };
+  if (!noStore && ttlSec > 0) {
+    setPqOriginInIsolate(origin, config);
   }
-
-  setPqOriginInIsolate(origin, null);
-  return { config: null, ttlSec: 60, noStore: false };
+  return { config, ttlSec, noStore };
 }
 
 export async function verifyMlDsa65Signature(params: {
@@ -538,7 +447,6 @@ export async function signPqAppAuthToken(params: {
   body?: string | Uint8Array;
   jti?: string;
   actSub?: string;
-  includePublicKey?: Uint8Array;
   ttlSec?: number;
   nowSec?: number;
 }): Promise<string> {
@@ -554,12 +462,7 @@ export async function signPqAppAuthToken(params: {
   const reqUrl = new URL(params.url);
   const htu = `${reqUrl.origin}${reqUrl.pathname}`;
 
-  const header: PqAppAuthHeader = {
-    alg: PQ_ALG,
-    typ: PQ_TYP,
-    kid: params.kid,
-    ...(params.includePublicKey ? { pk: base64UrlEncode(params.includePublicKey) } : {}),
-  };
+  const header: PqAppAuthHeader = { alg: PQ_ALG, typ: PQ_TYP, kid: params.kid };
   const payload: PqAppAuthPayload = {
     iss: params.origin,
     aud: params.issuer.replace(/\/+$/, ""),

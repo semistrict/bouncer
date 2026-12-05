@@ -32,7 +32,7 @@ export const Route = createFileRoute("/api/v1/origin/verify")({
             );
           }
 
-          // Force fresh live verification against https://<origin>/.well-known/bouncer.json or _bouncer DNS TXT
+          // Force fresh live verification against https://<origin>/.well-known/bouncer.json
           const verified = await verifyPqAppAuthRequest(request, rawToken, {
             forceLiveDiscovery: true,
           });
@@ -61,8 +61,6 @@ export const Route = createFileRoute("/api/v1/origin/verify")({
               origin: verified.origin,
               app_id: verified.app.id,
               kid: verified.kid,
-              verification_method: verified.verificationMethod,
-              source_url: verified.sourceUrl,
               require_pq_app_auth: verified.verificationRecord.requirePqAppAuth,
               keys: verified.verificationRecord.keys.map((k) => ({
                 kid: k.kid,

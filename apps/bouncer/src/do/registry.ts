@@ -1733,8 +1733,6 @@ export class RegistryDO extends DurableObject<Env> {
       .values({
         origin: input.origin,
         appId: input.appId,
-        verificationMethod: input.verificationMethod,
-        sourceUrl: input.sourceUrl,
         keysJson: JSON.stringify(input.keys),
         requirePqAppAuth: input.requirePqAppAuth ? 1 : 0,
         verifiedAt: input.verifiedAt,
@@ -1744,8 +1742,6 @@ export class RegistryDO extends DurableObject<Env> {
         target: schema.originVerifications.origin,
         set: {
           appId: input.appId,
-          verificationMethod: input.verificationMethod,
-          sourceUrl: input.sourceUrl,
           keysJson: JSON.stringify(input.keys),
           requirePqAppAuth: input.requirePqAppAuth ? 1 : 0,
           verifiedAt: input.verifiedAt,
@@ -1776,8 +1772,6 @@ export class RegistryDO extends DurableObject<Env> {
     return {
       origin: row.origin,
       appId: row.appId,
-      verificationMethod: row.verificationMethod === "dns_txt" ? "dns_txt" : "well_known",
-      sourceUrl: row.sourceUrl,
       keys,
       requirePqAppAuth: row.requirePqAppAuth === 1,
       verifiedAt: row.verifiedAt,
