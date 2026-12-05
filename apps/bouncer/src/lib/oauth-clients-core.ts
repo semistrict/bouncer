@@ -1,5 +1,5 @@
 import type { TokenEndpointAuthMethod } from "@/do";
-import { normalizeRoleSlug } from "./policy";
+import { CLIENT_ASSERTION_TYPE } from "./client-assertion-core";
 
 export const ALLOWED_STATIC_GRANT_TYPES = new Set([
   "authorization_code",
@@ -48,7 +48,6 @@ const CIMD_DEFAULT_TTL_SEC = 300;
 const CIMD_MIN_TTL_SEC = 60;
 const CIMD_MAX_TTL_SEC = 3600;
 const MAX_CIMD_ISOLATE_ENTRIES = 200;
-const MAX_PRM_ISOLATE_ENTRIES = 200;
 
 export class OAuthClientError extends Error {
   constructor(
@@ -359,31 +358,7 @@ export interface ValidatedCimdDocument {
   expiresAt: number;
 }
 
-export interface VerifiedResourceBouncerPolicy {
-  configId: string | null;
-  orgs?: boolean;
-  waitlist?: boolean;
-  waitlistMode?: "bouncer" | "app";
-  defaultRole?: string;
-  multipleRoles?: boolean;
-  roles?: Record<string, string[]>;
-  requestName?: boolean;
-  requestUsername?: boolean;
-  minAge?: number | null;
-}
-
-export interface VerifiedProtectedResourceMetadata {
-  resource: string;
-  origin: string;
-  sourceUrl: string;
-  authorizationServers: string[];
-  scopesSupported: string[];
-  bouncer: VerifiedResourceBouncerPolicy | null;
-  expiresAt: number;
-}
-
 const cimdIsolateCache = new Map<string, ValidatedCimdDocument>();
-const prmIsolateCache = new Map<string, VerifiedProtectedResourceMetadata | null>();
 
 export function getCimdFromIsolate(clientId: string): ValidatedCimdDocument | null {
   const hit = cimdIsolateCache.get(clientId);
@@ -407,36 +382,8 @@ export function setCimdInIsolate(doc: ValidatedCimdDocument): void {
   cimdIsolateCache.set(doc.clientId, doc);
 }
 
-export function getPrmFromIsolate(
-  cacheKey: string,
-): { hit: true; value: VerifiedProtectedResourceMetadata | null } | { hit: false } {
-  if (!prmIsolateCache.has(cacheKey)) return { hit: false };
-  const val = prmIsolateCache.get(cacheKey) ?? null;
-  if (val && val.expiresAt <= Date.now()) {
-    prmIsolateCache.delete(cacheKey);
-    return { hit: false };
-  }
-  prmIsolateCache.delete(cacheKey);
-  prmIsolateCache.set(cacheKey, val);
-  return { hit: true, value: val };
-}
-
-export function setPrmInIsolate(
-  cacheKey: string,
-  value: VerifiedProtectedResourceMetadata | null,
-): void {
-  if (prmIsolateCache.has(cacheKey)) {
-    prmIsolateCache.delete(cacheKey);
-  } else if (prmIsolateCache.size >= MAX_PRM_ISOLATE_ENTRIES) {
-    const oldest = prmIsolateCache.keys().next().value;
-    if (oldest !== undefined) prmIsolateCache.delete(oldest);
-  }
-  prmIsolateCache.set(cacheKey, value);
-}
-
 export function clearCimdCacheForTests(): void {
   cimdIsolateCache.clear();
-  prmIsolateCache.clear();
 }
 
 export function parseCacheTtlSec(cacheControlHeader: string | null): {
@@ -558,143 +505,6 @@ export function validateCimdPayload(
   };
 }
 
-export function buildProtectedResourceMetadataUrls(resourceUri: string): string[] {
-  const normalized = normalizeResourceUri(resourceUri);
-  if (!normalized) return [];
-  const url = new URL(normalized);
-  if (url.protocol !== "https:") return [];
-  if (url.port && url.port !== "443") return [];
-  if (isBlockedSsrfHostname(url.hostname)) return [];
-
-  const urls: string[] = [];
-  const trimmedPath = url.pathname.replace(/^\/+|\/+$/g, "");
-  if (trimmedPath) {
-    urls.push(`${url.origin}/.well-known/oauth-protected-resource/${trimmedPath}`);
-  }
-  urls.push(`${url.origin}/.well-known/oauth-protected-resource`);
-  urls.push(`${url.origin}/.well-known/bouncer.json`);
-  return urls;
-}
-
-function parseRolesRecord(raw: unknown): Record<string, string[]> | undefined {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
-  const out: Record<string, string[]> = {};
-  for (const [role, perms] of Object.entries(raw as Record<string, unknown>)) {
-    const slug = normalizeRoleSlug(role);
-    if (!slug) continue;
-    if (Array.isArray(perms)) {
-      out[slug] = Array.from(
-        new Set(
-          perms
-            .filter((p): p is string => typeof p === "string")
-            .map((p) => p.trim())
-            .filter((p) => p.length > 0 && p.length <= 80),
-        ),
-      );
-    }
-  }
-  return out;
-}
-
-export function validateProtectedResourceMetadataPayload(params: {
-  resource: string;
-  sourceUrl: string;
-  expectedIssuer?: string;
-  rawJson: unknown;
-  expiresAt: number;
-}): VerifiedProtectedResourceMetadata | null {
-  if (!params.rawJson || typeof params.rawJson !== "object" || Array.isArray(params.rawJson)) {
-    return null;
-  }
-  const doc = params.rawJson as Record<string, unknown>;
-  const resourceUrl = new URL(params.resource);
-  const origin = resourceUrl.origin;
-
-  if (typeof doc.resource === "string" && doc.resource.trim()) {
-    const declared = normalizeResourceUri(doc.resource);
-    if (!declared || (declared !== params.resource && declared !== origin)) {
-      return null;
-    }
-  }
-
-  const authorizationServers = Array.isArray(doc.authorization_servers)
-    ? doc.authorization_servers
-        .filter((s): s is string => typeof s === "string")
-        .map((s) => s.trim().replace(/\/+$/, ""))
-        .filter(Boolean)
-    : [];
-
-  if (params.expectedIssuer && authorizationServers.length > 0) {
-    const normIssuer = params.expectedIssuer.replace(/\/+$/, "");
-    if (!authorizationServers.includes(normIssuer)) {
-      return null;
-    }
-  }
-
-  const scopesSupported = Array.isArray(doc.scopes_supported)
-    ? doc.scopes_supported
-        .filter((s): s is string => typeof s === "string")
-        .map((s) => s.trim())
-        .filter((s) => SCOPE_TOKEN_PATTERN.test(s))
-    : [];
-
-  const bouncerObj =
-    doc.bouncer && typeof doc.bouncer === "object" && !Array.isArray(doc.bouncer)
-      ? (doc.bouncer as Record<string, unknown>)
-      : params.sourceUrl.endsWith("/.well-known/bouncer.json")
-        ? doc
-        : null;
-
-  let bouncer: VerifiedResourceBouncerPolicy | null = null;
-  if (bouncerObj) {
-    const rawConfigId =
-      typeof bouncerObj.config_id === "string" &&
-      /^cfg_[a-zA-Z0-9_-]{8,64}$/.test(bouncerObj.config_id.trim())
-        ? bouncerObj.config_id.trim()
-        : null;
-    const minAge =
-      typeof bouncerObj.min_age === "number" &&
-      Number.isInteger(bouncerObj.min_age) &&
-      bouncerObj.min_age >= 1 &&
-      bouncerObj.min_age <= 120
-        ? bouncerObj.min_age
-        : undefined;
-
-    bouncer = {
-      configId: rawConfigId,
-      ...(typeof bouncerObj.orgs === "boolean" ? { orgs: bouncerObj.orgs } : {}),
-      ...(typeof bouncerObj.waitlist === "boolean" ? { waitlist: bouncerObj.waitlist } : {}),
-      ...(bouncerObj.waitlist_mode === "app" || bouncerObj.waitlist_mode === "bouncer"
-        ? { waitlistMode: bouncerObj.waitlist_mode }
-        : {}),
-      ...(typeof bouncerObj.default_role === "string" && bouncerObj.default_role.trim()
-        ? { defaultRole: normalizeRoleSlug(bouncerObj.default_role) }
-        : {}),
-      ...(typeof bouncerObj.multiple_roles === "boolean"
-        ? { multipleRoles: bouncerObj.multiple_roles }
-        : {}),
-      ...(bouncerObj.roles !== undefined ? { roles: parseRolesRecord(bouncerObj.roles) } : {}),
-      ...(typeof bouncerObj.request_name === "boolean"
-        ? { requestName: bouncerObj.request_name }
-        : {}),
-      ...(typeof bouncerObj.request_username === "boolean"
-        ? { requestUsername: bouncerObj.request_username }
-        : {}),
-      ...(minAge !== undefined ? { minAge } : {}),
-    };
-  }
-
-  return {
-    resource: params.resource,
-    origin,
-    sourceUrl: params.sourceUrl,
-    authorizationServers,
-    scopesSupported,
-    bouncer,
-    expiresAt: params.expiresAt,
-  };
-}
-
 export async function fetchClientMetadataDocumentCore(
   rawClientId: string,
   fetchImpl: typeof fetch,
@@ -773,114 +583,18 @@ export async function fetchClientMetadataDocumentCore(
   return { doc: validated, ttlSec, noStore };
 }
 
-export async function fetchProtectedResourceMetadataCore(
-  rawResource: string,
-  opts: { expectedIssuer?: string; fetchImpl: typeof fetch },
-): Promise<{ doc: VerifiedProtectedResourceMetadata | null; ttlSec: number; noStore: boolean }> {
-  const resource = normalizeResourceUri(rawResource);
-  if (!resource) return { doc: null, ttlSec: 0, noStore: true };
-
-  const candidateUrls = buildProtectedResourceMetadataUrls(resource);
-  if (candidateUrls.length === 0) return { doc: null, ttlSec: 0, noStore: true };
-
-  const cacheKey = `${opts.expectedIssuer ?? ""}|${resource}`;
-  const memHit = getPrmFromIsolate(cacheKey);
-  if (memHit.hit) {
-    return {
-      doc: memHit.value,
-      ttlSec: memHit.value
-        ? Math.max(0, Math.floor((memHit.value.expiresAt - Date.now()) / 1000))
-        : 60,
-      noStore: false,
-    };
-  }
-
-  for (const url of candidateUrls) {
-    let res: Response;
-    try {
-      res = await opts.fetchImpl(url, {
-        method: "GET",
-        headers: { Accept: "application/json" },
-        redirect: "manual",
-        signal: AbortSignal.timeout(CIMD_FETCH_TIMEOUT_MS),
-      });
-    } catch {
-      continue;
-    }
-
-    if (!res.ok || (res.status >= 300 && res.status < 400)) continue;
-    const ct = (res.headers.get("content-type") || "").toLowerCase();
-    if (ct && !ct.includes("json")) continue;
-
-    const rawText = await res.text();
-    if (rawText.length > MAX_CIMD_BYTES) continue;
-
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(rawText);
-    } catch {
-      continue;
-    }
-
-    const { ttlSec, noStore } = parseCacheTtlSec(res.headers.get("cache-control"));
-    const expiresAt = Date.now() + ttlSec * 1000;
-    const validated = validateProtectedResourceMetadataPayload({
-      resource,
-      sourceUrl: url,
-      expectedIssuer: opts.expectedIssuer,
-      rawJson: parsed,
-      expiresAt,
-    });
-    if (!validated) continue;
-
-    let finalDoc = validated;
-    if (!validated.bouncer && !url.endsWith("/.well-known/bouncer.json")) {
-      const bouncerUrl = `${new URL(resource).origin}/.well-known/bouncer.json`;
-      try {
-        const bRes = await opts.fetchImpl(bouncerUrl, {
-          method: "GET",
-          headers: { Accept: "application/json" },
-          redirect: "manual",
-          signal: AbortSignal.timeout(CIMD_FETCH_TIMEOUT_MS),
-        });
-        if (bRes.ok && bRes.status < 300) {
-          const bText = await bRes.text();
-          if (bText.length <= MAX_CIMD_BYTES) {
-            const bValidated = validateProtectedResourceMetadataPayload({
-              resource,
-              sourceUrl: bouncerUrl,
-              expectedIssuer: opts.expectedIssuer,
-              rawJson: JSON.parse(bText),
-              expiresAt,
-            });
-            if (bValidated?.bouncer) {
-              finalDoc = { ...validated, bouncer: bValidated.bouncer };
-            }
-          }
-        }
-      } catch {
-        // ignore optional bouncer.json failure
-      }
-    }
-
-    if (!noStore && ttlSec > 0) {
-      setPrmInIsolate(cacheKey, finalDoc);
-    }
-    return { doc: finalDoc, ttlSec, noStore };
-  }
-
-  setPrmInIsolate(cacheKey, null);
-  return { doc: null, ttlSec: 60, noStore: false };
-}
-
 // ---------------------------------------------------------------------------
 // Client Authentication Extraction (Basic & Post)
 // ---------------------------------------------------------------------------
 
+export type ExtractedAuthMethod = TokenEndpointAuthMethod | "private_key_jwt";
+
 export interface ExtractedClientAuth {
   clientId: string | null;
   clientSecret: string | null;
-  authMethod: TokenEndpointAuthMethod;
+  /** RFC 7523 JWT client assertion (`private_key_jwt`). */
+  clientAssertion: string | null;
+  authMethod: ExtractedAuthMethod;
 }
 
 function decodeFormComponent(raw: string): string {
@@ -891,6 +605,10 @@ function decodeFormComponent(raw: string): string {
   }
 }
 
+/**
+ * Extracts client authentication from a token-endpoint request: HTTP Basic, `client_secret`
+ * in the body, an RFC 7523 `client_assertion`, or none. At most one method may be used.
+ */
 export function extractClientAuth(
   request: Request,
   body: Record<string, string>,
@@ -917,6 +635,31 @@ export function extractClientAuth(
 
   const bodyClientId = body.client_id?.trim() || null;
   const bodyClientSecret = body.client_secret ?? null;
+  const assertionType = body.client_assertion_type?.trim() || null;
+  const assertion = body.client_assertion?.trim() || null;
+
+  if (assertionType || assertion) {
+    if (assertionType !== CLIENT_ASSERTION_TYPE || !assertion) {
+      throw new OAuthClientError(
+        "invalid_client",
+        `client_assertion requires client_assertion_type=${CLIENT_ASSERTION_TYPE}`,
+        401,
+      );
+    }
+    if (basicClientId || bodyClientSecret) {
+      throw new OAuthClientError(
+        "invalid_request",
+        "Use exactly one client authentication method",
+        400,
+      );
+    }
+    return {
+      clientId: bodyClientId,
+      clientSecret: null,
+      clientAssertion: assertion,
+      authMethod: "private_key_jwt",
+    };
+  }
 
   if (basicClientId && bodyClientSecret) {
     throw new OAuthClientError(
@@ -937,6 +680,7 @@ export function extractClientAuth(
     return {
       clientId: basicClientId,
       clientSecret: basicClientSecret,
+      clientAssertion: null,
       authMethod: "client_secret_basic",
     };
   }
@@ -944,12 +688,14 @@ export function extractClientAuth(
     return {
       clientId: bodyClientId,
       clientSecret: bodyClientSecret,
+      clientAssertion: null,
       authMethod: "client_secret_post",
     };
   }
   return {
     clientId: bodyClientId,
     clientSecret: null,
+    clientAssertion: null,
     authMethod: "none",
   };
 }

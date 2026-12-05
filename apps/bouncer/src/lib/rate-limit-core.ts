@@ -1,5 +1,5 @@
 export const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
-export const CONFIG_CREATE_WINDOW_MS = 60 * 60 * 1000; // 1 hour
+export const REGISTRATION_WINDOW_MS = 60 * 60 * 1000; // 1 hour
 
 export const RATE_LIMITS = {
   // Per-IP limits (15-minute windows)
@@ -12,13 +12,10 @@ export const RATE_LIMITS = {
   oauthTokenIp: { max: 180, windowMs: RATE_LIMIT_WINDOW_MS },
   oauthDeviceIp: { max: 60, windowMs: RATE_LIMIT_WINDOW_MS },
   oauthUserInfoIp: { max: 300, windowMs: RATE_LIMIT_WINDOW_MS },
+  managementApiIp: { max: 3000, windowMs: RATE_LIMIT_WINDOW_MS },
   oauthRevokeIp: { max: 120, windowMs: RATE_LIMIT_WINDOW_MS },
   oauthLogoutIp: { max: 120, windowMs: RATE_LIMIT_WINDOW_MS },
-  oauthRegisterIp: { max: 40, windowMs: CONFIG_CREATE_WINDOW_MS },
-
-  // Severe limits on creating NEW server-side configurations (1-hour windows)
-  configCreateIp: { max: 10, windowMs: CONFIG_CREATE_WINDOW_MS },
-  configCreateOrigin: { max: 20, windowMs: CONFIG_CREATE_WINDOW_MS },
+  oauthRegisterIp: { max: 40, windowMs: REGISTRATION_WINDOW_MS },
 
   // High but bounded per-redirect-URL and per-origin limits (15-minute windows)
   redirectUriAuthorize: { max: 600, windowMs: RATE_LIMIT_WINDOW_MS },

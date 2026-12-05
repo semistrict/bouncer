@@ -9,7 +9,7 @@ import {
   handleApiError,
   requireOrgAccess,
   sanitizeMetadataMap,
-  serializeOrgMember,
+  serializeOrgMembers,
   validateAndResolveRoleSlugs,
 } from "@/lib/orgs";
 
@@ -23,17 +23,7 @@ export const Route = createFileRoute("/api/v1/orgs/$orgId/members")({
           const ctx = await authenticateApiRequest(request);
           const { org, customRoles } = await requireOrgAccess(ctx, params.orgId);
           const members = await getOrgStub(org.id).listMembers();
-          const data = await Promise.all(
-            members.map((m) =>
-              serializeOrgMember(
-                ctx.signingKey,
-                ctx.app.origin,
-                m,
-                ctx.app.policyConfig.roles,
-                customRoles,
-              ),
-            ),
-          );
+          const data = await serializeOrgMembers(ctx, members, customRoles);
           return jsonResponse({ object: "list", data }, { headers: CORS_HEADERS });
         } catch (err) {
           return handleApiError(err, CORS_HEADERS);
@@ -63,7 +53,7 @@ export const Route = createFileRoute("/api/v1/orgs/$orgId/members")({
           }
 
           const roles = validateAndResolveRoleSlugs({
-            app: ctx.app,
+            policy: ctx.policy,
             customRoles,
             roleSlug: typeof body.role_slug === "string" ? body.role_slug : undefined,
             roleSlugs: Array.isArray(body.role_slugs)
@@ -98,13 +88,7 @@ export const Route = createFileRoute("/api/v1/orgs/$orgId/members")({
             customAttributes,
           });
 
-          const serialized = await serializeOrgMember(
-            ctx.signingKey,
-            ctx.app.origin,
-            membership,
-            ctx.app.policyConfig.roles,
-            customRoles,
-          );
+          const [serialized] = await serializeOrgMembers(ctx, [membership], customRoles);
           return jsonResponse(serialized, { status: 201, headers: CORS_HEADERS });
         } catch (err) {
           return handleApiError(err, CORS_HEADERS);

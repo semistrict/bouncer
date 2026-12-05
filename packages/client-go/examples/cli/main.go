@@ -1,3 +1,8 @@
+// Command cli signs in to a web app from the terminal as one of its native clients.
+//
+// The app at -origin must publish /.well-known/bouncer.json with "native_clients": true in its
+// policy. The CLI holds no key: it uses the app's origin as client_id and proves possession of
+// the login with PKCE (loopback) or the device code.
 package main
 
 import (
@@ -10,16 +15,12 @@ import (
 )
 
 func main() {
-	useDevice := flag.Bool("device", false, "Use headless Device Code Flow instead of localhost loopback")
+	origin := flag.String("origin", "https://cli-go.semistrict.com", "https origin of the web app this CLI belongs to")
+	useDevice := flag.Bool("device", false, "Use the Device Code Flow instead of a localhost loopback redirect")
 	flag.Parse()
 
-	origin := "http://127.0.0.1"
-	if *useDevice {
-		origin = "https://cli-go.semistrict.com"
-	}
-
 	client, err := bouncer.New(bouncer.Options{
-		Origin:        origin,
+		Origin:        *origin,
 		OfflineAccess: true,
 	})
 	if err != nil {
@@ -42,5 +43,6 @@ func main() {
 		log.Fatal(err)
 	}
 
-	fmt.Printf("Signed in: sub=%s role=%s has_refresh=%v\n", auth.User.Sub, auth.User.Role, auth.RefreshToken != "")
+	fmt.Printf("Signed in: sub=%s role=%s client_auth=%s has_refresh=%v\n",
+		auth.User.Sub, auth.User.Role, auth.Claims.ClientAuth, auth.RefreshToken != "")
 }

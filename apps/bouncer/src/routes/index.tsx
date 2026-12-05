@@ -294,16 +294,6 @@ function DashboardView({
                             <span>{app.name}</span>
                             {app.isSystemApp && <Badge variant="outline">System</Badge>}
                           </CardTitle>
-                          {app.accessMode === "waitlist" ? (
-                            <Badge variant="warning" className="shrink-0">
-                              <Clock className="size-3" />
-                              Waitlist
-                            </Badge>
-                          ) : (
-                            <Badge variant="success" className="shrink-0">
-                              Open
-                            </Badge>
-                          )}
                         </div>
                         <CardDescription className="font-mono text-xs break-all">
                           {app.origin}
@@ -321,11 +311,6 @@ function DashboardView({
                             </Badge>
                           )}
                         </div>
-                        {app.policyHash && (
-                          <div className="font-mono text-[11px] text-muted-foreground truncate">
-                            policy: {app.policyHash.slice(0, 12)}…
-                          </div>
-                        )}
                       </CardContent>
                     </Card>
                   </Link>

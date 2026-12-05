@@ -74,7 +74,6 @@ export const Route = createFileRoute("/oauth/token")({
               request,
               code: body.code,
               redirectUri: body.redirect_uri,
-              clientId: clientAuth.clientId,
               codeVerifier: body.code_verifier ?? null,
               resource: body.resource ?? null,
               clientAuth,
@@ -89,9 +88,7 @@ export const Route = createFileRoute("/oauth/token")({
             const tokens = await exchangeRefreshToken({
               request,
               refreshToken: body.refresh_token,
-              clientId: clientAuth.clientId,
               organizationId: body.organization_id ?? null,
-              configId: body.config_id ?? null,
               resource: body.resource ?? null,
               clientAuth,
             });

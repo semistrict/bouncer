@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { getPublicJwks } from "@/lib/db";
+import { getPublishedJwks } from "@/lib/issuer-keys";
 import { CORS_HEADERS, jsonResponse } from "@/lib/oidc";
 
 export const Route = createFileRoute("/.well-known/jwks.json")({
@@ -7,7 +7,7 @@ export const Route = createFileRoute("/.well-known/jwks.json")({
     handlers: {
       OPTIONS: async () => new Response(null, { status: 204, headers: CORS_HEADERS }),
       GET: async () => {
-        const jwks = await getPublicJwks();
+        const jwks = await getPublishedJwks();
         return jsonResponse(jwks, {
           headers: {
             ...CORS_HEADERS,

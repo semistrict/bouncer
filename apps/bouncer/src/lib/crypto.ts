@@ -119,6 +119,16 @@ export interface PublicJwk {
   pub: string;
 }
 
+/** Bouncer's FIPS 203 ML-KEM-768 encapsulation key (apps seal their policy to it). */
+export interface EncryptionJwk {
+  kty: "AKP";
+  alg: "ML-KEM-768";
+  use: "enc";
+  kid: string;
+  /** Base64url-encoded 1184-byte FIPS 203 ML-KEM-768 encapsulation key. */
+  pub: string;
+}
+
 export interface PrivateJwk extends PublicJwk {
   /** Base64url-encoded 32-byte FIPS 204 ML-DSA-65 seed (per IETF JOSE AKP). */
   priv: string;

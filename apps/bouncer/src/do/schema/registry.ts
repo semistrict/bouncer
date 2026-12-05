@@ -10,17 +10,29 @@ export const signingKeys = sqliteTable("signing_keys", {
   createdAt: integer("created_at").notNull(),
 });
 
+/**
+ * Bouncer's FIPS 203 ML-KEM-768 keys. Apps seal their policy to the active key; retired keys
+ * (`active = 0`) stay so policies sealed to them keep decrypting.
+ */
+export const encryptionKeys = sqliteTable("encryption_keys", {
+  kid: text("kid").primaryKey(),
+  /** Base64url 64-byte ML-KEM-768 seed (`d || z`). */
+  seed: text("seed").notNull(),
+  /** Base64url 1184-byte encapsulation key. */
+  publicKey: text("public_key").notNull(),
+  active: integer("active").notNull().default(1),
+  createdAt: integer("created_at").notNull(),
+});
+
 export const appsIndex = sqliteTable(
   "apps_index",
   {
     id: text("id").primaryKey(),
     origin: text("origin").notNull(),
+    // Legacy per-policy bucket marker: apps created before policies moved to bouncer.json may
+    // have several rows per origin. New rows always use "" (one app per origin).
     policyHash: text("policy_hash").notNull().default(""),
-    activeConfigId: text("active_config_id"),
-    adminHashes: text("admin_hashes").notNull().default("[]"),
-    policyJson: text("policy_json").notNull().default("{}"),
     name: text("name").notNull(),
-    accessMode: text("access_mode").notNull().default("open"),
     allowRememberMe: integer("allow_remember_me").notNull().default(1),
     ownerUserId: text("owner_user_id").notNull(),
     createdAt: integer("created_at").notNull(),
@@ -113,9 +125,6 @@ export const authCodes = sqliteTable(
     clientId: text("client_id").notNull(),
     appId: text("app_id").notNull(),
     orgId: text("org_id"),
-    policyHash: text("policy_hash").notNull().default(""),
-    configId: text("config_id"),
-    adminHash: text("admin_hash"),
     resource: text("resource"),
     userId: text("user_id").notNull(),
     redirectUri: text("redirect_uri").notNull(),
@@ -138,9 +147,6 @@ export const accessTokens = sqliteTable(
     clientId: text("client_id").notNull(),
     appId: text("app_id").notNull(),
     orgId: text("org_id"),
-    policyHash: text("policy_hash").notNull().default(""),
-    configId: text("config_id"),
-    adminHash: text("admin_hash"),
     resource: text("resource"),
     grantType: text("grant_type"),
     userId: text("user_id").notNull(),
@@ -160,12 +166,8 @@ export const deviceCodes = sqliteTable(
     clientId: text("client_id").notNull(),
     appId: text("app_id").notNull(),
     orgId: text("org_id"),
-    policyHash: text("policy_hash").notNull().default(""),
-    configId: text("config_id"),
-    adminHash: text("admin_hash"),
     resource: text("resource"),
     scope: text("scope").notNull(),
-    requestAdminHashesJson: text("request_admin_hashes_json").notNull().default("[]"),
     status: text("status").notNull().default("pending"),
     userId: text("user_id"),
     authTime: integer("auth_time"),
@@ -180,23 +182,6 @@ export const rateLimits = sqliteTable("rate_limits", {
   count: integer("count").notNull(),
   resetAt: integer("reset_at").notNull(),
 });
-
-/**
- * Server-stored client configurations pushed via `POST /oauth/config`.
- * Deduplicated by internal `contentHash` (origin + normalized config JSON) so
- * identical restarts reuse the same `cfg_...` ID without consuming creation rate limits.
- */
-export const appConfigs = sqliteTable(
-  "app_configs",
-  {
-    id: text("id").primaryKey(),
-    origin: text("origin").notNull(),
-    contentHash: text("content_hash").notNull().unique(),
-    configJson: text("config_json").notNull(),
-    createdAt: integer("created_at").notNull(),
-  },
-  (table) => [index("idx_app_configs_origin").on(table.origin)],
-);
 
 export const devOutbox = sqliteTable(
   "dev_outbox",
@@ -324,34 +309,4 @@ export const oauthClients = sqliteTable(
     index("idx_oauth_clients_org").on(table.orgId),
     index("idx_oauth_clients_type").on(table.registrationType),
   ],
-);
-
-/**
- * Post-quantum (FIPS 204 ML-DSA-65) verified origin claims & their `/.well-known/bouncer.json` keys.
- */
-export const originVerifications = sqliteTable(
-  "origin_verifications",
-  {
-    origin: text("origin").primaryKey(),
-    appId: text("app_id").notNull(),
-    keysJson: text("keys_json").notNull().default("[]"),
-    requirePqAppAuth: integer("require_pq_app_auth").notNull().default(0),
-    verifiedAt: integer("verified_at").notNull(),
-    updatedAt: integer("updated_at").notNull(),
-  },
-  (table) => [index("idx_origin_verifications_app").on(table.appId)],
-);
-
-/**
- * Single-use replay-protection nonces for ML-DSA-65 Bouncer-PQ request assertions.
- */
-export const pqAuthNonces = sqliteTable(
-  "pq_auth_nonces",
-  {
-    jtiHash: text("jti_hash").primaryKey(),
-    origin: text("origin").notNull(),
-    expiresAt: integer("expires_at").notNull(),
-    createdAt: integer("created_at").notNull(),
-  },
-  (table) => [index("idx_pq_nonces_expires").on(table.expiresAt)],
 );

@@ -22,7 +22,7 @@ export const Route = createFileRoute("/api/v1/orgs")({
       GET: async ({ request }) => {
         try {
           const ctx = await authenticateApiRequest(request);
-          if (ctx.authKind === "app_pq" || !ctx.user) {
+          if (!ctx.user) {
             const refs = await getAppStub(ctx.app.id).listOrgRefs();
             const orgs = (
               await Promise.all(refs.map((r) => getOrgStub(r.orgId).getConfig()))
@@ -39,7 +39,7 @@ export const Route = createFileRoute("/api/v1/orgs")({
             );
           }
 
-          const summaries = await listUserOrgsInApp(ctx.app, ctx.user.id, false);
+          const summaries = await listUserOrgsInApp(ctx.app, ctx.policy, ctx.user.id, false);
           return jsonResponse(
             {
               object: "list",
@@ -92,7 +92,7 @@ export const Route = createFileRoute("/api/v1/orgs")({
           if ((domains.length > 0 || autoJoinDomains) && !ctx.isAppAdmin) {
             throw new ApiError(
               "forbidden",
-              "Only verified app owners (Bouncer-PQ) or app admins can configure organization domains or auto_join_domains",
+              "Only the app itself or app admins can configure organization domains or auto_join_domains",
               403,
             );
           }
@@ -111,8 +111,8 @@ export const Route = createFileRoute("/api/v1/orgs")({
             createdAt: now,
           });
 
-          // If called with a user token, creator becomes active admin.
-          // If called via Bouncer-PQ app auth, optionally seed an initial admin_email if provided.
+          // Acting for a user (Bouncer-Act-Sub): the creator becomes the org's admin.
+          // As the app itself: optionally seed an initial admin by email.
           let membershipSummary: Record<string, unknown> | null = null;
           if (ctx.user) {
             const membership = await getOrgMembershipStub(

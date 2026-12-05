@@ -59,10 +59,11 @@ export const refreshTokens = sqliteTable(
     clientId: text("client_id").notNull(),
     appId: text("app_id").notNull(),
     orgId: text("org_id"),
-    policyHash: text("policy_hash").notNull().default(""),
-    configId: text("config_id"),
-    adminHash: text("admin_hash"),
     resource: text("resource"),
+    // 1 when issued to a public native client of an origin app (no client authentication).
+    publicClient: integer("public_client").notNull().default(0),
+    // 1 when the user consented to share their name with the app when this token was issued.
+    nameConsent: integer("name_consent").notNull().default(0),
     scope: text("scope").notNull(),
     expiresAt: integer("expires_at").notNull(),
     revokedAt: integer("revoked_at"),

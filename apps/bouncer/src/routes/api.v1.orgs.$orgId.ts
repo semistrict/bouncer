@@ -84,7 +84,7 @@ export const Route = createFileRoute("/api/v1/orgs/$orgId")({
             if (!ctx.isAppAdmin) {
               throw new ApiError(
                 "forbidden",
-                "Only verified app owners (Bouncer-PQ) or app admins can modify organization domains",
+                "Only the app itself or app admins can modify organization domains",
                 403,
               );
             }
@@ -99,7 +99,7 @@ export const Route = createFileRoute("/api/v1/orgs/$orgId")({
             if (!ctx.isAppAdmin) {
               throw new ApiError(
                 "forbidden",
-                "Only verified app owners (Bouncer-PQ) or app admins can modify auto_join_domains",
+                "Only the app itself or app admins can modify auto_join_domains",
                 403,
               );
             }

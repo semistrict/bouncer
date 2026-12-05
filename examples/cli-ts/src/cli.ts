@@ -91,7 +91,7 @@ async function loginLoopback(bouncer: BouncerClient): Promise<SavedSession> {
     });
   });
 
-  // Automatically verifies ML-DSA-65 signature + policy_hash
+  // PKCE only (no client assertion: a CLI cannot hold the app's key); verifies the ML-DSA-65 ID token.
   const auth = await bouncer.exchangeCode({ code, codeVerifier, redirectUri });
   return {
     sub: auth.user.sub,
@@ -129,12 +129,12 @@ async function main() {
   const doLogout = args.has("--logout");
   const doRefresh = args.has("--refresh");
 
+  // A native client of its parent web app: client_id is the app's https origin, and the app's
+  // /.well-known/bouncer.json policy must allow it (`nativeClients: true` in its BouncerClient).
+  // The policy (waitlist, admins, roles, ...) lives there, not in the CLI.
   const bouncer = new BouncerClient({
-    origin: useDevice ? "https://cli-example.semistrict.com" : "http://127.0.0.1",
+    origin: process.env.BOUNCER_APP_ORIGIN ?? "https://cli-example.semistrict.com",
     offlineAccess: true,
-    // Optional: enable waitlist & hashed admins directly in your CLI
-    // waitlist: true,
-    // admins: ["you@example.com"],
   });
 
   if (doLogout) {

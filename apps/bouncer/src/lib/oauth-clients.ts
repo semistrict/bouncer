@@ -15,15 +15,11 @@ import {
   OAuthClientError,
   STATIC_CLIENT_ID_PATTERN,
   type ValidatedCimdDocument,
-  type VerifiedProtectedResourceMetadata,
   assertSafeCimdUrl,
-  buildProtectedResourceMetadataUrls,
   clearCimdCacheForTests,
   extractClientAuth,
   fetchClientMetadataDocumentCore,
-  fetchProtectedResourceMetadataCore,
   getCimdFromIsolate,
-  getPrmFromIsolate,
   isBlockedSsrfHostname,
   isCimdClientId,
   isLoopbackHostname,
@@ -33,9 +29,7 @@ import {
   redirectUriMatchesRegistered,
   resourceMatchesAllowed,
   setCimdInIsolate,
-  setPrmInIsolate,
   validateCimdPayload,
-  validateProtectedResourceMetadataPayload,
 } from "./oauth-clients-core";
 import { sanitizeMetadataMap } from "./orgs";
 import { normalizeRoleSlug } from "./policy";
@@ -46,7 +40,6 @@ export {
   ALLOWED_TOKEN_AUTH_METHODS,
   OAuthClientError,
   assertSafeCimdUrl,
-  buildProtectedResourceMetadataUrls,
   clearCimdCacheForTests,
   extractClientAuth,
   isBlockedSsrfHostname,
@@ -58,14 +51,11 @@ export {
   redirectUriMatchesRegistered,
   resourceMatchesAllowed,
   validateCimdPayload,
-  validateProtectedResourceMetadataPayload,
   type ExtractedClientAuth,
   type ValidatedCimdDocument,
-  type VerifiedProtectedResourceMetadata,
 };
 
 const CIMD_KV_PREFIX = "cimd:v1:";
-const PRM_KV_PREFIX = "prm:v1:";
 
 export async function fetchClientMetadataDocument(
   rawClientId: string,
@@ -102,62 +92,6 @@ export async function fetchClientMetadataDocument(
   if (!noStore && ttlSec > 0 && kv && kvKey) {
     await kv.put(kvKey, JSON.stringify(doc), { expirationTtl: ttlSec }).catch(() => {});
   }
-  return doc;
-}
-
-export async function fetchProtectedResourceMetadata(
-  rawResource: string,
-  opts?: { expectedIssuer?: string; fetchImpl?: typeof fetch; useKvCache?: boolean },
-): Promise<VerifiedProtectedResourceMetadata | null> {
-  const resource = normalizeResourceUri(rawResource);
-  if (!resource) return null;
-  if (buildProtectedResourceMetadataUrls(resource).length === 0) return null;
-
-  const cacheKey = `${opts?.expectedIssuer ?? ""}|${resource}`;
-  const memHit = getPrmFromIsolate(cacheKey);
-  if (memHit.hit) return memHit.value;
-
-  const useKv = opts?.useKvCache ?? true;
-  let kv: KVNamespace | null = null;
-  let kvKey = "";
-  if (useKv) {
-    try {
-      kv = getEnv().CONFIG_KV ?? null;
-    } catch {
-      kv = null;
-    }
-    if (kv) {
-      kvKey = `${PRM_KV_PREFIX}${await sha256Base64Url(cacheKey)}`;
-      const cached = (await kv.get(kvKey, { type: "json" })) as
-        | { found: true; doc: VerifiedProtectedResourceMetadata }
-        | { found: false; expiresAt: number }
-        | null;
-      if (cached) {
-        if (cached.found && cached.doc.expiresAt > Date.now()) {
-          setPrmInIsolate(cacheKey, cached.doc);
-          return cached.doc;
-        }
-        if (!cached.found && cached.expiresAt > Date.now()) {
-          setPrmInIsolate(cacheKey, null);
-          return null;
-        }
-      }
-    }
-  }
-
-  const fetchImpl = opts?.fetchImpl ?? globalThis.fetch.bind(globalThis);
-  const { doc, ttlSec, noStore } = await fetchProtectedResourceMetadataCore(resource, {
-    expectedIssuer: opts?.expectedIssuer,
-    fetchImpl,
-  });
-
-  if (!noStore && ttlSec > 0 && kv && kvKey) {
-    const payload = doc
-      ? { found: true as const, doc }
-      : { found: false as const, expiresAt: Date.now() + ttlSec * 1000 };
-    await kv.put(kvKey, JSON.stringify(payload), { expirationTtl: ttlSec }).catch(() => {});
-  }
-
   return doc;
 }
 

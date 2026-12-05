@@ -144,6 +144,17 @@ only while the `kid` that signed the assertion is still published in `bouncer.js
 Cache it and fetch a new one shortly before it expires. The management API accepts nothing
 else: user access tokens are not accepted there.
 
+A call runs as the app (full control of the app's tenant) unless it names the user it acts
+for:
+
+```
+Bouncer-Act-Sub: <the user's pairwise sub for this app>
+```
+
+With that header the call runs with that user's permissions (their organizations, their org
+roles and permissions, "my orgs", the creator of an org becoming its admin). A `sub` Bouncer
+has never issued to this app is rejected with `403 invalid_act_sub`.
+
 ## Native clients (CLIs, desktop apps, device login)
 
 A binary cannot hold the app's private key, so it is a public client of its parent app. When

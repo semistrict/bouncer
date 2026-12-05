@@ -4,7 +4,8 @@ import {
   getSessionFromRequest,
   revokeSessionById,
 } from "@/lib/auth";
-import { getIssuer, getPublicJwks } from "@/lib/db";
+import { getIssuer } from "@/lib/db";
+import { getSigningJwks } from "@/lib/issuer-keys";
 import {
   LogoutValidationError,
   buildLogoutCorsHeaders,
@@ -33,7 +34,7 @@ async function handleLogout(request: Request): Promise<Response> {
 
     let idTokenHintAud: string | null = null;
     if (params.idTokenHint) {
-      const jwks = await getPublicJwks();
+      const jwks = await getSigningJwks();
       const verified = await verifyIdTokenHint(params.idTokenHint, jwks, issuer);
       idTokenHintAud = verified.aud;
     }

@@ -2,15 +2,9 @@ import { DurableObject } from "cloudflare:workers";
 import { eq } from "drizzle-orm";
 import { type DrizzleSqliteDODatabase, drizzle } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
-import {
-  type PolicyRoleConfig,
-  emailMatchesAdminHashes,
-  emailMatchesAllowedDomainHashes,
-} from "@/lib/policy";
 import migrations from "./migrations/app/migrations.js";
 import * as schema from "./schema/app";
 import {
-  type AccessDecision,
   type AppRecord,
   type MembershipRecord,
   type MembershipRole,
@@ -19,44 +13,11 @@ import {
   membershipDoKey,
 } from "./types";
 
-const DEFAULT_POLICY_CONFIG: PolicyRoleConfig = {
-  allowedDomainHashes: [],
-  waitlistMode: "bouncer",
-  orgs: false,
-  defaultRole: "member",
-  multipleRoles: false,
-  roles: {},
-};
-
-function parsePolicyConfig(raw: string | null | undefined): PolicyRoleConfig {
-  if (!raw) return DEFAULT_POLICY_CONFIG;
-  try {
-    const parsed = JSON.parse(raw) as Partial<PolicyRoleConfig>;
-    return {
-      allowedDomainHashes: Array.isArray(parsed.allowedDomainHashes)
-        ? parsed.allowedDomainHashes.filter((h): h is string => typeof h === "string")
-        : [],
-      waitlistMode: parsed.waitlistMode === "app" ? "app" : "bouncer",
-      orgs: Boolean(parsed.orgs),
-      defaultRole: parsed.defaultRole || "member",
-      multipleRoles: Boolean(parsed.multipleRoles),
-      roles: parsed.roles && typeof parsed.roles === "object" ? parsed.roles : {},
-    };
-  } catch {
-    return DEFAULT_POLICY_CONFIG;
-  }
-}
-
 function toAppRecord(row: typeof schema.appConfig.$inferSelect): AppRecord {
   return {
     id: row.id,
     origin: row.origin,
-    policyHash: row.policyHash,
-    activeConfigId: row.activeConfigId ?? null,
-    adminHashes: JSON.parse(row.adminHashes || "[]") as string[],
-    policyConfig: parsePolicyConfig(row.policyJson),
     name: row.name,
-    accessMode: row.accessMode === "waitlist" ? "waitlist" : "open",
     allowRememberMe: row.allowRememberMe === 1,
     ownerUserId: row.ownerUserId,
     createdAt: row.createdAt,
@@ -81,7 +42,7 @@ export interface AppOrgRefRecord {
 
 /**
  * Per-app Durable Object keyed by `appId`.
- * Stores app configuration, `memberRefs` pointers to MembershipDO,
+ * Stores the app record, `memberRefs` pointers to MembershipDO,
  * and `orgRefs` pointers to every OrgDO belonging to this app.
  */
 export class AppDO extends DurableObject<Env> {
@@ -95,47 +56,24 @@ export class AppDO extends DurableObject<Env> {
     });
   }
 
-  async init(input: {
-    id: string;
-    origin: string;
-    policyHash: string;
-    activeConfigId?: string | null;
-    adminHashes: string[];
-    policyConfig: PolicyRoleConfig;
-    name: string;
-    accessMode: "open" | "waitlist";
-    allowRememberMe: boolean;
-    ownerUserId: string;
-    createdAt: number;
-  }): Promise<AppRecord> {
+  async init(input: AppRecord): Promise<AppRecord> {
     const existing = this.db.select().from(schema.appConfig).limit(1).get();
     if (existing) {
       return toAppRecord(existing);
     }
-
     this.db
       .insert(schema.appConfig)
       .values({
         id: input.id,
         origin: input.origin,
-        policyHash: input.policyHash,
-        activeConfigId: input.activeConfigId ?? null,
-        adminHashes: JSON.stringify(input.adminHashes),
-        policyJson: JSON.stringify(input.policyConfig),
         name: input.name,
-        accessMode: input.accessMode,
         allowRememberMe: input.allowRememberMe ? 1 : 0,
         ownerUserId: input.ownerUserId,
         createdAt: input.createdAt,
-        updatedAt: input.createdAt,
+        updatedAt: input.updatedAt,
       })
       .run();
-
-    return {
-      ...input,
-      activeConfigId: input.activeConfigId ?? null,
-      updatedAt: input.createdAt,
-    };
+    return input;
   }
 
   async getConfig(): Promise<AppRecord | null> {
@@ -143,101 +81,23 @@ export class AppDO extends DurableObject<Env> {
     return row ? toAppRecord(row) : null;
   }
 
-  async updateConfig(input: { name: string; allowRememberMe: boolean }): Promise<AppRecord | null> {
+  async updateConfig(input: { allowRememberMe: boolean }): Promise<AppRecord | null> {
     const existing = this.db.select().from(schema.appConfig).limit(1).get();
     if (!existing) return null;
     const now = Date.now();
     this.db
       .update(schema.appConfig)
-      .set({
-        name: input.name,
-        allowRememberMe: input.allowRememberMe ? 1 : 0,
-        updatedAt: now,
-      })
+      .set({ allowRememberMe: input.allowRememberMe ? 1 : 0, updatedAt: now })
       .where(eq(schema.appConfig.id, existing.id))
       .run();
 
     await this.env.REGISTRY.getByName(REGISTRY_DO_NAME).updateAppIndex({
       appId: existing.id,
-      name: input.name,
       allowRememberMe: input.allowRememberMe,
       updatedAt: now,
     });
 
-    return {
-      ...toAppRecord(existing),
-      name: input.name,
-      allowRememberMe: input.allowRememberMe,
-      updatedAt: now,
-    };
-  }
-
-  async syncAdminHashes(adminHashes: string[]): Promise<AppRecord | null> {
-    const existing = this.db.select().from(schema.appConfig).limit(1).get();
-    if (!existing) return null;
-    const uniqueSorted = Array.from(new Set(adminHashes.filter(Boolean))).sort();
-    const now = Date.now();
-    this.db
-      .update(schema.appConfig)
-      .set({
-        adminHashes: JSON.stringify(uniqueSorted),
-        updatedAt: now,
-      })
-      .where(eq(schema.appConfig.id, existing.id))
-      .run();
-
-    await this.env.REGISTRY.getByName(REGISTRY_DO_NAME).updateAppAdminHashes({
-      appId: existing.id,
-      adminHashes: uniqueSorted,
-      updatedAt: now,
-    });
-
-    return {
-      ...toAppRecord(existing),
-      adminHashes: uniqueSorted,
-      updatedAt: now,
-    };
-  }
-
-  async syncActiveConfig(input: {
-    activeConfigId: string;
-    adminHashes: string[];
-    policyConfig: PolicyRoleConfig;
-    accessMode: "open" | "waitlist";
-  }): Promise<AppRecord | null> {
-    const existing = this.db.select().from(schema.appConfig).limit(1).get();
-    if (!existing) return null;
-    const uniqueSorted = Array.from(new Set(input.adminHashes.filter(Boolean))).sort();
-    const now = Date.now();
-    this.db
-      .update(schema.appConfig)
-      .set({
-        activeConfigId: input.activeConfigId,
-        adminHashes: JSON.stringify(uniqueSorted),
-        policyJson: JSON.stringify(input.policyConfig),
-        accessMode: input.accessMode,
-        updatedAt: now,
-      })
-      .where(eq(schema.appConfig.id, existing.id))
-      .run();
-
-    await this.env.REGISTRY.getByName(REGISTRY_DO_NAME).updateAppActiveConfigIndex({
-      appId: existing.id,
-      activeConfigId: input.activeConfigId,
-      adminHashes: uniqueSorted,
-      policyConfig: input.policyConfig,
-      accessMode: input.accessMode,
-      updatedAt: now,
-    });
-
-    return {
-      ...toAppRecord(existing),
-      activeConfigId: input.activeConfigId,
-      adminHashes: uniqueSorted,
-      policyConfig: input.policyConfig,
-      accessMode: input.accessMode,
-      updatedAt: now,
-    };
+    return { ...toAppRecord(existing), allowRememberMe: input.allowRememberMe, updatedAt: now };
   }
 
   async registerMemberRef(input: {
@@ -316,20 +176,8 @@ export class AppDO extends DurableObject<Env> {
     return { waitlistCount, approvedCount };
   }
 
-  async isPolicyAdmin(email: string, isSuperadmin: boolean): Promise<boolean> {
-    if (isSuperadmin) return true;
-    const cfg = await this.getConfig();
-    if (!cfg || cfg.adminHashes.length === 0) return false;
-    return emailMatchesAdminHashes(cfg.origin, email, cfg.adminHashes);
-  }
-
-  async getRoleForUser(email: string, isSuperadmin: boolean): Promise<MembershipRole> {
-    if (await this.isPolicyAdmin(email, isSuperadmin)) return "admin";
-    return this.getExplicitMemberRole(email, isSuperadmin);
-  }
-
-  async getExplicitMemberRole(email: string, isSuperadmin: boolean): Promise<MembershipRole> {
-    if (isSuperadmin) return "admin";
+  /** The membership-granted role: `admin` only for an approved member with the admin role. */
+  async getExplicitMemberRole(email: string): Promise<MembershipRole> {
     const cfg = await this.getConfig();
     if (!cfg) return "member";
     const key = membershipDoKey(cfg.id, email);
@@ -337,41 +185,34 @@ export class AppDO extends DurableObject<Env> {
     return mem?.status === "approved" && mem.role === "admin" ? "admin" : "member";
   }
 
-  async canUserManage(email: string, isSuperadmin: boolean): Promise<boolean> {
-    return (await this.getRoleForUser(email, isSuperadmin)) === "admin";
-  }
-
-  async evaluateAccess(input: {
-    userId: string;
-    email: string;
-    isSuperadmin: boolean;
-  }): Promise<AccessDecision> {
-    const cfg = await this.getConfig();
-    if (!cfg) {
-      throw new Error("App not initialized");
-    }
-    const [isPolicyAdmin, isDomainAllowed] = await Promise.all([
-      this.isPolicyAdmin(input.email, input.isSuperadmin),
-      emailMatchesAllowedDomainHashes(
-        cfg.origin,
-        input.email,
-        cfg.policyConfig.allowedDomainHashes,
-      ),
-    ]);
-    const key = membershipDoKey(cfg.id, input.email);
-    return this.env.MEMBERSHIP_DO.getByName(key).evaluateAccess({
-      appId: cfg.id,
-      email: input.email,
-      userId: input.userId,
-      accessMode: cfg.accessMode,
-      isPolicyAdmin,
-      isDomainAllowed,
-    });
-  }
-
   async findMemberById(memberId: string): Promise<MembershipRecord | null> {
     const members = await this.listMembers();
     return members.find((m) => m.id === memberId) ?? null;
+  }
+
+  // --- Pairwise subject index ---
+
+  /** Remembers which user each issued pairwise `sub` belongs to (idempotent). */
+  async recordSubjects(entries: Array<{ sub: string; userId: string }>): Promise<void> {
+    if (entries.length === 0) return;
+    const now = Date.now();
+    for (const entry of entries) {
+      this.db
+        .insert(schema.subjects)
+        .values({ sub: entry.sub, userId: entry.userId, createdAt: now })
+        .onConflictDoNothing()
+        .run();
+    }
+  }
+
+  async resolveSubject(sub: string): Promise<string | null> {
+    const row = this.db
+      .select({ userId: schema.subjects.userId })
+      .from(schema.subjects)
+      .where(eq(schema.subjects.sub, sub))
+      .limit(1)
+      .get();
+    return row?.userId ?? null;
   }
 
   // --- Organization Pointer Refs ---
@@ -438,6 +279,7 @@ export class AppDO extends DurableObject<Env> {
     );
     this.db.delete(schema.orgRefs).run();
     this.db.delete(schema.memberRefs).run();
+    this.db.delete(schema.subjects).run();
     this.db.delete(schema.appConfig).run();
   }
 }

@@ -3,12 +3,7 @@ import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 export const appConfig = sqliteTable("app_config", {
   id: text("id").primaryKey(),
   origin: text("origin").notNull(),
-  policyHash: text("policy_hash").notNull().default(""),
-  activeConfigId: text("active_config_id"),
-  adminHashes: text("admin_hashes").notNull().default("[]"),
-  policyJson: text("policy_json").notNull().default("{}"),
   name: text("name").notNull(),
-  accessMode: text("access_mode").notNull().default("open"),
   allowRememberMe: integer("allow_remember_me").notNull().default(1),
   ownerUserId: text("owner_user_id").notNull(),
   createdAt: integer("created_at").notNull(),
@@ -36,5 +31,15 @@ export const orgRefs = sqliteTable("org_refs", {
   slug: text("slug").notNull(),
   domainsJson: text("domains_json").notNull().default("[]"),
   autoJoinDomains: integer("auto_join_domains").notNull().default(0),
+  createdAt: integer("created_at").notNull(),
+});
+
+/**
+ * Reverse index of the pairwise `sub`s this app has been issued (`sub` → user id), so a
+ * management API call can act on behalf of a user named by `Bouncer-Act-Sub`.
+ */
+export const subjects = sqliteTable("subjects", {
+  sub: text("sub").primaryKey(),
+  userId: text("user_id").notNull(),
   createdAt: integer("created_at").notNull(),
 });

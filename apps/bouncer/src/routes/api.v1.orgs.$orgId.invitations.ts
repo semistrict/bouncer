@@ -60,7 +60,7 @@ export const Route = createFileRoute("/api/v1/orgs/$orgId/invitations")({
           }
 
           const roleSlugs = validateAndResolveRoleSlugs({
-            app: ctx.app,
+            policy: ctx.policy,
             customRoles,
             roleSlug: typeof body.role_slug === "string" ? body.role_slug : undefined,
             roleSlugs: Array.isArray(body.role_slugs)

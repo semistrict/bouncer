@@ -1,6 +1,5 @@
 import { env as cfEnv } from "cloudflare:workers";
 import {
-  type AppConfigRecord,
   type AppRecord,
   REGISTRY_DO_NAME,
   type SigningKeyRecord,
@@ -8,14 +7,6 @@ import {
   orgMembershipDoKey,
   usernameClaimDoKey,
 } from "@/do";
-import type { PublicJwk } from "./crypto";
-import {
-  type ComputedPolicy,
-  computePolicy,
-  extractPolicyRoleConfig,
-  hashAdminEmail,
-  hashAllowedDomain,
-} from "./policy";
 
 export type { AppRecord, SigningKeyRecord };
 
@@ -78,14 +69,6 @@ export function isSuperadminEmail(email: string | null | undefined): boolean {
   return email.trim().toLowerCase() === getSuperadminEmail();
 }
 
-export async function ensureSigningKey(): Promise<SigningKeyRecord> {
-  return getRegistryStub().ensureSigningKey();
-}
-
-export async function getPublicJwks(): Promise<{ keys: PublicJwk[] }> {
-  return getRegistryStub().getPublicJwks();
-}
-
 export async function checkRateLimit(
   key: string,
   maxCount: number,
@@ -114,14 +97,10 @@ export async function ensureBouncerSelfApp(issuer: string): Promise<AppRecord> {
   }
 
   const superadmin = await ensureSuperadminUser();
-  const app = await registry.ensureApp({
+  const app = await registry.ensureAppWithId({
     id: BOUNCER_SELF_APP_ID,
     origin: issuer,
-    policyHash: "",
-    adminHashes: [],
     name: "Bouncer",
-    accessMode: "waitlist",
-    allowRememberMe: true,
     ownerUserId: superadmin.id,
   });
 
@@ -135,86 +114,4 @@ export async function ensureBouncerSelfApp(issuer: string): Promise<AppRecord> {
   });
 
   return app;
-}
-
-/**
- * Ensures an isolated (origin, policy_hash) bucket exists in RegistryDO + AppDO.
- * Because policy_hash commits to { waitlist, admin_hashes }, an attacker cannot
- * tamper with waitlist/admins to access another policy bucket's waitlist.
- */
-export async function ensureOriginPolicyApp(
-  origin: string,
-  computed?: ComputedPolicy,
-): Promise<AppRecord> {
-  const pol = computed ?? (await computePolicy({ waitlist: false, adminHashes: [] }));
-  const superadmin = await ensureSuperadminUser();
-  const hostname = new URL(origin).hostname;
-
-  return getRegistryStub().ensureApp({
-    origin,
-    policyHash: pol.policyHash,
-    adminHashes: pol.policy.admin_hashes,
-    policyConfig: extractPolicyRoleConfig(pol.policy),
-    name: hostname,
-    accessMode: pol.policy.waitlist ? "waitlist" : "open",
-    allowRememberMe: true,
-    ownerUserId: superadmin.id,
-  });
-}
-
-/**
- * Ensures the single stable AppDO for an `origin` when using server-side `config_id`.
- * Uses `policyHash = ""` so updating `config_id` (adding/removing admins, domains, or roles)
- * never splits the app bucket or orphans waitlists/orgs.
- */
-export async function ensureOriginConfigApp(cfgRec: AppConfigRecord): Promise<AppRecord> {
-  const superadmin = await ensureSuperadminUser();
-  const hostname = new URL(cfgRec.origin).hostname;
-  const [adminHashes, allowedDomainHashes] = await Promise.all([
-    Promise.all(cfgRec.config.admins.map((e) => hashAdminEmail(cfgRec.origin, e))),
-    Promise.all(cfgRec.config.allowedDomains.map((d) => hashAllowedDomain(cfgRec.origin, d))),
-  ]);
-
-  return getRegistryStub().ensureApp({
-    origin: cfgRec.origin,
-    policyHash: "",
-    activeConfigId: cfgRec.id,
-    adminHashes: Array.from(new Set(adminHashes)).sort(),
-    policyConfig: {
-      allowedDomainHashes: Array.from(new Set(allowedDomainHashes)).sort(),
-      waitlistMode: cfgRec.config.waitlistMode,
-      orgs: cfgRec.config.orgs,
-      defaultRole: cfgRec.config.defaultRole,
-      multipleRoles: cfgRec.config.multipleRoles,
-      roles: cfgRec.config.roles,
-    },
-    name: hostname,
-    accessMode: cfgRec.config.waitlist ? "waitlist" : "open",
-    allowRememberMe: true,
-    ownerUserId: superadmin.id,
-  });
-}
-
-/**
- * Resolves the canonical AppDO for an RFC 8707 resource origin (e.g. `https://flamingo.semistrict.com`),
- * preferring an existing config-backed app (`policyHash = ""`) or creating a default open app so
- * orgs, waitlist, roles, and pairwise `sub` are shared seamlessly with web OIDC logins.
- */
-export async function ensureResourceApp(resourceOrigin: string): Promise<AppRecord> {
-  const registry = getRegistryStub();
-  const existing = await registry.findPreferredAppByOrigin(resourceOrigin);
-  if (existing) {
-    return existing;
-  }
-  const superadmin = await ensureSuperadminUser();
-  const hostname = new URL(resourceOrigin).hostname;
-  return registry.ensureApp({
-    origin: resourceOrigin,
-    policyHash: "",
-    adminHashes: [],
-    name: hostname,
-    accessMode: "open",
-    allowRememberMe: true,
-    ownerUserId: superadmin.id,
-  });
 }

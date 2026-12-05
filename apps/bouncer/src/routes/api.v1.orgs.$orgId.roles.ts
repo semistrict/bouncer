@@ -20,7 +20,7 @@ export const Route = createFileRoute("/api/v1/orgs/$orgId/roles")({
           const ctx = await authenticateApiRequest(request);
           const { org } = await requireOrgAccess(ctx, params.orgId);
           const customRoles = await getOrgStub(org.id).listCustomRoles();
-          return jsonResponse(buildAllOrgRolesList(ctx.app, customRoles), {
+          return jsonResponse(buildAllOrgRolesList(ctx.policy, customRoles), {
             headers: CORS_HEADERS,
           });
         } catch (err) {

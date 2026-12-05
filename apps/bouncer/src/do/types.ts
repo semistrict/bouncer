@@ -1,6 +1,5 @@
 import type { PrivateJwk, PublicJwk } from "@/lib/crypto";
 import type { LoginTransferStatus } from "@/lib/login-transfer-core";
-import type { PolicyRoleConfig } from "@/lib/policy";
 
 export const REGISTRY_DO_NAME = "global";
 
@@ -23,41 +22,29 @@ export interface SigningKeyRecord {
   pairwiseSecret: string;
 }
 
+export interface EncryptionKeyRecord {
+  kid: string;
+  /** Base64url 64-byte ML-KEM-768 seed (`d || z`). */
+  seed: string;
+  /** Base64url 1184-byte ML-KEM-768 encapsulation key. */
+  publicKey: string;
+  active: boolean;
+  createdAt: number;
+}
+
+/**
+ * An app: one per origin. Its policy is not stored here; it comes from the origin's
+ * `/.well-known/bouncer.json` (see `lib/app-manifest.ts`).
+ */
 export interface AppRecord {
   id: string;
   origin: string;
-  policyHash: string;
-  activeConfigId: string | null;
-  adminHashes: string[];
-  policyConfig: PolicyRoleConfig;
+  /** Stored display name (the hostname when created); the policy's `name` takes precedence. */
   name: string;
-  accessMode: "open" | "waitlist";
   allowRememberMe: boolean;
   ownerUserId: string;
   createdAt: number;
   updatedAt: number;
-}
-
-export interface StoredAppConfigPayload {
-  waitlist: boolean;
-  waitlistMode: "bouncer" | "app";
-  admins: string[];
-  allowedDomains: string[];
-  orgs: boolean;
-  defaultRole: string;
-  multipleRoles: boolean;
-  roles: Record<string, string[]>;
-  requestName?: boolean;
-  requestUsername?: boolean;
-  minAge?: number | null;
-}
-
-export interface AppConfigRecord {
-  id: string;
-  origin: string;
-  contentHash: string;
-  config: StoredAppConfigPayload;
-  createdAt: number;
 }
 
 export interface UserProfileRecord {
@@ -166,10 +153,11 @@ export interface RefreshTokenRecord {
   clientId: string;
   appId: string;
   orgId: string | null;
-  policyHash: string;
-  configId: string | null;
-  adminHash: string | null;
   resource?: string | null;
+  /** Issued to a public native client of an origin app (refresh needs no client authentication). */
+  publicClient: boolean;
+  /** The user consented to share their name with the app when this token was issued. */
+  nameConsent: boolean;
   scope: string;
   expiresAt: number;
   createdAt: number;
@@ -195,9 +183,6 @@ export interface AuthCodeRecord {
   clientId: string;
   appId: string;
   orgId: string | null;
-  policyHash: string;
-  configId: string | null;
-  adminHash: string | null;
   resource?: string | null;
   userId: string;
   redirectUri: string;
@@ -216,9 +201,6 @@ export interface AccessTokenRecord {
   clientId: string;
   appId: string;
   orgId: string | null;
-  policyHash: string;
-  configId: string | null;
-  adminHash: string | null;
   resource?: string | null;
   grantType?: string | null;
   userId: string;
@@ -234,11 +216,7 @@ export interface DeviceCodeRecord {
   clientId: string;
   appId: string;
   orgId: string | null;
-  policyHash: string;
-  configId: string | null;
-  adminHash: string | null;
   resource?: string | null;
-  requestAdminHashes: string[];
   scope: string;
   status: string;
   userId: string | null;
@@ -251,20 +229,11 @@ export type OAuthClientRegistrationType = "dynamic" | "static";
 export type OAuthClientType = "public" | "confidential";
 export type TokenEndpointAuthMethod = "none" | "client_secret_basic" | "client_secret_post";
 
-export interface PqOriginPublicKeyRecord {
+export interface AppPublicKeyRecord {
   kid: string;
   alg: "ML-DSA-65";
+  /** Base64url 1952-byte FIPS 204 ML-DSA-65 public key. */
   public_key: string;
-  pk_sha256: string;
-}
-
-export interface OriginVerificationRecord {
-  origin: string;
-  appId: string;
-  keys: PqOriginPublicKeyRecord[];
-  requirePqAppAuth: boolean;
-  verifiedAt: number;
-  updatedAt: number;
 }
 
 export interface OAuthClientRecord {

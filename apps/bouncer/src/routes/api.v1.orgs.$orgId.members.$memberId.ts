@@ -8,7 +8,7 @@ import {
   handleApiError,
   requireOrgAccess,
   sanitizeMetadataMap,
-  serializeOrgMember,
+  serializeOrgMembers,
   validateAndResolveRoleSlugs,
 } from "@/lib/orgs";
 
@@ -41,7 +41,7 @@ export const Route = createFileRoute("/api/v1/orgs/$orgId/members/$memberId")({
           let nextRoles: string[] | undefined;
           if (body.role_slug !== undefined || body.role_slugs !== undefined) {
             nextRoles = validateAndResolveRoleSlugs({
-              app: ctx.app,
+              policy: ctx.policy,
               customRoles,
               roleSlug: typeof body.role_slug === "string" ? body.role_slug : undefined,
               roleSlugs: Array.isArray(body.role_slugs)
@@ -87,13 +87,7 @@ export const Route = createFileRoute("/api/v1/orgs/$orgId/members/$memberId")({
             throw new ApiError("not_found", "Organization membership not found", 404);
           }
 
-          const serialized = await serializeOrgMember(
-            ctx.signingKey,
-            ctx.app.origin,
-            updated,
-            ctx.app.policyConfig.roles,
-            customRoles,
-          );
+          const [serialized] = await serializeOrgMembers(ctx, [updated], customRoles);
           return jsonResponse(serialized, { headers: CORS_HEADERS });
         } catch (err) {
           return handleApiError(err, CORS_HEADERS);

@@ -70,7 +70,6 @@ function AppDetailPage() {
     "all",
   );
 
-  const [name, setName] = useState("");
   const [allowRememberMe, setAllowRememberMe] = useState(true);
 
   // Static OAuth Client creation state
@@ -98,7 +97,6 @@ function AppDetailPage() {
   const app = detailQuery.data?.app;
   useEffect(() => {
     if (app) {
-      setName(app.name);
       setAllowRememberMe(app.allowRememberMe);
     }
   }, [app]);
@@ -152,7 +150,6 @@ function AppDetailPage() {
       updateAppFn({
         data: {
           appId,
-          name,
           allowRememberMe,
         },
       }),
@@ -320,7 +317,6 @@ function AppDetailPage() {
             </div>
             <p className="text-xs font-mono text-muted-foreground break-all">
               {app!.origin}
-              {app!.policyHash ? ` · policy ${app!.policyHash.slice(0, 14)}…` : ""}
             </p>
           </div>
         </div>
@@ -897,8 +893,8 @@ function AppDetailPage() {
               <CardHeader>
                 <CardTitle className="text-base">Display &amp; Policy</CardTitle>
                 <CardDescription>
-                  Waitlist mode and admin emails are cryptographically committed by the client on
-                  each sign-in request.
+                  The app's name, waitlist, admins and roles come from the policy in its
+                  /.well-known/bouncer.json.
                 </CardDescription>
               </CardHeader>
               <CardContent>
@@ -909,16 +905,6 @@ function AppDetailPage() {
                     updateMutation.mutate();
                   }}
                 >
-                  <div className="space-y-1.5">
-                    <Label htmlFor="edit-name">Display label</Label>
-                    <Input
-                      id="edit-name"
-                      value={name}
-                      onChange={(e) => setName(e.target.value)}
-                      required
-                    />
-                  </div>
-
                   <div className="flex items-center justify-between rounded-md border-2 border-border p-3">
                     <div className="space-y-0.5 pr-4">
                       <Label htmlFor="edit-remember" className="cursor-pointer">
@@ -956,7 +942,7 @@ function AppDetailPage() {
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <div>
                         <div className="text-sm font-medium text-red-700 dark:text-red-400">
-                          Remove origin bucket
+                          Remove app
                         </div>
                         <div className="text-xs text-muted-foreground">
                           Deletes this origin&apos;s waitlist and revokes active tokens.

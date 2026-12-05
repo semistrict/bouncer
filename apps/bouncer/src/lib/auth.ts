@@ -12,6 +12,7 @@ import {
   isSuperadminEmail,
 } from "./db";
 import { sendMagicLinkEmail } from "./email";
+import { isValidEmail, normalizeEmail } from "./email-address";
 import {
   RATE_LIMITS,
   enforceIpRateLimit,
@@ -61,14 +62,7 @@ export interface SessionWithUser {
   user: AuthUser;
 }
 
-export function normalizeEmail(email: string): string {
-  return email.trim().toLowerCase();
-}
-
-export function isValidEmail(email: string): boolean {
-  const normalized = normalizeEmail(email);
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized) && normalized.length <= 254;
-}
+export { isValidEmail, normalizeEmail };
 
 /**
  * Only allow relative internal paths for returnTo to prevent open redirects.

@@ -1,9 +1,11 @@
+// Package bouncer is the Go SDK for Bouncer. It implements the app protocol in
+// docs/app-protocol.md: an app is its https origin, publishes /.well-known/bouncer.json
+// (its ML-DSA-65 public keys and its policy sealed to Bouncer), and authenticates token
+// requests with RFC 7523 client assertions.
 package bouncer
 
 import (
-	"bytes"
 	"context"
-	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -14,18 +16,23 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"slices"
-	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
 	DefaultIssuer = "https://bouncer.semistrict.com"
 	PQAlg         = "ML-DSA-65"
-	PQAuthScheme  = "Bouncer-PQ"
-	PQSeedPrefix  = "bqs_"
+
+	// clockSkew is the leeway applied to every time-based token check (exp, iat, auth_time).
+	clockSkew = 60 * time.Second
+
+	maxPolicyNameLen       = 80
+	maxPolicyAdmins        = 50
+	maxPolicyAllowedDomain = 50
 )
 
 type Error struct {
@@ -41,156 +48,47 @@ func (e *Error) Error() string {
 	return fmt.Sprintf("bouncer (%s)", e.Code)
 }
 
+// Options configures a Client.
+//
+// With OriginKey set the client is the web app for Origin: a confidential client that serves
+// /.well-known/bouncer.json (WellKnownHandler), signs a client assertion on every token request
+// and can call the management API. Without OriginKey it is a native public client of Origin
+// (CLI, desktop app): loopback or device login only, PKCE without an assertion, and only when
+// the web app's policy sets NativeClients.
 type Options struct {
-	Origin         string
-	RedirectURI    string
-	Waitlist       bool
-	Admins         []string
-	AllowedDomains []string
-	// WaitlistMode: "bouncer" (default, Bouncer shows waitlist UI) or "app" (returns waitlisted user to app).
+	// Origin is the app's https origin (https://<host>, port 443) and its OAuth client_id.
+	// http://localhost[:port] and http://127.0.0.1[:port] are accepted for Bouncer's dev mode.
+	Origin      string
+	RedirectURI string
+	// Issuer defaults to DefaultIssuer.
+	Issuer        string
+	HTTPClient    *http.Client
+	JWKSCacheTTL  time.Duration
+	OfflineAccess bool
+	// OriginKey is the web app's signing key. Leave nil in native clients.
+	OriginKey *OriginKey
+
+	// Policy, published sealed in bouncer.json. Only the web app's policy takes effect; it is
+	// ignored in native clients.
+
+	// Name is shown on Bouncer's sign-in screens (at most 80 characters). Defaults to the hostname.
+	Name     string
+	Waitlist bool
+	// WaitlistMode: "bouncer" (default, Bouncer shows its waitlist page) or "app" (the user returns
+	// to the app with waitlisted: true).
 	WaitlistMode    string
+	Admins          []string
+	AllowedDomains  []string
 	Orgs            bool
 	DefaultRole     string
 	MultipleRoles   bool
 	Roles           map[string][]string
 	RequestName     bool
 	RequestUsername bool
-	MinAge          int
-	OfflineAccess   bool
-	// Issuer defaults to https://bouncer.semistrict.com
-	Issuer       string
-	HTTPClient   *http.Client
-	JWKSCacheTTL time.Duration
-	// OriginKey enables Post-Quantum ML-DSA-65 (`Bouncer-PQ`) origin verification and headless management API calls.
-	OriginKey *OriginKeyConfig
-}
-
-// OriginKeyConfig configures a Post-Quantum NIST FIPS 204 ML-DSA-65 keypair for authenticating
-// headless management requests (`Authorization: Bouncer-PQ <jws>`) and claiming an origin.
-type OriginKeyConfig struct {
-	Kid              string
-	Seed             string
-	RequirePQAppAuth bool
-}
-
-// WellKnownPQKey is a public key entry published in `/.well-known/bouncer.json`.
-type WellKnownPQKey struct {
-	Kid       string `json:"kid"`
-	Alg       string `json:"alg"`
-	Use       string `json:"use"`
-	PublicKey string `json:"public_key"`
-}
-
-// OriginKeyPair holds a generated Post-Quantum ML-DSA-65 origin keypair and publication helpers.
-type OriginKeyPair struct {
-	Alg             string
-	Kid             string
-	Seed            string
-	PublicKey       string
-	PublicKeySHA256 string
-	WellKnownKey    WellKnownPQKey
-}
-
-// OriginVerificationResult is returned by `POST /api/v1/origin/verify`.
-type OriginVerificationResult struct {
-	Verified         bool   `json:"verified"`
-	Origin           string `json:"origin"`
-	AppID            string `json:"app_id"`
-	Algorithm        string `json:"algorithm"`
-	RequirePQAppAuth bool   `json:"require_pq_app_auth"`
-	VerifiedAt       int64  `json:"verified_at"`
-	Keys             []struct {
-		Kid      string `json:"kid"`
-		Alg      string `json:"alg"`
-		PkSHA256 string `json:"pk_sha256"`
-	} `json:"keys"`
-}
-
-// AccessTokenClaims holds verified claims from a Post-Quantum ML-DSA-65 `at+jwt` access token.
-type AccessTokenClaims struct {
-	Iss               string   `json:"iss"`
-	Sub               string   `json:"sub"`
-	Aud               any      `json:"aud"`
-	ClientID          string   `json:"client_id"`
-	Scope             string   `json:"scope"`
-	Exp               int64    `json:"exp"`
-	Iat               int64    `json:"iat"`
-	Jti               string   `json:"jti,omitempty"`
-	ActorType         string   `json:"actor_type,omitempty"`
-	Role              string   `json:"role,omitempty"`
-	Roles             []string `json:"roles,omitempty"`
-	Permissions       []string `json:"permissions,omitempty"`
-	Waitlisted        bool     `json:"waitlisted,omitempty"`
-	OrgID             string   `json:"org_id,omitempty"`
-	OrgName           string   `json:"org_name,omitempty"`
-	GivenName         string   `json:"given_name,omitempty"`
-	FamilyName        string   `json:"family_name,omitempty"`
-	Name              string   `json:"name,omitempty"`
-	PreferredUsername string   `json:"preferred_username,omitempty"`
-	AgentName         string   `json:"agent_name,omitempty"`
-	AgentKind         string   `json:"agent_kind,omitempty"`
-	PolicyHash        string   `json:"policy_hash,omitempty"`
-	ConfigID          string   `json:"config_id,omitempty"`
-	// AdminHash is present when the user is an admin in the config the token was issued under.
-	// Whoever starts a login chooses that config, so trust Role only after ExpectedConfigID, and
-	// AdminHash only after ExpectedConfigID or ExpectedAdminHashes.
-	AdminHash string `json:"admin_hash,omitempty"`
-}
-
-type VerifyAccessTokenOptions struct {
-	Audience       []string
-	Resource       string
-	RequiredScopes []string
-	// ExpectedConfigID is your own config_id; the token's config_id must equal it. Use it before
-	// trusting Role or Permissions on user tokens.
-	ExpectedConfigID string
-	// ExpectedAdminHashes are your admins' hashes (HashAdminEmail); a present admin_hash must be
-	// one of them. A token without admin_hash still passes, so this does not bind Role: to treat a
-	// user as a listed admin, also require AdminHash != "".
-	ExpectedAdminHashes []string
-}
-
-type PolicyOptions struct {
-	Origin         string
-	Waitlist       bool
-	Admins         []string
-	AllowedDomains []string
-	WaitlistMode   string
-	Orgs           bool
-	DefaultRole    string
-	MultipleRoles  bool
-	Roles          map[string][]string
-}
-
-type Policy struct {
-	V                   int                 `json:"v"`
-	Waitlist            bool                `json:"waitlist"`
-	AdminHashes         []string            `json:"admin_hashes"`
-	AllowedDomainHashes []string            `json:"allowed_domain_hashes,omitempty"`
-	WaitlistMode        string              `json:"waitlist_mode,omitempty"`
-	Orgs                bool                `json:"orgs,omitempty"`
-	DefaultRole         string              `json:"default_role,omitempty"`
-	MultipleRoles       bool                `json:"multiple_roles,omitempty"`
-	Roles               map[string][]string `json:"roles,omitempty"`
-}
-
-type PolicyCommitment struct {
-	V                   int                 `json:"v"`
-	Waitlist            bool                `json:"waitlist"`
-	AllowedDomainHashes []string            `json:"allowed_domain_hashes,omitempty"`
-	WaitlistMode        string              `json:"waitlist_mode,omitempty"`
-	Orgs                bool                `json:"orgs,omitempty"`
-	DefaultRole         string              `json:"default_role,omitempty"`
-	MultipleRoles       bool                `json:"multiple_roles,omitempty"`
-	Roles               map[string][]string `json:"roles,omitempty"`
-}
-
-type ComputedPolicy struct {
-	Policy         Policy
-	CanonicalJSON  string
-	CommitmentJSON string
-	Encoded        string
-	PolicyHash     string
+	// MinAge (1–120) makes Bouncer verify the user's age privately; 0 disables it.
+	MinAge int
+	// NativeClients allows public native clients (loopback and device login) for this origin.
+	NativeClients bool
 }
 
 type User struct {
@@ -210,31 +108,6 @@ type User struct {
 	MinAgeVerified int      `json:"min_age_verified,omitempty"`
 }
 
-type IDTokenClaims struct {
-	Iss               string   `json:"iss"`
-	Sub               string   `json:"sub"`
-	Aud               any      `json:"aud"`
-	Exp               int64    `json:"exp"`
-	Iat               int64    `json:"iat"`
-	AuthTime          int64    `json:"auth_time,omitempty"`
-	Nonce             string   `json:"nonce,omitempty"`
-	Role              string   `json:"role"`
-	Roles             []string `json:"roles,omitempty"`
-	Permissions       []string `json:"permissions,omitempty"`
-	Waitlisted        bool     `json:"waitlisted,omitempty"`
-	OrgID             string   `json:"org_id,omitempty"`
-	OrgName           string   `json:"org_name,omitempty"`
-	GivenName         string   `json:"given_name,omitempty"`
-	FamilyName        string   `json:"family_name,omitempty"`
-	Name              string   `json:"name,omitempty"`
-	PreferredUsername string   `json:"preferred_username,omitempty"`
-	AgeVerified       bool     `json:"age_verified,omitempty"`
-	MinAgeVerified    int      `json:"min_age_verified,omitempty"`
-	ConfigID          string   `json:"config_id,omitempty"`
-	PolicyHash        string   `json:"policy_hash,omitempty"`
-	AdminHash         string   `json:"admin_hash,omitempty"`
-}
-
 type AuthResult struct {
 	User         User
 	Claims       IDTokenClaims
@@ -250,17 +123,28 @@ type AuthorizationURLResult struct {
 	State         string
 	CodeVerifier  string
 	CodeChallenge string
-	ConfigID      string
 }
 
 type AuthURLOptions struct {
-	RedirectURI    string
-	OfflineAccess  *bool
-	State          string
-	Prompt         string
-	LoginHint      string
+	RedirectURI   string
+	OfflineAccess *bool
+	State         string
+	Prompt        string
+	LoginHint     string
+	// MaxAge (seconds) asks Bouncer to re-authenticate users whose sign-in is older. Pass the same
+	// value to ExchangeCodeParams.MaxAge so the ID token's auth_time is checked against it.
 	MaxAge         *int
 	OrganizationID string
+}
+
+type ExchangeCodeParams struct {
+	Code         string
+	CodeVerifier string
+	// RedirectURI defaults to the client's RedirectURI.
+	RedirectURI string
+	// MaxAge, when set, requires the ID token's auth_time to be at most this many seconds old
+	// (OIDC Core §3.1.3.7).
+	MaxAge *int
 }
 
 type LogoutURLOptions struct {
@@ -300,150 +184,6 @@ type UserInfo struct {
 	PreferredUsername string   `json:"preferred_username,omitempty"`
 	AgeVerified       bool     `json:"age_verified,omitempty"`
 	MinAgeVerified    int      `json:"min_age_verified,omitempty"`
-	ConfigID          string   `json:"config_id,omitempty"`
-	PolicyHash        string   `json:"policy_hash,omitempty"`
-	AdminHash         string   `json:"admin_hash,omitempty"`
-}
-
-type RoleSlugRef struct {
-	Slug string `json:"slug"`
-}
-
-type Organization struct {
-	Object          string         `json:"object"`
-	ID              string         `json:"id"`
-	Name            string         `json:"name"`
-	Slug            string         `json:"slug"`
-	Domains         []string       `json:"domains"`
-	AutoJoinDomains bool           `json:"auto_join_domains"`
-	Metadata        map[string]any `json:"metadata"`
-	CreatedAt       int64          `json:"created_at"`
-	UpdatedAt       int64          `json:"updated_at"`
-}
-
-type OrgMembershipSummary struct {
-	Object           string         `json:"object"`
-	ID               string         `json:"id"`
-	OrganizationID   string         `json:"organization_id"`
-	Status           string         `json:"status"`
-	Role             RoleSlugRef    `json:"role"`
-	Roles            []RoleSlugRef  `json:"roles"`
-	Permissions      []string       `json:"permissions,omitempty"`
-	CustomAttributes map[string]any `json:"custom_attributes,omitempty"`
-}
-
-type UserOrgEntry struct {
-	Organization Organization         `json:"organization"`
-	Membership   OrgMembershipSummary `json:"membership"`
-}
-
-type OrgWithMembership struct {
-	Organization
-	Membership *OrgMembershipSummary `json:"membership"`
-}
-
-type OrgMember struct {
-	Object           string         `json:"object"`
-	ID               string         `json:"id"`
-	OrganizationID   string         `json:"organization_id"`
-	UserSub          *string        `json:"user_sub"`
-	Status           string         `json:"status"`
-	Role             RoleSlugRef    `json:"role"`
-	Roles            []RoleSlugRef  `json:"roles"`
-	Permissions      []string       `json:"permissions"`
-	CustomAttributes map[string]any `json:"custom_attributes"`
-	CreatedAt        int64          `json:"created_at"`
-	UpdatedAt        int64          `json:"updated_at"`
-}
-
-type Role struct {
-	Object      string   `json:"object"`
-	Slug        string   `json:"slug"`
-	Name        string   `json:"name"`
-	Description *string  `json:"description,omitempty"`
-	Type        string   `json:"type"`
-	IsDefault   bool     `json:"is_default,omitempty"`
-	Permissions []string `json:"permissions"`
-	CreatedAt   int64    `json:"created_at,omitempty"`
-	UpdatedAt   int64    `json:"updated_at,omitempty"`
-}
-
-type OrgRolesList struct {
-	DefaultRole   string `json:"default_role"`
-	MultipleRoles bool   `json:"multiple_roles"`
-	Roles         []Role `json:"roles"`
-}
-
-type OrgInvitation struct {
-	Object              string   `json:"object"`
-	ID                  string   `json:"id"`
-	OrganizationID      string   `json:"organization_id"`
-	InvitedHint         string   `json:"invited_hint"`
-	RoleSlug            string   `json:"role_slug"`
-	RoleSlugs           []string `json:"role_slugs"`
-	State               string   `json:"state"`
-	AcceptInvitationURL string   `json:"accept_invitation_url,omitempty"`
-	ExpiresAt           int64    `json:"expires_at"`
-	CreatedAt           int64    `json:"created_at"`
-	AcceptedAt          *int64   `json:"accepted_at"`
-}
-
-type CreateOrgParams struct {
-	Name            string         `json:"name"`
-	Slug            string         `json:"slug,omitempty"`
-	Domains         []string       `json:"domains,omitempty"`
-	AutoJoinDomains bool           `json:"auto_join_domains,omitempty"`
-	Metadata        map[string]any `json:"metadata,omitempty"`
-}
-
-type UpdateOrgParams struct {
-	Name            *string        `json:"name,omitempty"`
-	Slug            *string        `json:"slug,omitempty"`
-	Domains         []string       `json:"domains,omitempty"`
-	AutoJoinDomains *bool          `json:"auto_join_domains,omitempty"`
-	Metadata        map[string]any `json:"metadata,omitempty"`
-}
-
-type AddOrgMemberParams struct {
-	Email            string         `json:"email"`
-	RoleSlug         string         `json:"role_slug,omitempty"`
-	RoleSlugs        []string       `json:"role_slugs,omitempty"`
-	Status           string         `json:"status,omitempty"`
-	CustomAttributes map[string]any `json:"custom_attributes,omitempty"`
-}
-
-type UpdateOrgMemberParams struct {
-	RoleSlug         string         `json:"role_slug,omitempty"`
-	RoleSlugs        []string       `json:"role_slugs,omitempty"`
-	Status           string         `json:"status,omitempty"`
-	CustomAttributes map[string]any `json:"custom_attributes,omitempty"`
-}
-
-type UpsertOrgRoleParams struct {
-	Slug        string   `json:"slug"`
-	Name        string   `json:"name,omitempty"`
-	Description string   `json:"description,omitempty"`
-	Permissions []string `json:"permissions"`
-}
-
-type CreateOrgInvitationParams struct {
-	Email         string   `json:"email"`
-	RoleSlug      string   `json:"role_slug,omitempty"`
-	RoleSlugs     []string `json:"role_slugs,omitempty"`
-	ExpiresInDays int      `json:"expires_in_days,omitempty"`
-	SendEmail     *bool    `json:"send_email,omitempty"`
-}
-
-type jwkKey struct {
-	Kty string `json:"kty"`
-	Alg string `json:"alg"`
-	Use string `json:"use,omitempty"`
-	Kid string `json:"kid"`
-	Pub string `json:"pub"`
-}
-
-type jwksDoc struct {
-	Keys []jwkKey `json:"keys"`
 }
 
 type tokenResponse struct {
@@ -461,166 +201,34 @@ type oauthErrorResponse struct {
 }
 
 type Client struct {
-	Origin          string
-	RedirectURI     string
-	Waitlist        bool
-	Admins          []string
-	AllowedDomains  []string
-	WaitlistMode    string
-	Orgs            bool
-	DefaultRole     string
-	MultipleRoles   bool
-	Roles           map[string][]string
-	RequestName     bool
-	RequestUsername bool
-	MinAge          int
-	OfflineAccess   bool
-	Issuer          string
-	OriginKey       *OriginKeyConfig
+	Origin        string
+	RedirectURI   string
+	OfflineAccess bool
+	Issuer        string
 
-	policy       ComputedPolicy
+	policy       Policy
+	signer       *originSigner // nil for native clients
 	httpClient   *http.Client
 	jwksCacheTTL time.Duration
+	now          func() time.Time
 
 	mu        sync.Mutex
 	jwksCache *jwksDoc
 	jwksAt    time.Time
-	configID  string
-}
 
-func sha256Base64URL(input string) string {
-	sum := sha256.Sum256([]byte(input))
-	return base64.RawURLEncoding.EncodeToString(sum[:])
-}
+	sealMu sync.Mutex
+	sealed *SealedPolicy // sealed to the JWKS encryption key named by sealed.Kid
 
-// HashAdminEmail computes the salted SHA-256 hash of an admin email scoped to origin.
-func HashAdminEmail(origin, email string) string {
-	normalized := strings.ToLower(strings.TrimSpace(email))
-	return sha256Base64URL("bouncer:admin:v1:" + origin + ":" + normalized)
-}
-
-// HashAllowedDomain computes the salted SHA-256 hash of an allowed email domain scoped to origin.
-func HashAllowedDomain(origin, domain string) string {
-	normalized := strings.TrimLeft(strings.ToLower(strings.TrimSpace(domain)), "@")
-	return sha256Base64URL("bouncer:domain:v1:" + origin + ":" + normalized)
-}
-
-// ComputePolicy computes canonical bouncer_policy and SHA-256 policy_hash.
-func ComputePolicy(origin string, waitlist bool, admins []string) ComputedPolicy {
-	return ComputePolicyWithOptions(PolicyOptions{
-		Origin:   origin,
-		Waitlist: waitlist,
-		Admins:   admins,
-	})
-}
-
-// ComputePolicyWithOptions computes canonical bouncer_policy including orgs and RBAC roles.
-func ComputePolicyWithOptions(opts PolicyOptions) ComputedPolicy {
-	seen := make(map[string]struct{}, len(opts.Admins))
-	hashes := make([]string, 0, len(opts.Admins))
-	for _, a := range opts.Admins {
-		trimmed := strings.ToLower(strings.TrimSpace(a))
-		if trimmed == "" {
-			continue
-		}
-		h := HashAdminEmail(opts.Origin, trimmed)
-		if _, ok := seen[h]; !ok {
-			seen[h] = struct{}{}
-			hashes = append(hashes, h)
-		}
-	}
-	sort.Strings(hashes)
-
-	pol := Policy{
-		V:           1,
-		Waitlist:    opts.Waitlist,
-		AdminHashes: hashes,
-	}
-	if len(opts.AllowedDomains) > 0 {
-		domSeen := make(map[string]struct{}, len(opts.AllowedDomains))
-		domHashes := make([]string, 0, len(opts.AllowedDomains))
-		for _, d := range opts.AllowedDomains {
-			clean := strings.TrimLeft(strings.ToLower(strings.TrimSpace(d)), "@")
-			if clean == "" {
-				continue
-			}
-			h := HashAllowedDomain(opts.Origin, clean)
-			if _, ok := domSeen[h]; !ok {
-				domSeen[h] = struct{}{}
-				domHashes = append(domHashes, h)
-			}
-		}
-		sort.Strings(domHashes)
-		if len(domHashes) > 0 {
-			pol.AllowedDomainHashes = domHashes
-		}
-	}
-	if opts.WaitlistMode == "app" {
-		pol.WaitlistMode = "app"
-	}
-	if opts.Orgs {
-		pol.Orgs = true
-	}
-	if def := strings.ToLower(strings.TrimSpace(opts.DefaultRole)); def != "" && def != "member" {
-		pol.DefaultRole = def
-	}
-	if opts.MultipleRoles {
-		pol.MultipleRoles = true
-	}
-	if len(opts.Roles) > 0 {
-		canonRoles := make(map[string][]string, len(opts.Roles))
-		for rawSlug, rawPerms := range opts.Roles {
-			slug := strings.ToLower(strings.TrimSpace(rawSlug))
-			if slug == "" {
-				continue
-			}
-			permSeen := make(map[string]struct{}, len(rawPerms))
-			perms := make([]string, 0, len(rawPerms))
-			for _, rawP := range rawPerms {
-				p := strings.ToLower(strings.TrimSpace(rawP))
-				if p == "" {
-					continue
-				}
-				if _, ok := permSeen[p]; !ok {
-					permSeen[p] = struct{}{}
-					perms = append(perms, p)
-				}
-			}
-			sort.Strings(perms)
-			canonRoles[slug] = perms
-		}
-		if len(canonRoles) > 0 {
-			pol.Roles = canonRoles
-		}
-	}
-
-	canonicalBytes, _ := json.Marshal(pol)
-	canonical := string(canonicalBytes)
-	commitment := PolicyCommitment{
-		V:                   pol.V,
-		Waitlist:            pol.Waitlist,
-		AllowedDomainHashes: pol.AllowedDomainHashes,
-		WaitlistMode:        pol.WaitlistMode,
-		Orgs:                pol.Orgs,
-		DefaultRole:         pol.DefaultRole,
-		MultipleRoles:       pol.MultipleRoles,
-		Roles:               pol.Roles,
-	}
-	commitmentBytes, _ := json.Marshal(commitment)
-	commitmentStr := string(commitmentBytes)
-	return ComputedPolicy{
-		Policy:         pol,
-		CanonicalJSON:  canonical,
-		CommitmentJSON: commitmentStr,
-		Encoded:        base64.RawURLEncoding.EncodeToString(canonicalBytes),
-		PolicyHash:     sha256Base64URL(commitmentStr),
-	}
+	appTokenMu      sync.Mutex
+	appToken        string
+	appTokenExpires time.Time
+	appTokenCall    *appTokenCall
 }
 
 func normalizeOrigin(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	u, err := url.Parse(trimmed)
-	if err != nil || u.Scheme == "" || u.Host == "" {
+	if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil {
 		return "", &Error{Code: "invalid_config", Description: fmt.Sprintf("invalid origin URL: %q", raw)}
 	}
 	origin := u.Scheme + "://" + u.Host
@@ -630,13 +238,75 @@ func normalizeOrigin(raw string) (string, error) {
 			Description: fmt.Sprintf("origin must not contain path or trailing slash (use %q)", origin),
 		}
 	}
+	switch u.Scheme {
+	case "https":
+		if u.Port() != "" {
+			return "", &Error{Code: "invalid_config", Description: fmt.Sprintf("origin %q must use the default https port (drop the port)", origin)}
+		}
+	case "http":
+		if host := u.Hostname(); host != "localhost" && host != "127.0.0.1" {
+			return "", &Error{Code: "invalid_config", Description: fmt.Sprintf("origin %q must be https (http is only for localhost and 127.0.0.1 in Bouncer's dev mode)", origin)}
+		}
+	default:
+		return "", &Error{Code: "invalid_config", Description: fmt.Sprintf("origin %q must be https", origin)}
+	}
 	return origin, nil
+}
+
+func policyFromOptions(opts Options) (Policy, error) {
+	if utf8.RuneCountInString(opts.Name) > maxPolicyNameLen {
+		return Policy{}, &Error{Code: "invalid_config", Description: fmt.Sprintf("Name must be at most %d characters", maxPolicyNameLen)}
+	}
+	if opts.WaitlistMode != "" && opts.WaitlistMode != "bouncer" && opts.WaitlistMode != "app" {
+		return Policy{}, &Error{Code: "invalid_config", Description: `WaitlistMode must be "bouncer" or "app"`}
+	}
+	if len(opts.Admins) > maxPolicyAdmins {
+		return Policy{}, &Error{Code: "invalid_config", Description: fmt.Sprintf("at most %d Admins", maxPolicyAdmins)}
+	}
+	if len(opts.AllowedDomains) > maxPolicyAllowedDomain {
+		return Policy{}, &Error{Code: "invalid_config", Description: fmt.Sprintf("at most %d AllowedDomains", maxPolicyAllowedDomain)}
+	}
+	if opts.MinAge < 0 || opts.MinAge > 120 {
+		return Policy{}, &Error{Code: "invalid_config", Description: "MinAge must be between 1 and 120 (0 disables it)"}
+	}
+	var roles map[string][]string
+	if len(opts.Roles) > 0 {
+		roles = make(map[string][]string, len(opts.Roles))
+		for slug, perms := range opts.Roles {
+			roles[slug] = append([]string(nil), perms...)
+		}
+	}
+	return Policy{
+		Name:            opts.Name,
+		Waitlist:        opts.Waitlist,
+		WaitlistMode:    opts.WaitlistMode,
+		Admins:          append([]string(nil), opts.Admins...),
+		AllowedDomains:  append([]string(nil), opts.AllowedDomains...),
+		Orgs:            opts.Orgs,
+		DefaultRole:     opts.DefaultRole,
+		MultipleRoles:   opts.MultipleRoles,
+		Roles:           roles,
+		RequestName:     opts.RequestName,
+		RequestUsername: opts.RequestUsername,
+		MinAge:          opts.MinAge,
+		NativeClients:   opts.NativeClients,
+	}, nil
 }
 
 func New(opts Options) (*Client, error) {
 	origin, err := normalizeOrigin(opts.Origin)
 	if err != nil {
 		return nil, err
+	}
+	pol, err := policyFromOptions(opts)
+	if err != nil {
+		return nil, err
+	}
+	var signer *originSigner
+	if opts.OriginKey != nil {
+		if signer, err = newOriginSigner(*opts.OriginKey); err != nil {
+			return nil, err
+		}
 	}
 	issuer := strings.TrimRight(opts.Issuer, "/")
 	if issuer == "" {
@@ -650,138 +320,34 @@ func New(opts Options) (*Client, error) {
 	if ttl <= 0 {
 		ttl = 5 * time.Minute
 	}
-
-	admins := append([]string(nil), opts.Admins...)
-	pol := ComputePolicyWithOptions(PolicyOptions{
-		Origin:         origin,
-		Waitlist:       opts.Waitlist,
-		Admins:         admins,
-		AllowedDomains: opts.AllowedDomains,
-		WaitlistMode:   opts.WaitlistMode,
-		Orgs:           opts.Orgs,
-		DefaultRole:    opts.DefaultRole,
-		MultipleRoles:  opts.MultipleRoles,
-		Roles:          opts.Roles,
-	})
-
-	if opts.MinAge < 0 || opts.MinAge > 120 {
-		return nil, &Error{Code: "invalid_config", Description: "MinAge must be between 1 and 120"}
-	}
-
 	return &Client{
-		Origin:          origin,
-		RedirectURI:     opts.RedirectURI,
-		Waitlist:        opts.Waitlist,
-		Admins:          admins,
-		AllowedDomains:  append([]string(nil), opts.AllowedDomains...),
-		WaitlistMode:    opts.WaitlistMode,
-		Orgs:            opts.Orgs,
-		DefaultRole:     opts.DefaultRole,
-		MultipleRoles:   opts.MultipleRoles,
-		Roles:           opts.Roles,
-		RequestName:     opts.RequestName,
-		RequestUsername: opts.RequestUsername,
-		MinAge:          opts.MinAge,
-		OfflineAccess:   opts.OfflineAccess,
-		Issuer:          issuer,
-		OriginKey:       opts.OriginKey,
-		policy:          pol,
-		httpClient:      httpClient,
-		jwksCacheTTL:    ttl,
+		Origin:        origin,
+		RedirectURI:   opts.RedirectURI,
+		OfflineAccess: opts.OfflineAccess,
+		Issuer:        issuer,
+		policy:        pol,
+		signer:        signer,
+		httpClient:    httpClient,
+		jwksCacheTTL:  ttl,
+		now:           time.Now,
 	}, nil
 }
 
-// ConfigID registers this client's configuration via POST /oauth/config and caches the returned config_id in memory.
-func (c *Client) ConfigID(ctx context.Context) (string, error) {
-	c.mu.Lock()
-	if c.configID != "" {
-		id := c.configID
-		c.mu.Unlock()
-		return id, nil
-	}
-	c.mu.Unlock()
-
-	payload := map[string]any{
-		"origin":   c.Origin,
-		"waitlist": c.Waitlist,
-	}
-	if c.WaitlistMode == "app" {
-		payload["waitlist_mode"] = "app"
-	}
-	if len(c.Admins) > 0 {
-		payload["admins"] = c.Admins
-	}
-	if len(c.AllowedDomains) > 0 {
-		payload["allowed_domains"] = c.AllowedDomains
-	}
-	if c.Orgs {
-		payload["orgs"] = true
-	}
-	if c.DefaultRole != "" && c.DefaultRole != "member" {
-		payload["default_role"] = c.DefaultRole
-	}
-	if c.MultipleRoles {
-		payload["multiple_roles"] = true
-	}
-	if len(c.Roles) > 0 {
-		payload["roles"] = c.Roles
-	}
-	if c.RequestName {
-		payload["request_name"] = true
-	}
-	if c.RequestUsername {
-		payload["request_username"] = true
-	}
-	if c.MinAge > 0 {
-		payload["min_age"] = c.MinAge
-	}
-
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return "", err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Issuer+"/oauth/config", bytes.NewReader(raw))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-
-	res, err := c.httpClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer res.Body.Close()
-
-	body, err := io.ReadAll(res.Body)
-	if err != nil {
-		return "", err
-	}
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		var oe oauthErrorResponse
-		_ = json.Unmarshal(body, &oe)
-		code := oe.Error
-		if code == "" {
-			code = "config_failed"
-		}
-		return "", &Error{Code: code, Description: oe.ErrorDescription, StatusCode: res.StatusCode}
-	}
-
-	var out struct {
-		ConfigID string `json:"config_id"`
-	}
-	if err := json.Unmarshal(body, &out); err != nil || out.ConfigID == "" {
-		return "", &Error{Code: "config_failed", Description: "Missing config_id in response", StatusCode: res.StatusCode}
-	}
-
-	c.mu.Lock()
-	c.configID = out.ConfigID
-	c.mu.Unlock()
-	return out.ConfigID, nil
+// Policy returns the policy this client publishes in bouncer.json.
+func (c *Client) Policy() Policy {
+	return c.policy
 }
 
-func (c *Client) Policy() ComputedPolicy {
-	return c.policy
+// IsNative reports whether the client is a native public client (no OriginKey).
+func (c *Client) IsNative() bool {
+	return c.signer == nil
+}
+
+func errRequiresOriginKey(what string) error {
+	return &Error{
+		Code:        "invalid_config",
+		Description: what + " requires OriginKey (native clients cannot act as the app)",
+	}
 }
 
 func randomBase64URL(byteLen int) (string, error) {
@@ -792,11 +358,13 @@ func randomBase64URL(byteLen int) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
-func (c *Client) AuthorizationURL(opts AuthURLOptions) (AuthorizationURLResult, error) {
-	return c.AuthorizationURLWithContext(context.Background(), opts)
+func sha256Base64URL(input string) string {
+	sum := sha256.Sum256([]byte(input))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
-func (c *Client) AuthorizationURLWithContext(ctx context.Context, opts AuthURLOptions) (AuthorizationURLResult, error) {
+// AuthorizationURL builds an authorization request with PKCE (S256).
+func (c *Client) AuthorizationURL(opts AuthURLOptions) (AuthorizationURLResult, error) {
 	redirectURI := opts.RedirectURI
 	if redirectURI == "" {
 		redirectURI = c.RedirectURI
@@ -808,11 +376,6 @@ func (c *Client) AuthorizationURLWithContext(ctx context.Context, opts AuthURLOp
 		}
 	}
 
-	configID, err := c.ConfigID(ctx)
-	if err != nil {
-		return AuthorizationURLResult{}, err
-	}
-
 	verifier, err := randomBase64URL(48)
 	if err != nil {
 		return AuthorizationURLResult{}, err
@@ -821,8 +384,7 @@ func (c *Client) AuthorizationURLWithContext(ctx context.Context, opts AuthURLOp
 
 	state := opts.State
 	if state == "" {
-		state, err = randomBase64URL(24)
-		if err != nil {
+		if state, err = randomBase64URL(24); err != nil {
 			return AuthorizationURLResult{}, err
 		}
 	}
@@ -844,7 +406,6 @@ func (c *Client) AuthorizationURLWithContext(ctx context.Context, opts AuthURLOp
 	q.Set("state", state)
 	q.Set("code_challenge", challenge)
 	q.Set("code_challenge_method", "S256")
-	q.Set("config_id", configID)
 	if opts.Prompt != "" {
 		q.Set("prompt", opts.Prompt)
 	}
@@ -852,7 +413,7 @@ func (c *Client) AuthorizationURLWithContext(ctx context.Context, opts AuthURLOp
 		q.Set("login_hint", opts.LoginHint)
 	}
 	if opts.MaxAge != nil {
-		q.Set("max_age", fmt.Sprintf("%d", *opts.MaxAge))
+		q.Set("max_age", strconv.Itoa(*opts.MaxAge))
 	}
 	if opts.OrganizationID != "" {
 		q.Set("organization_id", opts.OrganizationID)
@@ -863,104 +424,83 @@ func (c *Client) AuthorizationURLWithContext(ctx context.Context, opts AuthURLOp
 		State:         state,
 		CodeVerifier:  verifier,
 		CodeChallenge: challenge,
-		ConfigID:      configID,
 	}, nil
 }
 
-func (c *Client) ExchangeCode(ctx context.Context, code, codeVerifier, redirectURI string) (*AuthResult, error) {
+// ExchangeCode redeems an authorization code. Web apps authenticate with a client assertion;
+// native clients rely on PKCE alone.
+func (c *Client) ExchangeCode(ctx context.Context, params ExchangeCodeParams) (*AuthResult, error) {
+	redirectURI := params.RedirectURI
 	if redirectURI == "" {
 		redirectURI = c.RedirectURI
 	}
 	if redirectURI == "" {
-		return nil, &Error{Code: "missing_redirect_uri", Description: "redirectURI is required"}
-	}
-
-	configID, err := c.ConfigID(ctx)
-	if err != nil {
-		return nil, err
+		return nil, &Error{Code: "missing_redirect_uri", Description: "RedirectURI is required"}
 	}
 
 	form := url.Values{}
 	form.Set("grant_type", "authorization_code")
-	form.Set("code", code)
+	form.Set("code", params.Code)
 	form.Set("redirect_uri", redirectURI)
-	form.Set("client_id", c.Origin)
-	form.Set("code_verifier", codeVerifier)
+	form.Set("code_verifier", params.CodeVerifier)
+	if err := c.setClientAuth(form); err != nil {
+		return nil, err
+	}
 
 	tok, err := c.postToken(ctx, form)
 	if err != nil {
 		return nil, err
 	}
-	return c.verifyAndBuild(ctx, tok, configID)
+	return c.verifyAndBuild(ctx, tok, VerifyIDTokenOptions{MaxAge: params.MaxAge})
 }
 
 func (c *Client) Refresh(ctx context.Context, refreshToken string) (*AuthResult, error) {
 	return c.RefreshWithOrg(ctx, refreshToken, "")
 }
 
-// RefreshWithOrg rotates a refresh token against this client's current config_id and optionally switches orgs.
+// RefreshWithOrg rotates a refresh token and optionally switches the active organization.
 func (c *Client) RefreshWithOrg(ctx context.Context, refreshToken, organizationID string) (*AuthResult, error) {
-	configID, err := c.ConfigID(ctx)
-	if err != nil {
-		return nil, err
-	}
-
 	form := url.Values{}
 	form.Set("grant_type", "refresh_token")
 	form.Set("refresh_token", refreshToken)
-	form.Set("client_id", c.Origin)
-	form.Set("config_id", configID)
 	if organizationID != "" {
 		form.Set("organization_id", organizationID)
+	}
+	if err := c.setClientAuth(form); err != nil {
+		return nil, err
 	}
 
 	tok, err := c.postToken(ctx, form)
 	if err != nil {
 		return nil, err
 	}
-	return c.verifyAndBuild(ctx, tok, configID)
+	return c.verifyAndBuild(ctx, tok, VerifyIDTokenOptions{})
 }
 
-func (c *Client) StartDeviceLogin(ctx context.Context) (*DeviceAuth, error) {
-	configID, err := c.ConfigID(ctx)
-	if err != nil {
-		return nil, err
+// setClientAuth identifies the client on a token request: client_id always, plus a fresh
+// RFC 7523 client assertion for web apps.
+func (c *Client) setClientAuth(form url.Values) error {
+	form.Set("client_id", c.Origin)
+	if c.signer == nil {
+		return nil
 	}
-	scope := "openid offline_access"
+	assertion, err := c.signer.signClientAssertion(c.Origin, c.Issuer, c.now())
+	if err != nil {
+		return err
+	}
+	form.Set("client_assertion_type", ClientAssertionType)
+	form.Set("client_assertion", assertion)
+	return nil
+}
+
+// StartDeviceLogin begins an RFC 8628 device authorization. The app's policy must allow native clients.
+func (c *Client) StartDeviceLogin(ctx context.Context) (*DeviceAuth, error) {
 	form := url.Values{}
 	form.Set("client_id", c.Origin)
-	form.Set("scope", scope)
-	form.Set("config_id", configID)
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Issuer+"/oauth/device_authorization", strings.NewReader(form.Encode()))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Accept", "application/json")
-
-	res, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer res.Body.Close()
-
-	body, err := io.ReadAll(res.Body)
-	if err != nil {
-		return nil, err
-	}
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		var oe oauthErrorResponse
-		_ = json.Unmarshal(body, &oe)
-		code := oe.Error
-		if code == "" {
-			code = "device_authorization_failed"
-		}
-		return nil, &Error{Code: code, Description: oe.ErrorDescription, StatusCode: res.StatusCode}
-	}
+	form.Set("scope", "openid offline_access")
 
 	var out DeviceAuth
-	if err := json.Unmarshal(body, &out); err != nil {
+	if err := c.postForm(ctx, "/oauth/device_authorization", form, "device_authorization_failed", &out); err != nil {
 		return nil, err
 	}
 	if out.Interval <= 0 {
@@ -969,6 +509,8 @@ func (c *Client) StartDeviceLogin(ctx context.Context) (*DeviceAuth, error) {
 	return &out, nil
 }
 
+// PollDeviceLogin polls the token endpoint until the device code is approved. The device grant
+// never carries a client assertion.
 func (c *Client) PollDeviceLogin(ctx context.Context, deviceCode string, interval time.Duration) (*AuthResult, error) {
 	if interval <= 0 {
 		interval = 2 * time.Second
@@ -984,21 +526,17 @@ func (c *Client) PollDeviceLogin(ctx context.Context, deviceCode string, interva
 
 		tok, err := c.postToken(ctx, form)
 		if err == nil {
-			configID, cerr := c.ConfigID(ctx)
-			if cerr != nil {
-				return nil, cerr
-			}
-			return c.verifyAndBuild(ctx, tok, configID)
+			return c.verifyAndBuild(ctx, tok, VerifyIDTokenOptions{})
 		}
 		var bErr *Error
 		if errors.As(err, &bErr) {
-			if bErr.Code == "authorization_pending" {
+			switch bErr.Code {
+			case "authorization_pending":
 				if err := sleepCtx(ctx, interval); err != nil {
 					return nil, err
 				}
 				continue
-			}
-			if bErr.Code == "slow_down" {
+			case "slow_down":
 				interval += 2 * time.Second
 				if err := sleepCtx(ctx, interval); err != nil {
 					return nil, err
@@ -1022,7 +560,7 @@ func (c *Client) LoginDevice(ctx context.Context, onPrompt func(DeviceAuth)) (*A
 	return c.PollDeviceLogin(ctx, dev.DeviceCode, time.Duration(dev.Interval)*time.Second)
 }
 
-// LoginCLI runs RFC 8252 localhost loopback browser login using an ephemeral 127.0.0.1:0 server.
+// LoginCLI runs RFC 8252 loopback browser login using an ephemeral 127.0.0.1:0 server.
 func (c *Client) LoginCLI(ctx context.Context, onURL func(authURL string)) (*AuthResult, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -1033,7 +571,7 @@ func (c *Client) LoginCLI(ctx context.Context, onURL func(authURL string)) (*Aut
 	addr := ln.Addr().(*net.TCPAddr)
 	redirectURI := fmt.Sprintf("http://127.0.0.1:%d/callback", addr.Port)
 
-	authReq, err := c.AuthorizationURLWithContext(ctx, AuthURLOptions{RedirectURI: redirectURI})
+	authReq, err := c.AuthorizationURL(AuthURLOptions{RedirectURI: redirectURI})
 	if err != nil {
 		return nil, err
 	}
@@ -1043,45 +581,35 @@ func (c *Client) LoginCLI(ctx context.Context, onURL func(authURL string)) (*Aut
 		err  error
 	}
 	ch := make(chan cbResult, 1)
+	deliver := func(res cbResult) {
+		select {
+		case ch <- res:
+		default:
+		}
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/callback", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		if errParam := q.Get("error"); errParam != "" {
-			desc := q.Get("error_description")
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = fmt.Fprintf(w, "Sign-in failed: %s", errParam)
-			select {
-			case ch <- cbResult{err: &Error{Code: errParam, Description: desc}}:
-			default:
-			}
+			http.Error(w, "Sign-in failed: "+errParam, http.StatusBadRequest)
+			deliver(cbResult{err: &Error{Code: errParam, Description: q.Get("error_description")}})
 			return
 		}
 		if q.Get("state") != authReq.State {
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte("State mismatch"))
-			select {
-			case ch <- cbResult{err: &Error{Code: "state_mismatch", Description: "OAuth state mismatch"}}:
-			default:
-			}
+			http.Error(w, "State mismatch", http.StatusBadRequest)
+			deliver(cbResult{err: &Error{Code: "state_mismatch", Description: "OAuth state mismatch"}})
 			return
 		}
 		code := q.Get("code")
 		if code == "" {
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte("Missing code"))
-			select {
-			case ch <- cbResult{err: &Error{Code: "missing_code", Description: "Missing authorization code"}}:
-			default:
-			}
+			http.Error(w, "Missing code", http.StatusBadRequest)
+			deliver(cbResult{err: &Error{Code: "missing_code", Description: "Missing authorization code"}})
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write([]byte("<h1>Signed in</h1><p>You can close this tab and return to your terminal.</p>"))
-		select {
-		case ch <- cbResult{code: code}:
-		default:
-		}
+		deliver(cbResult{code: code})
 	})
 
 	srv := &http.Server{Handler: mux}
@@ -1089,7 +617,7 @@ func (c *Client) LoginCLI(ctx context.Context, onURL func(authURL string)) (*Aut
 		_ = srv.Serve(ln)
 	}()
 	defer func() {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
 	}()
@@ -1105,7 +633,11 @@ func (c *Client) LoginCLI(ctx context.Context, onURL func(authURL string)) (*Aut
 		if res.err != nil {
 			return nil, res.err
 		}
-		return c.ExchangeCode(ctx, res.code, authReq.CodeVerifier, redirectURI)
+		return c.ExchangeCode(ctx, ExchangeCodeParams{
+			Code:         res.code,
+			CodeVerifier: authReq.CodeVerifier,
+			RedirectURI:  redirectURI,
+		})
 	}
 }
 
@@ -1116,18 +648,8 @@ func (c *Client) UserInfo(ctx context.Context, accessToken string) (*UserInfo, e
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("Accept", "application/json")
-
-	res, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer res.Body.Close()
-
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return nil, &Error{Code: "userinfo_failed", Description: "Failed to fetch userinfo", StatusCode: res.StatusCode}
-	}
 	var info UserInfo
-	if err := json.NewDecoder(res.Body).Decode(&info); err != nil {
+	if err := c.doJSON(req, "userinfo_failed", &info); err != nil {
 		return nil, err
 	}
 	return &info, nil
@@ -1136,21 +658,7 @@ func (c *Client) UserInfo(ctx context.Context, accessToken string) (*UserInfo, e
 func (c *Client) Revoke(ctx context.Context, token string) error {
 	form := url.Values{}
 	form.Set("token", token)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Issuer+"/oauth/revoke", strings.NewReader(form.Encode()))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-	res, err := c.httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer res.Body.Close()
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return &Error{Code: "revoke_failed", Description: "Failed to revoke token", StatusCode: res.StatusCode}
-	}
-	return nil
+	return c.postForm(ctx, "/oauth/revoke", form, "revoke_failed", nil)
 }
 
 // LogoutURL builds an OIDC RP-Initiated Logout URL (/oauth/logout) that clears
@@ -1190,462 +698,55 @@ func (c *Client) Logout(ctx context.Context, opts LogoutOptions) (string, error)
 	}), nil
 }
 
-// ---------------------------------------------------------------------------
-// Organizations, Memberships, Roles & Invitations API
-// ---------------------------------------------------------------------------
-
-func (c *Client) apiJSON(ctx context.Context, accessToken, method, path string, reqBody any, out any) error {
-	var bodyBytes []byte
-	var bodyReader io.Reader
-	if reqBody != nil {
-		b, err := json.Marshal(reqBody)
-		if err != nil {
-			return err
-		}
-		bodyBytes = b
-		bodyReader = bytes.NewReader(b)
-	}
-	fullURL := c.Issuer + path
-	req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
-	if err != nil {
-		return err
-	}
-	if accessToken != "" {
-		req.Header.Set("Authorization", "Bearer "+accessToken)
-	} else if c.OriginKey != nil {
-		pqToken, err := SignAppAuthToken(SignAppAuthTokenParams{
-			Origin: c.Origin,
-			Issuer: c.Issuer,
-			Kid:    c.OriginKey.Kid,
-			Seed:   c.OriginKey.Seed,
-			Method: method,
-			URL:    fullURL,
-			Body:   bodyBytes,
-		})
-		if err != nil {
-			return err
-		}
-		req.Header.Set("Authorization", PQAuthScheme+" "+pqToken)
-	} else {
-		return &Error{
-			Code:        "unauthorized",
-			Description: "Provide either a Bearer accessToken or configure OriginKey (ML-DSA-65) on Client",
-		}
-	}
-	req.Header.Set("Accept", "application/json")
-	if reqBody != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	res, err := c.httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer res.Body.Close()
-
-	raw, err := io.ReadAll(res.Body)
-	if err != nil {
-		return err
-	}
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		var oe oauthErrorResponse
-		_ = json.Unmarshal(raw, &oe)
-		code := oe.Error
-		if code == "" {
-			code = "api_error"
-		}
-		return &Error{Code: code, Description: oe.ErrorDescription, StatusCode: res.StatusCode}
-	}
-	if out != nil && len(raw) > 0 {
-		return json.Unmarshal(raw, out)
-	}
-	return nil
-}
-
-func (c *Client) ListOrgs(ctx context.Context, accessToken string) ([]UserOrgEntry, error) {
-	var resp struct {
-		Data []UserOrgEntry `json:"data"`
-	}
-	if err := c.apiJSON(ctx, accessToken, http.MethodGet, "/api/v1/orgs", nil, &resp); err != nil {
-		return nil, err
-	}
-	return resp.Data, nil
-}
-
-func (c *Client) CreateOrg(ctx context.Context, accessToken string, params CreateOrgParams) (*OrgWithMembership, error) {
-	var out OrgWithMembership
-	if err := c.apiJSON(ctx, accessToken, http.MethodPost, "/api/v1/orgs", params, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
-}
-
-func (c *Client) GetOrg(ctx context.Context, accessToken, orgID string) (*OrgWithMembership, error) {
-	var out OrgWithMembership
-	if err := c.apiJSON(ctx, accessToken, http.MethodGet, "/api/v1/orgs/"+url.PathEscape(orgID), nil, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
-}
-
-func (c *Client) UpdateOrg(ctx context.Context, accessToken, orgID string, params UpdateOrgParams) (*Organization, error) {
-	var out Organization
-	if err := c.apiJSON(ctx, accessToken, http.MethodPatch, "/api/v1/orgs/"+url.PathEscape(orgID), params, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
-}
-
-func (c *Client) DeleteOrg(ctx context.Context, accessToken, orgID string) error {
-	return c.apiJSON(ctx, accessToken, http.MethodDelete, "/api/v1/orgs/"+url.PathEscape(orgID), nil, nil)
-}
-
-func (c *Client) ListOrgMembers(ctx context.Context, accessToken, orgID string) ([]OrgMember, error) {
-	var resp struct {
-		Data []OrgMember `json:"data"`
-	}
-	if err := c.apiJSON(ctx, accessToken, http.MethodGet, "/api/v1/orgs/"+url.PathEscape(orgID)+"/members", nil, &resp); err != nil {
-		return nil, err
-	}
-	return resp.Data, nil
-}
-
-func (c *Client) AddOrgMember(ctx context.Context, accessToken, orgID string, params AddOrgMemberParams) (*OrgMember, error) {
-	var out OrgMember
-	if err := c.apiJSON(ctx, accessToken, http.MethodPost, "/api/v1/orgs/"+url.PathEscape(orgID)+"/members", params, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
-}
-
-func (c *Client) UpdateOrgMember(ctx context.Context, accessToken, orgID, memberID string, params UpdateOrgMemberParams) (*OrgMember, error) {
-	var out OrgMember
-	path := "/api/v1/orgs/" + url.PathEscape(orgID) + "/members/" + url.PathEscape(memberID)
-	if err := c.apiJSON(ctx, accessToken, http.MethodPatch, path, params, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
-}
-
-func (c *Client) RemoveOrgMember(ctx context.Context, accessToken, orgID, memberID string) error {
-	path := "/api/v1/orgs/" + url.PathEscape(orgID) + "/members/" + url.PathEscape(memberID)
-	return c.apiJSON(ctx, accessToken, http.MethodDelete, path, nil, nil)
-}
-
-func (c *Client) ListOrgRoles(ctx context.Context, accessToken, orgID string) (*OrgRolesList, error) {
-	var out OrgRolesList
-	if err := c.apiJSON(ctx, accessToken, http.MethodGet, "/api/v1/orgs/"+url.PathEscape(orgID)+"/roles", nil, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
-}
-
-func (c *Client) UpsertOrgRole(ctx context.Context, accessToken, orgID string, params UpsertOrgRoleParams) (*Role, error) {
-	var out Role
-	if err := c.apiJSON(ctx, accessToken, http.MethodPost, "/api/v1/orgs/"+url.PathEscape(orgID)+"/roles", params, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
-}
-
-func (c *Client) DeleteOrgRole(ctx context.Context, accessToken, orgID, slug string) error {
-	path := "/api/v1/orgs/" + url.PathEscape(orgID) + "/roles/" + url.PathEscape(slug)
-	return c.apiJSON(ctx, accessToken, http.MethodDelete, path, nil, nil)
-}
-
-func (c *Client) ListOrgInvitations(ctx context.Context, accessToken, orgID string) ([]OrgInvitation, error) {
-	var resp struct {
-		Data []OrgInvitation `json:"data"`
-	}
-	if err := c.apiJSON(ctx, accessToken, http.MethodGet, "/api/v1/orgs/"+url.PathEscape(orgID)+"/invitations", nil, &resp); err != nil {
-		return nil, err
-	}
-	return resp.Data, nil
-}
-
-func (c *Client) CreateOrgInvitation(ctx context.Context, accessToken, orgID string, params CreateOrgInvitationParams) (*OrgInvitation, error) {
-	var out OrgInvitation
-	if err := c.apiJSON(ctx, accessToken, http.MethodPost, "/api/v1/orgs/"+url.PathEscape(orgID)+"/invitations", params, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
-}
-
-func (c *Client) RevokeOrgInvitation(ctx context.Context, accessToken, orgID, invitationID string) error {
-	path := "/api/v1/orgs/" + url.PathEscape(orgID) + "/invitations/" + url.PathEscape(invitationID)
-	return c.apiJSON(ctx, accessToken, http.MethodDelete, path, nil, nil)
-}
-
-// ---------------------------------------------------------------------------
-// Post-Quantum (NIST FIPS 204 ML-DSA-65) Origin Claiming & `Bouncer-PQ` Auth
-// ---------------------------------------------------------------------------
-
-func decodePQSeed(raw string) ([]byte, error) {
-	trimmed := strings.TrimSpace(raw)
-	if strings.HasPrefix(trimmed, PQSeedPrefix) {
-		trimmed = strings.TrimPrefix(trimmed, PQSeedPrefix)
-	}
-	seed, err := base64.RawURLEncoding.DecodeString(trimmed)
-	if err != nil || len(seed) != mldsa.PrivateKeySize {
-		return nil, &Error{
-			Code:        "invalid_config",
-			Description: fmt.Sprintf("ML-DSA-65 seed must decode to exactly %d bytes", mldsa.PrivateKeySize),
-		}
-	}
-	return seed, nil
-}
-
-// GenerateOriginKeyPair generates a new Post-Quantum NIST FIPS 204 ML-DSA-65 keypair.
-func GenerateOriginKeyPair(kid string) (*OriginKeyPair, error) {
-	seed := make([]byte, mldsa.PrivateKeySize)
-	if _, err := io.ReadFull(rand.Reader, seed); err != nil {
-		return nil, err
-	}
-	return DeriveOriginKeyPair(PQSeedPrefix+base64.RawURLEncoding.EncodeToString(seed), kid)
-}
-
-// DeriveOriginKeyPair deterministically derives an ML-DSA-65 origin keypair from a 32-byte `bqs_...` seed.
-func DeriveOriginKeyPair(seedStr, kid string) (*OriginKeyPair, error) {
-	seed, err := decodePQSeed(seedStr)
-	if err != nil {
-		return nil, err
-	}
-	sk, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), seed)
-	if err != nil {
-		return nil, err
-	}
-	pubBytes := sk.PublicKey().Bytes()
-	pubB64 := base64.RawURLEncoding.EncodeToString(pubBytes)
-	pubSum := sha256.Sum256(pubBytes)
-	pubSHA := base64.RawURLEncoding.EncodeToString(pubSum[:])
-	resolvedKid := strings.TrimSpace(kid)
-	if resolvedKid == "" {
-		resolvedKid = "pq_" + pubSHA[:12]
-	}
-	return &OriginKeyPair{
-		Alg:             PQAlg,
-		Kid:             resolvedKid,
-		Seed:            PQSeedPrefix + base64.RawURLEncoding.EncodeToString(seed),
-		PublicKey:       pubB64,
-		PublicKeySHA256: pubSHA,
-		WellKnownKey: WellKnownPQKey{
-			Kid:       resolvedKid,
-			Alg:       PQAlg,
-			Use:       "sig",
-			PublicKey: pubB64,
-		},
-	}, nil
-}
-
-type SignAppAuthTokenParams struct {
-	Origin string
-	Issuer string
-	Kid    string
-	Seed   string
-	Method string
-	URL    string
-	Body   []byte
-	ActSub string
-	TTLSec int64
-}
-
-// SignAppAuthToken signs a short-lived, single-use, request-bound NIST FIPS 204 ML-DSA-65
-// assertion (`Authorization: Bouncer-PQ <token>`) binding HTTP method (`htm`), URL (`htu`), and body SHA-256 (`bh`).
-func SignAppAuthToken(params SignAppAuthTokenParams) (string, error) {
-	seed, err := decodePQSeed(params.Seed)
-	if err != nil {
-		return "", err
-	}
-	sk, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), seed)
-	if err != nil {
-		return "", err
-	}
-	parsedURL, err := url.Parse(params.URL)
-	if err != nil || parsedURL.Scheme == "" || parsedURL.Host == "" {
-		return "", &Error{Code: "invalid_config", Description: "invalid URL for SignAppAuthToken"}
-	}
-	htu := parsedURL.Scheme + "://" + parsedURL.Host + parsedURL.Path
-	issuer := strings.TrimRight(params.Issuer, "/")
-	if issuer == "" {
-		issuer = DefaultIssuer
-	}
-	ttl := params.TTLSec
-	if ttl <= 0 || ttl > 120 {
-		ttl = 60
-	}
-	jti, err := randomBase64URL(18)
-	if err != nil {
-		return "", err
-	}
-	bodySum := sha256.Sum256(params.Body)
-	bh := base64.RawURLEncoding.EncodeToString(bodySum[:])
-	now := time.Now().Unix()
-
-	header := map[string]any{
-		"alg": PQAlg,
-		"typ": "bouncer-app-auth+jwt",
-		"kid": params.Kid,
-	}
-	payload := map[string]any{
-		"iss": params.Origin,
-		"aud": issuer,
-		"iat": now,
-		"exp": now + ttl,
-		"jti": jti,
-		"htm": strings.ToUpper(params.Method),
-		"htu": htu,
-		"bh":  bh,
-	}
-	if params.ActSub != "" {
-		payload["act_sub"] = params.ActSub
-	}
-
-	hBytes, err := json.Marshal(header)
-	if err != nil {
-		return "", err
-	}
-	pBytes, err := json.Marshal(payload)
-	if err != nil {
-		return "", err
-	}
-	signingInput := base64.RawURLEncoding.EncodeToString(hBytes) + "." + base64.RawURLEncoding.EncodeToString(pBytes)
-	sig, err := sk.Sign(nil, []byte(signingInput), nil)
-	if err != nil {
-		return "", err
-	}
-	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig), nil
-}
-
-// WellKnownBouncerJSON builds the JSON document to serve at `https://<origin>/.well-known/bouncer.json`.
-func (c *Client) WellKnownBouncerJSON() (map[string]any, error) {
-	keys := []WellKnownPQKey{}
-	if c.OriginKey != nil {
-		kp, err := DeriveOriginKeyPair(c.OriginKey.Seed, c.OriginKey.Kid)
-		if err != nil {
-			return nil, err
-		}
-		keys = append(keys, kp.WellKnownKey)
-	}
-	doc := map[string]any{
-		"version": 1,
-		"issuer":  c.Issuer,
-		"keys":    keys,
-	}
-	if c.OriginKey != nil && c.OriginKey.RequirePQAppAuth {
-		doc["require_pq_app_auth"] = true
-	}
-	if c.Orgs {
-		doc["orgs"] = true
-	}
-	if c.DefaultRole != "" && c.DefaultRole != "member" {
-		doc["default_role"] = c.DefaultRole
-	}
-	if c.MultipleRoles {
-		doc["multiple_roles"] = true
-	}
-	if len(c.Roles) > 0 {
-		doc["roles"] = c.Roles
-	}
-	return doc, nil
-}
-
-// VerifyOrigin cryptographically claims and verifies this origin with Bouncer using ML-DSA-65.
-func (c *Client) VerifyOrigin(ctx context.Context) (*OriginVerificationResult, error) {
-	if c.OriginKey == nil {
-		return nil, &Error{
-			Code:        "invalid_config",
-			Description: "OriginKey (ML-DSA-65) must be configured on Client to call VerifyOrigin",
-		}
-	}
-	var out OriginVerificationResult
-	if err := c.apiJSON(ctx, "", http.MethodPost, "/api/v1/origin/verify", map[string]any{}, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
-}
-
-// VerifyIDToken verifies a Post-Quantum ML-DSA-65 ID token JWT against cached JWKS (iss, aud, exp).
-func (c *Client) VerifyIDToken(ctx context.Context, idToken string) (*IDTokenClaims, error) {
-	return c.verifyIDTokenWithConfig(ctx, idToken, "")
-}
-
-// VerifyAccessToken verifies a Post-Quantum ML-DSA-65 `at+jwt` access token against cached JWKS.
-func (c *Client) VerifyAccessToken(ctx context.Context, accessToken string, opts VerifyAccessTokenOptions) (*AccessTokenClaims, error) {
-	doc, err := c.getJWKS(ctx, false)
-	if err != nil {
-		return nil, err
-	}
-	claims, err := verifyMLDSA65AccessToken(accessToken, doc, c.Issuer, opts, time.Now())
-	if err != nil {
-		var bErr *Error
-		if errors.As(err, &bErr) && bErr.Code == "unknown_kid" {
-			doc, err = c.getJWKS(ctx, true)
-			if err != nil {
-				return nil, err
-			}
-			return verifyMLDSA65AccessToken(accessToken, doc, c.Issuer, opts, time.Now())
-		}
-		return nil, err
-	}
-	return claims, nil
-}
-
-func (c *Client) verifyIDTokenWithConfig(ctx context.Context, idToken, expectedConfigID string) (*IDTokenClaims, error) {
-	doc, err := c.getJWKS(ctx, false)
-	if err != nil {
-		return nil, err
-	}
-	claims, err := verifyMLDSA65JWT(idToken, doc, c.Issuer, c.Origin, expectedConfigID, time.Now())
-	if err != nil {
-		var bErr *Error
-		if errors.As(err, &bErr) && bErr.Code == "unknown_kid" {
-			doc, err = c.getJWKS(ctx, true)
-			if err != nil {
-				return nil, err
-			}
-			return verifyMLDSA65JWT(idToken, doc, c.Issuer, c.Origin, expectedConfigID, time.Now())
-		}
-		return nil, err
-	}
-	return claims, nil
-}
-
 func (c *Client) postToken(ctx context.Context, form url.Values) (*tokenResponse, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Issuer+"/oauth/token", strings.NewReader(form.Encode()))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Accept", "application/json")
-
-	res, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer res.Body.Close()
-
-	body, err := io.ReadAll(res.Body)
-	if err != nil {
-		return nil, err
-	}
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		var oe oauthErrorResponse
-		_ = json.Unmarshal(body, &oe)
-		code := oe.Error
-		if code == "" {
-			code = "token_exchange_failed"
-		}
-		return nil, &Error{Code: code, Description: oe.ErrorDescription, StatusCode: res.StatusCode}
-	}
-
 	var tok tokenResponse
-	if err := json.Unmarshal(body, &tok); err != nil {
+	if err := c.postForm(ctx, "/oauth/token", form, "token_exchange_failed", &tok); err != nil {
 		return nil, err
 	}
 	return &tok, nil
 }
 
-func (c *Client) verifyAndBuild(ctx context.Context, tok *tokenResponse, expectedConfigID string) (*AuthResult, error) {
-	claims, err := c.verifyIDTokenWithConfig(ctx, tok.IDToken, expectedConfigID)
+func (c *Client) postForm(ctx context.Context, path string, form url.Values, failCode string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Issuer+path, strings.NewReader(form.Encode()))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	return c.doJSON(req, failCode, out)
+}
+
+// doJSON sends req and decodes a 2xx JSON body into out (if non-nil). Non-2xx responses become
+// an *Error carrying the OAuth error code, or failCode when the body has none.
+func (c *Client) doJSON(req *http.Request, failCode string, out any) error {
+	res, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		return err
+	}
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		return errorFromResponse(res.StatusCode, body, failCode)
+	}
+	if out == nil || len(body) == 0 {
+		return nil
+	}
+	return json.Unmarshal(body, out)
+}
+
+func errorFromResponse(status int, body []byte, failCode string) *Error {
+	var oe oauthErrorResponse
+	if json.Unmarshal(body, &oe) != nil || oe.Error == "" {
+		oe.Error = failCode
+	}
+	return &Error{Code: oe.Error, Description: oe.ErrorDescription, StatusCode: status}
+}
+
+func (c *Client) verifyAndBuild(ctx context.Context, tok *tokenResponse, opts VerifyIDTokenOptions) (*AuthResult, error) {
+	claims, err := c.VerifyIDToken(ctx, tok.IDToken, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -1666,12 +767,6 @@ func (c *Client) verifyAndBuild(ctx context.Context, tok *tokenResponse, expecte
 		if r == "admin" {
 			isAdmin = true
 			break
-		}
-	}
-	if c.MinAge > 0 && (!claims.AgeVerified || claims.MinAgeVerified < c.MinAge) {
-		return nil, &Error{
-			Code:        "age_not_verified",
-			Description: fmt.Sprintf("ID token did not verify required minimum age (%d+)", c.MinAge),
 		}
 	}
 	return &AuthResult{
@@ -1698,242 +793,6 @@ func (c *Client) verifyAndBuild(ctx context.Context, tok *tokenResponse, expecte
 		ExpiresIn:    tok.ExpiresIn,
 		Scope:        tok.Scope,
 	}, nil
-}
-
-func (c *Client) getJWKS(ctx context.Context, force bool) (*jwksDoc, error) {
-	c.mu.Lock()
-	if !force && c.jwksCache != nil && time.Since(c.jwksAt) < c.jwksCacheTTL {
-		doc := c.jwksCache
-		c.mu.Unlock()
-		return doc, nil
-	}
-	c.mu.Unlock()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.Issuer+"/.well-known/jwks.json", nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept", "application/json")
-
-	res, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer res.Body.Close()
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return nil, &Error{Code: "jwks_failed", Description: "Failed to fetch JWKS", StatusCode: res.StatusCode}
-	}
-	var doc jwksDoc
-	if err := json.NewDecoder(res.Body).Decode(&doc); err != nil {
-		return nil, err
-	}
-
-	c.mu.Lock()
-	c.jwksCache = &doc
-	c.jwksAt = time.Now()
-	c.mu.Unlock()
-	return &doc, nil
-}
-
-func verifyMLDSA65Signature(token string, doc *jwksDoc) (header struct {
-	Alg string `json:"alg"`
-	Typ string `json:"typ"`
-	Kid string `json:"kid"`
-}, payloadBytes []byte, err error) {
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 {
-		return header, nil, &Error{Code: "invalid_token", Description: "Malformed JWT"}
-	}
-
-	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
-	if err != nil {
-		return header, nil, &Error{Code: "invalid_token", Description: "Invalid JWT header encoding"}
-	}
-	if err := json.Unmarshal(headerBytes, &header); err != nil {
-		return header, nil, &Error{Code: "invalid_token", Description: "Invalid JWT header JSON"}
-	}
-	if header.Alg != PQAlg {
-		return header, nil, &Error{Code: "invalid_token", Description: "Unsupported JWT algorithm: " + header.Alg}
-	}
-
-	var matched *jwkKey
-	for i := range doc.Keys {
-		k := &doc.Keys[i]
-		if header.Kid == "" || k.Kid == header.Kid {
-			matched = k
-			break
-		}
-	}
-	if matched == nil {
-		return header, nil, &Error{Code: "unknown_kid", Description: "Signing key not found in JWKS"}
-	}
-	if matched.Kty != "AKP" || matched.Alg != PQAlg || matched.Pub == "" {
-		return header, nil, &Error{Code: "invalid_token", Description: "Unsupported JWK key type (expected AKP/ML-DSA-65)"}
-	}
-
-	pubBytes, err := base64.RawURLEncoding.DecodeString(matched.Pub)
-	if err != nil {
-		return header, nil, &Error{Code: "invalid_token", Description: "Invalid JWK pub encoding"}
-	}
-	pubKey, err := mldsa.NewPublicKey(mldsa.MLDSA65(), pubBytes)
-	if err != nil {
-		return header, nil, &Error{Code: "invalid_token", Description: "Invalid ML-DSA-65 public key"}
-	}
-
-	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
-	if err != nil || len(sigBytes) != mldsa.MLDSA65SignatureSize {
-		return header, nil, &Error{Code: "invalid_signature", Description: "Invalid ML-DSA-65 signature encoding"}
-	}
-	if err := mldsa.Verify(pubKey, []byte(parts[0]+"."+parts[1]), sigBytes, nil); err != nil {
-		return header, nil, &Error{Code: "invalid_signature", Description: "JWT ML-DSA-65 signature verification failed"}
-	}
-
-	payloadBytes, err = base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return header, nil, &Error{Code: "invalid_token", Description: "Invalid JWT payload encoding"}
-	}
-	return header, payloadBytes, nil
-}
-
-func verifyMLDSA65JWT(
-	token string,
-	doc *jwksDoc,
-	expectedIssuer string,
-	expectedAudience string,
-	expectedConfigID string,
-	now time.Time,
-) (*IDTokenClaims, error) {
-	_, payloadBytes, err := verifyMLDSA65Signature(token, doc)
-	if err != nil {
-		return nil, err
-	}
-
-	var claims IDTokenClaims
-	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
-		return nil, &Error{Code: "invalid_token", Description: "Invalid JWT payload JSON"}
-	}
-
-	if claims.Iss != strings.TrimRight(expectedIssuer, "/") {
-		return nil, &Error{Code: "invalid_issuer", Description: "ID token issuer mismatch"}
-	}
-	if !audienceMatches(claims.Aud, expectedAudience) {
-		return nil, &Error{Code: "invalid_audience", Description: "ID token audience mismatch"}
-	}
-	if expectedConfigID != "" && claims.ConfigID != expectedConfigID {
-		return nil, &Error{
-			Code:        "config_mismatch",
-			Description: fmt.Sprintf("ID token config_id mismatch: expected %q, got %q", expectedConfigID, claims.ConfigID),
-		}
-	}
-
-	nowSec := now.Unix()
-	const skew = 60
-	if claims.Exp+skew < nowSec {
-		return nil, &Error{Code: "token_expired", Description: "ID token has expired"}
-	}
-	if claims.Iat > 0 && claims.Iat-skew > nowSec {
-		return nil, &Error{Code: "invalid_token", Description: "ID token issued in the future"}
-	}
-
-	return &claims, nil
-}
-
-func verifyMLDSA65AccessToken(
-	token string,
-	doc *jwksDoc,
-	expectedIssuer string,
-	opts VerifyAccessTokenOptions,
-	now time.Time,
-) (*AccessTokenClaims, error) {
-	header, payloadBytes, err := verifyMLDSA65Signature(token, doc)
-	if err != nil {
-		return nil, err
-	}
-
-	normTyp := strings.ToLower(header.Typ)
-	if normTyp != "at+jwt" && normTyp != "application/at+jwt" {
-		return nil, &Error{Code: "invalid_token", Description: fmt.Sprintf("Invalid access token typ %q (expected at+jwt)", header.Typ)}
-	}
-
-	var claims AccessTokenClaims
-	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
-		return nil, &Error{Code: "invalid_token", Description: "Invalid access token payload JSON"}
-	}
-
-	if claims.Iss != strings.TrimRight(expectedIssuer, "/") {
-		return nil, &Error{Code: "invalid_issuer", Description: "Access token issuer mismatch"}
-	}
-
-	expectedAuds := append([]string(nil), opts.Audience...)
-	if opts.Resource != "" {
-		expectedAuds = append(expectedAuds, opts.Resource)
-	}
-	if len(expectedAuds) == 0 {
-		return nil, &Error{Code: "invalid_config", Description: "VerifyAccessToken requires Audience or Resource"}
-	}
-	audOK := false
-	for _, want := range expectedAuds {
-		if audienceMatches(claims.Aud, want) {
-			audOK = true
-			break
-		}
-	}
-	if !audOK {
-		return nil, &Error{Code: "invalid_audience", Description: "Access token audience mismatch"}
-	}
-	if claims.Sub == "" || claims.ClientID == "" {
-		return nil, &Error{Code: "invalid_token", Description: "Access token missing sub or client_id"}
-	}
-	if opts.ExpectedConfigID != "" && claims.ConfigID != opts.ExpectedConfigID {
-		return nil, &Error{
-			Code:        "config_mismatch",
-			Description: fmt.Sprintf("Access token config_id mismatch: expected %q, got %q", opts.ExpectedConfigID, claims.ConfigID),
-		}
-	}
-	if opts.ExpectedAdminHashes != nil && claims.AdminHash != "" && !slices.Contains(opts.ExpectedAdminHashes, claims.AdminHash) {
-		return nil, &Error{Code: "policy_mismatch", Description: "Access token admin_hash is not in this client's configured admins list"}
-	}
-
-	nowSec := now.Unix()
-	const skew = 60
-	if claims.Exp+skew < nowSec {
-		return nil, &Error{Code: "token_expired", Description: "Access token has expired"}
-	}
-	if claims.Iat > 0 && claims.Iat-skew > nowSec {
-		return nil, &Error{Code: "invalid_token", Description: "Access token issued in the future"}
-	}
-
-	if len(opts.RequiredScopes) > 0 {
-		granted := make(map[string]struct{})
-		for _, s := range strings.Fields(claims.Scope) {
-			granted[s] = struct{}{}
-		}
-		for _, reqScope := range opts.RequiredScopes {
-			if _, ok := granted[reqScope]; !ok {
-				return nil, &Error{
-					Code:        "insufficient_scope",
-					Description: "Access token is missing required scope: " + reqScope,
-					StatusCode:  403,
-				}
-			}
-		}
-	}
-
-	return &claims, nil
-}
-
-func audienceMatches(aud any, expected string) bool {
-	switch v := aud.(type) {
-	case string:
-		return v == expected
-	case []any:
-		for _, item := range v {
-			if s, ok := item.(string); ok && s == expected {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {

@@ -25,7 +25,7 @@ export const Route = createFileRoute("/api/v1/orgs/$orgId/roles/$slug")({
               400,
             );
           }
-          const fallbackRole = ctx.app.policyConfig.defaultRole || "member";
+          const fallbackRole = ctx.policy.defaultRole;
           const deleted = await getOrgStub(org.id).deleteCustomRole(slug, fallbackRole);
           if (!deleted) {
             throw new ApiError("not_found", "Custom role not found", 404);

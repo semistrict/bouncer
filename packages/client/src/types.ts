@@ -2,12 +2,16 @@ export const DEFAULT_BOUNCER_ISSUER = "https://bouncer.semistrict.com";
 
 export type BouncerMetadata = Record<string, string | number | boolean | null>;
 
+/**
+ * A JWKS entry (IETF JOSE `AKP`). Bouncer publishes ML-DSA-65 signing keys (`use: "sig"`) and
+ * one ML-KEM-768 encryption key (`use: "enc"`) that apps seal their policy to.
+ */
 export interface PublicJwk {
   kty: "AKP";
-  alg: "ML-DSA-65";
+  alg: "ML-DSA-65" | "ML-KEM-768";
   use?: string;
   kid?: string;
-  /** Base64url-encoded 1952-byte FIPS 204 ML-DSA-65 public key (IETF JOSE AKP). */
+  /** Base64url public key: 1952-byte FIPS 204 ML-DSA-65 or 1184-byte FIPS 203 ML-KEM-768. */
   pub: string;
 }
 
@@ -30,7 +34,6 @@ export interface OidcDiscoveryDocument {
   subject_types_supported: string[];
   id_token_signing_alg_values_supported: string[];
   access_token_signing_alg_values_supported?: string[];
-  origin_auth_alg_values_supported?: string[];
   scopes_supported: string[];
   token_endpoint_auth_methods_supported: string[];
   code_challenge_methods_supported: string[];
@@ -70,15 +73,8 @@ export interface BouncerIdTokenClaims {
   age_verified?: boolean;
   /** Minimum age threshold verified by Bouncer (e.g. `18`), when `minAge` is configured. */
   min_age_verified?: number;
-  policy_hash?: string;
-  /** Server-stored configuration ID (`cfg_...`) from `POST /oauth/config`. */
-  config_id?: string;
-  /**
-   * Salted hash of the user's email, present when the user is one of the `admins` in the config
-   * or policy this token was issued under. That config is chosen by whoever started the login, so
-   * trust it only after binding: `expectedConfigId` (your own `config_id`) or `expectedAdminHashes`.
-   */
-  admin_hash?: string;
+  /** `"none"` when the token came from a native (public) client flow: loopback redirect or device login. */
+  client_auth?: string;
   [key: string]: unknown;
 }
 
@@ -121,47 +117,13 @@ export interface BouncerAccessTokenClaims {
   agent_name?: string;
   /** Optional agent kind / runtime (e.g. `"pi-durable"`). */
   agent_kind?: string;
-  /** Public policy hash of the config or policy this user token was issued under. */
-  policy_hash?: string;
-  /** Server-stored configuration ID (`cfg_...`) this user token was issued under. */
-  config_id?: string;
-  /**
-   * Salted hash of the user's email, present when the user is one of the `admins` in the config
-   * or policy this token was issued under. That config is chosen by whoever started the login, so
-   * trust `role` only after `expectedConfigId`, and `admin_hash` only after `expectedConfigId` or
-   * `expectedAdminHashes`.
-   */
-  admin_hash?: string;
+  /** `"none"` when the token came from a native (public) client flow: loopback redirect or device login. */
+  client_auth?: string;
   waitlisted?: boolean;
   [key: string]: unknown;
 }
 
-/**
- * Binds a Bouncer token to the config it was issued under. Anyone can start a login for any
- * `client_id` with a config of their choosing, so `role`, `permissions`, and `admin_hash` mean
- * something only once the token is bound to your own config.
- */
-export interface TokenBindingOptions {
-  /**
-   * Your own `config_id` (`BouncerClient.getConfigId()`); the token's `config_id` must equal it.
-   * This is the binding to use before trusting `role` or `permissions`.
-   */
-  expectedConfigId?: string;
-  /**
-   * The token's `policy_hash` must equal it. `policy_hash` covers the public settings (waitlist,
-   * orgs, roles, ...) but deliberately not `admins` or `allowedDomains`, so it does not bind
-   * who is an admin or a member: use `expectedConfigId` or `expectedAdminHashes` for that.
-   */
-  expectedPolicyHash?: string;
-  /**
-   * Your admins' hashes (`hashAdminEmail(origin, email)`); a present `admin_hash` must be one of
-   * them. A token without `admin_hash` still passes, so this does not bind `role`: to treat a
-   * user as one of your listed admins, also require `admin_hash` to be present.
-   */
-  expectedAdminHashes?: string[];
-}
-
-export interface VerifyAccessTokenOptions extends TokenBindingOptions {
+export interface VerifyAccessTokenOptions {
   /** Expected audience (`aud`) or list of accepted audiences. */
   audience?: string | string[];
   /** Alias for `audience` (RFC 8707 resource URI, e.g. `"https://flamingo.semistrict.com/mcp"`). */
@@ -187,6 +149,7 @@ export interface StandaloneVerifyAccessTokenOptions extends VerifyAccessTokenOpt
   jwksUri?: string;
 }
 
+/** One of the app's ML-DSA-65 public keys, as published in `/.well-known/bouncer.json`. */
 export interface BouncerPqPublicKeyEntry {
   kid: string;
   alg: "ML-DSA-65";
@@ -194,32 +157,56 @@ export interface BouncerPqPublicKeyEntry {
   public_key: string;
 }
 
+/** The app's ML-DSA-65 signing key: its 32-byte FIPS 204 seed, from which the public key is derived. */
 export interface BouncerOriginKeyConfig {
+  /** Compact 32-byte FIPS 204 seed (`bqs_...` or Uint8Array), e.g. from an env secret. */
+  seed: string | Uint8Array;
   /**
-   * Key ID. Optional with a `seed`: defaults to `pq_` + the first 12 chars of the base64url
-   * SHA-256 of the public key, as `generateOriginKeyPair` derives it. Required with `secretKey`.
+   * Key ID. Defaults to `pq_` + the first 12 chars of the base64url SHA-256 of the public key,
+   * as `generateOriginKeyPair` derives it.
    */
   kid?: string;
-  /** Compact 32-byte FIPS 204 seed (`bqs_...` or Uint8Array). Preferred for env vars. */
-  seed?: string | Uint8Array;
-  /** Raw 4032-byte ML-DSA-65 secret key (base64url or Uint8Array). */
-  secretKey?: string | Uint8Array;
-  /** Set true when verifying via DNS TXT `_bouncer.<host>` (`pk_sha256` commitment) instead of `/.well-known/bouncer.json`. */
-  includePublicKeyInHeader?: boolean;
 }
 
-export interface OriginVerificationResult {
-  verified: true;
-  algorithm: "ML-DSA-65";
-  origin: string;
-  app_id: string;
+/** `ML-KEM-768+A256GCM`: the policy sealed to Bouncer's JWKS encryption key (docs/app-protocol.md). */
+export interface SealedPolicy {
+  alg: "ML-KEM-768+A256GCM";
+  /** `kid` of the Bouncer ML-KEM-768 key the policy is sealed to. */
   kid: string;
-  verification_method: "well_known" | "dns_txt" | "pinned";
-  source_url: string;
-  require_pq_app_auth: boolean;
-  keys: Array<{ kid: string; alg: "ML-DSA-65"; pk_sha256: string }>;
-  verified_at: number;
+  /** Base64url ML-KEM-768 ciphertext (1088 bytes). */
+  ek: string;
+  /** Base64url AES-GCM nonce (12 bytes). */
+  iv: string;
+  /** Base64url AES-256-GCM ciphertext with its 16-byte tag. */
+  ct: string;
 }
+
+/** The document an app serves at `https://<origin>/.well-known/bouncer.json`. */
+export interface BouncerWellKnownDocument {
+  origin: string;
+  keys: BouncerPqPublicKeyEntry[];
+  policy: SealedPolicy;
+}
+
+/** Version 1 of the policy plaintext an app seals to Bouncer. Omitted fields are off / empty. */
+export interface BouncerPolicy {
+  v: 1;
+  name?: string;
+  waitlist?: boolean;
+  waitlist_mode?: WaitlistMode;
+  admins?: string[];
+  allowed_domains?: string[];
+  orgs?: boolean;
+  default_role?: string;
+  multiple_roles?: boolean;
+  roles?: Record<string, string[]>;
+  request_name?: boolean;
+  request_username?: boolean;
+  min_age?: number;
+  native_clients?: boolean;
+}
+
+export type WaitlistMode = "bouncer" | "app";
 
 export interface BouncerOAuthClient {
   object: "oauth_client";
@@ -332,7 +319,7 @@ export interface BouncerAuthResult {
   claims: BouncerIdTokenClaims;
   /** Verified ML-DSA-65 ID token JWT. */
   idToken: string;
-  /** Opaque access token for `/oauth/userinfo`, `/api/v1/orgs/*`, or `/oauth/revoke`. */
+  /** The user's access token, for `/oauth/userinfo` and `/oauth/revoke` (not the management API). */
   accessToken: string;
   /** Rotating 30-day refresh token (present when `offlineAccess: true`). */
   refreshToken?: string;
@@ -370,10 +357,6 @@ export interface UserInfoResponse {
   preferred_username?: string;
   age_verified?: boolean;
   min_age_verified?: number;
-  config_id?: string;
-  policy_hash: string;
-  /** Salted hash of the user's email, present when the user is one of the app's configured `admins`. */
-  admin_hash?: string;
 }
 
 export interface JwksCacheEntry {
@@ -389,53 +372,62 @@ export interface BouncerCacheEntry<T> {
 
 /**
  * Lookups `BouncerClient` caches. By default every client in the isolate shares one, so clients
- * built per request (Workers, Durable Objects) reuse the `config_id`, discovery document, and
- * JWKS instead of refetching them. Entries are keyed by issuer URL, not by `fetch`: give a client
+ * built per request (Workers, Durable Objects) reuse the discovery document, JWKS, and app token
+ * instead of refetching them. Entries are keyed by issuer URL, not by `fetch`: give a client
  * that reaches a different server under the same issuer URL its own `createBouncerClientCache()`.
  * Only completed lookups are cached (never a request in flight), each for a bounded time.
  */
 export interface BouncerClientCache {
-  /** `config_id` per issuer + `/oauth/config` payload (registration is idempotent). */
-  readonly configIds: Map<string, BouncerCacheEntry<string>>;
   /** OpenID discovery document per issuer. */
   readonly discovery: Map<string, BouncerCacheEntry<OidcDiscoveryDocument>>;
   /** JWKS document per JWKS URI. */
   readonly jwks: Map<string, JwksCacheEntry>;
+  /** App token (`bat_...`) per issuer, origin, and signing key, until shortly before it expires. */
+  readonly appTokens: Map<string, BouncerCacheEntry<string>>;
 }
 
 export interface BouncerClientConfig {
   /**
-   * Your app or CLI origin URL (e.g. `"https://myapp.com"` or `"http://127.0.0.1"`).
-   * Required (can also be passed as `clientId`).
+   * Your app's origin (e.g. `"https://myapp.com"`): its OAuth `client_id`. Also the `client_id`
+   * of its native clients (CLIs, desktop apps). `http://localhost:<port>` and
+   * `http://127.0.0.1:<port>` are accepted for a Bouncer running in development mode.
    */
-  origin?: string;
-  /** Alias for `origin` (OIDC `client_id` equals your origin URL). */
-  clientId?: string;
+  origin: string;
   /**
-   * Default callback URL (must match `origin`, or any port on `127.0.0.1`/`localhost`
-   * when `origin` is `"http://127.0.0.1"` or `"http://localhost"`).
+   * The app's ML-DSA-65 signing key. With it the client is the web app: it serves
+   * `/.well-known/bouncer.json`, authenticates every token request with a client assertion, and
+   * can call the management API. Without it the client is a native (public) client of `origin`:
+   * loopback redirect or device login only, with PKCE and no client assertion, which the web app
+   * must allow with `nativeClients: true`.
+   */
+  originKey?: BouncerOriginKeyConfig;
+  /**
+   * Default callback URL: on `origin` for the web app; `http://127.0.0.1:<port>/...` or
+   * `http://localhost:<port>/...` for a native client.
    */
   redirectUri?: string;
+
+  // The policy below is what the web app seals into `/.well-known/bouncer.json`; Bouncer reads
+  // it only from there, so a native client's copy has no effect.
+
+  /** Display name on Bouncer's sign-in screens (at most 80 characters; default: the hostname). */
+  name?: string;
   /** Require admin approval before issuing tokens (default `false`). */
   waitlist?: boolean;
-  /**
-   * Admin email addresses. Sent once in the HTTPS body of `POST /oauth/config` (never in a URL);
-   * authorization requests carry only the resulting opaque `config_id`.
-   * Admins bypass the waitlist, receive `role: "admin"`, and manage the waitlist in Bouncer.
-   */
-  admins?: string[];
-  /**
-   * Email domains (e.g. `["acme.com"]`) that automatically skip the waitlist queue as `"member"`.
-   * Sent like `admins`: in the `POST /oauth/config` body, never in URLs.
-   */
-  allowedDomains?: string[];
   /**
    * Controls what happens when a user is waitlisted (`waitlist: true`):
    * - `"bouncer"` (default): Bouncer shows its own waitlist screen and does not issue tokens.
    * - `"app"`: User is added to the waitlist AND returned authenticated to your app with
    *   `user.waitlisted === true` so your app can render its own queued UI.
    */
-  waitlistMode?: "bouncer" | "app";
+  waitlistMode?: WaitlistMode;
+  /**
+   * Admin email addresses (at most 50). Admins bypass the waitlist, receive `role: "admin"`, and
+   * manage the waitlist in Bouncer. Only Bouncer can read them: the policy is sealed to it.
+   */
+  admins?: string[];
+  /** Email domains (e.g. `["acme.com"]`, at most 50) that skip the waitlist as `"member"`. */
+  allowedDomains?: string[];
   /** Enable multi-tenant Organizations, org picker on `/authorize`, and org JWT claims. */
   orgs?: boolean;
   /** Default role slug assigned to newly invited or auto-joined members (default `"member"`). */
@@ -443,7 +435,7 @@ export interface BouncerClientConfig {
   /** Allow assigning multiple roles per organization membership (default `false`). */
   multipleRoles?: boolean;
   /**
-   * Environment-level RBAC role-to-permissions map committed inside `bouncer_policy`
+   * Environment-level RBAC role-to-permissions map
    * (e.g. `{ admin: ["org:manage", "posts:write"], editor: ["posts:write"], member: ["posts:read"] }`).
    */
   roles?: Record<string, string[]>;
@@ -463,23 +455,19 @@ export interface BouncerClientConfig {
    * `age_verified: true` and `min_age_verified`.
    */
   minAge?: number;
+  /** Allow native (public) clients of this origin: loopback redirects and device login (default `false`). */
+  nativeClients?: boolean;
+
   /** Request rotating 30-day refresh tokens (`offline_access` scope) by default. */
   offlineAccess?: boolean;
   /** @internal Override issuer URL (defaults to `https://bouncer.semistrict.com`). */
   issuer?: string;
   /** Custom `fetch` (default: the global `fetch`, looked up on every call so later overrides apply). */
   fetch?: typeof fetch;
-  /** Where `config_id`, discovery, and JWKS are cached (default: shared by every client in the isolate). */
+  /** Where discovery, JWKS, and app tokens are cached (default: shared by every client in the isolate). */
   cache?: BouncerClientCache;
   /** In-memory JWKS cache TTL in milliseconds (default 300000 = 5 minutes). */
   jwksCacheTtlMs?: number;
-  /**
-   * Optional Post-Quantum (NIST FIPS 204 `ML-DSA-65`) origin keypair configuration.
-   * When configured, management API calls (`createOrg`, `createClient`, `verifyOrigin`, etc.)
-   * can be authenticated directly as the cryptographically verified app owner via
-   * `Authorization: Bouncer-PQ <ml-dsa-65-jws>` by passing `null` as `accessToken`.
-   */
-  originKey?: BouncerOriginKeyConfig;
 }
 
 export interface CreateAuthorizationUrlOptions {
@@ -507,7 +495,6 @@ export interface AuthorizationUrlResult {
   state: string;
   codeVerifier: string;
   codeChallenge: string;
-  configId: string;
 }
 
 export interface ExchangeCodeParams {
@@ -593,6 +580,15 @@ export interface LogoutResult {
 // ---------------------------------------------------------------------------
 // Organizations, Memberships, Roles & Invitations API Types
 // ---------------------------------------------------------------------------
+
+/** Per-call options of the management API wrappers (organizations, members, roles, invitations, clients). */
+export interface ManagementRequestOptions {
+  /**
+   * Pairwise `sub` of the user the app acts for, sent as `Bouncer-Act-Sub` next to the app token
+   * (Bouncer then applies that user's org roles and permissions). Without it the call runs as the app.
+   */
+  actSub?: string;
+}
 
 export type OrgMembershipStatus = "active" | "inactive" | "pending";
 
@@ -683,7 +679,7 @@ export interface CreateOrgParams {
   domains?: string[];
   auto_join_domains?: boolean;
   metadata?: BouncerMetadata;
-  /** Optional initial org admin email when creating an org via headless `Bouncer-PQ` app auth. */
+  /** Optional initial org admin email. */
   admin_email?: string;
 }
 

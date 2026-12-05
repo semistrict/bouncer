@@ -41,6 +41,21 @@ function toSession(
   };
 }
 
+function toRefreshTokenRecord(row: typeof schema.refreshTokens.$inferSelect): RefreshTokenRecord {
+  return {
+    tokenHash: row.tokenHash,
+    clientId: row.clientId,
+    appId: row.appId,
+    orgId: row.orgId ?? null,
+    resource: row.resource ?? null,
+    publicClient: row.publicClient === 1,
+    nameConsent: row.nameConsent === 1,
+    scope: row.scope,
+    expiresAt: row.expiresAt,
+    createdAt: row.createdAt,
+  };
+}
+
 /**
  * Per-user Durable Object keyed by `userId`.
  * Holds the user's global profile across all apps, their sessions,
@@ -394,10 +409,9 @@ export class UserDO extends DurableObject<Env> {
         clientId: input.clientId,
         appId: input.appId,
         orgId: input.orgId ?? null,
-        policyHash: input.policyHash,
-        configId: input.configId ?? null,
-        adminHash: input.adminHash ?? null,
         resource: input.resource ?? null,
+        publicClient: input.publicClient ? 1 : 0,
+        nameConsent: input.nameConsent ? 1 : 0,
         scope: input.scope,
         expiresAt: input.expiresAt,
         revokedAt: null,
@@ -406,29 +420,34 @@ export class UserDO extends DurableObject<Env> {
       .run();
   }
 
-  async consumeRefreshToken(
-    tokenHash: string,
-    clientId: string | null,
-  ): Promise<
-    | { ok: true; record: RefreshTokenRecord }
-    | { ok: false; error: "invalid_grant"; description: string }
-  > {
-    const now = Date.now();
+  /** The refresh token if it is still valid (not revoked, not expired), without consuming it. */
+  async getRefreshToken(tokenHash: string): Promise<RefreshTokenRecord | null> {
     const row = this.db
       .select()
       .from(schema.refreshTokens)
       .where(eq(schema.refreshTokens.tokenHash, tokenHash))
       .limit(1)
       .get();
+    if (!row || row.revokedAt !== null || row.expiresAt <= Date.now()) return null;
+    return toRefreshTokenRecord(row);
+  }
 
-    if (!row || row.revokedAt !== null || row.expiresAt <= now) {
+  async consumeRefreshToken(
+    tokenHash: string,
+    clientId: string,
+  ): Promise<
+    | { ok: true; record: RefreshTokenRecord }
+    | { ok: false; error: "invalid_grant"; description: string }
+  > {
+    const record = await this.getRefreshToken(tokenHash);
+    if (!record) {
       return {
         ok: false,
         error: "invalid_grant",
         description: "Refresh token is invalid or expired",
       };
     }
-    if (clientId && clientId !== row.clientId) {
+    if (clientId !== record.clientId) {
       return {
         ok: false,
         error: "invalid_grant",
@@ -438,26 +457,10 @@ export class UserDO extends DurableObject<Env> {
 
     this.db
       .update(schema.refreshTokens)
-      .set({ revokedAt: now })
+      .set({ revokedAt: Date.now() })
       .where(eq(schema.refreshTokens.tokenHash, tokenHash))
       .run();
-
-    return {
-      ok: true,
-      record: {
-        tokenHash: row.tokenHash,
-        clientId: row.clientId,
-        appId: row.appId,
-        orgId: row.orgId ?? null,
-        policyHash: row.policyHash,
-        configId: row.configId ?? null,
-        adminHash: row.adminHash ?? null,
-        resource: row.resource ?? null,
-        scope: row.scope,
-        expiresAt: row.expiresAt,
-        createdAt: row.createdAt,
-      },
-    };
+    return { ok: true, record };
   }
 
   async revokeRefreshToken(tokenHash: string): Promise<void> {

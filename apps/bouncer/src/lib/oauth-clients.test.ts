@@ -2,11 +2,9 @@ import { beforeEach, describe, expect, it } from "vitest";
 import {
   OAuthClientError,
   assertSafeCimdUrl,
-  buildProtectedResourceMetadataUrls,
   clearCimdCacheForTests,
   extractClientAuth,
   fetchClientMetadataDocumentCore,
-  fetchProtectedResourceMetadataCore,
   isBlockedSsrfHostname,
   isCimdClientId,
   isValidOAuthRedirectUri,
@@ -190,73 +188,6 @@ describe("oauth-clients validation & SSRF protection", () => {
     ).rejects.toThrow(/does not match/);
   });
 
-  it("discovers origin-authoritative RFC 9728 Protected Resource Metadata with SSRF protection", async () => {
-    expect(buildProtectedResourceMetadataUrls("https://127.0.0.1/mcp")).toEqual([]);
-    expect(buildProtectedResourceMetadataUrls("https://flamingo.semistrict.com/mcp")).toEqual([
-      "https://flamingo.semistrict.com/.well-known/oauth-protected-resource/mcp",
-      "https://flamingo.semistrict.com/.well-known/oauth-protected-resource",
-      "https://flamingo.semistrict.com/.well-known/bouncer.json",
-    ]);
-
-    const seen: string[] = [];
-    const mockFetch: typeof fetch = async (input) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      seen.push(url);
-      if (url === "https://flamingo.semistrict.com/.well-known/oauth-protected-resource/mcp") {
-        return new Response("Not Found", { status: 404 });
-      }
-      if (url === "https://flamingo.semistrict.com/.well-known/oauth-protected-resource") {
-        return new Response(
-          JSON.stringify({
-            resource: "https://flamingo.semistrict.com/mcp",
-            authorization_servers: ["https://bouncer.semistrict.com"],
-            scopes_supported: ["openid", "offline_access", "mcp:tools"],
-            bouncer: {
-              orgs: true,
-              default_role: "member",
-              roles: { admin: ["mcp:admin"], member: ["mcp:read"] },
-            },
-          }),
-          {
-            status: 200,
-            headers: {
-              "Content-Type": "application/json",
-              "Cache-Control": "public, max-age=300",
-            },
-          },
-        );
-      }
-      return new Response("Not Found", { status: 404 });
-    };
-
-    const { doc: prm } = await fetchProtectedResourceMetadataCore(
-      "https://flamingo.semistrict.com/mcp",
-      {
-        expectedIssuer: "https://bouncer.semistrict.com",
-        fetchImpl: mockFetch,
-      },
-    );
-
-    expect(prm).not.toBeNull();
-    expect(prm?.bouncer?.orgs).toBe(true);
-    expect(prm?.bouncer?.roles).toEqual({ admin: ["mcp:admin"], member: ["mcp:read"] });
-    expect(seen).toEqual([
-      "https://flamingo.semistrict.com/.well-known/oauth-protected-resource/mcp",
-      "https://flamingo.semistrict.com/.well-known/oauth-protected-resource",
-    ]);
-
-    // Rejects when authorization_servers does not list Bouncer
-    clearCimdCacheForTests();
-    const { doc: wrongIssuer } = await fetchProtectedResourceMetadataCore(
-      "https://flamingo.semistrict.com/mcp",
-      {
-        expectedIssuer: "https://other-idp.example.com",
-        fetchImpl: mockFetch,
-      },
-    );
-    expect(wrongIssuer).toBeNull();
-  });
-
   it("extracts client_secret_basic, client_secret_post, and rejects dual auth", () => {
     const basicReq = new Request("https://bouncer.semistrict.com/oauth/token", {
       method: "POST",
@@ -267,6 +198,7 @@ describe("oauth-clients validation & SSRF protection", () => {
     expect(extractClientAuth(basicReq, {})).toEqual({
       clientId: "cli_agent1",
       clientSecret: "bcs_secret+value",
+      clientAssertion: null,
       authMethod: "client_secret_basic",
     });
 
@@ -278,6 +210,7 @@ describe("oauth-clients validation & SSRF protection", () => {
     ).toEqual({
       clientId: "cli_agent1",
       clientSecret: "bcs_secret",
+      clientAssertion: null,
       authMethod: "client_secret_post",
     });
 
@@ -285,5 +218,36 @@ describe("oauth-clients validation & SSRF protection", () => {
     expect(() => extractClientAuth(basicReq, { client_secret: "bcs_other" })).toThrow(
       OAuthClientError,
     );
+  });
+
+  it("extracts an RFC 7523 client assertion and rejects mixing it with other methods", () => {
+    const req = new Request("https://bouncer.semistrict.com/oauth/token", { method: "POST" });
+    expect(
+      extractClientAuth(req, {
+        client_id: "https://app.example.com",
+        client_assertion_type: "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+        client_assertion: "h.p.s",
+      }),
+    ).toEqual({
+      clientId: "https://app.example.com",
+      clientSecret: null,
+      clientAssertion: "h.p.s",
+      authMethod: "private_key_jwt",
+    });
+
+    expect(() =>
+      extractClientAuth(req, {
+        client_assertion_type: "urn:example:other",
+        client_assertion: "h.p.s",
+      }),
+    ).toThrow("client_assertion requires client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
+
+    expect(() =>
+      extractClientAuth(req, {
+        client_secret: "bcs_secret",
+        client_assertion_type: "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+        client_assertion: "h.p.s",
+      }),
+    ).toThrow("Use exactly one client authentication method");
   });
 });

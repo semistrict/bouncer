@@ -1,5 +1,4 @@
 import type {
-  AccessTokenRecord,
   AppRecord,
   OrgCustomRoleRecord,
   OrgInvitationRecord,
@@ -8,29 +7,35 @@ import type {
   SigningKeyRecord,
   UserProfileRecord,
 } from "@/do";
-import { computePairwiseSub, sha256Base64Url } from "./crypto";
+import { AppManifestError } from "./app-manifest";
+import type { AppPolicy } from "./app-policy";
+import { AppTokenKeyRevokedError, authenticateAppToken } from "./app-token";
+import { AppTokenError } from "./app-token-core";
+import { canManageApp, evaluateAccess, getAppPolicy } from "./apps";
+import { computePairwiseSub } from "./crypto";
 import { isBarePublicSuffix } from "./host-display";
 import {
-  ensureSigningKey,
   getAppStub,
   getOrgMembershipStub,
   getOrgStub,
-  getRegistryStub,
   getUserStub,
   isSuperadminEmail,
 } from "./db";
+import { getSigningKey } from "./issuer-keys";
 import {
   BUILTIN_ADMIN_PERMISSIONS,
   normalizeRoleSlug,
   resolvePermissionsForRoles,
 } from "./policy";
-import { PQ_AUTH_SCHEME, PqAuthError, verifyPqAppAuthRequest } from "./pq-origin";
 import {
   RATE_LIMITS,
   RateLimitError,
   enforceIpRateLimit,
   rateLimitJsonResponse,
 } from "./rate-limit";
+
+/** Header naming the user (by their pairwise `sub`) a management API call acts for. */
+export const ACT_SUB_HEADER = "Bouncer-Act-Sub";
 
 export class ApiError extends Error {
   constructor(
@@ -44,17 +49,13 @@ export class ApiError extends Error {
 }
 
 export interface ApiAuthContext {
-  authKind: "user_bearer" | "app_pq";
-  token: AccessTokenRecord | null;
-  user: UserProfileRecord | null;
   app: AppRecord;
-  isAppAdmin: boolean;
+  policy: AppPolicy;
   signingKey: SigningKeyRecord;
-  pqAuth?: {
-    origin: string;
-    kid: string;
-    actSub: string | null;
-  };
+  /** The user named by `Bouncer-Act-Sub`, or null when the call runs as the app itself. */
+  user: UserProfileRecord | null;
+  /** The app itself, or an acting user who administers the app. */
+  isAppAdmin: boolean;
 }
 
 export interface ResolvedOrgClaims {
@@ -115,124 +116,76 @@ export function maskEmailHint(email: string): string {
   return `${prefix}***@${domain}`;
 }
 
+/**
+ * Authenticates a management API call: `Authorization: Bearer <app token>` (from
+ * `client_credentials` with the app's client assertion), optionally acting for a user named
+ * by `Bouncer-Act-Sub: <pairwise sub>`.
+ */
 export async function authenticateApiRequest(request: Request): Promise<ApiAuthContext> {
-  await enforceIpRateLimit(request, "oauth-userinfo", RATE_LIMITS.oauthUserInfoIp);
+  await enforceIpRateLimit(request, "management-api", RATE_LIMITS.managementApiIp);
 
   const auth = request.headers.get("authorization");
-  const pqHeader = request.headers.get("x-bouncer-app-auth")?.trim();
-  const pqPrefix = `${PQ_AUTH_SCHEME} `;
-
-  // 1. Post-Quantum App Authentication (FIPS 204 ML-DSA-65 request-bound assertion)
-  const rawPqToken =
-    auth && auth.startsWith(pqPrefix)
-      ? auth.slice(pqPrefix.length).trim()
-      : pqHeader || null;
-  if (rawPqToken) {
-    const [verified, signingKey] = await Promise.all([
-      verifyPqAppAuthRequest(request, rawPqToken),
-      ensureSigningKey(),
-    ]);
-    return {
-      authKind: "app_pq",
-      token: null,
-      user: null,
-      app: verified.app,
-      isAppAdmin: true,
-      signingKey,
-      pqAuth: {
-        origin: verified.origin,
-        kid: verified.kid,
-        actSub: verified.actSub,
-      },
-    };
-  }
-
-  // 2. First-party web OIDC user Bearer access_token (with strict isolation guards)
-  if (!auth || !auth.startsWith("Bearer ")) {
+  const rawToken = auth && /^Bearer\s+/i.test(auth) ? auth.replace(/^Bearer\s+/i, "").trim() : "";
+  if (!rawToken) {
     throw new ApiError(
       "unauthorized",
-      "Missing Authorization header (expected 'Bouncer-PQ <ml-dsa-65-jws>' or 'Bearer <access_token>')",
+      "Missing Authorization: Bearer <app token> (get one from POST /oauth/token with grant_type=client_credentials and your client assertion)",
       401,
     );
   }
-  const rawToken = auth.slice(7).trim();
-  if (!rawToken) {
-    throw new ApiError("unauthorized", "Missing Bearer access token", 401);
-  }
 
-  const tokenHash = await sha256Base64Url(rawToken);
-  const token = await getRegistryStub().getValidAccessToken(tokenHash);
-  if (!token) {
-    throw new ApiError("unauthorized", "Access token is invalid or expired", 401);
-  }
-
-  // Security isolation: never allow Device Code tokens or RFC 8707 MCP resource tokens on Bouncer's management API
-  if (token.grantType === "device_code") {
-    throw new ApiError(
-      "forbidden",
-      "Device-flow tokens cannot access Bouncer management APIs",
-      403,
-    );
-  }
-  if (token.resource) {
-    throw new ApiError(
-      "forbidden",
-      "Resource-scoped MCP access tokens cannot access Bouncer management APIs",
-      403,
-    );
-  }
-
-  const [user, app, signingKey] = await Promise.all([
-    getUserStub(token.userId).getProfile(),
-    getAppStub(token.appId).getConfig(),
-    ensureSigningKey(),
-  ]);
-  if (!user || !app) {
-    throw new ApiError("unauthorized", "Account or app not found", 401);
-  }
-
-  // Security isolation: reject third-party DCR/CIMD/static client tokens on Bouncer management APIs
-  if (token.clientId !== app.origin) {
-    throw new ApiError(
-      "forbidden",
-      "Third-party OAuth client tokens cannot access Bouncer management APIs",
-      403,
-    );
-  }
-
-  // If this origin has opted into strict post-quantum app auth, reject bare user Bearer tokens
-  const originVerification = await getRegistryStub().getOriginVerification(app.origin);
-  if (originVerification?.requirePqAppAuth) {
-    throw new ApiError(
-      "forbidden",
-      "This origin requires Post-Quantum Bouncer-PQ (ML-DSA-65) authentication for management APIs",
-      403,
-    );
-  }
-
-  if (app.accessMode === "waitlist") {
-    const decision = await getAppStub(app.id).evaluateAccess({
-      userId: user.id,
-      email: user.email,
-      isSuperadmin: isSuperadminEmail(user.email),
-    });
-    if (!decision.allowed) {
-      throw new ApiError(
-        "forbidden",
-        decision.status === "waitlisted"
-          ? "Account is currently waitlisted for this app"
-          : "Access denied for this app",
-        403,
-      );
+  let claims;
+  try {
+    claims = await authenticateAppToken(rawToken);
+  } catch (err) {
+    if (
+      err instanceof AppTokenError ||
+      err instanceof AppTokenKeyRevokedError ||
+      err instanceof AppManifestError
+    ) {
+      throw new ApiError("unauthorized", err.message, 401);
     }
+    throw err;
   }
 
-  const isAppAdmin = await getAppStub(app.id).canUserManage(
-    user.email,
-    isSuperadminEmail(user.email),
-  );
+  const [app, signingKey] = await Promise.all([
+    getAppStub(claims.app).getConfig(),
+    getSigningKey(),
+  ]);
+  if (!app || app.origin !== claims.origin) {
+    throw new ApiError("unauthorized", "App not found", 401);
+  }
+  const policy = await getAppPolicy(app);
 
-  return { authKind: "user_bearer", token, user, app, isAppAdmin, signingKey };
+  const actSub = request.headers.get(ACT_SUB_HEADER)?.trim();
+  if (!actSub) {
+    return { app, policy, signingKey, user: null, isAppAdmin: true };
+  }
+
+  const userId = await getAppStub(app.id).resolveSubject(actSub);
+  const user = userId ? await getUserStub(userId).getProfile() : null;
+  if (!user) {
+    throw new ApiError(
+      "invalid_act_sub",
+      `${ACT_SUB_HEADER} names a sub Bouncer has not issued to this app`,
+      403,
+    );
+  }
+  const access = await evaluateAccess(app, policy, user);
+  if (!access.allowed) {
+    throw new ApiError(
+      "forbidden",
+      access.status === "waitlisted"
+        ? "The acting user is waitlisted for this app"
+        : "The acting user is denied access to this app",
+      403,
+    );
+  }
+  const isAppAdmin = await canManageApp(app, policy, {
+    email: user.email,
+    isSuperadmin: isSuperadminEmail(user.email),
+  });
+  return { app, policy, signingKey, user, isAppAdmin };
 }
 
 /**
@@ -242,6 +195,7 @@ export async function authenticateApiRequest(request: Request): Promise<ApiAuthC
  */
 export async function provisionAutoJoinOrgs(
   app: AppRecord,
+  policy: AppPolicy,
   user: { id: string; email: string },
 ): Promise<void> {
   const matchingOrgs = await getAppStub(app.id).findAutoJoinOrgsForEmail(user.email);
@@ -258,7 +212,7 @@ export async function provisionAutoJoinOrgs(
           email: user.email,
           userId: user.id,
           status: "active",
-          roles: [app.policyConfig.defaultRole || "member"],
+          roles: [policy.defaultRole],
         });
       }
     }),
@@ -272,6 +226,7 @@ export async function provisionAutoJoinOrgs(
  */
 export async function resolveOrgClaimsForToken(
   app: AppRecord,
+  policy: AppPolicy,
   userEmail: string,
   orgId: string,
 ): Promise<ResolvedOrgClaims | null> {
@@ -285,11 +240,7 @@ export async function resolveOrgClaimsForToken(
   if (!org || org.appId !== app.id) return null;
   if (!membership || membership.status !== "active") return null;
 
-  const permissions = resolvePermissionsForRoles(
-    membership.roles,
-    app.policyConfig.roles,
-    customRoles,
-  );
+  const permissions = resolvePermissionsForRoles(membership.roles, policy.roles, customRoles);
 
   return {
     orgId: org.id,
@@ -308,6 +259,7 @@ export interface UserOrgSummary {
 
 export async function listUserOrgsInApp(
   app: AppRecord,
+  policy: AppPolicy,
   userId: string,
   activeOnly = false,
 ): Promise<UserOrgSummary[]> {
@@ -325,11 +277,7 @@ export async function listUserOrgsInApp(
         orgStub.getCustomRolesMap(),
       ]);
       if (!org || org.appId !== app.id) return null;
-      const permissions = resolvePermissionsForRoles(
-        m.roles,
-        app.policyConfig.roles,
-        customRoles,
-      );
+      const permissions = resolvePermissionsForRoles(m.roles, policy.roles, customRoles);
       return { org, membership: m, permissions };
     }),
   );
@@ -362,7 +310,7 @@ export async function requireOrgAccess(
 
   const callerPermissions =
     callerMembership && callerMembership.status === "active"
-      ? resolvePermissionsForRoles(callerMembership.roles, ctx.app.policyConfig.roles, customRoles)
+      ? resolvePermissionsForRoles(callerMembership.roles, ctx.policy.roles, customRoles)
       : [];
 
   if (!ctx.isAppAdmin) {
@@ -392,7 +340,7 @@ export async function requireOrgAccess(
  * and enforces single-role vs multiple-roles mode (exact WorkOS semantics).
  */
 export function validateAndResolveRoleSlugs(params: {
-  app: AppRecord;
+  policy: AppPolicy;
   customRoles: Record<string, string[]>;
   roleSlug?: string;
   roleSlugs?: string[];
@@ -402,13 +350,13 @@ export function validateAndResolveRoleSlugs(params: {
       ? params.roleSlugs
       : params.roleSlug
         ? [params.roleSlug]
-        : [params.app.policyConfig.defaultRole || "member"];
+        : [params.policy.defaultRole];
 
   const normalized = Array.from(new Set(rawList.map((s) => normalizeRoleSlug(s))));
-  if (!params.app.policyConfig.multipleRoles && normalized.length > 1) {
+  if (!params.policy.multipleRoles && normalized.length > 1) {
     throw new ApiError(
       "multiple_roles_disabled",
-      "Multiple roles are not enabled for this app (set multipleRoles: true in BouncerClient config)",
+      "Multiple roles are not enabled for this app (set multiple_roles: true in its policy)",
       400,
     );
   }
@@ -416,8 +364,8 @@ export function validateAndResolveRoleSlugs(params: {
   const allowed = new Set<string>([
     "admin",
     "member",
-    params.app.policyConfig.defaultRole || "member",
-    ...Object.keys(params.app.policyConfig.roles),
+    params.policy.defaultRole,
+    ...Object.keys(params.policy.roles),
     ...Object.keys(params.customRoles),
   ]);
 
@@ -435,14 +383,14 @@ export function validateAndResolveRoleSlugs(params: {
 }
 
 export function buildAllOrgRolesList(
-  app: AppRecord,
+  policy: AppPolicy,
   customRoleRecords: OrgCustomRoleRecord[],
 ) {
   const envRoleKeys = new Set<string>([
     "admin",
     "member",
-    app.policyConfig.defaultRole || "member",
-    ...Object.keys(app.policyConfig.roles),
+    policy.defaultRole,
+    ...Object.keys(policy.roles),
   ]);
 
   const environmentRoles = Array.from(envRoleKeys)
@@ -452,10 +400,10 @@ export function buildAllOrgRolesList(
       slug,
       name: slug.charAt(0).toUpperCase() + slug.slice(1),
       type: "environment" as const,
-      is_default: slug === (app.policyConfig.defaultRole || "member"),
+      is_default: slug === policy.defaultRole,
       permissions:
-        slug in app.policyConfig.roles
-          ? app.policyConfig.roles[slug]
+        slug in policy.roles
+          ? policy.roles[slug]
           : slug === "admin"
             ? [...BUILTIN_ADMIN_PERMISSIONS]
             : [],
@@ -474,8 +422,8 @@ export function buildAllOrgRolesList(
   }));
 
   return {
-    default_role: app.policyConfig.defaultRole || "member",
-    multiple_roles: app.policyConfig.multipleRoles,
+    default_role: policy.defaultRole,
+    multiple_roles: policy.multipleRoles,
     roles: [...environmentRoles, ...organizationRoles],
   };
 }
@@ -494,30 +442,41 @@ export function serializeOrg(org: OrgRecord) {
   };
 }
 
-export async function serializeOrgMember(
-  signingKey: SigningKeyRecord,
-  origin: string,
-  member: OrgMembershipRecord,
-  envRoles: Record<string, string[]>,
+/**
+ * Serializes org memberships for the API. Each member's `user_sub` is their pairwise sub for
+ * this app, recorded so the app can later act for them with `Bouncer-Act-Sub`.
+ */
+export async function serializeOrgMembers(
+  ctx: Pick<ApiAuthContext, "app" | "policy" | "signingKey">,
+  members: OrgMembershipRecord[],
   customRoles: Record<string, string[]>,
 ) {
-  const userSub = member.userId
-    ? await computePairwiseSub(signingKey.pairwiseSecret, origin, member.userId)
-    : null;
-  const permissions = resolvePermissionsForRoles(member.roles, envRoles, customRoles);
-  return {
+  const subs = await Promise.all(
+    members.map((m) =>
+      m.userId
+        ? computePairwiseSub(ctx.signingKey.pairwiseSecret, ctx.app.origin, m.userId)
+        : Promise.resolve(null),
+    ),
+  );
+  const known = members.flatMap((m, i) => {
+    const sub = subs[i];
+    return m.userId && sub ? [{ sub, userId: m.userId }] : [];
+  });
+  await getAppStub(ctx.app.id).recordSubjects(known);
+
+  return members.map((member, i) => ({
     object: "organization_membership" as const,
     id: member.id,
     organization_id: member.orgId,
-    user_sub: userSub,
+    user_sub: subs[i],
     status: member.status,
     role: { slug: member.role },
     roles: member.roles.map((slug) => ({ slug })),
-    permissions,
+    permissions: resolvePermissionsForRoles(member.roles, ctx.policy.roles, customRoles),
     custom_attributes: member.customAttributes,
     created_at: member.createdAt,
     updated_at: member.updatedAt,
-  };
+  }));
 }
 
 export function serializeOrgInvitation(inv: OrgInvitationRecord, acceptUrl?: string) {
@@ -539,19 +498,6 @@ export function serializeOrgInvitation(inv: OrgInvitationRecord, acceptUrl?: str
 export function handleApiError(err: unknown, headers: Record<string, string>): Response {
   if (err instanceof RateLimitError) {
     return rateLimitJsonResponse(err, headers);
-  }
-  if (err instanceof PqAuthError) {
-    return new Response(
-      JSON.stringify({ error: err.code, error_description: err.message }),
-      {
-        status: err.status,
-        headers: {
-          "Content-Type": "application/json; charset=utf-8",
-          "Cache-Control": "no-store",
-          ...headers,
-        },
-      },
-    );
   }
   if (err instanceof ApiError) {
     return new Response(

@@ -59,8 +59,6 @@ const authorizeSearchSchema = z.object({
   prompt: z.string().optional(),
   login_hint: z.string().optional(),
   max_age: z.coerce.number().int().nonnegative().optional(),
-  bouncer_policy: z.string().optional(),
-  config_id: z.string().optional(),
   organization_id: z.string().optional(),
   resource: z.string().optional(),
 });
@@ -101,8 +99,6 @@ function AuthorizePage() {
     }
     if (search.login_hint) params.set("login_hint", search.login_hint);
     if (search.max_age !== undefined) params.set("max_age", String(search.max_age));
-    if (search.bouncer_policy) params.set("bouncer_policy", search.bouncer_policy);
-    if (search.config_id) params.set("config_id", search.config_id);
     if (search.organization_id) params.set("organization_id", search.organization_id);
     if (search.resource) params.set("resource", search.resource);
     return `/authorize?${params.toString()}`;
@@ -410,15 +406,14 @@ function AuthorizePage() {
                         <Server className="size-3.5" />
                         Target resource
                       </span>
-                      {ctx.resourceVerified && (
-                        <Badge
-                          variant="success"
-                          className="text-[10px] px-1.5 py-0"
-                          data-testid="authorize-resource-verified"
-                        >
-                          Verified
-                        </Badge>
-                      )}
+                      {/* A resource must publish /.well-known/bouncer.json, so it is always verified. */}
+                      <Badge
+                        variant="success"
+                        className="text-[10px] px-1.5 py-0"
+                        data-testid="authorize-resource-verified"
+                      >
+                        Verified
+                      </Badge>
                     </div>
                     <HostUrlDisplay url={ctx.resource} testId="authorize-resource-url" />
                   </div>

@@ -45,7 +45,19 @@ import {
   getUserStub,
 } from "./db";
 import { sha256Base64Url } from "./crypto";
-import { getAppConfigByIdCached } from "./config-store";
+import { AppManifestError } from "./app-manifest";
+import { type AppPolicy, isPolicyAdmin, isPolicyDomainAllowed } from "./app-policy";
+import {
+  type AccessResult,
+  SELF_APP_POLICY,
+  appDisplayName,
+  canManageApp,
+  evaluateAccess,
+  getAppPolicy,
+  getAppPolicyOrDefault,
+  invalidateAppCache,
+} from "./apps";
+import type { AppRecord } from "@/do";
 import { sendWaitlistApprovedEmail } from "./email";
 import {
   OAuthClientError,
@@ -57,22 +69,12 @@ import { checkUsernameAvailability, claimAndPersistAppUsername } from "./usernam
 import {
   OAuthError,
   type OidcAuthorizeRequest,
-  type OriginApp,
   buildRedirectUrl,
-  evaluateAppAccess,
-  evaluateUserAgainstStoredConfig,
-  isUserPolicyAdmin,
   issueAuthorizationCode,
   normalizeUserCode,
   resolveOidcClient,
-  syncAppActiveConfig,
   validateAuthorizeRequest,
 } from "./oidc";
-import {
-  emailMatchesAdminHashes,
-  emailMatchesAllowedDomainHashes,
-  hashAdminEmail,
-} from "./policy";
 
 async function requireAuth() {
   const request = getRequest();
@@ -89,60 +91,50 @@ async function requireAppAdmin(appId: string) {
   if (!app) {
     throw new Error("App not found");
   }
-  const canManage = await getAppStub(appId).canUserManage(auth.user.email, auth.user.isSuperadmin);
-  if (!canManage) {
+  const policy = await getAppPolicyOrDefault(app);
+  if (!(await canManageApp(app, policy, auth.user))) {
     throw new Error("Forbidden: only an admin of this app or superadmin can manage it");
   }
-  return { ...auth, app };
+  return { ...auth, app, policy };
 }
 
 /**
- * Finds all origin policy apps where the signed-in user is an admin
- * (via superadmin, UserDO -> MembershipDO admin role, or matching policy admin_hashes).
+ * Apps the signed-in user administers: every app for the superadmin; otherwise the apps
+ * they belong to where they are an approved admin member or listed in the policy's admins.
  */
-async function findManagedAppsForUser(
-  user: AuthUser,
-): Promise<
+async function findManagedAppsForUser(user: AuthUser): Promise<
   Array<
-    OriginApp & {
+    AppRecord & {
       waitlistCount: number;
       approvedCount: number;
     }
   >
 > {
-  const allApps = await getRegistryStub().listApps();
-  allApps.sort((a, b) => {
+  let managed: AppRecord[];
+  if (user.isSuperadmin) {
+    managed = await getRegistryStub().listApps();
+  } else {
+    const memberships = await getUserStub(user.id).listAppMemberships();
+    const candidates = await Promise.all(
+      memberships
+        .filter((m) => m.status === "approved")
+        .map(async (m): Promise<AppRecord | null> => {
+          const app = await getAppStub(m.appId).getConfig();
+          if (!app) return null;
+          if (m.role === "admin") return app;
+          const policy = await getAppPolicyOrDefault(app);
+          return isPolicyAdmin(policy, user.email) ? app : null;
+        }),
+    );
+    managed = candidates.filter((app): app is AppRecord => app !== null);
+  }
+  managed.sort((a, b) => {
     if (a.id === BOUNCER_SELF_APP_ID) return -1;
     if (b.id === BOUNCER_SELF_APP_ID) return 1;
     return b.createdAt - a.createdAt;
   });
 
-  let managed: OriginApp[];
-  if (user.isSuperadmin) {
-    managed = allApps;
-  } else {
-    const memberships = await getUserStub(user.id).listAppMemberships();
-    const adminAppIds = new Set(
-      memberships
-        .filter((m) => m.status === "approved" && m.role === "admin")
-        .map((m) => m.appId),
-    );
-
-    managed = [];
-    for (const app of allApps) {
-      if (adminAppIds.has(app.id)) {
-        managed.push(app);
-        continue;
-      }
-      if (app.adminHashes.length > 0) {
-        if (await emailMatchesAdminHashes(app.origin, user.email, app.adminHashes)) {
-          managed.push(app);
-        }
-      }
-    }
-  }
-
-  const withCounts = await Promise.all(
+  return Promise.all(
     managed.map(async (app) => {
       const counts = await getAppStub(app.id).getCounts();
       return {
@@ -152,8 +144,69 @@ async function findManagedAppsForUser(
       };
     }),
   );
+}
 
-  return withCounts;
+/** The cancel redirect for a user blocked by the app's waitlist or a denial. */
+function blockedRedirect(
+  access: AccessResult,
+  redirectUri: string,
+  state: string | null,
+): { status: "waitlisted" | "denied"; cancelUrl: string } {
+  const status: "waitlisted" | "denied" = access.status === "denied" ? "denied" : "waitlisted";
+  return {
+    status,
+    cancelUrl: buildRedirectUrl(redirectUri, {
+      error: "access_denied",
+      error_description:
+        status === "waitlisted"
+          ? "User is on the waitlist pending admin approval"
+          : "Access denied by app admin",
+      state,
+    }),
+  };
+}
+
+/**
+ * Collects the profile details an app's policy asks for (name, date of birth) from the
+ * consent form, saving them on the user's profile. Returns the effective date of birth.
+ */
+async function collectProfileForPolicy(
+  user: AuthUser,
+  policy: AppPolicy,
+  data: { first_name?: string; last_name?: string; date_of_birth?: string },
+): Promise<string | null> {
+  let firstName = user.firstName;
+  let lastName = user.lastName;
+  let dob = user.dateOfBirth;
+  let dirty = false;
+
+  if (policy.requestName) {
+    const nextFirst = normalizePersonNamePart(data.first_name ?? firstName ?? "", "First name");
+    const nextLast = normalizePersonNamePart(data.last_name ?? lastName ?? "", "Last name");
+    if (nextFirst !== firstName || nextLast !== lastName) {
+      firstName = nextFirst;
+      lastName = nextLast;
+      dirty = true;
+    }
+  }
+  if (policy.minAge && !dob) {
+    if (!data.date_of_birth?.trim()) {
+      throw new Error("Please enter your date of birth to verify the age requirement.");
+    }
+    dob = validateDateOfBirth(data.date_of_birth);
+    dirty = true;
+  }
+  if (dirty) {
+    const updated = await getUserStub(user.id).updateProfileDetails({
+      firstName,
+      lastName,
+      dateOfBirth: dob,
+    });
+    if (updated) {
+      dob = updated.dateOfBirth ?? dob;
+    }
+  }
+  return dob;
 }
 
 export const getMeFn = createServerFn({ method: "GET" }).handler(async () => {
@@ -174,7 +227,7 @@ export const getMeFn = createServerFn({ method: "GET" }).handler(async () => {
 
   const selfApp = await ensureBouncerSelfApp(issuer);
   const [bouncerAccess, managedApps, activeSessions] = await Promise.all([
-    evaluateAppAccess(selfApp, current.user),
+    evaluateAccess(selfApp, SELF_APP_POLICY, current.user),
     findManagedAppsForUser(current.user),
     getUserStub(current.user.id).listActiveSessions(),
   ]);
@@ -421,8 +474,6 @@ const authorizeInputSchema = z.object({
   prompt: z.string().optional(),
   login_hint: z.string().optional(),
   max_age: z.coerce.number().int().nonnegative().optional(),
-  bouncer_policy: z.string().optional(),
-  config_id: z.string().optional(),
   organization_id: z.string().optional(),
   resource: z.string().optional(),
   first_name: z.string().optional(),
@@ -446,8 +497,6 @@ function toOidcAuthorizeRequest(
     prompt: data.prompt ?? null,
     loginHint: data.login_hint ?? null,
     maxAge: data.max_age ?? null,
-    bouncerPolicy: data.bouncer_policy ?? null,
-    configId: data.config_id ?? null,
     organizationId: data.organization_id ?? null,
     resource: data.resource ?? null,
   };
@@ -479,14 +528,7 @@ export const getAuthorizeContextFn = createServerFn({ method: "POST" })
           RATE_LIMITS.originAuthorize,
         );
       }
-      client = await resolveOidcClient(
-        params.clientId,
-        params.redirectUri,
-        params.bouncerPolicy,
-        params.configId,
-        params.resource,
-        request,
-      );
+      client = await resolveOidcClient(params.clientId, params.redirectUri, params.resource);
       const validated = validateAuthorizeRequest(params, client);
       effectiveScope = validated.effectiveScope;
     } catch (err) {
@@ -530,20 +572,17 @@ export const getAuthorizeContextFn = createServerFn({ method: "POST" })
     }> = [];
     let requestedOrgBlocked = false;
     const effectiveRequestedOrgId = params.organizationId ?? client.pinnedOrgId ?? null;
-    const orgsEnabled = client.config ? client.config.orgs : client.app.policyConfig.orgs;
-    if (activeUser && (orgsEnabled || Boolean(client.resource) || Boolean(effectiveRequestedOrgId))) {
+    const { policy } = client;
+    if (activeUser && (policy.orgs || Boolean(client.resource) || Boolean(effectiveRequestedOrgId))) {
       const canProvisionOrgs =
-        (client.config ? !client.config.waitlist : client.app.accessMode !== "waitlist") ||
-        (await isUserPolicyAdmin(client.app, activeUser)) ||
-        (await emailMatchesAllowedDomainHashes(
-          client.app.origin,
-          activeUser.email,
-          client.app.policyConfig.allowedDomainHashes,
-        )) ||
+        !policy.waitlist ||
+        activeUser.isSuperadmin ||
+        isPolicyAdmin(policy, activeUser.email) ||
+        isPolicyDomainAllowed(policy, activeUser.email) ||
         (await getMembershipStub(client.app.id, activeUser.email).get())?.status === "approved";
       if (canProvisionOrgs) {
-        await provisionAutoJoinOrgs(client.app, activeUser);
-        const summaries = await listUserOrgsInApp(client.app, activeUser.id, true);
+        await provisionAutoJoinOrgs(client.app, policy, activeUser);
+        const summaries = await listUserOrgsInApp(client.app, policy, activeUser.id, true);
         userOrgs = summaries.map((s) => ({
           id: s.org.id,
           name: s.org.name,
@@ -557,9 +596,9 @@ export const getAuthorizeContextFn = createServerFn({ method: "POST" })
       }
     }
 
-    const requestName = Boolean(client.config?.requestName);
-    const requestUsername = Boolean(client.config?.requestUsername);
-    const minAge = client.config?.minAge ?? null;
+    const requestName = policy.requestName;
+    const requestUsername = policy.requestUsername;
+    const minAge = policy.minAge;
     const hasDateOfBirth = Boolean(activeUser?.dateOfBirth);
     const ageRequirementMet =
       minAge && activeUser && hasDateOfBirth
@@ -578,21 +617,15 @@ export const getAuthorizeContextFn = createServerFn({ method: "POST" })
         clientKind: client.clientKind,
         origin: client.origin,
         displayName: client.displayName,
-        accessMode: client.config
-          ? client.config.waitlist
-            ? ("waitlist" as const)
-            : ("open" as const)
-          : client.app.accessMode,
+        accessMode: policy.waitlist ? ("waitlist" as const) : ("open" as const),
         allowRememberMe: client.app.allowRememberMe,
-        policyHash: client.policy.policyHash,
-        orgsEnabled: orgsEnabled || userOrgs.length > 0,
+        orgsEnabled: policy.orgs || userOrgs.length > 0,
         requestName,
         requestUsername,
         minAge,
       },
       resource: client.resource,
       resourceOrigin: client.resourceOrigin,
-      resourceVerified: client.resourceVerified,
       effectiveScope,
       scopes: effectiveScope.split(/\s+/).filter(Boolean),
       forceReauth,
@@ -662,237 +695,40 @@ export const approveAuthorizeFn = createServerFn({ method: "POST" })
         RATE_LIMITS.originAuthorize,
       );
     }
-    const client = await resolveOidcClient(
-      params.clientId,
-      params.redirectUri,
-      params.bouncerPolicy,
-      params.configId,
-      params.resource,
-      request,
-    );
+    const client = await resolveOidcClient(params.clientId, params.redirectUri, params.resource);
     const { effectiveScope } = validateAuthorizeRequest(params, client);
+    const { policy } = client;
 
-    const requestName = Boolean(client.config?.requestName);
-    const requiredMinAge = client.config?.minAge ?? null;
-
-    let effectiveFirstName = current.user.firstName;
-    let effectiveLastName = current.user.lastName;
-    let effectiveDob = current.user.dateOfBirth;
-    let profileDirty = false;
-
-    if (requestName) {
-      const nextFirst = normalizePersonNamePart(
-        data.first_name ?? effectiveFirstName ?? "",
-        "First name",
-      );
-      const nextLast = normalizePersonNamePart(
-        data.last_name ?? effectiveLastName ?? "",
-        "Last name",
-      );
-      if (nextFirst !== effectiveFirstName || nextLast !== effectiveLastName) {
-        effectiveFirstName = nextFirst;
-        effectiveLastName = nextLast;
-        profileDirty = true;
-      }
-    }
-
-    if (requiredMinAge) {
-      if (!effectiveDob) {
-        if (!data.date_of_birth?.trim()) {
-          throw new Error("Please enter your date of birth to verify the age requirement.");
-        }
-        effectiveDob = validateDateOfBirth(data.date_of_birth);
-        profileDirty = true;
-      }
-    }
-
-    if (profileDirty) {
-      const updated = await getUserStub(current.user.id).updateProfileDetails({
-        firstName: effectiveFirstName,
-        lastName: effectiveLastName,
-        dateOfBirth: effectiveDob,
-      });
-      if (updated) {
-        effectiveDob = updated.dateOfBirth ?? effectiveDob;
-      }
-    }
-
-    if (requiredMinAge && !meetsMinAge(effectiveDob, requiredMinAge)) {
+    const dob = await collectProfileForPolicy(current.user, policy, data);
+    if (policy.minAge && !meetsMinAge(dob, policy.minAge)) {
       return {
         status: "age_restricted" as const,
-        minAge: requiredMinAge,
+        minAge: policy.minAge,
         appName: client.displayName,
         cancelUrl: buildRedirectUrl(params.redirectUri, {
           error: "access_denied",
-          error_description: `You must be at least ${requiredMinAge} years old to access this app`,
+          error_description: `You must be at least ${policy.minAge} years old to access this app`,
           state: params.state,
         }),
       };
     }
 
-    let passthroughWaitlisted = false;
-    let requestAdminHash: string | null = null;
-    let allowOrgSelection = true;
-
-    if (client.configId && client.config) {
-      const isStoredAppAdmin = await getAppStub(client.app.id).canUserManage(
-        current.user.email,
-        current.user.isSuperadmin,
-      );
-      if (isStoredAppAdmin && client.configId !== client.app.activeConfigId) {
-        const cfgRec = await getAppConfigByIdCached(client.configId);
-        if (cfgRec) {
-          await syncAppActiveConfig(client.app, cfgRec);
-        }
-      }
-
-      const isAuthoritative = isStoredAppAdmin || client.app.activeConfigId === client.configId;
-      if (isAuthoritative) {
-        const decision = await evaluateAppAccess(client.app, current.user);
-        passthroughWaitlisted =
-          decision.status === "waitlisted" && client.config.waitlistMode === "app";
-        if (!decision.allowed && !passthroughWaitlisted) {
-          const blockedStatus: "waitlisted" | "denied" =
-            decision.status === "denied" ? "denied" : "waitlisted";
-          return {
-            status: blockedStatus,
-            appName: client.displayName,
-            cancelUrl: buildRedirectUrl(params.redirectUri, {
-              error: "access_denied",
-              error_description:
-                blockedStatus === "waitlisted"
-                  ? "User is on the waitlist pending admin approval"
-                  : "Access denied by app admin",
-              state: params.state,
-            }),
-          };
-        }
-      } else {
-        // Unsynced new config (or untrusted config_id): evaluate without polluting AppDO/MembershipDO
-        const decision = await evaluateUserAgainstStoredConfig(
-          client.app,
-          client.config,
-          current.user.email,
-        );
-        passthroughWaitlisted = decision.passthroughWaitlisted;
-        allowOrgSelection = decision.allowed && !decision.isConfigAdmin;
-        if (!decision.allowed && !passthroughWaitlisted) {
-          const blockedStatus: "waitlisted" | "denied" =
-            decision.status === "denied" ? "denied" : "waitlisted";
-          return {
-            status: blockedStatus,
-            appName: client.displayName,
-            cancelUrl: buildRedirectUrl(params.redirectUri, {
-              error: "access_denied",
-              error_description:
-                blockedStatus === "waitlisted"
-                  ? "User is on the waitlist pending admin approval"
-                  : "Access denied by app admin",
-              state: params.state,
-            }),
-          };
-        }
-      }
-    } else if (client.config) {
-      // Origin-verified RFC 9728 Protected Resource Metadata inline bouncer config
-      const decision = await evaluateUserAgainstStoredConfig(
-        client.app,
-        client.config,
-        current.user.email,
-      );
-      passthroughWaitlisted = decision.passthroughWaitlisted;
-      if (!decision.allowed && !passthroughWaitlisted) {
-        const blockedStatus: "waitlisted" | "denied" =
-          decision.status === "denied" ? "denied" : "waitlisted";
-        return {
-          status: blockedStatus,
-          appName: client.displayName,
-          cancelUrl: buildRedirectUrl(params.redirectUri, {
-            error: "access_denied",
-            error_description:
-              blockedStatus === "waitlisted"
-                ? "User is on the waitlist pending admin approval"
-                : "Access denied by app admin",
-            state: params.state,
-          }),
-        };
-      }
-    } else if (client.clientKind !== "origin" || client.resource) {
-      // Non-origin OAuth 2.1 / MCP client or cross-origin resource flow without verified config:
-      // evaluate existing membership status without mutating AppDO adminHashes.
-      const decision = await evaluateAppAccess(client.app, current.user);
-      passthroughWaitlisted =
-        decision.status === "waitlisted" && client.app.policyConfig.waitlistMode === "app";
-      if (!decision.allowed && !passthroughWaitlisted) {
-        const blockedStatus: "waitlisted" | "denied" =
-          decision.status === "denied" ? "denied" : "waitlisted";
-        return {
-          status: blockedStatus,
-          appName: client.displayName,
-          cancelUrl: buildRedirectUrl(params.redirectUri, {
-            error: "access_denied",
-            error_description:
-              blockedStatus === "waitlisted"
-                ? "User is on the waitlist pending admin approval"
-                : "Access denied by app admin",
-            state: params.state,
-          }),
-        };
-      }
-    } else {
-      const requestAdminHashes = client.policy.policy.admin_hashes;
-      const [requestAdminMatched, isStoredAppAdmin] = await Promise.all([
-        emailMatchesAdminHashes(client.origin, current.user.email, requestAdminHashes),
-        getAppStub(client.app.id).canUserManage(current.user.email, current.user.isSuperadmin),
-      ]);
-
-      // When a verified app admin signs in with an updated admins list, sync AppDO.adminHashes safely
-      if (
-        isStoredAppAdmin &&
-        JSON.stringify(requestAdminHashes) !== JSON.stringify(client.app.adminHashes)
-      ) {
-        await getAppStub(client.app.id).syncAdminHashes(requestAdminHashes);
-      }
-
-      requestAdminHash = requestAdminMatched
-        ? await hashAdminEmail(client.origin, current.user.email)
-        : null;
-
-      if (requestAdminMatched && !isStoredAppAdmin) {
-        allowOrgSelection = false;
-      } else {
-        const decision = await evaluateAppAccess(client.app, current.user);
-        passthroughWaitlisted =
-          decision.status === "waitlisted" && client.app.policyConfig.waitlistMode === "app";
-        if (!decision.allowed && !passthroughWaitlisted) {
-          const blockedStatus: "waitlisted" | "denied" =
-            decision.status === "denied" ? "denied" : "waitlisted";
-          return {
-            status: blockedStatus,
-            appName: client.displayName,
-            cancelUrl: buildRedirectUrl(params.redirectUri, {
-              error: "access_denied",
-              error_description:
-                blockedStatus === "waitlisted"
-                  ? "User is on the waitlist pending admin approval"
-                  : "Access denied by app admin",
-              state: params.state,
-            }),
-          };
-        }
-      }
+    const access = await evaluateAccess(client.app, policy, current.user);
+    if (!access.allowed && !access.passthroughWaitlisted) {
+      return {
+        ...blockedRedirect(access, params.redirectUri, params.state),
+        appName: client.displayName,
+      };
     }
 
     let selectedOrgId: string | null = null;
     const effectiveRequestedOrgId = params.organizationId ?? client.pinnedOrgId ?? null;
-    const orgsEnabled = client.config ? client.config.orgs : client.app.policyConfig.orgs;
     if (
-      !passthroughWaitlisted &&
-      allowOrgSelection &&
-      (orgsEnabled || Boolean(client.resource) || Boolean(effectiveRequestedOrgId))
+      !access.passthroughWaitlisted &&
+      (policy.orgs || Boolean(client.resource) || Boolean(effectiveRequestedOrgId))
     ) {
-      await provisionAutoJoinOrgs(client.app, current.user);
-      const summaries = await listUserOrgsInApp(client.app, current.user.id, true);
+      await provisionAutoJoinOrgs(client.app, policy, current.user);
+      const summaries = await listUserOrgsInApp(client.app, policy, current.user.id, true);
       if (effectiveRequestedOrgId) {
         const match = summaries.find((s) => s.org.id === effectiveRequestedOrgId);
         if (!match) {
@@ -907,7 +743,7 @@ export const approveAuthorizeFn = createServerFn({ method: "POST" })
       }
     }
 
-    if (client.config?.requestUsername) {
+    if (policy.requestUsername) {
       const currentMem = await getMembershipStub(client.app.id, current.user.email).get();
       const desiredUsername = data.username?.trim() || currentMem?.username || "";
       await claimAndPersistAppUsername({
@@ -922,9 +758,6 @@ export const approveAuthorizeFn = createServerFn({ method: "POST" })
       client,
       user: current.user,
       orgId: selectedOrgId,
-      configId: client.configId,
-      adminHash: requestAdminHash,
-      resource: client.resource,
       redirectUri: params.redirectUri,
       scope: effectiveScope,
       nonce: params.nonce,
@@ -1064,25 +897,30 @@ export const getDeviceCodeContextFn = createServerFn({ method: "POST" })
       return { valid: false as const, error: "This device code has already been used." };
     }
 
-    const [app, cfgRec, current] = await Promise.all([
+    const [app, current] = await Promise.all([
       getAppStub(row.appId).getConfig(),
-      row.configId ? getAppConfigByIdCached(row.configId) : Promise.resolve(null),
       getSessionFromRequest(getRequest()),
     ]);
     if (!app) {
       return { valid: false as const, error: "App not found." };
     }
+    let policy: AppPolicy;
+    try {
+      policy = await getAppPolicy(app);
+    } catch (err) {
+      if (err instanceof AppManifestError) {
+        return { valid: false as const, error: err.message };
+      }
+      throw err;
+    }
 
-    const requestName = Boolean(cfgRec?.config.requestName);
-    const requestUsername = Boolean(cfgRec?.config.requestUsername);
-    const minAge = cfgRec?.config.minAge ?? null;
     const hasDateOfBirth = Boolean(current?.user.dateOfBirth);
     const ageRequirementMet =
-      minAge && current?.user && hasDateOfBirth
-        ? meetsMinAge(current.user.dateOfBirth, minAge)
+      policy.minAge && current?.user && hasDateOfBirth
+        ? meetsMinAge(current.user.dateOfBirth, policy.minAge)
         : null;
     const userUsername =
-      requestUsername && current?.user
+      policy.requestUsername && current?.user
         ? ((await getMembershipStub(app.id, current.user.email).get())?.username ?? null)
         : null;
 
@@ -1091,13 +929,13 @@ export const getDeviceCodeContextFn = createServerFn({ method: "POST" })
       appId: app.id,
       userCode: row.userCode,
       origin: row.clientId,
-      appName: app.name,
-      accessMode: cfgRec ? (cfgRec.config.waitlist ? ("waitlist" as const) : ("open" as const)) : app.accessMode,
+      appName: appDisplayName(app, policy),
+      accessMode: policy.waitlist ? ("waitlist" as const) : ("open" as const),
       allowRememberMe: app.allowRememberMe,
       offlineAccess: row.scope.split(/\s+/).includes("offline_access"),
-      requestName,
-      requestUsername,
-      minAge,
+      requestName: policy.requestName,
+      requestUsername: policy.requestUsername,
+      minAge: policy.minAge,
       userFirstName: current?.user.firstName ?? null,
       userLastName: current?.user.lastName ?? null,
       userUsername,
@@ -1141,144 +979,42 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
     if (!app) {
       throw new Error("App not found");
     }
+    const policy = await getAppPolicy(app);
+    const appName = appDisplayName(app, policy);
 
-    let requestAdminHash: string | null = null;
-    if (row.configId) {
-      const cfgRec = await getAppConfigByIdCached(row.configId);
-      if (!cfgRec) {
-        throw new Error("Configuration not found");
-      }
+    const dob = await collectProfileForPolicy(user, policy, data);
+    if (policy.minAge && !meetsMinAge(dob, policy.minAge)) {
+      await registry.updateDeviceCodeStatus({
+        deviceCodeHash: row.deviceCodeHash,
+        fromStatus: "pending",
+        toStatus: "denied",
+        userId: user.id,
+      });
+      return { status: "age_restricted" as const, minAge: policy.minAge, appName };
+    }
 
-      const requestName = Boolean(cfgRec.config.requestName);
-      const requiredMinAge = cfgRec.config.minAge ?? null;
-      let effectiveFirstName = user.firstName;
-      let effectiveLastName = user.lastName;
-      let effectiveDob = user.dateOfBirth;
-      let profileDirty = false;
+    const access = await evaluateAccess(app, policy, user);
+    if (!access.allowed && !access.passthroughWaitlisted) {
+      const nextStatus: "waitlisted" | "denied" =
+        access.status === "denied" ? "denied" : "waitlisted";
+      await registry.updateDeviceCodeStatus({
+        deviceCodeHash: row.deviceCodeHash,
+        fromStatus: "pending",
+        toStatus: nextStatus,
+        userId: user.id,
+      });
+      return { status: nextStatus, appName };
+    }
 
-      if (requestName) {
-        const nextFirst = normalizePersonNamePart(
-          data.first_name ?? effectiveFirstName ?? "",
-          "First name",
-        );
-        const nextLast = normalizePersonNamePart(
-          data.last_name ?? effectiveLastName ?? "",
-          "Last name",
-        );
-        if (nextFirst !== effectiveFirstName || nextLast !== effectiveLastName) {
-          effectiveFirstName = nextFirst;
-          effectiveLastName = nextLast;
-          profileDirty = true;
-        }
-      }
-      if (requiredMinAge && !effectiveDob) {
-        if (!data.date_of_birth?.trim()) {
-          throw new Error("Please enter your date of birth to verify the age requirement.");
-        }
-        effectiveDob = validateDateOfBirth(data.date_of_birth);
-        profileDirty = true;
-      }
-      if (profileDirty) {
-        const updated = await getUserStub(user.id).updateProfileDetails({
-          firstName: effectiveFirstName,
-          lastName: effectiveLastName,
-          dateOfBirth: effectiveDob,
-        });
-        if (updated) {
-          effectiveDob = updated.dateOfBirth ?? effectiveDob;
-        }
-      }
-      if (requiredMinAge && !meetsMinAge(effectiveDob, requiredMinAge)) {
-        await registry.updateDeviceCodeStatus({
-          deviceCodeHash: row.deviceCodeHash,
-          fromStatus: "pending",
-          toStatus: "denied",
-          userId: user.id,
-        });
-        return {
-          status: "age_restricted" as const,
-          minAge: requiredMinAge,
-          appName: app.name,
-        };
-      }
-      const isStoredAppAdmin = await getAppStub(app.id).canUserManage(
-        user.email,
-        user.isSuperadmin,
-      );
-      if (isStoredAppAdmin && cfgRec.id !== app.activeConfigId) {
-        await syncAppActiveConfig(app, cfgRec);
-      }
-      const isAuthoritative = isStoredAppAdmin || app.activeConfigId === cfgRec.id;
-      if (isAuthoritative) {
-        const decision = await evaluateAppAccess(app, user);
-        const passthroughWaitlisted =
-          decision.status === "waitlisted" && cfgRec.config.waitlistMode === "app";
-        if (!decision.allowed && !passthroughWaitlisted) {
-          const nextStatus: "waitlisted" | "denied" =
-            decision.status === "denied" ? "denied" : "waitlisted";
-          await registry.updateDeviceCodeStatus({
-            deviceCodeHash: row.deviceCodeHash,
-            fromStatus: "pending",
-            toStatus: nextStatus,
-            userId: user.id,
-          });
-          return { status: nextStatus, appName: app.name };
-        }
-      } else {
-        const decision = await evaluateUserAgainstStoredConfig(app, cfgRec.config, user.email);
-        if (!decision.allowed && !decision.passthroughWaitlisted) {
-          const nextStatus: "waitlisted" | "denied" =
-            decision.status === "denied" ? "denied" : "waitlisted";
-          await registry.updateDeviceCodeStatus({
-            deviceCodeHash: row.deviceCodeHash,
-            fromStatus: "pending",
-            toStatus: nextStatus,
-            userId: user.id,
-          });
-          return { status: nextStatus, appName: app.name };
-        }
-      }
-      if (cfgRec.config.requestUsername) {
-        const currentMem = await getMembershipStub(app.id, user.email).get();
-        const desiredUsername = data.username?.trim() || currentMem?.username || "";
-        await claimAndPersistAppUsername({
-          appId: app.id,
-          email: user.email,
-          userId: user.id,
-          username: desiredUsername,
-        });
-      }
-    } else {
-      const [requestAdminMatched, isStoredAppAdmin] = await Promise.all([
-        emailMatchesAdminHashes(app.origin, user.email, row.requestAdminHashes),
-        getAppStub(app.id).canUserManage(user.email, user.isSuperadmin),
-      ]);
-      if (
-        isStoredAppAdmin &&
-        JSON.stringify(row.requestAdminHashes) !== JSON.stringify(app.adminHashes)
-      ) {
-        await getAppStub(app.id).syncAdminHashes(row.requestAdminHashes);
-      }
-      requestAdminHash = requestAdminMatched
-        ? await hashAdminEmail(app.origin, user.email)
-        : null;
-
-      if (!(requestAdminMatched && !isStoredAppAdmin)) {
-        const decision = await evaluateAppAccess(app, user);
-        const passthroughWaitlisted =
-          decision.status === "waitlisted" && app.policyConfig.waitlistMode === "app";
-        if (!decision.allowed && !passthroughWaitlisted) {
-          const nextStatus: "waitlisted" | "denied" =
-            decision.status === "denied" ? "denied" : "waitlisted";
-          await registry.updateDeviceCodeStatus({
-            deviceCodeHash: row.deviceCodeHash,
-            fromStatus: "pending",
-            toStatus: nextStatus,
-            userId: user.id,
-          });
-          return { status: nextStatus, appName: app.name };
-        }
-      }
+    if (policy.requestUsername) {
+      const currentMem = await getMembershipStub(app.id, user.email).get();
+      const desiredUsername = data.username?.trim() || currentMem?.username || "";
+      await claimAndPersistAppUsername({
+        appId: app.id,
+        email: user.email,
+        userId: user.id,
+        username: desiredUsername,
+      });
     }
 
     await registry.updateDeviceCodeStatus({
@@ -1287,10 +1023,9 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
       toStatus: "approved",
       userId: user.id,
       authTime: Math.floor(session.createdAt / 1000),
-      adminHash: requestAdminHash,
     });
 
-    return { status: "approved" as const, appName: app.name };
+    return { status: "approved" as const, appName };
   });
 
 export const listAppsFn = createServerFn({ method: "GET" }).handler(async () => {
@@ -1311,7 +1046,7 @@ export const listAppsFn = createServerFn({ method: "GET" }).handler(async () => 
 export const getAppDetailFn = createServerFn({ method: "GET" })
   .validator(z.object({ appId: z.string().min(1) }))
   .handler(async ({ data }) => {
-    const { app, request } = await requireAppAdmin(data.appId);
+    const { app, policy, request } = await requireAppAdmin(data.appId);
     const [members, orgs, oauthClients] = await Promise.all([
       getAppStub(app.id).listMembers(),
       getAppStub(app.id).listOrgRefs(),
@@ -1323,11 +1058,10 @@ export const getAppDetailFn = createServerFn({ method: "GET" })
       app: {
         id: app.id,
         origin: app.origin,
-        policyHash: app.policyHash,
-        adminCount: app.adminHashes.length,
+        adminCount: policy.admins.length,
         isSystemApp: app.id === BOUNCER_SELF_APP_ID,
-        name: app.name,
-        accessMode: app.accessMode,
+        name: appDisplayName(app, policy),
+        accessMode: policy.waitlist ? ("waitlist" as const) : ("open" as const),
         allowRememberMe: app.allowRememberMe,
         createdAt: app.createdAt,
         updatedAt: app.updatedAt,
@@ -1479,16 +1213,13 @@ export const updateAppFn = createServerFn({ method: "POST" })
   .validator(
     z.object({
       appId: z.string().min(1),
-      name: z.string().trim().min(1).max(80),
       allowRememberMe: z.boolean(),
     }),
   )
   .handler(async ({ data }) => {
     const { app } = await requireAppAdmin(data.appId);
-    await getAppStub(app.id).updateConfig({
-      name: data.name,
-      allowRememberMe: data.allowRememberMe,
-    });
+    await getAppStub(app.id).updateConfig({ allowRememberMe: data.allowRememberMe });
+    await invalidateAppCache(app);
     return { ok: true };
   });
 
@@ -1500,6 +1231,7 @@ export const deleteAppFn = createServerFn({ method: "POST" })
       throw new Error("The built-in Bouncer system app cannot be deleted.");
     }
     await getRegistryStub().deleteApp(app.id);
+    await invalidateAppCache(app);
     return { ok: true };
   });
 
@@ -1514,7 +1246,7 @@ export const inviteMemberFn = createServerFn({ method: "POST" })
     }),
   )
   .handler(async ({ data }) => {
-    const { app, request } = await requireAppAdmin(data.appId);
+    const { app, policy, request } = await requireAppAdmin(data.appId);
     const email = normalizeEmail(data.email);
     if (!isValidEmail(email)) {
       throw new Error("Please enter a valid email address.");
@@ -1533,7 +1265,7 @@ export const inviteMemberFn = createServerFn({ method: "POST" })
     if (data.notifyEmail) {
       await sendWaitlistApprovedEmail({
         to: email,
-        appName: app.name,
+        appName: appDisplayName(app, policy),
         appUrl: app.origin,
         bouncerUrl: getIssuer(request),
       });
@@ -1552,7 +1284,7 @@ export const setMemberStatusFn = createServerFn({ method: "POST" })
     }),
   )
   .handler(async ({ data }) => {
-    const { app, request } = await requireAppAdmin(data.appId);
+    const { app, policy, request } = await requireAppAdmin(data.appId);
     const member = await getAppStub(app.id).findMemberById(data.memberId);
     if (!member) {
       throw new Error("Member not found");
@@ -1570,7 +1302,7 @@ export const setMemberStatusFn = createServerFn({ method: "POST" })
     ) {
       await sendWaitlistApprovedEmail({
         to: member.email,
-        appName: app.name,
+        appName: appDisplayName(app, policy),
         appUrl: app.origin,
         bouncerUrl: getIssuer(request),
       });

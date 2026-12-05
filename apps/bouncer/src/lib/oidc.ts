@@ -1,14 +1,16 @@
-import type {
-  AccessDecision,
-  AppConfigRecord,
-  AppRecord,
-  OAuthClientRecord,
-  StoredAppConfigPayload,
-  UserProfileRecord,
-} from "@/do";
+import type { AppRecord, OAuthClientRecord, UserProfileRecord } from "@/do";
 import { meetsMinAge } from "./age";
-import { type AuthUser } from "./auth";
-import { getAppConfigByIdCached } from "./config-store";
+import { AppManifestError, loadAppManifest, tryLoadAppManifest } from "./app-manifest";
+import { type AppPolicy, DEFAULT_APP_POLICY } from "./app-policy";
+import { issueAppToken } from "./app-token";
+import {
+  UNBOUND_CLIENTS_ORIGIN,
+  appDisplayName,
+  evaluateAccess,
+  getAppForOrigin,
+  getAppPolicy,
+} from "./apps";
+import { authenticateOriginClient } from "./client-assertion";
 import {
   BOUNCER_SIGNING_ALG,
   computePairwiseSub,
@@ -20,24 +22,20 @@ import {
   verifyPkceS256,
 } from "./crypto";
 import {
-  ensureOriginConfigApp,
-  ensureOriginPolicyApp,
-  ensureResourceApp,
-  ensureSigningKey,
   getAppStub,
   getIssuer,
   getMembershipStub,
   getOrgStub,
   getRegistryStub,
   getUserStub,
-  isSuperadminEmail,
+  isDevMode,
 } from "./db";
+import { getSigningKey } from "./issuer-keys";
 import {
   type ExtractedClientAuth,
   OAuthClientError,
   authenticateRegisteredClient,
   fetchClientMetadataDocument,
-  fetchProtectedResourceMetadata,
   isCimdClientId,
   isValidOAuthRedirectUri,
   normalizeResourceUri,
@@ -45,16 +43,11 @@ import {
   redirectUriMatchesRegistered,
   resourceMatchesAllowed,
 } from "./oauth-clients";
-import {
-  type ComputedPolicy,
-  computePolicy,
-  emailMatchesAdminHashes,
-  hashAdminEmail,
-  hashAllowedDomain,
-  parseAndVerifyEncodedPolicy,
-  resolvePermissionsForRoles,
-} from "./policy";
+import { OAuthError } from "./oauth-error";
 import { resolveOrgClaimsForToken } from "./orgs";
+import { resolvePermissionsForRoles } from "./policy";
+
+export { OAuthError };
 
 export const AUTH_CODE_TTL_MS = 120 * 1000; // 2 minutes
 export const ACCESS_TOKEN_TTL_SEC = 3600; // 1 hour
@@ -64,23 +57,23 @@ export const DEVICE_CODE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 export const DEVICE_POLL_INTERVAL_SEC = 2;
 export const ORG_ID_PATTERN = /^org_[a-zA-Z0-9_-]{8,64}$/;
 
-export type OriginApp = AppRecord;
-
 export type OAuthClientKind = "origin" | "cimd" | "dynamic" | "static";
 
-export interface ResolvedOriginClient {
+/** A client resolved for an authorization request, bound to the app (and policy) it signs into. */
+export interface ResolvedClient {
   clientId: string;
   clientKind: OAuthClientKind;
+  /** The origin shown on the consent screen (the client's own origin, or its app's). */
   origin: string;
   hostname: string;
   displayName: string;
-  policy: ComputedPolicy;
-  configId: string | null;
-  config: StoredAppConfigPayload | null;
-  app: OriginApp;
+  /** The app the user signs into: the resource's app for RFC 8707 flows, else the client's. */
+  app: AppRecord;
+  policy: AppPolicy;
+  /** A public native client of an origin app (loopback redirect, no client authentication). */
+  publicClient: boolean;
   resource: string | null;
   resourceOrigin: string | null;
-  resourceVerified: boolean;
   grantTypes: string[];
   allowedScopes: string[];
   pinnedOrgId: string | null;
@@ -99,8 +92,6 @@ export interface OidcAuthorizeRequest {
   prompt: string | null;
   loginHint: string | null;
   maxAge: number | null;
-  bouncerPolicy: string | null;
-  configId?: string | null;
   organizationId?: string | null;
   resource?: string | null;
 }
@@ -114,37 +105,24 @@ export interface TokenResponsePayload {
   refresh_token?: string;
 }
 
-export class OAuthError extends Error {
-  constructor(
-    public readonly errorCode: string,
-    public readonly errorDescription: string,
-    public readonly status = 400,
-  ) {
-    super(errorDescription);
-    this.name = "OAuthError";
-  }
-}
-
 export function isLocalhostOrigin(hostname: string): boolean {
   return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]";
 }
 
-export function parseOriginClientId(
-  clientId: string,
-): { origin: string; hostname: string; isLoopbackNoPort: boolean } | null {
+/**
+ * Parses an origin `client_id`: an exact `https://` origin, or (development only) an exact
+ * loopback `http://` origin with a port.
+ */
+export function parseOriginClientId(clientId: string): { origin: string; hostname: string } | null {
   try {
     const trimmed = clientId.trim();
     const url = new URL(trimmed);
     if (url.origin !== trimmed) return null;
-    if (
-      url.protocol !== "https:" &&
-      !(url.protocol === "http:" && isLocalhostOrigin(url.hostname))
-    ) {
-      return null;
+    if (url.protocol === "https:") return { origin: url.origin, hostname: url.hostname };
+    if (isDevMode() && url.protocol === "http:" && isLocalhostOrigin(url.hostname) && url.port) {
+      return { origin: url.origin, hostname: url.hostname };
     }
-    const isLoopbackNoPort =
-      url.protocol === "http:" && isLocalhostOrigin(url.hostname) && url.port === "";
-    return { origin: url.origin, hostname: url.hostname, isLoopbackNoPort };
+    return null;
   } catch {
     return null;
   }
@@ -157,6 +135,21 @@ export function isValidRedirectUri(uri: string): boolean {
     if (url.protocol === "https:") return true;
     if (url.protocol === "http:" && isLocalhostOrigin(url.hostname)) return true;
     return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether `redirectUri` sends an origin client's code to a native (CLI/desktop) client: a
+ * loopback `http://` URI (any port, RFC 8252) on a different origin than the client.
+ */
+export function isNativeRedirect(clientOrigin: string, redirectUri: string): boolean {
+  try {
+    const url = new URL(redirectUri);
+    return (
+      url.protocol === "http:" && isLocalhostOrigin(url.hostname) && url.origin !== clientOrigin
+    );
   } catch {
     return false;
   }
@@ -212,333 +205,104 @@ export function normalizeScopes(
   return Array.from(out).join(" ");
 }
 
-export async function storedConfigToComputedPolicy(
+function toOAuthClientError(err: unknown): never {
+  if (err instanceof OAuthClientError) {
+    throw new OAuthError(err.errorCode, err.errorDescription, err.status);
+  }
+  throw err;
+}
+
+/** The app and policy for an origin whose bouncer.json is required (client or resource origin). */
+async function loadOriginApp(
   origin: string,
-  cfg: StoredAppConfigPayload,
-): Promise<ComputedPolicy> {
-  const [adminHashes, allowedDomainHashes] = await Promise.all([
-    Promise.all(cfg.admins.map((e) => hashAdminEmail(origin, e))),
-    Promise.all(cfg.allowedDomains.map((d) => hashAllowedDomain(origin, d))),
-  ]);
-  return computePolicy({
-    waitlist: cfg.waitlist,
-    adminHashes,
-    allowedDomainHashes,
-    waitlistMode: cfg.waitlistMode,
-    orgs: cfg.orgs,
-    defaultRole: cfg.defaultRole,
-    multipleRoles: cfg.multipleRoles,
-    roles: cfg.roles,
-  });
-}
-
-export async function syncAppActiveConfig(
-  app: OriginApp,
-  cfgRec: AppConfigRecord,
-): Promise<void> {
-  const [adminHashes, allowedDomainHashes] = await Promise.all([
-    Promise.all(cfgRec.config.admins.map((e) => hashAdminEmail(cfgRec.origin, e))),
-    Promise.all(cfgRec.config.allowedDomains.map((d) => hashAllowedDomain(cfgRec.origin, d))),
-  ]);
-  await getAppStub(app.id).syncActiveConfig({
-    activeConfigId: cfgRec.id,
-    adminHashes: Array.from(new Set(adminHashes)).sort(),
-    policyConfig: {
-      allowedDomainHashes: Array.from(new Set(allowedDomainHashes)).sort(),
-      waitlistMode: cfgRec.config.waitlistMode,
-      orgs: cfgRec.config.orgs,
-      defaultRole: cfgRec.config.defaultRole,
-      multipleRoles: cfgRec.config.multipleRoles,
-      roles: cfgRec.config.roles,
-    },
-    accessMode: cfgRec.config.waitlist ? "waitlist" : "open",
-  });
-}
-
-export interface ConfigAccessDecision {
-  allowed: boolean;
-  status: "approved" | "waitlisted" | "denied";
-  role: "admin" | "member";
-  isConfigAdmin: boolean;
-  passthroughWaitlisted: boolean;
-}
-
-export async function evaluateUserAgainstStoredConfig(
-  app: OriginApp,
-  cfg: StoredAppConfigPayload,
-  email: string,
-): Promise<ConfigAccessDecision> {
-  const normalized = email.trim().toLowerCase();
-  const mem = await getMembershipStub(app.id, normalized).get();
-  if (mem?.status === "denied") {
-    return {
-      allowed: false,
-      status: "denied",
-      role: "member",
-      isConfigAdmin: false,
-      passthroughWaitlisted: false,
-    };
-  }
-
-  const isConfigAdmin = isSuperadminEmail(normalized) || cfg.admins.includes(normalized);
-  if (isConfigAdmin) {
-    return {
-      allowed: true,
-      status: "approved",
-      role: "admin",
-      isConfigAdmin: true,
-      passthroughWaitlisted: false,
-    };
-  }
-
-  const at = normalized.lastIndexOf("@");
-  const domain = at > 0 ? normalized.slice(at + 1) : "";
-  const isDomainAllowed = Boolean(domain && cfg.allowedDomains.includes(domain));
-  const explicitRole: "admin" | "member" =
-    mem?.status === "approved" && mem.role === "admin" ? "admin" : "member";
-
-  if (!cfg.waitlist || mem?.status === "approved" || isDomainAllowed) {
-    return {
-      allowed: true,
-      status: "approved",
-      role: explicitRole,
-      isConfigAdmin: false,
-      passthroughWaitlisted: false,
-    };
-  }
-
-  return {
-    allowed: false,
-    status: "waitlisted",
-    role: "member",
-    isConfigAdmin: false,
-    passthroughWaitlisted: cfg.waitlistMode === "app",
-  };
-}
-
-/**
- * The `admin_hash` claim for `email` under a stored config: present only when the config's
- * `admins` list names the email (Bouncer superadmins are not listed admins), so it matches
- * one of the `admin_hashes` the app's own admins list hashes to.
- */
-export async function storedConfigAdminHash(
-  origin: string,
-  cfg: StoredAppConfigPayload,
-  email: string,
-): Promise<string | null> {
-  const normalized = email.trim().toLowerCase();
-  return cfg.admins.includes(normalized) ? hashAdminEmail(origin, normalized) : null;
-}
-
-async function loadAppWithVerifiedResourcePolicy(
-  resourceOrigin: string,
-  resourceUri?: string | null,
-  expectedIssuer?: string,
-): Promise<{
-  app: OriginApp;
-  configId: string | null;
-  config: StoredAppConfigPayload | null;
-  policy: ComputedPolicy;
-  resourceVerified: boolean;
-}> {
-  const app = await ensureResourceApp(resourceOrigin);
-
-  // Never blindly trust unauthenticated POST /oauth/config rows for an MCP `resource` flow.
-  // Instead, discover origin-authoritative metadata over HTTPS via RFC 9728
-  // `/.well-known/oauth-protected-resource` (or `/.well-known/bouncer.json`) with SSRF protection.
-  const prm = resourceUri
-    ? await fetchProtectedResourceMetadata(resourceUri, { expectedIssuer })
-    : null;
-
-  if (prm?.bouncer) {
-    if (prm.bouncer.configId) {
-      const cfgRec = await getAppConfigByIdCached(prm.bouncer.configId);
-      if (cfgRec && cfgRec.origin === resourceOrigin) {
-        const policy = await storedConfigToComputedPolicy(resourceOrigin, cfgRec.config);
-        return {
-          app,
-          configId: cfgRec.id,
-          config: cfgRec.config,
-          policy,
-          resourceVerified: true,
-        };
-      }
+  errorCode: "invalid_client" | "invalid_target",
+): Promise<{ app: AppRecord; policy: AppPolicy }> {
+  try {
+    const [manifest, app] = await Promise.all([loadAppManifest(origin), getAppForOrigin(origin)]);
+    return { app, policy: manifest.policy };
+  } catch (err) {
+    if (err instanceof AppManifestError) {
+      throw new OAuthError(errorCode, err.message, errorCode === "invalid_client" ? 401 : 400);
     }
-
-    const verifiedCfg: StoredAppConfigPayload = {
-      waitlist: prm.bouncer.waitlist ?? false,
-      waitlistMode: prm.bouncer.waitlistMode ?? "bouncer",
-      admins: [],
-      allowedDomains: [],
-      orgs: prm.bouncer.orgs ?? app.policyConfig.orgs,
-      defaultRole: prm.bouncer.defaultRole ?? app.policyConfig.defaultRole ?? "member",
-      multipleRoles: prm.bouncer.multipleRoles ?? app.policyConfig.multipleRoles,
-      roles: prm.bouncer.roles ?? app.policyConfig.roles,
-      requestName: prm.bouncer.requestName ?? false,
-      requestUsername: prm.bouncer.requestUsername ?? false,
-      minAge: prm.bouncer.minAge ?? null,
-    };
-    const policy = await storedConfigToComputedPolicy(resourceOrigin, verifiedCfg);
-    return {
-      app,
-      configId: null,
-      config: verifiedCfg,
-      policy,
-      resourceVerified: true,
-    };
+    throw err;
   }
+}
 
-  // Fallback when origin has no `bouncer` well-known block (e.g. loopback dev or basic MCP resource):
-  // never trust unverified caller-posted `admins` or `waitlist` from `activeConfigId`.
-  const safePolicy = await computePolicy({
-    waitlist: false,
-    adminHashes: [],
-    allowedDomainHashes: [],
-    waitlistMode: "bouncer",
-    orgs: app.policyConfig.orgs,
-    defaultRole: app.policyConfig.defaultRole,
-    multipleRoles: app.policyConfig.multipleRoles,
-    roles: app.policyConfig.roles,
-  });
-  return {
-    app,
-    configId: null,
-    config: null,
-    policy: safePolicy,
-    resourceVerified: Boolean(prm),
-  };
+/** The policy of an app already bound to a grant; its bouncer.json must still be usable. */
+export async function requireAppPolicy(app: AppRecord): Promise<AppPolicy> {
+  try {
+    return await getAppPolicy(app);
+  } catch (err) {
+    if (err instanceof AppManifestError) {
+      throw new OAuthError("invalid_client", err.message, 401);
+    }
+    throw err;
+  }
+}
+
+function parseResourceParam(rawResource: string | null | undefined): {
+  resource: string | null;
+  resourceOrigin: string | null;
+} {
+  if (!rawResource || !rawResource.trim()) return { resource: null, resourceOrigin: null };
+  const resource = normalizeResourceUri(rawResource);
+  if (!resource) {
+    throw new OAuthError(
+      "invalid_target",
+      "Invalid RFC 8707 resource parameter (must be an https:// or loopback http:// URI without fragment)",
+    );
+  }
+  return { resource, resourceOrigin: new URL(resource).origin };
 }
 
 export async function resolveOidcClient(
   clientId: string,
   redirectUri: string,
-  encodedPolicy: string | null,
-  configId?: string | null,
   rawResource?: string | null,
-  request?: Request,
-): Promise<ResolvedOriginClient> {
+): Promise<ResolvedClient> {
   if (!clientId || !clientId.trim()) {
     throw new OAuthError("invalid_request", "Missing client_id");
   }
   const trimmedClientId = clientId.trim();
-  const expectedIssuer = getIssuer(request);
+  const { resource, resourceOrigin } = parseResourceParam(rawResource);
 
-  let resource: string | null = null;
-  let resourceOrigin: string | null = null;
-  if (rawResource && rawResource.trim()) {
-    const normalized = normalizeResourceUri(rawResource);
-    if (!normalized) {
-      throw new OAuthError(
-        "invalid_target",
-        "Invalid RFC 8707 resource parameter (must be an https:// or loopback http:// URI without fragment)",
-      );
-    }
-    resource = normalized;
-    resourceOrigin = new URL(normalized).origin;
-  }
-
-  // 1. Origin-based client (Bouncer zero-registration OIDC mode)
+  // 1. Origin client: the app publishes /.well-known/bouncer.json.
   const originInfo = parseOriginClientId(trimmedClientId);
   if (originInfo) {
     if (!redirectUri || !isValidRedirectUri(redirectUri)) {
       throw new OAuthError("invalid_request", "Invalid or missing redirect_uri");
     }
-
-    const parsedRedirect = new URL(redirectUri);
-    // RFC 8252: for loopback clients (`http://127.0.0.1` or `http://localhost` with no port),
-    // allow any ephemeral port on the exact same loopback hostname.
-    const redirectMatches = originInfo.isLoopbackNoPort
-      ? parsedRedirect.protocol === "http:" && parsedRedirect.hostname === originInfo.hostname
-      : parsedRedirect.origin === originInfo.origin;
-
-    if (!redirectMatches) {
+    const own = await loadOriginApp(originInfo.origin, "invalid_client");
+    const publicClient = isNativeRedirect(originInfo.origin, redirectUri);
+    if (publicClient) {
+      if (!own.policy.nativeClients) {
+        throw new OAuthError(
+          "invalid_request",
+          `Loopback redirect_uris are not enabled for ${originInfo.origin} (set native_clients: true in its policy)`,
+        );
+      }
+    } else if (new URL(redirectUri).origin !== originInfo.origin) {
       throw new OAuthError(
         "invalid_request",
         "redirect_uri must have the exact same origin as client_id.",
       );
     }
 
-    if (resourceOrigin && resourceOrigin !== originInfo.origin) {
-      const target = await loadAppWithVerifiedResourcePolicy(
-        resourceOrigin,
-        resource,
-        expectedIssuer,
-      );
-      return {
-        clientId: originInfo.origin,
-        clientKind: "origin",
-        origin: originInfo.origin,
-        hostname: originInfo.hostname,
-        displayName: originInfo.hostname,
-        policy: target.policy,
-        configId: target.configId,
-        config: target.config,
-        app: target.app,
-        resource,
-        resourceOrigin,
-        resourceVerified: target.resourceVerified,
-        grantTypes: ["authorization_code", "refresh_token"],
-        allowedScopes: [],
-        pinnedOrgId: null,
-      };
-    }
-
-    if (configId) {
-      const cfgRec = await getAppConfigByIdCached(configId);
-      if (!cfgRec || cfgRec.origin !== originInfo.origin) {
-        throw new OAuthError(
-          "invalid_request",
-          "Unknown or mismatched config_id for this client_id",
-        );
-      }
-      const [policy, app] = await Promise.all([
-        storedConfigToComputedPolicy(originInfo.origin, cfgRec.config),
-        ensureOriginConfigApp(cfgRec),
-      ]);
-      return {
-        clientId: originInfo.origin,
-        clientKind: "origin",
-        origin: originInfo.origin,
-        hostname: originInfo.hostname,
-        displayName: app.name || originInfo.hostname,
-        policy,
-        configId: cfgRec.id,
-        config: cfgRec.config,
-        app,
-        resource,
-        resourceOrigin,
-        resourceVerified: false,
-        grantTypes: ["authorization_code", "refresh_token"],
-        allowedScopes: [],
-        pinnedOrgId: null,
-      };
-    }
-
-    let policy: ComputedPolicy;
-    try {
-      policy = await parseAndVerifyEncodedPolicy(encodedPolicy);
-    } catch (err) {
-      throw new OAuthError(
-        "invalid_request",
-        err instanceof Error ? err.message : "Invalid bouncer_policy",
-      );
-    }
-
-    const app = await ensureOriginPolicyApp(originInfo.origin, policy);
-
+    const target =
+      resourceOrigin && resourceOrigin !== originInfo.origin
+        ? await loadOriginApp(resourceOrigin, "invalid_target")
+        : own;
     return {
       clientId: originInfo.origin,
       clientKind: "origin",
       origin: originInfo.origin,
       hostname: originInfo.hostname,
-      displayName: app.name || originInfo.hostname,
-      policy,
-      configId: null,
-      config: null,
-      app,
+      displayName: appDisplayName(own.app, own.policy),
+      app: target.app,
+      policy: target.policy,
+      publicClient,
       resource,
       resourceOrigin,
-      resourceVerified: false,
       grantTypes: ["authorization_code", "refresh_token"],
       allowedScopes: [],
       pinnedOrgId: null,
@@ -576,13 +340,15 @@ export async function resolveOidcClient(
       );
     }
 
+    // With a resource, the resource's app (and its published policy) is the target. Without
+    // one, the client signs users into its own origin's app, under its policy if it has one.
     const cimdOrigin = new URL(trimmedClientId).origin;
-    const targetOrigin = resourceOrigin ?? cimdOrigin;
-    const target = await loadAppWithVerifiedResourcePolicy(
-      targetOrigin,
-      resource,
-      expectedIssuer,
-    );
+    const target = resourceOrigin
+      ? await loadOriginApp(resourceOrigin, "invalid_target")
+      : {
+          app: await getAppForOrigin(cimdOrigin),
+          policy: (await tryLoadAppManifest(cimdOrigin))?.policy ?? DEFAULT_APP_POLICY,
+        };
 
     return {
       clientId: trimmedClientId,
@@ -590,13 +356,11 @@ export async function resolveOidcClient(
       origin: cimdOrigin,
       hostname: new URL(trimmedClientId).hostname,
       displayName: cimd.clientName,
-      policy: target.policy,
-      configId: target.configId,
-      config: target.config,
       app: target.app,
+      policy: target.policy,
+      publicClient: false,
       resource,
       resourceOrigin,
-      resourceVerified: target.resourceVerified,
       grantTypes: cimd.grantTypes,
       allowedScopes: cimd.scopes,
       pinnedOrgId: null,
@@ -633,36 +397,19 @@ export async function resolveOidcClient(
     );
   }
 
-  let target: {
-    app: OriginApp;
-    configId: string | null;
-    config: StoredAppConfigPayload | null;
-    policy: ComputedPolicy;
-    resourceVerified: boolean;
-  };
+  let target: { app: AppRecord; policy: AppPolicy };
   if (resourceOrigin) {
-    target = await loadAppWithVerifiedResourcePolicy(resourceOrigin, resource, expectedIssuer);
+    target = await loadOriginApp(resourceOrigin, "invalid_target");
   } else if (registered.appId) {
     const app = await getAppStub(registered.appId).getConfig();
     if (!app) {
       throw new OAuthError("invalid_client", "Associated app for this client no longer exists");
     }
-    const safePolicy = await computePolicy({
-      waitlist: app.accessMode === "waitlist",
-      adminHashes: app.adminHashes,
-      allowedDomainHashes: app.policyConfig.allowedDomainHashes,
-      waitlistMode: app.policyConfig.waitlistMode,
-      orgs: app.policyConfig.orgs,
-      defaultRole: app.policyConfig.defaultRole,
-      multipleRoles: app.policyConfig.multipleRoles,
-      roles: app.policyConfig.roles,
-    });
-    target = { app, configId: null, config: null, policy: safePolicy, resourceVerified: false };
+    target = { app, policy: await requireAppPolicy(app) };
   } else {
-    // DCR client without an RFC 8707 resource: bind to a neutral open app bucket
-    const openPolicy = await computePolicy({ waitlist: false, adminHashes: [] });
-    const app = await ensureOriginPolicyApp("https://mcp.bouncer.local", openPolicy);
-    target = { app, configId: null, config: null, policy: openPolicy, resourceVerified: false };
+    // Dynamic client without an RFC 8707 resource: a neutral, open placeholder app.
+    const app = await getAppForOrigin(UNBOUND_CLIENTS_ORIGIN);
+    target = { app, policy: DEFAULT_APP_POLICY };
   }
 
   const parsedRedir = new URL(redirectUri);
@@ -677,13 +424,11 @@ export async function resolveOidcClient(
     origin: target.app.origin,
     hostname: displayHost,
     displayName: registered.clientName,
-    policy: target.policy,
-    configId: target.configId,
-    config: target.config,
     app: target.app,
+    policy: target.policy,
+    publicClient: false,
     resource,
     resourceOrigin,
-    resourceVerified: target.resourceVerified,
     grantTypes: registered.grantTypes,
     allowedScopes: registered.scopes,
     pinnedOrgId: registered.orgId,
@@ -693,7 +438,7 @@ export async function resolveOidcClient(
 
 export function validateAuthorizeRequest(
   params: OidcAuthorizeRequest,
-  client?: ResolvedOriginClient,
+  client?: ResolvedClient,
 ): {
   effectiveScope: string;
 } {
@@ -728,36 +473,10 @@ export function validateAuthorizeRequest(
   };
 }
 
-export type AppAccessDecision = AccessDecision;
-
-export async function isUserPolicyAdmin(app: OriginApp, user: AuthUser): Promise<boolean> {
-  if (user.isSuperadmin) return true;
-  if (app.adminHashes.length > 0) {
-    if (await emailMatchesAdminHashes(app.origin, user.email, app.adminHashes)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-export async function evaluateAppAccess(
-  app: OriginApp,
-  user: AuthUser,
-): Promise<AppAccessDecision> {
-  return getAppStub(app.id).evaluateAccess({
-    userId: user.id,
-    email: user.email,
-    isSuperadmin: user.isSuperadmin,
-  });
-}
-
 export async function issueAuthorizationCode(params: {
-  client: ResolvedOriginClient;
-  user: AuthUser;
+  client: ResolvedClient;
+  user: { id: string };
   orgId?: string | null;
-  configId?: string | null;
-  adminHash?: string | null;
-  resource?: string | null;
   redirectUri: string;
   scope: string;
   nonce: string | null;
@@ -768,17 +487,13 @@ export async function issueAuthorizationCode(params: {
 }): Promise<string> {
   const rawCode = randomToken(32);
   const codeHash = await sha256Base64Url(rawCode);
-  const expiresAt = Date.now() + AUTH_CODE_TTL_MS;
 
   await getRegistryStub().createAuthCode({
     codeHash,
     clientId: params.client.clientId,
     appId: params.client.app.id,
     orgId: params.orgId ?? null,
-    policyHash: params.client.policy.policyHash,
-    configId: params.configId ?? params.client.configId ?? null,
-    adminHash: params.adminHash ?? null,
-    resource: params.resource ?? params.client.resource ?? null,
+    resource: params.client.resource,
     userId: params.user.id,
     redirectUri: params.redirectUri,
     scope: params.scope,
@@ -787,7 +502,7 @@ export async function issueAuthorizationCode(params: {
     codeChallengeMethod: params.codeChallengeMethod,
     authTime: params.authTimeSec,
     rememberMe: params.rememberMe,
-    expiresAt,
+    expiresAt: Date.now() + AUTH_CODE_TTL_MS,
     consumedAt: null,
   });
 
@@ -807,104 +522,67 @@ export function buildRedirectUrl(
   return url.toString();
 }
 
-async function resolveRoleForUser(
-  appId: string | null,
-  email: string,
-): Promise<"admin" | "member"> {
-  const superadmin = isSuperadminEmail(email);
-  if (superadmin) return "admin";
-  if (!appId) return "member";
-  return getAppStub(appId).getRoleForUser(email, false);
+/** The full name to share as claims, or null. */
+function fullName(profile: UserProfileRecord): string | null {
+  if (profile.firstName && profile.lastName) return `${profile.firstName} ${profile.lastName}`;
+  return profile.name && !profile.name.includes("@") ? profile.name : null;
 }
 
 async function mintTokens(params: {
   request: Request;
   clientId: string;
-  appId: string;
+  app: AppRecord;
+  policy: AppPolicy;
   orgId?: string | null;
-  policyHash: string;
-  configId?: string | null;
-  storedConfig?: StoredAppConfigPayload | null;
-  adminHash?: string | null;
   resource?: string | null;
-  grantType?: "authorization_code" | "refresh_token" | "device_code";
+  grantType: "authorization_code" | "refresh_token" | "device_code";
   allowRefreshToken?: boolean;
   issueRefreshForResource?: boolean;
-  userId: string;
-  userEmail: string;
-  userProfile?: UserProfileRecord | null;
+  /** Issued to a public native client of an origin app (`client_auth: "none"`). */
+  publicClient: boolean;
+  user: UserProfileRecord;
   scope: string;
   authTime: number;
   nonce?: string | null;
-  waitlisted?: boolean;
 }): Promise<TokenResponsePayload> {
+  const { app, policy, user } = params;
   const now = Date.now();
-  const registry = getRegistryStub();
-  const [signingKey, app, fetchedConfig, loadedUserProfile] = await Promise.all([
-    ensureSigningKey(),
-    getAppStub(params.appId).getConfig(),
-    params.storedConfig
-      ? Promise.resolve(null)
-      : params.configId
-        ? getAppConfigByIdCached(params.configId)
-        : Promise.resolve(null),
-    params.userProfile !== undefined
-      ? Promise.resolve(params.userProfile)
-      : getUserStub(params.userId).getProfile(),
-  ]);
-  const activeCfg = params.storedConfig ?? fetchedConfig?.config ?? null;
-  // The token will carry config_id, so it must be evaluated under that config: fail closed
-  // rather than fall back to app-level authorization.
-  if (params.configId && !activeCfg) {
-    throw new OAuthError("invalid_grant", "Unknown config_id");
-  }
-  const userProfile = loadedUserProfile;
   const issuer = getIssuer(params.request);
   const iat = Math.floor(now / 1000);
-  const exp = iat + ID_TOKEN_TTL_SEC;
 
-  // A stored config is re-evaluated on every mint, so its admins list is authoritative;
-  // otherwise the hash carried from the legacy `bouncer_policy` grant applies.
-  const claimedAdminHash = activeCfg
-    ? app
-      ? await storedConfigAdminHash(app.origin, activeCfg, params.userEmail)
-      : null
-    : (params.adminHash ?? null);
-  const normalizedResource = params.resource ? normalizeResourceUri(params.resource) : null;
-  const resourceOrigin = normalizedResource ? new URL(normalizedResource).origin : null;
-
-  // Enforce age requirement on every token issuance (never exposes raw DOB)
-  const requiredMinAge = activeCfg?.minAge ?? null;
-  if (requiredMinAge) {
-    if (!userProfile?.dateOfBirth) {
+  // Enforce the age requirement on every issuance (never exposes the raw date of birth).
+  if (policy.minAge) {
+    if (!user.dateOfBirth) {
       throw new OAuthError(
         "interaction_required",
-        `Date of birth verification (${requiredMinAge}+) is required — please sign in again`,
+        `Date of birth verification (${policy.minAge}+) is required — please sign in again`,
         403,
       );
     }
-    if (!meetsMinAge(userProfile.dateOfBirth, requiredMinAge)) {
+    if (!meetsMinAge(user.dateOfBirth, policy.minAge)) {
       throw new OAuthError(
         "access_denied",
-        `You must be at least ${requiredMinAge} years old to access this app`,
+        `You must be at least ${policy.minAge} years old to access this app`,
         403,
       );
     }
   }
-  const requestName = Boolean(activeCfg?.requestName);
-  if (requestName && (!userProfile?.firstName?.trim() || !userProfile?.lastName?.trim())) {
+  if (policy.requestName && (!user.firstName?.trim() || !user.lastName?.trim())) {
     throw new OAuthError(
       "interaction_required",
       "First and last name consent is required — please sign in again",
       403,
     );
   }
-  const requestUsername = Boolean(activeCfg?.requestUsername);
-  let resolvedUsername: string | null = null;
-  if (requestUsername || normalizedResource) {
-    const mem = await getMembershipStub(params.appId, params.userEmail).get();
-    resolvedUsername = mem?.username?.trim() || null;
-    if (requestUsername && !resolvedUsername) {
+
+  const normalizedResource = params.resource ? normalizeResourceUri(params.resource) : null;
+  const resourceOrigin = normalizedResource ? new URL(normalizedResource).origin : null;
+
+  let username: string | null = null;
+  if (policy.requestUsername || normalizedResource) {
+    const mem = await getMembershipStub(app.id, user.email).get();
+    username = mem?.username?.trim() || null;
+    if (policy.requestUsername && !username) {
       throw new OAuthError(
         "interaction_required",
         "Username selection is required — please sign in again",
@@ -913,71 +591,35 @@ async function mintTokens(params: {
     }
   }
 
-  let isWaitlisted = Boolean(params.waitlisted);
-  let resolvedConfigRole: "admin" | "member" | null = null;
-  if (app && activeCfg) {
-    const decision = await evaluateUserAgainstStoredConfig(app, activeCfg, params.userEmail);
-    if (decision.status === "denied") {
-      throw new OAuthError("access_denied", "Access has been denied", 403);
-    }
-    if (!decision.allowed && !decision.passthroughWaitlisted) {
-      throw new OAuthError("access_denied", "User is on the waitlist pending admin approval", 403);
-    }
-    isWaitlisted = decision.passthroughWaitlisted;
-    resolvedConfigRole = decision.role;
-  } else if (
-    app &&
-    !claimedAdminHash &&
-    params.waitlisted === undefined &&
-    app.accessMode === "waitlist"
-  ) {
-    const decision = await getAppStub(app.id).evaluateAccess({
-      userId: params.userId,
-      email: params.userEmail,
-      isSuperadmin: isSuperadminEmail(params.userEmail),
-    });
-    if (decision.status === "denied") {
-      throw new OAuthError("access_denied", "Access has been denied", 403);
-    }
-    if (decision.status === "waitlisted") {
-      if (app.policyConfig.waitlistMode !== "app") {
-        throw new OAuthError("access_denied", "User is on the waitlist pending admin approval", 403);
-      }
-      isWaitlisted = true;
-    }
+  const access = await evaluateAccess(app, policy, user);
+  if (access.status === "denied") {
+    throw new OAuthError("access_denied", "Access has been denied", 403);
   }
+  if (!access.allowed && !access.passthroughWaitlisted) {
+    throw new OAuthError("access_denied", "User is on the waitlist pending admin approval", 403);
+  }
+  const isWaitlisted = access.passthroughWaitlisted;
 
-  // Pairwise subject: scoped to the RFC 8707 resource origin when present (so MCP tokens
-  // and web OIDC logins for the same resource server share the exact same `usr_...` sub),
-  // otherwise scoped to app origin / client_id.
-  const subjectScope = resourceOrigin ?? app?.origin ?? params.clientId;
-  const sub = await computePairwiseSub(signingKey.pairwiseSecret, subjectScope, params.userId);
-  const effectiveRolesMap = activeCfg ? activeCfg.roles : (app?.policyConfig.roles ?? {});
+  // Pairwise subject: scoped to the RFC 8707 resource origin when present (so MCP tokens and
+  // web logins for the same resource server share the same `usr_...` sub), else the app origin.
+  const signingKey = await getSigningKey();
+  const sub = await computePairwiseSub(
+    signingKey.pairwiseSecret,
+    resourceOrigin ?? app.origin,
+    user.id,
+  );
 
-  let effectiveRole: string;
-  let effectiveRoles: string[];
-  let effectivePermissions: string[];
-  let resolvedOrgId: string | null = null;
-  let resolvedOrgName: string | null = null;
-
+  let role: string;
+  let roles: string[];
+  let permissions: string[];
+  let orgId: string | null = null;
+  let orgName: string | null = null;
   if (isWaitlisted) {
-    effectiveRole = "member";
-    effectiveRoles = ["member"];
-    effectivePermissions = [];
-  } else if (params.orgId && app) {
-    const orgApp: OriginApp = activeCfg
-      ? {
-          ...app,
-          policyConfig: {
-            ...app.policyConfig,
-            orgs: activeCfg.orgs,
-            defaultRole: activeCfg.defaultRole,
-            multipleRoles: activeCfg.multipleRoles,
-            roles: activeCfg.roles,
-          },
-        }
-      : app;
-    const orgClaims = await resolveOrgClaimsForToken(orgApp, params.userEmail, params.orgId);
+    role = "member";
+    roles = ["member"];
+    permissions = [];
+  } else if (params.orgId) {
+    const orgClaims = await resolveOrgClaimsForToken(app, policy, user.email, params.orgId);
     if (!orgClaims) {
       throw new OAuthError(
         "access_denied",
@@ -985,80 +627,56 @@ async function mintTokens(params: {
         403,
       );
     }
-    resolvedOrgId = orgClaims.orgId;
-    resolvedOrgName = orgClaims.orgName;
-    effectiveRole = orgClaims.role;
-    effectiveRoles = orgClaims.roles;
-    effectivePermissions = orgClaims.permissions;
-  } else if (resolvedConfigRole) {
-    effectiveRole = resolvedConfigRole;
-    effectiveRoles = [resolvedConfigRole];
-    effectivePermissions = resolvePermissionsForRoles(effectiveRoles, effectiveRolesMap);
-  } else if (claimedAdminHash) {
-    effectiveRole = "admin";
-    effectiveRoles = ["admin"];
-    effectivePermissions = resolvePermissionsForRoles(effectiveRoles, effectiveRolesMap);
+    orgId = orgClaims.orgId;
+    orgName = orgClaims.orgName;
+    role = orgClaims.role;
+    roles = orgClaims.roles;
+    permissions = orgClaims.permissions;
   } else {
-    const appRole = await getAppStub(params.appId).getExplicitMemberRole(
-      params.userEmail,
-      isSuperadminEmail(params.userEmail),
-    );
-    effectiveRole = appRole;
-    effectiveRoles = [appRole];
-    effectivePermissions = resolvePermissionsForRoles(effectiveRoles, effectiveRolesMap);
+    role = access.role;
+    roles = [access.role];
+    permissions = resolvePermissionsForRoles(roles, policy.roles);
   }
 
   const scopes = new Set(params.scope.split(/\s+/).filter(Boolean));
+  const sharedName = policy.requestName ? fullName(user) : null;
 
   let idToken: string | undefined;
   if (scopes.has("openid")) {
-    const idTokenPayload: Record<string, unknown> = {
+    const claims: Record<string, unknown> = {
       iss: issuer,
       sub,
       aud: params.clientId,
       iat,
-      exp,
+      exp: iat + ID_TOKEN_TTL_SEC,
       auth_time: params.authTime,
-      role: effectiveRole,
-      roles: effectiveRoles,
-      permissions: effectivePermissions,
-      policy_hash: params.policyHash,
+      role,
+      roles,
+      permissions,
     };
-    if (params.configId) {
-      idTokenPayload.config_id = params.configId;
+    if (params.publicClient) claims.client_auth = "none";
+    if (isWaitlisted) claims.waitlisted = true;
+    if (orgId) {
+      claims.org_id = orgId;
+      claims.org_name = orgName;
     }
-    if (claimedAdminHash) {
-      idTokenPayload.admin_hash = claimedAdminHash;
+    if (sharedName && user.firstName && user.lastName) {
+      claims.given_name = user.firstName;
+      claims.family_name = user.lastName;
+      claims.name = sharedName;
     }
-    if (isWaitlisted) {
-      idTokenPayload.waitlisted = true;
+    if (policy.requestUsername && username) claims.preferred_username = username;
+    if (policy.minAge) {
+      claims.age_verified = true;
+      claims.min_age_verified = policy.minAge;
     }
-    if (resolvedOrgId) {
-      idTokenPayload.org_id = resolvedOrgId;
-      idTokenPayload.org_name = resolvedOrgName;
-    }
-    if (requestName && userProfile?.firstName && userProfile?.lastName) {
-      idTokenPayload.given_name = userProfile.firstName;
-      idTokenPayload.family_name = userProfile.lastName;
-      idTokenPayload.name = `${userProfile.firstName} ${userProfile.lastName}`;
-    }
-    if (requestUsername && resolvedUsername) {
-      idTokenPayload.preferred_username = resolvedUsername;
-    }
-    if (requiredMinAge) {
-      idTokenPayload.age_verified = true;
-      idTokenPayload.min_age_verified = requiredMinAge;
-    }
-    if (params.nonce) {
-      idTokenPayload.nonce = params.nonce;
-    }
-
-    idToken = await signJwt(idTokenPayload, signingKey.privateJwk, "JWT");
+    if (params.nonce) claims.nonce = params.nonce;
+    idToken = await signJwt(claims, signingKey.privateJwk, "JWT");
   }
 
   let rawAccessToken: string;
   if (normalizedResource) {
-    const accessTokenPayload: Record<string, unknown> = {
+    const claims: Record<string, unknown> = {
       iss: issuer,
       sub,
       aud: normalizedResource,
@@ -1068,101 +686,78 @@ async function mintTokens(params: {
       exp: iat + ACCESS_TOKEN_TTL_SEC,
       jti: randomId("at_", 12),
       actor_type: "user",
-      role: effectiveRole,
-      roles: effectiveRoles,
-      permissions: effectivePermissions,
-      policy_hash: params.policyHash,
+      role,
+      roles,
+      permissions,
     };
-    // Same binding claims as the ID token: the config is chosen by whoever started the
-    // grant, so resource servers bind role/admin_hash to their own config_id.
-    if (params.configId) {
-      accessTokenPayload.config_id = params.configId;
+    if (params.publicClient) claims.client_auth = "none";
+    if (isWaitlisted) claims.waitlisted = true;
+    if (orgId) {
+      claims.org_id = orgId;
+      claims.org_name = orgName;
     }
-    if (claimedAdminHash) {
-      accessTokenPayload.admin_hash = claimedAdminHash;
+    const resolvedFullName = fullName(user);
+    if (resolvedFullName) claims.name = resolvedFullName;
+    if (sharedName && user.firstName && user.lastName) {
+      claims.given_name = user.firstName;
+      claims.family_name = user.lastName;
     }
-    if (isWaitlisted) {
-      accessTokenPayload.waitlisted = true;
-    }
-    if (resolvedOrgId) {
-      accessTokenPayload.org_id = resolvedOrgId;
-      accessTokenPayload.org_name = resolvedOrgName;
-    }
-    const resolvedFullName =
-      userProfile?.firstName && userProfile?.lastName
-        ? `${userProfile.firstName} ${userProfile.lastName}`
-        : userProfile?.name && !userProfile.name.includes("@")
-          ? userProfile.name
-          : null;
-    if (resolvedFullName) {
-      accessTokenPayload.name = resolvedFullName;
-    }
-    if (requestName && userProfile?.firstName && userProfile?.lastName) {
-      accessTokenPayload.given_name = userProfile.firstName;
-      accessTokenPayload.family_name = userProfile.lastName;
-    }
-    if (resolvedUsername) {
-      accessTokenPayload.preferred_username = resolvedUsername;
-    }
-    rawAccessToken = await signJwt(accessTokenPayload, signingKey.privateJwk, "at+jwt");
+    if (username) claims.preferred_username = username;
+    rawAccessToken = await signJwt(claims, signingKey.privateJwk, "at+jwt");
   } else {
     rawAccessToken = randomToken(32);
   }
 
-  const accessTokenHash = await sha256Base64Url(rawAccessToken);
-  const accessExpiresAt = now + ACCESS_TOKEN_TTL_SEC * 1000;
+  const registry = getRegistryStub();
+  const writes: Promise<unknown>[] = [
+    registry.createAccessToken({
+      tokenHash: await sha256Base64Url(rawAccessToken),
+      clientId: params.clientId,
+      appId: app.id,
+      orgId,
+      resource: normalizedResource,
+      grantType: params.grantType,
+      userId: user.id,
+      scope: params.scope,
+      expiresAt: now + ACCESS_TOKEN_TTL_SEC * 1000,
+      revokedAt: null,
+      createdAt: now,
+    }),
+    // Lets the management API resolve this sub for `Bouncer-Act-Sub`.
+    getAppStub(app.id).recordSubjects([{ sub, userId: user.id }]),
+  ];
 
-  await registry.createAccessToken({
-    tokenHash: accessTokenHash,
-    clientId: params.clientId,
-    appId: params.appId,
-    orgId: resolvedOrgId,
-    policyHash: params.policyHash,
-    configId: params.configId ?? null,
-    adminHash: claimedAdminHash,
-    resource: normalizedResource,
-    grantType: params.grantType ?? "authorization_code",
-    userId: params.userId,
-    scope: params.scope,
-    expiresAt: accessExpiresAt,
-    revokedAt: null,
-    createdAt: now,
-  });
-
-  const canIssueRefresh = params.allowRefreshToken ?? true;
   const shouldIssueRefresh =
-    canIssueRefresh &&
-    (scopes.has("offline_access") ||
-      Boolean(normalizedResource && params.issueRefreshForResource));
+    (params.allowRefreshToken ?? true) &&
+    (scopes.has("offline_access") || Boolean(normalizedResource && params.issueRefreshForResource));
   let rawRefreshToken: string | undefined;
   if (shouldIssueRefresh) {
     rawRefreshToken = randomToken(36);
     const refreshHash = await sha256Base64Url(rawRefreshToken);
     const refreshExpiresAt = now + REFRESH_TOKEN_TTL_MS;
-
-    await Promise.all([
-      getUserStub(params.userId).createRefreshToken({
+    writes.push(
+      getUserStub(user.id).createRefreshToken({
         tokenHash: refreshHash,
         clientId: params.clientId,
-        appId: params.appId,
-        orgId: resolvedOrgId,
-        policyHash: params.policyHash,
-        configId: params.configId ?? null,
-        adminHash: claimedAdminHash,
+        appId: app.id,
+        orgId,
         resource: normalizedResource,
+        publicClient: params.publicClient,
+        nameConsent: policy.requestName,
         scope: params.scope,
         expiresAt: refreshExpiresAt,
         createdAt: now,
       }),
       registry.registerRefreshTokenIndex({
         tokenHash: refreshHash,
-        userId: params.userId,
+        userId: user.id,
         clientId: params.clientId,
-        appId: params.appId,
+        appId: app.id,
         expiresAt: refreshExpiresAt,
       }),
-    ]);
+    );
   }
+  await Promise.all(writes);
 
   return {
     access_token: rawAccessToken,
@@ -1174,14 +769,97 @@ async function mintTokens(params: {
   };
 }
 
+/**
+ * Authenticates the client presenting a grant issued to `grantClientId`:
+ * registered clients by secret, origin apps by client assertion (unless the grant went to a
+ * public native client), CIMD clients by re-validating their metadata document.
+ */
+async function authenticateGrantClient(params: {
+  request: Request;
+  grantClientId: string;
+  clientAuth: ExtractedClientAuth;
+  /** The grant was issued to a public native client of an origin app. */
+  publicClient: boolean;
+  registered: OAuthClientRecord | null;
+}): Promise<void> {
+  if (params.clientAuth.clientId && params.clientAuth.clientId !== params.grantClientId) {
+    throw new OAuthError("invalid_grant", "client_id does not match the grant");
+  }
+  if (params.registered) {
+    try {
+      await authenticateRegisteredClient(params.registered, params.clientAuth);
+    } catch (err) {
+      toOAuthClientError(err);
+    }
+    return;
+  }
+  const originInfo = parseOriginClientId(params.grantClientId);
+  if (originInfo) {
+    if (params.publicClient && params.clientAuth.authMethod === "none") return;
+    if (params.clientAuth.authMethod !== "private_key_jwt" && params.clientAuth.authMethod !== "none") {
+      throw new OAuthError(
+        "invalid_client",
+        "Origin clients authenticate with private_key_jwt, not a client secret",
+        401,
+      );
+    }
+    await authenticateOriginClient({
+      origin: originInfo.origin,
+      clientAssertion: params.clientAuth.clientAssertion,
+      issuer: getIssuer(params.request),
+    });
+    return;
+  }
+  if (isCimdClientId(params.grantClientId)) {
+    // Re-verify the CIMD client (cached) on token exchange per the MCP spec.
+    try {
+      await fetchClientMetadataDocument(params.grantClientId);
+    } catch (err) {
+      if (err instanceof OAuthClientError) {
+        throw new OAuthError(err.errorCode, err.errorDescription, err.status);
+      }
+      throw new OAuthError("invalid_client", "Failed to validate client metadata document", 401);
+    }
+    return;
+  }
+  throw new OAuthError("invalid_client", "Unknown client", 401);
+}
+
+function resolveRequestedResource(params: {
+  requested: string | null | undefined;
+  granted: string | null;
+  appOrigin: string;
+}): string | null {
+  if (!params.requested || !params.requested.trim()) return params.granted;
+  const normalized = normalizeResourceUri(params.requested);
+  if (!normalized) {
+    throw new OAuthError("invalid_target", "Invalid resource URI");
+  }
+  if (params.granted) {
+    if (params.granted !== normalized) {
+      throw new OAuthError(
+        "invalid_target",
+        "Requested resource does not match the one granted",
+      );
+    }
+    return normalized;
+  }
+  if (new URL(normalized).origin !== params.appOrigin) {
+    throw new OAuthError(
+      "invalid_target",
+      "resource parameter must be requested during authorization",
+    );
+  }
+  return normalized;
+}
+
 export async function exchangeAuthorizationCode(params: {
   request: Request;
   code: string;
   redirectUri: string;
-  clientId: string | null;
   codeVerifier: string | null;
   resource?: string | null;
-  clientAuth?: ExtractedClientAuth;
+  clientAuth: ExtractedClientAuth;
 }): Promise<TokenResponsePayload> {
   const registry = getRegistryStub();
   const now = Date.now();
@@ -1197,101 +875,64 @@ export async function exchangeAuthorizationCode(params: {
   if (codeRow.expiresAt <= now) {
     throw new OAuthError("invalid_grant", "Authorization code has expired");
   }
-  if (params.clientId && params.clientId !== codeRow.clientId) {
-    throw new OAuthError("invalid_grant", "client_id does not match authorization code");
-  }
   if (params.redirectUri !== codeRow.redirectUri) {
     throw new OAuthError("invalid_grant", "redirect_uri does not match authorization code");
   }
 
-  const registered = await registry.getOAuthClient(codeRow.clientId);
-  if (registered) {
-    try {
-      await authenticateRegisteredClient(
-        registered,
-        params.clientAuth ?? { clientId: params.clientId, clientSecret: null, authMethod: "none" },
-      );
-    } catch (err) {
-      if (err instanceof OAuthClientError) {
-        throw new OAuthError(err.errorCode, err.errorDescription, err.status);
-      }
-      throw err;
-    }
-  } else if (isCimdClientId(codeRow.clientId)) {
-    // Re-verify CIMD client (cached) on token exchange per MCP spec
-    try {
-      await fetchClientMetadataDocument(codeRow.clientId);
-    } catch (err) {
-      if (err instanceof OAuthClientError) {
-        throw new OAuthError(err.errorCode, err.errorDescription, err.status);
-      }
-      throw new OAuthError("invalid_client", "Failed to validate client metadata document", 401);
-    }
-  }
-
-  let effectiveResource = codeRow.resource ?? null;
-  if (params.resource && params.resource.trim()) {
-    const normalized = normalizeResourceUri(params.resource);
-    if (!normalized) {
-      throw new OAuthError("invalid_target", "Invalid resource URI");
-    }
-    if (codeRow.resource && codeRow.resource !== normalized) {
-      throw new OAuthError(
-        "invalid_target",
-        "Requested resource does not match the authorization request",
-      );
-    }
-    if (!codeRow.resource) {
-      const originInfo = parseOriginClientId(codeRow.clientId);
-      if (originInfo && new URL(normalized).origin === originInfo.origin) {
-        effectiveResource = normalized;
-      } else {
-        throw new OAuthError(
-          "invalid_target",
-          "resource parameter must be requested during authorization",
-        );
-      }
-    }
-  }
+  const originInfo = parseOriginClientId(codeRow.clientId);
+  const publicClient = Boolean(originInfo && isNativeRedirect(originInfo.origin, codeRow.redirectUri));
+  const registered = originInfo ? null : await registry.getOAuthClient(codeRow.clientId);
+  await authenticateGrantClient({
+    request: params.request,
+    grantClientId: codeRow.clientId,
+    clientAuth: params.clientAuth,
+    publicClient,
+    registered,
+  });
 
   if (!codeRow.codeChallenge || !params.codeVerifier) {
     throw new OAuthError("invalid_grant", "PKCE code_verifier is required");
   }
-  const ok = await verifyPkceS256(params.codeVerifier, codeRow.codeChallenge);
-  if (!ok) {
+  if (!(await verifyPkceS256(params.codeVerifier, codeRow.codeChallenge))) {
     throw new OAuthError("invalid_grant", "Invalid PKCE code_verifier");
   }
 
-  const consumed = await registry.consumeAuthCode(codeHash);
-  if (!consumed) {
+  const app = await getAppStub(codeRow.appId).getConfig();
+  if (!app) {
+    throw new OAuthError("invalid_grant", "App no longer exists");
+  }
+  const resource = resolveRequestedResource({
+    requested: params.resource,
+    granted: codeRow.resource ?? null,
+    appOrigin: app.origin,
+  });
+
+  if (!(await registry.consumeAuthCode(codeHash))) {
     throw new OAuthError("invalid_grant", "Authorization code has already been used");
   }
 
-  const user = await getUserStub(codeRow.userId).getProfile();
+  const [user, policy] = await Promise.all([
+    getUserStub(codeRow.userId).getProfile(),
+    requireAppPolicy(app),
+  ]);
   if (!user) {
     throw new OAuthError("invalid_grant", "User not found");
   }
 
-  const allowRefreshToken = registered ? registered.grantTypes.includes("refresh_token") : true;
-  const issueRefreshForResource = registered
-    ? registered.grantTypes.includes("refresh_token")
-    : isCimdClientId(codeRow.clientId);
-
   return mintTokens({
     request: params.request,
     clientId: codeRow.clientId,
-    appId: codeRow.appId,
+    app,
+    policy,
     orgId: codeRow.orgId,
-    policyHash: codeRow.policyHash,
-    configId: codeRow.configId,
-    adminHash: codeRow.adminHash,
-    resource: effectiveResource,
+    resource,
     grantType: "authorization_code",
-    allowRefreshToken,
-    issueRefreshForResource,
-    userId: user.id,
-    userEmail: user.email,
-    userProfile: user,
+    allowRefreshToken: registered ? registered.grantTypes.includes("refresh_token") : true,
+    issueRefreshForResource: registered
+      ? registered.grantTypes.includes("refresh_token")
+      : isCimdClientId(codeRow.clientId),
+    publicClient,
+    user,
     scope: codeRow.scope,
     authTime: codeRow.authTime,
     nonce: codeRow.nonce,
@@ -1301,11 +942,9 @@ export async function exchangeAuthorizationCode(params: {
 export async function exchangeRefreshToken(params: {
   request: Request;
   refreshToken: string;
-  clientId: string | null;
   organizationId?: string | null;
-  configId?: string | null;
   resource?: string | null;
-  clientAuth?: ExtractedClientAuth;
+  clientAuth: ExtractedClientAuth;
 }): Promise<TokenResponsePayload> {
   if (params.organizationId && !ORG_ID_PATTERN.test(params.organizationId.trim())) {
     throw new OAuthError(
@@ -1317,234 +956,89 @@ export async function exchangeRefreshToken(params: {
   const now = Date.now();
   const tokenHash = await sha256Base64Url(params.refreshToken);
 
-  // If caller identified a registered client, authenticate BEFORE consuming the refresh token
-  let registered = params.clientId ? await registry.getOAuthClient(params.clientId) : null;
-  if (registered) {
-    if (!registered.grantTypes.includes("refresh_token")) {
-      throw new OAuthError("unauthorized_client", "Client is not authorized for refresh_token grant");
-    }
-    try {
-      await authenticateRegisteredClient(
-        registered,
-        params.clientAuth ?? { clientId: params.clientId, clientSecret: null, authMethod: "none" },
-      );
-    } catch (err) {
-      if (err instanceof OAuthClientError) {
-        throw new OAuthError(err.errorCode, err.errorDescription, err.status);
-      }
-      throw err;
-    }
-  }
-
   const userId = await registry.lookupRefreshTokenUser(tokenHash);
   if (!userId) {
     throw new OAuthError("invalid_grant", "Refresh token is invalid or expired");
   }
-
   const userStub = getUserStub(userId);
-  const consumed = await userStub.consumeRefreshToken(tokenHash, params.clientId);
+
+  // Authenticate the client BEFORE consuming the refresh token, so a failed attempt
+  // cannot burn a legitimate client's token.
+  const record = await userStub.getRefreshToken(tokenHash);
+  if (!record) {
+    throw new OAuthError("invalid_grant", "Refresh token is invalid or expired");
+  }
+  const registered = parseOriginClientId(record.clientId)
+    ? null
+    : await registry.getOAuthClient(record.clientId);
+  if (registered && !registered.grantTypes.includes("refresh_token")) {
+    throw new OAuthError("unauthorized_client", "Client is not authorized for refresh_token grant");
+  }
+  await authenticateGrantClient({
+    request: params.request,
+    grantClientId: record.clientId,
+    clientAuth: params.clientAuth,
+    publicClient: record.publicClient,
+    registered,
+  });
+
+  const [user, app] = await Promise.all([
+    userStub.getProfile(),
+    getAppStub(record.appId).getConfig(),
+  ]);
+  if (!user || !app) {
+    throw new OAuthError("invalid_grant", "Account or app no longer exists");
+  }
+  const policy = await requireAppPolicy(app);
+  if (record.publicClient && !policy.nativeClients) {
+    throw new OAuthError(
+      "unauthorized_client",
+      `Native clients are no longer enabled for ${app.origin}`,
+    );
+  }
+  if (policy.requestName && !record.nameConsent) {
+    throw new OAuthError(
+      "interaction_required",
+      "User consent is required to share first and last name — please sign in again",
+      403,
+    );
+  }
+  const resource = resolveRequestedResource({
+    requested: params.resource,
+    granted: record.resource ?? null,
+    appOrigin: app.origin,
+  });
+
+  const consumed = await userStub.consumeRefreshToken(tokenHash, record.clientId);
   if (!consumed.ok) {
     throw new OAuthError(consumed.error, consumed.description);
   }
   await registry.markRefreshTokenRevoked(tokenHash);
 
-  if (!registered) {
-    registered = await registry.getOAuthClient(consumed.record.clientId);
-    if (registered) {
-      if (!registered.grantTypes.includes("refresh_token")) {
-        throw new OAuthError(
-          "unauthorized_client",
-          "Client is not authorized for refresh_token grant",
-        );
-      }
-      try {
-        await authenticateRegisteredClient(
-          registered,
-          params.clientAuth ?? { clientId: params.clientId, clientSecret: null, authMethod: "none" },
-        );
-      } catch (err) {
-        if (err instanceof OAuthClientError) {
-          throw new OAuthError(err.errorCode, err.errorDescription, err.status);
-        }
-        throw err;
-      }
-    }
-  }
-
-  const [userProfile, app] = await Promise.all([
-    userStub.getProfile(),
-    getAppStub(consumed.record.appId).getConfig(),
-  ]);
-
-  if (!userProfile || !app) {
-    throw new OAuthError("invalid_grant", "Account or app no longer exists");
-  }
-
-  let effectiveResource = consumed.record.resource ?? null;
-  if (params.resource && params.resource.trim()) {
-    const normalized = normalizeResourceUri(params.resource);
-    if (!normalized) {
-      throw new OAuthError("invalid_target", "Invalid resource URI");
-    }
-    if (consumed.record.resource && consumed.record.resource !== normalized) {
-      throw new OAuthError(
-        "invalid_target",
-        "Requested resource does not match the refresh token resource",
-      );
-    }
-    if (!consumed.record.resource) {
-      if (new URL(normalized).origin === app.origin) {
-        effectiveResource = normalized;
-      } else {
-        throw new OAuthError(
-          "invalid_target",
-          "Requested resource origin does not match refresh token app origin",
-        );
-      }
-    }
-  }
-
-  const issueRefreshForResource = registered
-    ? registered.grantTypes.includes("refresh_token")
-    : isCimdClientId(consumed.record.clientId);
-
-  // Server-stored config_id flow: seamlessly upgrade/re-evaluate against the client's current config_id!
-  const targetConfigId =
-    params.configId && params.configId.trim()
-      ? params.configId.trim()
-      : consumed.record.configId;
-
-  if (targetConfigId) {
-    const cfgRec = await getAppConfigByIdCached(targetConfigId);
-    if (!cfgRec || cfgRec.origin !== app.origin) {
-      throw new OAuthError("invalid_grant", "Unknown or mismatched config_id");
-    }
-
-    const isStoredAppAdmin = await getAppStub(app.id).canUserManage(
-      userProfile.email,
-      isSuperadminEmail(userProfile.email),
-    );
-    if (isStoredAppAdmin && cfgRec.id !== app.activeConfigId) {
-      await syncAppActiveConfig(app, cfgRec);
-    }
-
-    if (cfgRec.config.requestName || cfgRec.config.requestUsername) {
-      const prevCfg =
-        consumed.record.configId === cfgRec.id
-          ? cfgRec
-          : consumed.record.configId
-            ? await getAppConfigByIdCached(consumed.record.configId)
-            : null;
-      if (cfgRec.config.requestName && !prevCfg?.config.requestName) {
-        throw new OAuthError(
-          "interaction_required",
-          "User consent is required to share first and last name — please sign in again",
-          403,
-        );
-      }
-      if (cfgRec.config.requestUsername && !prevCfg?.config.requestUsername) {
-        throw new OAuthError(
-          "interaction_required",
-          "Username selection is required — please sign in again",
-          403,
-        );
-      }
-    }
-
-    const decision = await evaluateUserAgainstStoredConfig(app, cfgRec.config, userProfile.email);
-    if (!decision.allowed && !decision.passthroughWaitlisted) {
-      throw new OAuthError("access_denied", "Access has been revoked or waitlisted", 403);
-    }
-
-    const targetOrgId = decision.passthroughWaitlisted
-      ? null
-      : params.organizationId !== undefined &&
-          params.organizationId !== null &&
-          params.organizationId !== ""
-        ? params.organizationId.trim()
-        : consumed.record.orgId;
-
-    const computedPol = await storedConfigToComputedPolicy(cfgRec.origin, cfgRec.config);
-    return mintTokens({
-      request: params.request,
-      clientId: consumed.record.clientId,
-      appId: consumed.record.appId,
-      orgId: targetOrgId,
-      policyHash: computedPol.policyHash,
-      configId: cfgRec.id,
-      storedConfig: cfgRec.config,
-      resource: effectiveResource,
-      grantType: "refresh_token",
-      allowRefreshToken: true,
-      issueRefreshForResource,
-      userId: userProfile.id,
-      userEmail: userProfile.email,
-      userProfile,
-      scope: consumed.record.scope,
-      authTime: Math.floor(now / 1000),
-      waitlisted: decision.passthroughWaitlisted,
-    });
-  }
-
-  const carriedAdminHash = consumed.record.adminHash ?? null;
-
-  // Re-check waitlist/denied access on refresh!
-  let passthroughWaitlisted = false;
-  if (!carriedAdminHash) {
-    const decision = await evaluateAppAccess(app, {
-      id: userProfile.id,
-      email: userProfile.email,
-      name: userProfile.name,
-      firstName: userProfile.firstName ?? null,
-      lastName: userProfile.lastName ?? null,
-      dateOfBirth: userProfile.dateOfBirth ?? null,
-      isSuperadmin: isSuperadminEmail(userProfile.email),
-      createdAt: userProfile.createdAt,
-      lastLoginAt: userProfile.lastLoginAt,
-    });
-    passthroughWaitlisted =
-      decision.status === "waitlisted" && app.policyConfig.waitlistMode === "app";
-    if (!decision.allowed && !passthroughWaitlisted) {
-      throw new OAuthError("access_denied", "Access has been revoked or waitlisted", 403);
-    }
-  } else {
-    // Even for a carried policy-admin refresh token, honor explicit denial
-    const expectedHash = await hashAdminEmail(app.origin, userProfile.email);
-    if (carriedAdminHash !== expectedHash) {
-      throw new OAuthError("access_denied", "Invalid admin_hash binding", 403);
-    }
-  }
-
-  // WorkOS-style org switching & context memory:
-  // explicit organization_id switches active org; omitting remembers the last org.
-  const targetOrgId = passthroughWaitlisted
-    ? null
-    : params.organizationId !== undefined &&
-        params.organizationId !== null &&
-        params.organizationId !== ""
-      ? params.organizationId.trim()
-      : consumed.record.orgId;
+  // WorkOS-style org switching & context memory: an explicit organization_id switches the
+  // active org; omitting it keeps the last one.
+  const requestedOrgId = params.organizationId?.trim() || null;
 
   return mintTokens({
     request: params.request,
-    clientId: consumed.record.clientId,
-    appId: consumed.record.appId,
-    orgId: targetOrgId,
-    policyHash: consumed.record.policyHash,
-    adminHash: carriedAdminHash,
-    resource: effectiveResource,
+    clientId: record.clientId,
+    app,
+    policy,
+    orgId: requestedOrgId ?? record.orgId,
+    resource,
     grantType: "refresh_token",
     allowRefreshToken: true,
-    issueRefreshForResource,
-    userId: userProfile.id,
-    userEmail: userProfile.email,
-    scope: consumed.record.scope,
+    issueRefreshForResource: registered
+      ? registered.grantTypes.includes("refresh_token")
+      : isCimdClientId(record.clientId),
+    publicClient: record.publicClient,
+    user,
+    scope: record.scope,
     authTime: Math.floor(now / 1000),
-    waitlisted: passthroughWaitlisted,
   });
 }
 
-// --- OAuth 2.1 Client Credentials Grant (Confidential / Agent Clients) ---
+// --- OAuth 2.1 Client Credentials Grant ---
 
 function slugifyAgentHandle(name: string): string {
   const slug = name
@@ -1556,14 +1050,36 @@ function slugifyAgentHandle(name: string): string {
   return slug || "agent";
 }
 
+/**
+ * `client_credentials`: an origin app authenticating with its client assertion gets an app
+ * token for the management API; a static agent client authenticating with its secret gets an
+ * `at+jwt` agent access token.
+ */
 export async function exchangeClientCredentials(params: {
   request: Request;
   clientAuth: ExtractedClientAuth;
   scope?: string | null;
   resource?: string | null;
-}): Promise<TokenResponsePayload> {
+}): Promise<TokenResponsePayload | Awaited<ReturnType<typeof issueAppToken>>> {
   if (!params.clientAuth.clientId) {
     throw new OAuthError("invalid_client", "Missing client_id for client_credentials grant", 401);
+  }
+
+  const originInfo = parseOriginClientId(params.clientAuth.clientId);
+  if (originInfo) {
+    if (params.resource && params.resource.trim()) {
+      throw new OAuthError(
+        "invalid_target",
+        "App tokens are for Bouncer's management API and take no resource parameter",
+      );
+    }
+    const authenticated = await authenticateOriginClient({
+      origin: originInfo.origin,
+      clientAssertion: params.clientAuth.clientAssertion,
+      issuer: getIssuer(params.request),
+    });
+    const app = await getAppForOrigin(originInfo.origin);
+    return issueAppToken({ app, kid: authenticated.kid });
   }
 
   const registry = getRegistryStub();
@@ -1571,14 +1087,10 @@ export async function exchangeClientCredentials(params: {
   if (!client) {
     throw new OAuthError("invalid_client", "Unknown OAuth client", 401);
   }
-
   try {
     await authenticateRegisteredClient(client, params.clientAuth);
   } catch (err) {
-    if (err instanceof OAuthClientError) {
-      throw new OAuthError(err.errorCode, err.errorDescription, err.status);
-    }
-    throw err;
+    toOAuthClientError(err);
   }
 
   if (client.registrationType !== "static" || !client.grantTypes.includes("client_credentials")) {
@@ -1588,18 +1100,15 @@ export async function exchangeClientCredentials(params: {
       400,
     );
   }
-
   if (!client.appId) {
     throw new OAuthError("invalid_client", "Static client is not associated with an app", 401);
   }
 
-  const [signingKey, app] = await Promise.all([
-    ensureSigningKey(),
-    getAppStub(client.appId).getConfig(),
-  ]);
+  const app = await getAppStub(client.appId).getConfig();
   if (!app) {
     throw new OAuthError("invalid_client", "Associated app no longer exists", 401);
   }
+  const [signingKey, policy] = await Promise.all([getSigningKey(), requireAppPolicy(app)]);
 
   let audience: string;
   if (params.resource && params.resource.trim()) {
@@ -1630,10 +1139,7 @@ export async function exchangeClientCredentials(params: {
     try {
       grantedScopes = parseScopeList(params.scope);
     } catch (err) {
-      if (err instanceof OAuthClientError) {
-        throw new OAuthError(err.errorCode, err.errorDescription, err.status);
-      }
-      throw err;
+      toOAuthClientError(err);
     }
     if (client.scopes.length > 0) {
       const allowedSet = new Set(client.scopes);
@@ -1650,9 +1156,6 @@ export async function exchangeClientCredentials(params: {
     grantedScopes = [...client.scopes];
   }
   const grantedScopeString = grantedScopes.join(" ");
-
-  const activeCfgRec = app.activeConfigId ? await getAppConfigByIdCached(app.activeConfigId) : null;
-  const envRolesMap = activeCfgRec ? activeCfgRec.config.roles : app.policyConfig.roles;
 
   let resolvedOrgId: string | null = null;
   let resolvedOrgName: string | null = null;
@@ -1679,16 +1182,14 @@ export async function exchangeClientCredentials(params: {
   const effectiveRole = effectiveRoles[0] || "member";
   const effectivePermissions = Array.from(
     new Set([
-      ...resolvePermissionsForRoles(effectiveRoles, envRolesMap, orgCustomRoles),
+      ...resolvePermissionsForRoles(effectiveRoles, policy.roles, orgCustomRoles),
       ...client.permissions,
     ]),
   ).sort();
 
   const issuer = getIssuer(params.request);
   const iat = Math.floor(Date.now() / 1000);
-  const exp = iat + ACCESS_TOKEN_TTL_SEC;
   const agentSub = client.clientId.startsWith("agt_") ? client.clientId : `agt_${client.clientId}`;
-  const displayName = client.agentName || client.clientName;
   const preferredUsername =
     typeof client.metadata.preferred_username === "string" &&
     client.metadata.preferred_username.trim()
@@ -1697,37 +1198,31 @@ export async function exchangeClientCredentials(params: {
         ? slugifyAgentHandle(client.agentName)
         : client.clientId;
 
-  const accessTokenPayload: Record<string, unknown> = {
+  const claims: Record<string, unknown> = {
     iss: issuer,
     sub: agentSub,
     aud: audience,
     client_id: client.clientId,
     scope: grantedScopeString,
     iat,
-    exp,
+    exp: iat + ACCESS_TOKEN_TTL_SEC,
     jti: randomId("at_", 12),
     actor_type: "agent",
     role: effectiveRole,
     roles: effectiveRoles,
     permissions: effectivePermissions,
-    name: displayName,
+    name: client.agentName || client.clientName,
     preferred_username: preferredUsername,
   };
   if (resolvedOrgId) {
-    accessTokenPayload.org_id = resolvedOrgId;
-    accessTokenPayload.org_name = resolvedOrgName;
+    claims.org_id = resolvedOrgId;
+    claims.org_name = resolvedOrgName;
   }
-  if (client.agentName) {
-    accessTokenPayload.agent_name = client.agentName;
-  }
-  if (client.agentKind) {
-    accessTokenPayload.agent_kind = client.agentKind;
-  }
-
-  const jwt = await signJwt(accessTokenPayload, signingKey.privateJwk, "at+jwt");
+  if (client.agentName) claims.agent_name = client.agentName;
+  if (client.agentKind) claims.agent_kind = client.agentKind;
 
   return {
-    access_token: jwt,
+    access_token: await signJwt(claims, signingKey.privateJwk, "at+jwt"),
     token_type: "Bearer",
     expires_in: ACCESS_TOKEN_TTL_SEC,
     scope: grantedScopeString,
@@ -1757,8 +1252,6 @@ export async function startDeviceAuthorization(params: {
   request: Request;
   clientId: string;
   scope?: string | null;
-  encodedPolicy?: string | null;
-  configId?: string | null;
   resource?: string | null;
 }): Promise<{
   device_code: string;
@@ -1768,59 +1261,25 @@ export async function startDeviceAuthorization(params: {
   expires_in: number;
   interval: number;
 }> {
-  let resource: string | null = null;
-  let resourceOrigin: string | null = null;
-  if (params.resource && params.resource.trim()) {
-    resource = normalizeResourceUri(params.resource);
-    if (!resource) {
-      throw new OAuthError("invalid_target", "Invalid RFC 8707 resource URI");
-    }
-    resourceOrigin = new URL(resource).origin;
-  }
+  const { resource, resourceOrigin } = parseResourceParam(params.resource);
 
+  let app: AppRecord;
+  let clientId: string;
   const originInfo = parseOriginClientId(params.clientId);
-  let policy: ComputedPolicy;
-  let app: OriginApp;
-  let resolvedConfigId: string | null = null;
-  let effectiveClientId: string;
-
   if (originInfo) {
-    effectiveClientId = originInfo.origin;
-    if (resourceOrigin && resourceOrigin !== originInfo.origin) {
-      const target = await loadAppWithVerifiedResourcePolicy(
-        resourceOrigin,
-        resource,
-        getIssuer(params.request),
+    // Device login is a public native client of the origin app; the app must opt in.
+    const own = await loadOriginApp(originInfo.origin, "invalid_client");
+    if (!own.policy.nativeClients) {
+      throw new OAuthError(
+        "unauthorized_client",
+        `Device login is not enabled for ${originInfo.origin} (set native_clients: true in its policy)`,
       );
-      policy = target.policy;
-      app = target.app;
-      resolvedConfigId = target.configId;
-    } else if (params.configId) {
-      const cfgRec = await getAppConfigByIdCached(params.configId);
-      if (!cfgRec || cfgRec.origin !== originInfo.origin) {
-        throw new OAuthError(
-          "invalid_request",
-          "Unknown or mismatched config_id for this client_id",
-        );
-      }
-      resolvedConfigId = cfgRec.id;
-      // Do not allow an unverified Device Code request to initialize adminHashes on a brand-new AppDO
-      const existingApp = await getRegistryStub().findPreferredAppByOrigin(originInfo.origin);
-      [policy, app] = await Promise.all([
-        storedConfigToComputedPolicy(originInfo.origin, cfgRec.config),
-        existingApp ? Promise.resolve(existingApp) : ensureResourceApp(originInfo.origin),
-      ]);
-    } else {
-      try {
-        policy = await parseAndVerifyEncodedPolicy(params.encodedPolicy);
-      } catch (err) {
-        throw new OAuthError(
-          "invalid_request",
-          err instanceof Error ? err.message : "Invalid bouncer_policy",
-        );
-      }
-      app = await ensureOriginPolicyApp(originInfo.origin, policy);
     }
+    clientId = originInfo.origin;
+    app =
+      resourceOrigin && resourceOrigin !== originInfo.origin
+        ? (await loadOriginApp(resourceOrigin, "invalid_target")).app
+        : own.app;
   } else {
     const registered = await getRegistryStub().getOAuthClient(params.clientId.trim());
     if (
@@ -1830,48 +1289,41 @@ export async function startDeviceAuthorization(params: {
     ) {
       throw new OAuthError(
         "invalid_client",
-        "client_id must be a valid origin URL or a registered client authorized for device_code.",
+        "client_id must be an origin with native clients enabled or a registered client authorized for device_code.",
       );
     }
     if (resource && !resourceMatchesAllowed(resource, registered.allowedResources)) {
       throw new OAuthError("invalid_target", "Requested resource is not permitted for this client");
     }
-    effectiveClientId = registered.clientId;
-    const targetOrigin =
-      resourceOrigin ??
-      (registered.appId ? (await getAppStub(registered.appId).getConfig())?.origin : null);
-    if (!targetOrigin) {
+    clientId = registered.clientId;
+    if (resourceOrigin) {
+      app = (await loadOriginApp(resourceOrigin, "invalid_target")).app;
+    } else if (registered.appId) {
+      const bound = await getAppStub(registered.appId).getConfig();
+      if (!bound) {
+        throw new OAuthError("invalid_client", "Client app not found");
+      }
+      await requireAppPolicy(bound);
+      app = bound;
+    } else {
       throw new OAuthError("invalid_client", "Client app not found");
     }
-    const target = await loadAppWithVerifiedResourcePolicy(
-      targetOrigin,
-      resource,
-      getIssuer(params.request),
-    );
-    policy = target.policy;
-    app = target.app;
-    resolvedConfigId = target.configId;
   }
 
   const scope = normalizeScopes(params.scope || "openid offline_access", {
     preserveExact: Boolean(resource),
   });
   const rawDeviceCode = randomToken(32);
-  const deviceCodeHash = await sha256Base64Url(rawDeviceCode);
   const userCode = generateUserCode();
   const now = Date.now();
 
   await getRegistryStub().createDeviceCode({
-    deviceCodeHash,
+    deviceCodeHash: await sha256Base64Url(rawDeviceCode),
     userCode,
-    clientId: effectiveClientId,
+    clientId,
     appId: app.id,
     orgId: null,
-    policyHash: policy.policyHash,
-    configId: resolvedConfigId,
-    adminHash: null,
     resource,
-    requestAdminHashes: policy.policy.admin_hashes,
     scope,
     status: "pending",
     userId: null,
@@ -1880,8 +1332,7 @@ export async function startDeviceAuthorization(params: {
     createdAt: now,
   });
 
-  const issuer = getIssuer(params.request);
-  const verificationUri = `${issuer}/device`;
+  const verificationUri = `${getIssuer(params.request)}/device`;
   return {
     device_code: rawDeviceCode,
     user_code: userCode,
@@ -1933,38 +1384,35 @@ export async function exchangeDeviceCode(params: {
     throw new OAuthError("invalid_grant", "Device code has already been used");
   }
 
-  const user = await getUserStub(row.userId).getProfile();
-  if (!user) {
-    throw new OAuthError("invalid_grant", "User not found");
+  const [user, app] = await Promise.all([
+    getUserStub(row.userId).getProfile(),
+    getAppStub(row.appId).getConfig(),
+  ]);
+  if (!user || !app) {
+    throw new OAuthError("invalid_grant", "Account or app no longer exists");
   }
 
   return mintTokens({
     request: params.request,
     clientId: row.clientId,
-    appId: row.appId,
+    app,
+    policy: await requireAppPolicy(app),
     orgId: row.orgId,
-    policyHash: row.policyHash,
-    configId: row.configId,
-    adminHash: row.adminHash,
     resource: row.resource ?? null,
     grantType: "device_code",
-    userId: user.id,
-    userEmail: user.email,
-    userProfile: user,
+    publicClient: parseOriginClientId(row.clientId) !== null,
+    user,
     scope: row.scope,
     authTime: row.authTime ?? Math.floor(now / 1000),
   });
 }
 
-export async function resolveUserInfoFromAccessToken(rawAccessToken: string): Promise<{
+export interface UserInfoClaims {
   sub: string;
   role: string;
   roles: string[];
   permissions: string[];
   waitlisted: boolean;
-  policy_hash: string;
-  config_id?: string;
-  admin_hash?: string;
   org_id?: string;
   org_name?: string;
   given_name?: string;
@@ -1973,106 +1421,57 @@ export async function resolveUserInfoFromAccessToken(rawAccessToken: string): Pr
   preferred_username?: string;
   age_verified?: boolean;
   min_age_verified?: number;
-} | null> {
-  const tokenHash = await sha256Base64Url(rawAccessToken);
-  const registry = getRegistryStub();
-  const row = await registry.getValidAccessToken(tokenHash);
+}
+
+export async function resolveUserInfoFromAccessToken(
+  rawAccessToken: string,
+): Promise<UserInfoClaims | null> {
+  const row = await getRegistryStub().getValidAccessToken(await sha256Base64Url(rawAccessToken));
   if (!row) return null;
 
-  const [user, app, signingKey, cfgRec] = await Promise.all([
+  const [user, app, signingKey] = await Promise.all([
     getUserStub(row.userId).getProfile(),
     getAppStub(row.appId).getConfig(),
-    ensureSigningKey(),
-    row.configId ? getAppConfigByIdCached(row.configId) : Promise.resolve(null),
+    getSigningKey(),
   ]);
   if (!user || !app) return null;
-  // A token issued under a config is only as good as that config: fail closed without it.
-  if (row.configId && !cfgRec) return null;
+  let policy: AppPolicy;
+  try {
+    policy = await getAppPolicy(app);
+  } catch (err) {
+    if (err instanceof AppManifestError) return null;
+    throw err;
+  }
 
-  const requiredMinAge = cfgRec?.config.minAge ?? null;
-  if (requiredMinAge && !meetsMinAge(user.dateOfBirth, requiredMinAge)) {
+  if (policy.minAge && !meetsMinAge(user.dateOfBirth, policy.minAge)) {
     return null;
   }
-  const extraClaims: {
-    given_name?: string;
-    family_name?: string;
-    name?: string;
-    preferred_username?: string;
-    age_verified?: boolean;
-    min_age_verified?: number;
-  } = {};
-  if (cfgRec?.config.requestName && user.firstName && user.lastName) {
+  const access = await evaluateAccess(app, policy, user);
+  if (!access.allowed && !access.passthroughWaitlisted) return null;
+
+  const extraClaims: Partial<UserInfoClaims> = {};
+  if (policy.requestName && user.firstName && user.lastName) {
     extraClaims.given_name = user.firstName;
     extraClaims.family_name = user.lastName;
     extraClaims.name = `${user.firstName} ${user.lastName}`;
   }
-  if (cfgRec?.config.requestUsername) {
+  if (policy.requestUsername) {
     const mem = await getMembershipStub(row.appId, user.email).get();
-    if (mem?.username) {
-      extraClaims.preferred_username = mem.username;
-    }
+    if (mem?.username) extraClaims.preferred_username = mem.username;
   }
-  if (requiredMinAge) {
+  if (policy.minAge) {
     extraClaims.age_verified = true;
-    extraClaims.min_age_verified = requiredMinAge;
-  }
-
-  const adminHash = cfgRec
-    ? await storedConfigAdminHash(app.origin, cfgRec.config, user.email)
-    : row.adminHash;
-
-  let isWaitlisted = false;
-  let configRole: "admin" | "member" | null = null;
-  if (cfgRec) {
-    const decision = await evaluateUserAgainstStoredConfig(app, cfgRec.config, user.email);
-    if (decision.status === "denied") return null;
-    if (!decision.allowed && !decision.passthroughWaitlisted) return null;
-    isWaitlisted = decision.passthroughWaitlisted;
-    configRole = decision.role;
-  } else if (app.accessMode === "waitlist" && !adminHash) {
-    const decision = await getAppStub(app.id).evaluateAccess({
-      userId: user.id,
-      email: user.email,
-      isSuperadmin: isSuperadminEmail(user.email),
-    });
-    if (decision.status === "denied") return null;
-    if (decision.status === "waitlisted") {
-      if (app.policyConfig.waitlistMode !== "app") return null;
-      isWaitlisted = true;
-    }
+    extraClaims.min_age_verified = policy.minAge;
   }
 
   const subjectScope = row.resource ? new URL(row.resource).origin : app.origin;
   const sub = await computePairwiseSub(signingKey.pairwiseSecret, subjectScope, row.userId);
-  const rolesMap = cfgRec ? cfgRec.config.roles : app.policyConfig.roles;
 
-  if (isWaitlisted) {
-    return {
-      sub,
-      role: "member",
-      roles: ["member"],
-      permissions: [],
-      waitlisted: true,
-      policy_hash: row.policyHash,
-      ...(row.configId ? { config_id: row.configId } : {}),
-      ...extraClaims,
-    };
+  if (access.passthroughWaitlisted) {
+    return { sub, role: "member", roles: ["member"], permissions: [], waitlisted: true, ...extraClaims };
   }
-
   if (row.orgId) {
-    const orgApp: OriginApp = cfgRec
-      ? {
-          ...app,
-          policyConfig: {
-            ...app.policyConfig,
-            orgs: cfgRec.config.orgs,
-            defaultRole: cfgRec.config.defaultRole,
-            multipleRoles: cfgRec.config.multipleRoles,
-            roles: cfgRec.config.roles,
-          },
-        }
-      : app;
-    const orgClaims = await resolveOrgClaimsForToken(orgApp, user.email, row.orgId);
+    const orgClaims = await resolveOrgClaimsForToken(app, policy, user.email, row.orgId);
     if (!orgClaims) return null;
     return {
       sub,
@@ -2082,29 +1481,16 @@ export async function resolveUserInfoFromAccessToken(rawAccessToken: string): Pr
       roles: orgClaims.roles,
       permissions: orgClaims.permissions,
       waitlisted: false,
-      policy_hash: row.policyHash,
-      ...(row.configId ? { config_id: row.configId } : {}),
-      ...(adminHash ? { admin_hash: adminHash } : {}),
       ...extraClaims,
     };
   }
-
-  const appRole = configRole
-    ? configRole
-    : adminHash
-      ? "admin"
-      : await getAppStub(row.appId).getExplicitMemberRole(user.email, isSuperadminEmail(user.email));
-  const roles = [appRole];
-  const permissions = resolvePermissionsForRoles(roles, rolesMap);
+  const roles = [access.role];
   return {
     sub,
-    role: appRole,
+    role: access.role,
     roles,
-    permissions,
+    permissions: resolvePermissionsForRoles(roles, policy.roles),
     waitlisted: false,
-    policy_hash: row.policyHash,
-    ...(row.configId ? { config_id: row.configId } : {}),
-    ...(adminHash ? { admin_hash: adminHash } : {}),
     ...extraClaims,
   };
 }
@@ -2130,7 +1516,6 @@ export function buildDiscoveryDocument(issuer: string): Record<string, unknown> 
     authorization_endpoint: `${issuer}/oauth/authorize`,
     token_endpoint: `${issuer}/oauth/token`,
     registration_endpoint: `${issuer}/oauth/register`,
-    config_endpoint: `${issuer}/oauth/config`,
     device_authorization_endpoint: `${issuer}/oauth/device_authorization`,
     userinfo_endpoint: `${issuer}/oauth/userinfo`,
     jwks_uri: `${issuer}/.well-known/jwks.json`,
@@ -2146,13 +1531,14 @@ export function buildDiscoveryDocument(issuer: string): Record<string, unknown> 
     subject_types_supported: ["pairwise"],
     id_token_signing_alg_values_supported: [BOUNCER_SIGNING_ALG],
     access_token_signing_alg_values_supported: [BOUNCER_SIGNING_ALG],
-    origin_auth_alg_values_supported: [BOUNCER_SIGNING_ALG],
     scopes_supported: ["openid", "offline_access"],
     token_endpoint_auth_methods_supported: [
+      "private_key_jwt",
       "none",
       "client_secret_basic",
       "client_secret_post",
     ],
+    token_endpoint_auth_signing_alg_values_supported: [BOUNCER_SIGNING_ALG],
     code_challenge_methods_supported: ["S256"],
     client_id_metadata_document_supported: true,
     claims_supported: [
@@ -2163,6 +1549,7 @@ export function buildDiscoveryDocument(issuer: string): Record<string, unknown> 
       "iat",
       "jti",
       "client_id",
+      "client_auth",
       "scope",
       "actor_type",
       "auth_time",
@@ -2181,9 +1568,6 @@ export function buildDiscoveryDocument(issuer: string): Record<string, unknown> 
       "agent_kind",
       "age_verified",
       "min_age_verified",
-      "policy_hash",
-      "config_id",
-      "admin_hash",
     ],
   };
 }
@@ -2191,7 +1575,7 @@ export function buildDiscoveryDocument(issuer: string): Record<string, unknown> 
 export const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Bouncer-App-Auth",
+  "Access-Control-Allow-Headers": "Authorization, Content-Type, Bouncer-Act-Sub",
 };
 
 export function jsonResponse(

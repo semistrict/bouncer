@@ -1,4 +1,4 @@
-export { BouncerClient, createBouncerClientCache } from "./server.js";
+export { BouncerClient, WELL_KNOWN_BOUNCER_PATH, createBouncerClientCache } from "./server.js";
 export { claimsToUser } from "./user.js";
 export {
   bouncerJwksUri,
@@ -20,23 +20,13 @@ export {
   generateRandomString,
 } from "./pkce.js";
 export {
-  PQ_ALG,
-  PQ_AUTH_SCHEME,
-  PQ_TYP,
+  CLIENT_ASSERTION_TYPE,
   generateOriginKeyPair,
-  signAppAuthToken,
-  verifyAppAuthToken,
+  signClientAssertion,
   type GeneratedOriginKeyPair,
-  type SignAppAuthTokenParams,
-} from "./pq.js";
-export {
-  computeBouncerPolicy,
-  hashAdminEmail,
-  hashAllowedDomain,
-  type CanonicalBouncerPolicy,
-  type ComputedBouncerPolicy,
-  type WaitlistMode,
-} from "./policy.js";
+  type SignClientAssertionParams,
+} from "./origin-key.js";
+export { findPolicyEncryptionKey, sealPolicy, type PolicyEncryptionKey } from "./policy.js";
 export {
   BouncerError,
   DEFAULT_BOUNCER_ISSUER,
@@ -57,10 +47,12 @@ export {
   type BouncerOrgWithMembership,
   type BouncerOrganization,
   type BouncerOriginKeyConfig,
+  type BouncerPolicy,
   type BouncerPqPublicKeyEntry,
   type BouncerRole,
   type BouncerUser,
   type BouncerUserOrgEntry,
+  type BouncerWellKnownDocument,
   type ClientCredentialsTokenParams,
   type ClientCredentialsTokenResult,
   type CreateAuthorizationUrlOptions,
@@ -75,15 +67,15 @@ export {
   type JwksDocument,
   type LogoutOptions,
   type LogoutResult,
+  type ManagementRequestOptions,
   type OidcDiscoveryDocument,
   type OrgMembershipStatus,
-  type OriginVerificationResult,
   type PollDeviceLoginParams,
   type PublicJwk,
   type RefreshTokenParams,
+  type SealedPolicy,
   type StandaloneVerifyAccessTokenOptions,
   type StartDeviceLoginOptions,
-  type TokenBindingOptions,
   type TokenResponse,
   type UpdateOrgMemberParams,
   type UpdateOrgParams,
@@ -91,4 +83,5 @@ export {
   type UpsertOrgRoleParams,
   type UserInfoResponse,
   type VerifyAccessTokenOptions,
+  type WaitlistMode,
 } from "./types.js";

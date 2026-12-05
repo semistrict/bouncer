@@ -6,7 +6,9 @@ import {
   BOUNCER_SIGNING_ALG,
   type PrivateJwk,
   type PublicJwk,
+  base64UrlEncode,
   generateSigningKeyPair,
+  randomBytes,
   randomId,
 } from "@/lib/crypto";
 import {
@@ -15,68 +17,32 @@ import {
   type LoginTransferStatus,
   decideClaim,
 } from "@/lib/login-transfer-core";
-import type { PolicyRoleConfig } from "@/lib/policy";
+import { ML_KEM_768_SEED_BYTES, mlKem768KeyPairFromSeed } from "@/lib/policy-seal";
 import migrations from "./migrations/registry/migrations.js";
 import * as schema from "./schema/registry";
 import {
   type AccessTokenRecord,
-  type AppConfigRecord,
   type AppRecord,
   type AuthCodeRecord,
   type DevOutboxRecord,
   type DeviceCodeRecord,
+  type EncryptionKeyRecord,
   type LoginTransferRecord,
   type MagicChallengeRecord,
   type MetadataMap,
   type OAuthClientRecord,
   type OAuthClientRegistrationType,
   type OAuthClientType,
-  type OriginVerificationRecord,
-  type PqOriginPublicKeyRecord,
   type SigningKeyRecord,
-  type StoredAppConfigPayload,
   type TokenEndpointAuthMethod,
   type UserProfileRecord,
 } from "./types";
-
-const DEFAULT_POLICY_CONFIG: PolicyRoleConfig = {
-  allowedDomainHashes: [],
-  waitlistMode: "bouncer",
-  orgs: false,
-  defaultRole: "member",
-  multipleRoles: false,
-  roles: {},
-};
-
-function parsePolicyConfig(raw: string | null | undefined): PolicyRoleConfig {
-  if (!raw) return DEFAULT_POLICY_CONFIG;
-  try {
-    const parsed = JSON.parse(raw) as Partial<PolicyRoleConfig>;
-    return {
-      allowedDomainHashes: Array.isArray(parsed.allowedDomainHashes)
-        ? parsed.allowedDomainHashes.filter((h): h is string => typeof h === "string")
-        : [],
-      waitlistMode: parsed.waitlistMode === "app" ? "app" : "bouncer",
-      orgs: Boolean(parsed.orgs),
-      defaultRole: parsed.defaultRole || "member",
-      multipleRoles: Boolean(parsed.multipleRoles),
-      roles: parsed.roles && typeof parsed.roles === "object" ? parsed.roles : {},
-    };
-  } catch {
-    return DEFAULT_POLICY_CONFIG;
-  }
-}
 
 function toAppRecord(row: typeof schema.appsIndex.$inferSelect): AppRecord {
   return {
     id: row.id,
     origin: row.origin,
-    policyHash: row.policyHash,
-    activeConfigId: row.activeConfigId ?? null,
-    adminHashes: JSON.parse(row.adminHashes || "[]") as string[],
-    policyConfig: parsePolicyConfig(row.policyJson),
     name: row.name,
-    accessMode: row.accessMode === "waitlist" ? "waitlist" : "open",
     allowRememberMe: row.allowRememberMe === 1,
     ownerUserId: row.ownerUserId,
     createdAt: row.createdAt,
@@ -84,25 +50,12 @@ function toAppRecord(row: typeof schema.appsIndex.$inferSelect): AppRecord {
   };
 }
 
-function toAppConfigRecord(row: typeof schema.appConfigs.$inferSelect): AppConfigRecord {
-  const parsed = JSON.parse(row.configJson) as Partial<StoredAppConfigPayload>;
+function toEncryptionKeyRecord(row: typeof schema.encryptionKeys.$inferSelect): EncryptionKeyRecord {
   return {
-    id: row.id,
-    origin: row.origin,
-    contentHash: row.contentHash,
-    config: {
-      waitlist: Boolean(parsed.waitlist),
-      waitlistMode: parsed.waitlistMode === "app" ? "app" : "bouncer",
-      admins: Array.isArray(parsed.admins) ? parsed.admins : [],
-      allowedDomains: Array.isArray(parsed.allowedDomains) ? parsed.allowedDomains : [],
-      orgs: Boolean(parsed.orgs),
-      defaultRole: parsed.defaultRole || "member",
-      multipleRoles: Boolean(parsed.multipleRoles),
-      roles: parsed.roles && typeof parsed.roles === "object" ? parsed.roles : {},
-      requestName: Boolean(parsed.requestName),
-      requestUsername: Boolean(parsed.requestUsername),
-      minAge: typeof parsed.minAge === "number" ? parsed.minAge : null,
-    },
+    kid: row.kid,
+    seed: row.seed,
+    publicKey: row.publicKey,
+    active: row.active === 1,
     createdAt: row.createdAt,
   };
 }
@@ -291,6 +244,41 @@ export class RegistryDO extends DurableObject<Env> {
     return {
       keys: rows.map((row) => JSON.parse(row.publicJwk) as PublicJwk),
     };
+  }
+
+  // --- Policy Encryption Keys (ML-KEM-768) ---
+
+  async ensureEncryptionKey(): Promise<EncryptionKeyRecord> {
+    const existing = this.db
+      .select()
+      .from(schema.encryptionKeys)
+      .where(eq(schema.encryptionKeys.active, 1))
+      .orderBy(desc(schema.encryptionKeys.createdAt))
+      .limit(1)
+      .get();
+    if (existing) return toEncryptionKeyRecord(existing);
+
+    const seed = randomBytes(ML_KEM_768_SEED_BYTES);
+    const { publicKey } = mlKem768KeyPairFromSeed(seed);
+    const row = {
+      kid: randomId("kem_", 8),
+      seed: base64UrlEncode(seed),
+      publicKey: base64UrlEncode(publicKey),
+      active: 1,
+      createdAt: Date.now(),
+    };
+    this.db.insert(schema.encryptionKeys).values(row).run();
+    return toEncryptionKeyRecord(row);
+  }
+
+  async getEncryptionKey(kid: string): Promise<EncryptionKeyRecord | null> {
+    const row = this.db
+      .select()
+      .from(schema.encryptionKeys)
+      .where(eq(schema.encryptionKeys.kid, kid))
+      .limit(1)
+      .get();
+    return row ? toEncryptionKeyRecord(row) : null;
   }
 
   // --- Rate Limits ---
@@ -510,91 +498,73 @@ export class RegistryDO extends DurableObject<Env> {
 
   // --- Apps Directory (routes to per-app AppDO via Workers RPC) ---
 
-  async ensureApp(input: {
-    id?: string;
+  /**
+   * The app for `origin`, created on first sight (owned by the superadmin). Origins created
+   * before policies moved to bouncer.json may have several legacy rows; the canonical
+   * (`policy_hash = ""`) one wins, else the most recently updated.
+   */
+  async ensureAppForOrigin(input: {
     origin: string;
-    policyHash: string;
-    activeConfigId?: string | null;
-    adminHashes: string[];
-    policyConfig?: PolicyRoleConfig;
     name: string;
-    accessMode: "open" | "waitlist";
-    allowRememberMe: boolean;
+    ownerEmail: string;
+  }): Promise<AppRecord> {
+    const existing = this.findAppByOrigin(input.origin);
+    if (existing) return existing;
+
+    const owner = await this.upsertUserByEmail(input.ownerEmail, {
+      defaultName: "Superadmin",
+      touchLogin: false,
+    });
+    return this.createApp({
+      id: randomId("app_", 10),
+      origin: input.origin,
+      name: input.name,
+      ownerUserId: owner.id,
+    });
+  }
+
+  /** Creates the app with a fixed id (Bouncer's own app) unless it already exists. */
+  async ensureAppWithId(input: {
+    id: string;
+    origin: string;
+    name: string;
     ownerUserId: string;
   }): Promise<AppRecord> {
-    const policyConfig = input.policyConfig ?? DEFAULT_POLICY_CONFIG;
-    const existing = input.id
-      ? this.db
-          .select()
-          .from(schema.appsIndex)
-          .where(eq(schema.appsIndex.id, input.id))
-          .limit(1)
-          .get()
-      : this.db
-          .select()
-          .from(schema.appsIndex)
-          .where(
-            and(
-              eq(schema.appsIndex.origin, input.origin),
-              eq(schema.appsIndex.policyHash, input.policyHash),
-            ),
-          )
-          .limit(1)
-          .get();
+    const existing = await this.getAppById(input.id);
+    return existing ?? this.createApp(input);
+  }
 
-    if (existing) {
-      const rec = toAppRecord(existing);
-      // Ensure AppDO is hydrated even after any partial init
-      await this.env.APP_DO.getByName(rec.id).init({
-        id: rec.id,
-        origin: rec.origin,
-        policyHash: rec.policyHash,
-        activeConfigId: rec.activeConfigId,
-        adminHashes: rec.adminHashes,
-        policyConfig: rec.policyConfig,
-        name: rec.name,
-        accessMode: rec.accessMode,
-        allowRememberMe: rec.allowRememberMe,
-        ownerUserId: rec.ownerUserId,
-        createdAt: rec.createdAt,
-      });
-      return rec;
-    }
-
+  private async createApp(input: {
+    id: string;
+    origin: string;
+    name: string;
+    ownerUserId: string;
+  }): Promise<AppRecord> {
     const now = Date.now();
-    const id = input.id ?? randomId("app_", 10);
-
     this.db
       .insert(schema.appsIndex)
       .values({
-        id,
+        id: input.id,
         origin: input.origin,
-        policyHash: input.policyHash,
-        activeConfigId: input.activeConfigId ?? null,
-        adminHashes: JSON.stringify(input.adminHashes),
-        policyJson: JSON.stringify(policyConfig),
+        policyHash: "",
         name: input.name,
-        accessMode: input.accessMode,
-        allowRememberMe: input.allowRememberMe ? 1 : 0,
+        allowRememberMe: 1,
         ownerUserId: input.ownerUserId,
         createdAt: now,
         updatedAt: now,
       })
       .run();
-
-    return this.env.APP_DO.getByName(id).init({
-      id,
+    const record: AppRecord = {
+      id: input.id,
       origin: input.origin,
-      policyHash: input.policyHash,
-      activeConfigId: input.activeConfigId ?? null,
-      adminHashes: input.adminHashes,
-      policyConfig,
       name: input.name,
-      accessMode: input.accessMode,
-      allowRememberMe: input.allowRememberMe,
+      allowRememberMe: true,
       ownerUserId: input.ownerUserId,
       createdAt: now,
-    });
+      updatedAt: now,
+    };
+    await this.env.APP_DO.getByName(input.id).init(record);
+    return record;
   }
 
   async getAppById(appId: string): Promise<AppRecord | null> {
@@ -607,7 +577,7 @@ export class RegistryDO extends DurableObject<Env> {
     return row ? toAppRecord(row) : null;
   }
 
-  async findPreferredAppByOrigin(origin: string): Promise<AppRecord | null> {
+  private findAppByOrigin(origin: string): AppRecord | null {
     const canonical = this.db
       .select()
       .from(schema.appsIndex)
@@ -637,14 +607,12 @@ export class RegistryDO extends DurableObject<Env> {
 
   async updateAppIndex(input: {
     appId: string;
-    name: string;
     allowRememberMe: boolean;
     updatedAt: number;
   }): Promise<void> {
     this.db
       .update(schema.appsIndex)
       .set({
-        name: input.name,
         allowRememberMe: input.allowRememberMe ? 1 : 0,
         updatedAt: input.updatedAt,
       })
@@ -652,103 +620,11 @@ export class RegistryDO extends DurableObject<Env> {
       .run();
   }
 
-  async updateAppAdminHashes(input: {
-    appId: string;
-    adminHashes: string[];
-    updatedAt: number;
-  }): Promise<void> {
-    this.db
-      .update(schema.appsIndex)
-      .set({
-        adminHashes: JSON.stringify(input.adminHashes),
-        updatedAt: input.updatedAt,
-      })
-      .where(eq(schema.appsIndex.id, input.appId))
-      .run();
-  }
-
-  async updateAppActiveConfigIndex(input: {
-    appId: string;
-    activeConfigId: string;
-    adminHashes: string[];
-    policyConfig: PolicyRoleConfig;
-    accessMode: "open" | "waitlist";
-    updatedAt: number;
-  }): Promise<void> {
-    this.db
-      .update(schema.appsIndex)
-      .set({
-        activeConfigId: input.activeConfigId,
-        adminHashes: JSON.stringify(input.adminHashes),
-        policyJson: JSON.stringify(input.policyConfig),
-        accessMode: input.accessMode,
-        updatedAt: input.updatedAt,
-      })
-      .where(eq(schema.appsIndex.id, input.appId))
-      .run();
-  }
-
-  // --- Server-Stored App Configurations (`POST /oauth/config`) ---
-
-  async findAppConfigByHash(contentHash: string): Promise<AppConfigRecord | null> {
-    const row = this.db
-      .select()
-      .from(schema.appConfigs)
-      .where(eq(schema.appConfigs.contentHash, contentHash))
-      .limit(1)
-      .get();
-    return row ? toAppConfigRecord(row) : null;
-  }
-
-  async getAppConfigById(configId: string): Promise<AppConfigRecord | null> {
-    const row = this.db
-      .select()
-      .from(schema.appConfigs)
-      .where(eq(schema.appConfigs.id, configId))
-      .limit(1)
-      .get();
-    return row ? toAppConfigRecord(row) : null;
-  }
-
-  async createAppConfig(input: {
-    origin: string;
-    contentHash: string;
-    config: StoredAppConfigPayload;
-  }): Promise<{ record: AppConfigRecord; created: boolean }> {
-    const existing = await this.findAppConfigByHash(input.contentHash);
-    if (existing) {
-      return { record: existing, created: false };
-    }
-    const id = randomId("cfg_", 12);
-    const createdAt = Date.now();
-    this.db
-      .insert(schema.appConfigs)
-      .values({
-        id,
-        origin: input.origin,
-        contentHash: input.contentHash,
-        configJson: JSON.stringify(input.config),
-        createdAt,
-      })
-      .run();
-    return {
-      record: {
-        id,
-        origin: input.origin,
-        contentHash: input.contentHash,
-        config: input.config,
-        createdAt,
-      },
-      created: true,
-    };
-  }
-
   async deleteApp(appId: string): Promise<void> {
     await this.env.APP_DO.getByName(appId).destroy();
     this.db.delete(schema.appsIndex).where(eq(schema.appsIndex.id, appId)).run();
     this.db.delete(schema.pendingInvites).where(eq(schema.pendingInvites.appId, appId)).run();
     this.db.delete(schema.oauthClients).where(eq(schema.oauthClients.appId, appId)).run();
-    this.db.delete(schema.originVerifications).where(eq(schema.originVerifications.appId, appId)).run();
   }
 
   // --- Session Index (routes tokenHash -> UserDO) ---
@@ -1024,9 +900,6 @@ export class RegistryDO extends DurableObject<Env> {
         clientId: input.clientId,
         appId: input.appId,
         orgId: input.orgId ?? null,
-        policyHash: input.policyHash,
-        configId: input.configId ?? null,
-        adminHash: input.adminHash ?? null,
         resource: input.resource ?? null,
         userId: input.userId,
         redirectUri: input.redirectUri,
@@ -1053,8 +926,6 @@ export class RegistryDO extends DurableObject<Env> {
     return {
       ...row,
       orgId: row.orgId ?? null,
-      configId: row.configId ?? null,
-      adminHash: row.adminHash ?? null,
       resource: row.resource ?? null,
       rememberMe: row.rememberMe === 1,
     };
@@ -1087,9 +958,6 @@ export class RegistryDO extends DurableObject<Env> {
         clientId: input.clientId,
         appId: input.appId,
         orgId: input.orgId ?? null,
-        policyHash: input.policyHash,
-        configId: input.configId ?? null,
-        adminHash: input.adminHash ?? null,
         resource: input.resource ?? null,
         grantType: input.grantType ?? null,
         userId: input.userId,
@@ -1119,8 +987,6 @@ export class RegistryDO extends DurableObject<Env> {
       ? {
           ...row,
           orgId: row.orgId ?? null,
-          configId: row.configId ?? null,
-          adminHash: row.adminHash ?? null,
           resource: row.resource ?? null,
           grantType: row.grantType ?? null,
         }
@@ -1151,11 +1017,7 @@ export class RegistryDO extends DurableObject<Env> {
         clientId: input.clientId,
         appId: input.appId,
         orgId: input.orgId ?? null,
-        policyHash: input.policyHash,
-        configId: input.configId ?? null,
-        adminHash: input.adminHash ?? null,
         resource: input.resource ?? null,
-        requestAdminHashesJson: JSON.stringify(input.requestAdminHashes ?? []),
         scope: input.scope,
         status: input.status,
         userId: input.userId,
@@ -1177,10 +1039,7 @@ export class RegistryDO extends DurableObject<Env> {
       ? {
           ...row,
           orgId: row.orgId ?? null,
-          configId: row.configId ?? null,
-          adminHash: row.adminHash ?? null,
           resource: row.resource ?? null,
-          requestAdminHashes: JSON.parse(row.requestAdminHashesJson || "[]") as string[],
         }
       : null;
   }
@@ -1196,10 +1055,7 @@ export class RegistryDO extends DurableObject<Env> {
       ? {
           ...row,
           orgId: row.orgId ?? null,
-          configId: row.configId ?? null,
-          adminHash: row.adminHash ?? null,
           resource: row.resource ?? null,
-          requestAdminHashes: JSON.parse(row.requestAdminHashesJson || "[]") as string[],
         }
       : null;
   }
@@ -1210,7 +1066,6 @@ export class RegistryDO extends DurableObject<Env> {
     toStatus: string;
     userId?: string;
     authTime?: number;
-    adminHash?: string | null;
   }): Promise<boolean> {
     const existing = this.db
       .select({ status: schema.deviceCodes.status })
@@ -1226,7 +1081,6 @@ export class RegistryDO extends DurableObject<Env> {
         status: input.toStatus,
         ...(input.userId !== undefined ? { userId: input.userId } : {}),
         ...(input.authTime !== undefined ? { authTime: input.authTime } : {}),
-        ...(input.adminHash !== undefined ? { adminHash: input.adminHash } : {}),
       })
       .where(eq(schema.deviceCodes.deviceCodeHash, input.deviceCodeHash))
       .run();
@@ -1722,91 +1576,6 @@ export class RegistryDO extends DurableObject<Env> {
     if (!existing) return false;
 
     this.db.delete(schema.oauthClients).where(eq(schema.oauthClients.clientId, clientId)).run();
-    return true;
-  }
-
-  // --- Post-Quantum (ML-DSA-65) Origin Verifications & Replay Protection ---
-
-  async upsertOriginVerification(input: OriginVerificationRecord): Promise<OriginVerificationRecord> {
-    this.db
-      .insert(schema.originVerifications)
-      .values({
-        origin: input.origin,
-        appId: input.appId,
-        keysJson: JSON.stringify(input.keys),
-        requirePqAppAuth: input.requirePqAppAuth ? 1 : 0,
-        verifiedAt: input.verifiedAt,
-        updatedAt: input.updatedAt,
-      })
-      .onConflictDoUpdate({
-        target: schema.originVerifications.origin,
-        set: {
-          appId: input.appId,
-          keysJson: JSON.stringify(input.keys),
-          requirePqAppAuth: input.requirePqAppAuth ? 1 : 0,
-          verifiedAt: input.verifiedAt,
-          updatedAt: input.updatedAt,
-        },
-      })
-      .run();
-    return input;
-  }
-
-  async getOriginVerification(origin: string): Promise<OriginVerificationRecord | null> {
-    const row = this.db
-      .select()
-      .from(schema.originVerifications)
-      .where(eq(schema.originVerifications.origin, origin))
-      .limit(1)
-      .get();
-    if (!row) return null;
-    let keys: PqOriginPublicKeyRecord[] = [];
-    try {
-      const parsed = JSON.parse(row.keysJson);
-      if (Array.isArray(parsed)) {
-        keys = parsed as PqOriginPublicKeyRecord[];
-      }
-    } catch {
-      keys = [];
-    }
-    return {
-      origin: row.origin,
-      appId: row.appId,
-      keys,
-      requirePqAppAuth: row.requirePqAppAuth === 1,
-      verifiedAt: row.verifiedAt,
-      updatedAt: row.updatedAt,
-    };
-  }
-
-  async consumePqAuthNonce(input: {
-    jtiHash: string;
-    origin: string;
-    expiresAt: number;
-  }): Promise<boolean> {
-    const now = Date.now();
-    // Clean up expired nonces opportunistically
-    this.db.delete(schema.pqAuthNonces).where(lte(schema.pqAuthNonces.expiresAt, now)).run();
-
-    const existing = this.db
-      .select({ jtiHash: schema.pqAuthNonces.jtiHash })
-      .from(schema.pqAuthNonces)
-      .where(eq(schema.pqAuthNonces.jtiHash, input.jtiHash))
-      .limit(1)
-      .get();
-    if (existing) {
-      return false;
-    }
-
-    this.db
-      .insert(schema.pqAuthNonces)
-      .values({
-        jtiHash: input.jtiHash,
-        origin: input.origin,
-        expiresAt: input.expiresAt,
-        createdAt: now,
-      })
-      .run();
     return true;
   }
 }
