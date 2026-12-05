@@ -12,8 +12,8 @@
  */
 
 export const LOGIN_TRANSFER_TTL_MS = 5 * 60 * 1000;
-export const LOGIN_TRANSFER_TOKEN_ROTATE_MS = 10 * 1000;
-export const LOGIN_TRANSFER_TOKEN_TTL_MS = 30 * 1000;
+export const LOGIN_TRANSFER_TOKEN_ROTATE_MS = 20 * 1000;
+export const LOGIN_TRANSFER_TOKEN_TTL_MS = 60 * 1000;
 export const LOGIN_TRANSFER_TOKEN_BYTES = 16;
 /** Tokens of one transfer that can be live at once on schedule; extra rotations retire the oldest. */
 export const LOGIN_TRANSFER_MAX_LIVE_TOKENS =

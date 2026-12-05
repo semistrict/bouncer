@@ -56,14 +56,20 @@ async function clearOutbox(request: APIRequestContext) {
   await request.delete(`${BASE}/api/dev/outbox`);
 }
 
-/** Decodes the scan sign-in QR code from the pixels on screen, as a phone camera would. */
+/**
+ * Decodes the scan sign-in QR code from the pixels on screen, as a phone camera would.
+ * A capture that lands while the code is changing is retried.
+ */
 async function readScanQr(page: Page): Promise<string> {
   const qr = page.getByTestId("scan-login-qr");
-  await expect(qr).toBeVisible();
-  const png = PNG.sync.read(await qr.screenshot({ animations: "disabled" }));
-  const decoded = jsQR(new Uint8ClampedArray(png.data), png.width, png.height);
-  if (!decoded) throw new Error("QR code on screen did not decode");
-  return decoded.data;
+  let url = "";
+  await expect(async () => {
+    const png = PNG.sync.read(await qr.screenshot({ animations: "disabled", timeout: 2_000 }));
+    const decoded = jsQR(new Uint8ClampedArray(png.data), png.width, png.height);
+    expect(decoded?.data).toMatch(/\/scan#t=/);
+    url = decoded!.data;
+  }).toPass({ timeout: 10_000 });
+  return url;
 }
 
 async function signInWithMagicLink(
@@ -621,7 +627,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     browser,
     request,
   }) => {
-    test.setTimeout(60_000);
+    test.setTimeout(75_000);
     const laptopCtx = await browser.newContext();
     const phoneCtx = await browser.newContext();
     try {
@@ -648,7 +654,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
             morphedUrl = await readScanQr(laptop);
             return morphedUrl;
           },
-          { timeout: 15_000, intervals: [500] },
+          { timeout: 25_000, intervals: [500] },
         )
         .not.toBe(firstUrl);
 
