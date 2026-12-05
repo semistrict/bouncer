@@ -1,6 +1,6 @@
 # `@bouncer/client`
 
-Zero-dependency TypeScript client for **`https://bouncer.semistrict.com`** using standard `fetch` and Web Crypto.
+Post-Quantum (`ML-DSA-65` / NIST FIPS 204) TypeScript client for **`https://bouncer.semistrict.com`** using standard `fetch`, Web Crypto, and `@noble/post-quantum`.
 
 ## Quickstart
 
@@ -18,11 +18,11 @@ const bouncer = new BouncerClient({
 // 1. Redirect user to Bouncer
 const { url, state, codeVerifier } = await bouncer.createAuthorizationUrl();
 
-// 2. On callback — exchanges code AND verifies ES256 JWKS signature + policy_hash automatically
+// 2. On callback — exchanges code AND verifies ML-DSA-65 JWKS signature + policy_hash automatically
 const auth = await bouncer.exchangeCode({ code, codeVerifier });
 // auth.user => { sub: "usr_...", role: "admin" | "member", isAdmin: boolean }
 
-// 3. Rotate refresh token (also auto-verifies ES256 + policy_hash)
+// 3. Rotate refresh token (also auto-verifies ML-DSA-65 + policy_hash)
 const refreshed = await bouncer.refresh({ refreshToken: auth.refreshToken! });
 
 // 4. Sign out (revokes tokens & returns Bouncer /oauth/logout URL to clear Bouncer's browser session)

@@ -3,8 +3,7 @@ package bouncer
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -12,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/big"
 	"net"
 	"net/http"
 	"net/url"
@@ -22,7 +20,12 @@ import (
 	"time"
 )
 
-const DefaultIssuer = "https://bouncer.semistrict.com"
+const (
+	DefaultIssuer = "https://bouncer.semistrict.com"
+	PQAlg         = "ML-DSA-65"
+	PQAuthScheme  = "Bouncer-PQ"
+	PQSeedPrefix  = "bqs_"
+)
 
 type Error struct {
 	Code        string
@@ -57,6 +60,84 @@ type Options struct {
 	Issuer       string
 	HTTPClient   *http.Client
 	JWKSCacheTTL time.Duration
+	// OriginKey enables Post-Quantum ML-DSA-65 (`Bouncer-PQ`) origin verification and headless management API calls.
+	OriginKey *OriginKeyConfig
+}
+
+// OriginKeyConfig configures a Post-Quantum NIST FIPS 204 ML-DSA-65 keypair for authenticating
+// headless management requests (`Authorization: Bouncer-PQ <jws>`) and claiming an origin.
+type OriginKeyConfig struct {
+	Kid                    string
+	Seed                   string
+	IncludePublicKeyHeader bool
+	RequirePQAppAuth       bool
+}
+
+// WellKnownPQKey is a public key entry published in `/.well-known/bouncer.json`.
+type WellKnownPQKey struct {
+	Kid       string `json:"kid"`
+	Alg       string `json:"alg"`
+	Use       string `json:"use"`
+	PublicKey string `json:"public_key"`
+}
+
+// OriginKeyPair holds a generated Post-Quantum ML-DSA-65 origin keypair and publication helpers.
+type OriginKeyPair struct {
+	Alg             string
+	Kid             string
+	Seed            string
+	PublicKey       string
+	PublicKeySHA256 string
+	WellKnownKey    WellKnownPQKey
+	DNSTxtRecord    string
+}
+
+// OriginVerificationResult is returned by `POST /api/v1/origin/verify`.
+type OriginVerificationResult struct {
+	Verified           bool   `json:"verified"`
+	Origin             string `json:"origin"`
+	AppID              string `json:"app_id"`
+	Algorithm          string `json:"algorithm"`
+	VerificationMethod string `json:"verification_method"`
+	SourceURL          string `json:"source_url"`
+	RequirePQAppAuth   bool   `json:"require_pq_app_auth"`
+	VerifiedAt         int64  `json:"verified_at"`
+	Keys               []struct {
+		Kid      string `json:"kid"`
+		Alg      string `json:"alg"`
+		PkSHA256 string `json:"pk_sha256"`
+	} `json:"keys"`
+}
+
+// AccessTokenClaims holds verified claims from a Post-Quantum ML-DSA-65 `at+jwt` access token.
+type AccessTokenClaims struct {
+	Iss               string   `json:"iss"`
+	Sub               string   `json:"sub"`
+	Aud               any      `json:"aud"`
+	ClientID          string   `json:"client_id"`
+	Scope             string   `json:"scope"`
+	Exp               int64    `json:"exp"`
+	Iat               int64    `json:"iat"`
+	Jti               string   `json:"jti,omitempty"`
+	ActorType         string   `json:"actor_type,omitempty"`
+	Role              string   `json:"role,omitempty"`
+	Roles             []string `json:"roles,omitempty"`
+	Permissions       []string `json:"permissions,omitempty"`
+	Waitlisted        bool     `json:"waitlisted,omitempty"`
+	OrgID             string   `json:"org_id,omitempty"`
+	OrgName           string   `json:"org_name,omitempty"`
+	GivenName         string   `json:"given_name,omitempty"`
+	FamilyName        string   `json:"family_name,omitempty"`
+	Name              string   `json:"name,omitempty"`
+	PreferredUsername string   `json:"preferred_username,omitempty"`
+	AgentName         string   `json:"agent_name,omitempty"`
+	AgentKind         string   `json:"agent_kind,omitempty"`
+}
+
+type VerifyAccessTokenOptions struct {
+	Audience       []string
+	Resource       string
+	RequiredScopes []string
 }
 
 type PolicyOptions struct {
@@ -345,11 +426,10 @@ type CreateOrgInvitationParams struct {
 
 type jwkKey struct {
 	Kty string `json:"kty"`
-	Crv string `json:"crv"`
-	X   string `json:"x"`
-	Y   string `json:"y"`
-	Kid string `json:"kid"`
 	Alg string `json:"alg"`
+	Use string `json:"use,omitempty"`
+	Kid string `json:"kid"`
+	Pub string `json:"pub"`
 }
 
 type jwksDoc struct {
@@ -385,7 +465,8 @@ type Client struct {
 	RequestUsername bool
 	MinAge          int
 	OfflineAccess   bool
-	Issuer         string
+	Issuer          string
+	OriginKey       *OriginKeyConfig
 
 	policy       ComputedPolicy
 	httpClient   *http.Client
@@ -593,6 +674,7 @@ func New(opts Options) (*Client, error) {
 		MinAge:          opts.MinAge,
 		OfflineAccess:  opts.OfflineAccess,
 		Issuer:         issuer,
+		OriginKey:      opts.OriginKey,
 		policy:         pol,
 		httpClient:     httpClient,
 		jwksCacheTTL:   ttl,
@@ -1103,19 +1185,44 @@ func (c *Client) Logout(ctx context.Context, opts LogoutOptions) (string, error)
 // ---------------------------------------------------------------------------
 
 func (c *Client) apiJSON(ctx context.Context, accessToken, method, path string, reqBody any, out any) error {
+	var bodyBytes []byte
 	var bodyReader io.Reader
 	if reqBody != nil {
 		b, err := json.Marshal(reqBody)
 		if err != nil {
 			return err
 		}
+		bodyBytes = b
 		bodyReader = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.Issuer+path, bodyReader)
+	fullURL := c.Issuer + path
+	req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+accessToken)
+	if accessToken != "" {
+		req.Header.Set("Authorization", "Bearer "+accessToken)
+	} else if c.OriginKey != nil {
+		pqToken, err := SignAppAuthToken(SignAppAuthTokenParams{
+			Origin:                 c.Origin,
+			Issuer:                 c.Issuer,
+			Kid:                    c.OriginKey.Kid,
+			Seed:                   c.OriginKey.Seed,
+			Method:                 method,
+			URL:                    fullURL,
+			Body:                   bodyBytes,
+			IncludePublicKeyHeader: c.OriginKey.IncludePublicKeyHeader,
+		})
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Authorization", PQAuthScheme+" "+pqToken)
+	} else {
+		return &Error{
+			Code:        "unauthorized",
+			Description: "Provide either a Bearer accessToken or configure OriginKey (ML-DSA-65) on Client",
+		}
+	}
 	req.Header.Set("Accept", "application/json")
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -1259,17 +1366,211 @@ func (c *Client) RevokeOrgInvitation(ctx context.Context, accessToken, orgID, in
 	return c.apiJSON(ctx, accessToken, http.MethodDelete, path, nil, nil)
 }
 
-// VerifyIDToken verifies an ES256 ID token JWT against cached JWKS (iss, aud, exp).
+// ---------------------------------------------------------------------------
+// Post-Quantum (NIST FIPS 204 ML-DSA-65) Origin Claiming & `Bouncer-PQ` Auth
+// ---------------------------------------------------------------------------
+
+func decodePQSeed(raw string) ([]byte, error) {
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, PQSeedPrefix) {
+		trimmed = strings.TrimPrefix(trimmed, PQSeedPrefix)
+	}
+	seed, err := base64.RawURLEncoding.DecodeString(trimmed)
+	if err != nil || len(seed) != mldsa.PrivateKeySize {
+		return nil, &Error{
+			Code:        "invalid_config",
+			Description: fmt.Sprintf("ML-DSA-65 seed must decode to exactly %d bytes", mldsa.PrivateKeySize),
+		}
+	}
+	return seed, nil
+}
+
+// GenerateOriginKeyPair generates a new Post-Quantum NIST FIPS 204 ML-DSA-65 keypair.
+func GenerateOriginKeyPair(kid string) (*OriginKeyPair, error) {
+	seed := make([]byte, mldsa.PrivateKeySize)
+	if _, err := io.ReadFull(rand.Reader, seed); err != nil {
+		return nil, err
+	}
+	return DeriveOriginKeyPair(PQSeedPrefix+base64.RawURLEncoding.EncodeToString(seed), kid)
+}
+
+// DeriveOriginKeyPair deterministically derives an ML-DSA-65 origin keypair from a 32-byte `bqs_...` seed.
+func DeriveOriginKeyPair(seedStr, kid string) (*OriginKeyPair, error) {
+	seed, err := decodePQSeed(seedStr)
+	if err != nil {
+		return nil, err
+	}
+	sk, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), seed)
+	if err != nil {
+		return nil, err
+	}
+	pubBytes := sk.PublicKey().Bytes()
+	pubB64 := base64.RawURLEncoding.EncodeToString(pubBytes)
+	pubSum := sha256.Sum256(pubBytes)
+	pubSHA := base64.RawURLEncoding.EncodeToString(pubSum[:])
+	resolvedKid := strings.TrimSpace(kid)
+	if resolvedKid == "" {
+		resolvedKid = "pq_" + pubSHA[:12]
+	}
+	return &OriginKeyPair{
+		Alg:             PQAlg,
+		Kid:             resolvedKid,
+		Seed:            PQSeedPrefix + base64.RawURLEncoding.EncodeToString(seed),
+		PublicKey:       pubB64,
+		PublicKeySHA256: pubSHA,
+		WellKnownKey: WellKnownPQKey{
+			Kid:       resolvedKid,
+			Alg:       PQAlg,
+			Use:       "sig",
+			PublicKey: pubB64,
+		},
+		DNSTxtRecord: fmt.Sprintf("v=bouncer1; alg=%s; kid=%s; pk_sha256=%s", PQAlg, resolvedKid, pubSHA),
+	}, nil
+}
+
+type SignAppAuthTokenParams struct {
+	Origin                 string
+	Issuer                 string
+	Kid                    string
+	Seed                   string
+	Method                 string
+	URL                    string
+	Body                   []byte
+	ActSub                 string
+	IncludePublicKeyHeader bool
+	TTLSec                 int64
+}
+
+// SignAppAuthToken signs a short-lived, single-use, request-bound NIST FIPS 204 ML-DSA-65
+// assertion (`Authorization: Bouncer-PQ <token>`) binding HTTP method (`htm`), URL (`htu`), and body SHA-256 (`bh`).
+func SignAppAuthToken(params SignAppAuthTokenParams) (string, error) {
+	seed, err := decodePQSeed(params.Seed)
+	if err != nil {
+		return "", err
+	}
+	sk, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), seed)
+	if err != nil {
+		return "", err
+	}
+	parsedURL, err := url.Parse(params.URL)
+	if err != nil || parsedURL.Scheme == "" || parsedURL.Host == "" {
+		return "", &Error{Code: "invalid_config", Description: "invalid URL for SignAppAuthToken"}
+	}
+	htu := parsedURL.Scheme + "://" + parsedURL.Host + parsedURL.Path
+	issuer := strings.TrimRight(params.Issuer, "/")
+	if issuer == "" {
+		issuer = DefaultIssuer
+	}
+	ttl := params.TTLSec
+	if ttl <= 0 || ttl > 120 {
+		ttl = 60
+	}
+	jti, err := randomBase64URL(18)
+	if err != nil {
+		return "", err
+	}
+	bodySum := sha256.Sum256(params.Body)
+	bh := base64.RawURLEncoding.EncodeToString(bodySum[:])
+	now := time.Now().Unix()
+
+	header := map[string]any{
+		"alg": PQAlg,
+		"typ": "bouncer-app-auth+jwt",
+		"kid": params.Kid,
+	}
+	if params.IncludePublicKeyHeader {
+		header["pk"] = base64.RawURLEncoding.EncodeToString(sk.PublicKey().Bytes())
+	}
+	payload := map[string]any{
+		"iss": params.Origin,
+		"aud": issuer,
+		"iat": now,
+		"exp": now + ttl,
+		"jti": jti,
+		"htm": strings.ToUpper(params.Method),
+		"htu": htu,
+		"bh":  bh,
+	}
+	if params.ActSub != "" {
+		payload["act_sub"] = params.ActSub
+	}
+
+	hBytes, err := json.Marshal(header)
+	if err != nil {
+		return "", err
+	}
+	pBytes, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	signingInput := base64.RawURLEncoding.EncodeToString(hBytes) + "." + base64.RawURLEncoding.EncodeToString(pBytes)
+	sig, err := sk.Sign(nil, []byte(signingInput), nil)
+	if err != nil {
+		return "", err
+	}
+	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig), nil
+}
+
+// WellKnownBouncerJSON builds the JSON document to serve at `https://<origin>/.well-known/bouncer.json`.
+func (c *Client) WellKnownBouncerJSON() (map[string]any, error) {
+	keys := []WellKnownPQKey{}
+	if c.OriginKey != nil {
+		kp, err := DeriveOriginKeyPair(c.OriginKey.Seed, c.OriginKey.Kid)
+		if err != nil {
+			return nil, err
+		}
+		keys = append(keys, kp.WellKnownKey)
+	}
+	doc := map[string]any{
+		"version": 1,
+		"issuer":  c.Issuer,
+		"keys":    keys,
+	}
+	if c.OriginKey != nil && c.OriginKey.RequirePQAppAuth {
+		doc["require_pq_app_auth"] = true
+	}
+	if c.Orgs {
+		doc["orgs"] = true
+	}
+	if c.DefaultRole != "" && c.DefaultRole != "member" {
+		doc["default_role"] = c.DefaultRole
+	}
+	if c.MultipleRoles {
+		doc["multiple_roles"] = true
+	}
+	if len(c.Roles) > 0 {
+		doc["roles"] = c.Roles
+	}
+	return doc, nil
+}
+
+// VerifyOrigin cryptographically claims and verifies this origin with Bouncer using ML-DSA-65.
+func (c *Client) VerifyOrigin(ctx context.Context) (*OriginVerificationResult, error) {
+	if c.OriginKey == nil {
+		return nil, &Error{
+			Code:        "invalid_config",
+			Description: "OriginKey (ML-DSA-65) must be configured on Client to call VerifyOrigin",
+		}
+	}
+	var out OriginVerificationResult
+	if err := c.apiJSON(ctx, "", http.MethodPost, "/api/v1/origin/verify", map[string]any{}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// VerifyIDToken verifies a Post-Quantum ML-DSA-65 ID token JWT against cached JWKS (iss, aud, exp).
 func (c *Client) VerifyIDToken(ctx context.Context, idToken string) (*IDTokenClaims, error) {
 	return c.verifyIDTokenWithConfig(ctx, idToken, "")
 }
 
-func (c *Client) verifyIDTokenWithConfig(ctx context.Context, idToken, expectedConfigID string) (*IDTokenClaims, error) {
+// VerifyAccessToken verifies a Post-Quantum ML-DSA-65 `at+jwt` access token against cached JWKS.
+func (c *Client) VerifyAccessToken(ctx context.Context, accessToken string, opts VerifyAccessTokenOptions) (*AccessTokenClaims, error) {
 	doc, err := c.getJWKS(ctx, false)
 	if err != nil {
 		return nil, err
 	}
-	claims, err := verifyES256JWT(idToken, doc, c.Issuer, c.Origin, expectedConfigID, time.Now())
+	claims, err := verifyMLDSA65AccessToken(accessToken, doc, c.Issuer, opts, time.Now())
 	if err != nil {
 		var bErr *Error
 		if errors.As(err, &bErr) && bErr.Code == "unknown_kid" {
@@ -1277,7 +1578,27 @@ func (c *Client) verifyIDTokenWithConfig(ctx context.Context, idToken, expectedC
 			if err != nil {
 				return nil, err
 			}
-			return verifyES256JWT(idToken, doc, c.Issuer, c.Origin, expectedConfigID, time.Now())
+			return verifyMLDSA65AccessToken(accessToken, doc, c.Issuer, opts, time.Now())
+		}
+		return nil, err
+	}
+	return claims, nil
+}
+
+func (c *Client) verifyIDTokenWithConfig(ctx context.Context, idToken, expectedConfigID string) (*IDTokenClaims, error) {
+	doc, err := c.getJWKS(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	claims, err := verifyMLDSA65JWT(idToken, doc, c.Issuer, c.Origin, expectedConfigID, time.Now())
+	if err != nil {
+		var bErr *Error
+		if errors.As(err, &bErr) && bErr.Code == "unknown_kid" {
+			doc, err = c.getJWKS(ctx, true)
+			if err != nil {
+				return nil, err
+			}
+			return verifyMLDSA65JWT(idToken, doc, c.Issuer, c.Origin, expectedConfigID, time.Now())
 		}
 		return nil, err
 	}
@@ -1410,32 +1731,25 @@ func (c *Client) getJWKS(ctx context.Context, force bool) (*jwksDoc, error) {
 	return &doc, nil
 }
 
-func verifyES256JWT(
-	token string,
-	doc *jwksDoc,
-	expectedIssuer string,
-	expectedAudience string,
-	expectedConfigID string,
-	now time.Time,
-) (*IDTokenClaims, error) {
+func verifyMLDSA65Signature(token string, doc *jwksDoc) (header struct {
+	Alg string `json:"alg"`
+	Typ string `json:"typ"`
+	Kid string `json:"kid"`
+}, payloadBytes []byte, err error) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
-		return nil, &Error{Code: "invalid_token", Description: "Malformed JWT"}
+		return header, nil, &Error{Code: "invalid_token", Description: "Malformed JWT"}
 	}
 
 	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
-		return nil, &Error{Code: "invalid_token", Description: "Invalid JWT header encoding"}
-	}
-	var header struct {
-		Alg string `json:"alg"`
-		Kid string `json:"kid"`
+		return header, nil, &Error{Code: "invalid_token", Description: "Invalid JWT header encoding"}
 	}
 	if err := json.Unmarshal(headerBytes, &header); err != nil {
-		return nil, &Error{Code: "invalid_token", Description: "Invalid JWT header JSON"}
+		return header, nil, &Error{Code: "invalid_token", Description: "Invalid JWT header JSON"}
 	}
-	if header.Alg != "ES256" {
-		return nil, &Error{Code: "invalid_token", Description: "Unsupported JWT algorithm: " + header.Alg}
+	if header.Alg != PQAlg {
+		return header, nil, &Error{Code: "invalid_token", Description: "Unsupported JWT algorithm: " + header.Alg}
 	}
 
 	var matched *jwkKey
@@ -1447,41 +1761,49 @@ func verifyES256JWT(
 		}
 	}
 	if matched == nil {
-		return nil, &Error{Code: "unknown_kid", Description: "Signing key not found in JWKS"}
+		return header, nil, &Error{Code: "unknown_kid", Description: "Signing key not found in JWKS"}
 	}
-	if matched.Kty != "EC" || matched.Crv != "P-256" {
-		return nil, &Error{Code: "invalid_token", Description: "Unsupported JWK key type"}
+	if matched.Kty != "AKP" || matched.Alg != PQAlg || matched.Pub == "" {
+		return header, nil, &Error{Code: "invalid_token", Description: "Unsupported JWK key type (expected AKP/ML-DSA-65)"}
 	}
 
-	xBytes, err := base64.RawURLEncoding.DecodeString(matched.X)
+	pubBytes, err := base64.RawURLEncoding.DecodeString(matched.Pub)
 	if err != nil {
-		return nil, &Error{Code: "invalid_token", Description: "Invalid JWK x coordinate"}
+		return header, nil, &Error{Code: "invalid_token", Description: "Invalid JWK pub encoding"}
 	}
-	yBytes, err := base64.RawURLEncoding.DecodeString(matched.Y)
+	pubKey, err := mldsa.NewPublicKey(mldsa.MLDSA65(), pubBytes)
 	if err != nil {
-		return nil, &Error{Code: "invalid_token", Description: "Invalid JWK y coordinate"}
-	}
-	pubKey := &ecdsa.PublicKey{
-		Curve: elliptic.P256(),
-		X:     new(big.Int).SetBytes(xBytes),
-		Y:     new(big.Int).SetBytes(yBytes),
+		return header, nil, &Error{Code: "invalid_token", Description: "Invalid ML-DSA-65 public key"}
 	}
 
 	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
-	if err != nil || len(sigBytes) != 64 {
-		return nil, &Error{Code: "invalid_signature", Description: "Invalid ES256 signature encoding"}
+	if err != nil || len(sigBytes) != mldsa.MLDSA65SignatureSize {
+		return header, nil, &Error{Code: "invalid_signature", Description: "Invalid ML-DSA-65 signature encoding"}
 	}
-	r := new(big.Int).SetBytes(sigBytes[:32])
-	s := new(big.Int).SetBytes(sigBytes[32:])
-	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
-	if !ecdsa.Verify(pubKey, digest[:], r, s) {
-		return nil, &Error{Code: "invalid_signature", Description: "ID token signature verification failed"}
+	if err := mldsa.Verify(pubKey, []byte(parts[0]+"."+parts[1]), sigBytes, nil); err != nil {
+		return header, nil, &Error{Code: "invalid_signature", Description: "JWT ML-DSA-65 signature verification failed"}
 	}
 
-	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	payloadBytes, err = base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return nil, &Error{Code: "invalid_token", Description: "Invalid JWT payload encoding"}
+		return header, nil, &Error{Code: "invalid_token", Description: "Invalid JWT payload encoding"}
 	}
+	return header, payloadBytes, nil
+}
+
+func verifyMLDSA65JWT(
+	token string,
+	doc *jwksDoc,
+	expectedIssuer string,
+	expectedAudience string,
+	expectedConfigID string,
+	now time.Time,
+) (*IDTokenClaims, error) {
+	_, payloadBytes, err := verifyMLDSA65Signature(token, doc)
+	if err != nil {
+		return nil, err
+	}
+
 	var claims IDTokenClaims
 	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
 		return nil, &Error{Code: "invalid_token", Description: "Invalid JWT payload JSON"}
@@ -1507,6 +1829,81 @@ func verifyES256JWT(
 	}
 	if claims.Iat > 0 && claims.Iat-skew > nowSec {
 		return nil, &Error{Code: "invalid_token", Description: "ID token issued in the future"}
+	}
+
+	return &claims, nil
+}
+
+func verifyMLDSA65AccessToken(
+	token string,
+	doc *jwksDoc,
+	expectedIssuer string,
+	opts VerifyAccessTokenOptions,
+	now time.Time,
+) (*AccessTokenClaims, error) {
+	header, payloadBytes, err := verifyMLDSA65Signature(token, doc)
+	if err != nil {
+		return nil, err
+	}
+
+	normTyp := strings.ToLower(header.Typ)
+	if normTyp != "at+jwt" && normTyp != "application/at+jwt" {
+		return nil, &Error{Code: "invalid_token", Description: fmt.Sprintf("Invalid access token typ %q (expected at+jwt)", header.Typ)}
+	}
+
+	var claims AccessTokenClaims
+	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
+		return nil, &Error{Code: "invalid_token", Description: "Invalid access token payload JSON"}
+	}
+
+	if claims.Iss != strings.TrimRight(expectedIssuer, "/") {
+		return nil, &Error{Code: "invalid_issuer", Description: "Access token issuer mismatch"}
+	}
+
+	expectedAuds := append([]string(nil), opts.Audience...)
+	if opts.Resource != "" {
+		expectedAuds = append(expectedAuds, opts.Resource)
+	}
+	if len(expectedAuds) == 0 {
+		return nil, &Error{Code: "invalid_config", Description: "VerifyAccessToken requires Audience or Resource"}
+	}
+	audOK := false
+	for _, want := range expectedAuds {
+		if audienceMatches(claims.Aud, want) {
+			audOK = true
+			break
+		}
+	}
+	if !audOK {
+		return nil, &Error{Code: "invalid_audience", Description: "Access token audience mismatch"}
+	}
+	if claims.Sub == "" || claims.ClientID == "" {
+		return nil, &Error{Code: "invalid_token", Description: "Access token missing sub or client_id"}
+	}
+
+	nowSec := now.Unix()
+	const skew = 60
+	if claims.Exp+skew < nowSec {
+		return nil, &Error{Code: "token_expired", Description: "Access token has expired"}
+	}
+	if claims.Iat > 0 && claims.Iat-skew > nowSec {
+		return nil, &Error{Code: "invalid_token", Description: "Access token issued in the future"}
+	}
+
+	if len(opts.RequiredScopes) > 0 {
+		granted := make(map[string]struct{})
+		for _, s := range strings.Fields(claims.Scope) {
+			granted[s] = struct{}{}
+		}
+		for _, reqScope := range opts.RequiredScopes {
+			if _, ok := granted[reqScope]; !ok {
+				return nil, &Error{
+					Code:        "insufficient_scope",
+					Description: "Access token is missing required scope: " + reqScope,
+					StatusCode:  403,
+				}
+			}
+		}
 	}
 
 	return &claims, nil

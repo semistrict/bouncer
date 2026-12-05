@@ -1,8 +1,7 @@
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use p256::ecdsa::signature::Verifier as _;
-use p256::ecdsa::{Signature, VerifyingKey};
-use p256::PublicKey;
+use fips204::ml_dsa_65;
+use fips204::traits::{KeyGen as _, SerDes as _, Signer as _, Verifier as _};
 use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -16,6 +15,9 @@ use tokio::sync::Mutex;
 use url::Url;
 
 pub const DEFAULT_ISSUER: &str = "https://bouncer.semistrict.com";
+pub const PQ_ALG: &str = "ML-DSA-65";
+pub const PQ_AUTH_SCHEME: &str = "Bouncer-PQ";
+pub const PQ_SEED_PREFIX: &str = "bqs_";
 
 #[derive(Debug, Error)]
 pub enum BouncerError {
@@ -75,6 +77,106 @@ pub struct BouncerOptions {
     /// Defaults to `https://bouncer.semistrict.com`.
     pub issuer: Option<String>,
     pub jwks_cache_ttl: Duration,
+    /// Optional Post-Quantum NIST FIPS 204 `ML-DSA-65` keypair for `Bouncer-PQ` origin auth.
+    pub origin_key: Option<OriginKeyConfig>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OriginKeyConfig {
+    pub kid: String,
+    pub seed: String,
+    pub include_public_key_header: bool,
+    pub require_pq_app_auth: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WellKnownPqKey {
+    pub kid: String,
+    pub alg: String,
+    #[serde(rename = "use")]
+    pub key_use: String,
+    pub public_key: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct OriginKeyPair {
+    pub alg: String,
+    pub kid: String,
+    pub seed: String,
+    pub public_key: String,
+    pub public_key_sha256: String,
+    pub well_known_key: WellKnownPqKey,
+    pub dns_txt_record: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OriginVerificationKeySummary {
+    pub kid: String,
+    pub alg: String,
+    pub pk_sha256: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OriginVerificationResult {
+    pub verified: bool,
+    pub origin: String,
+    pub app_id: String,
+    pub algorithm: String,
+    pub verification_method: String,
+    pub source_url: String,
+    #[serde(default)]
+    pub require_pq_app_auth: bool,
+    #[serde(default)]
+    pub verified_at: i64,
+    #[serde(default)]
+    pub keys: Vec<OriginVerificationKeySummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccessTokenClaims {
+    pub iss: String,
+    pub sub: String,
+    pub aud: serde_json::Value,
+    pub client_id: String,
+    #[serde(default)]
+    pub scope: String,
+    pub exp: i64,
+    pub iat: i64,
+    #[serde(default)]
+    pub jti: Option<String>,
+    #[serde(default)]
+    pub actor_type: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    #[serde(default)]
+    pub waitlisted: bool,
+    #[serde(default)]
+    pub org_id: Option<String>,
+    #[serde(default)]
+    pub org_name: Option<String>,
+    #[serde(default)]
+    pub given_name: Option<String>,
+    #[serde(default)]
+    pub family_name: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub preferred_username: Option<String>,
+    #[serde(default)]
+    pub agent_name: Option<String>,
+    #[serde(default)]
+    pub agent_kind: Option<String>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct VerifyAccessTokenOptions {
+    pub audience: Vec<String>,
+    pub resource: Option<String>,
+    pub required_scopes: Vec<String>,
 }
 
 impl Default for BouncerOptions {
@@ -96,6 +198,7 @@ impl Default for BouncerOptions {
             offline_access: false,
             issuer: None,
             jwks_cache_ttl: Duration::from_secs(300),
+            origin_key: None,
         }
     }
 }
@@ -540,6 +643,8 @@ struct JwtHeader {
     #[serde(default)]
     alg: String,
     #[serde(default)]
+    typ: Option<String>,
+    #[serde(default)]
     kid: Option<String>,
 }
 
@@ -700,6 +805,7 @@ pub struct BouncerClient {
     request_name: bool,
     request_username: bool,
     min_age: Option<u8>,
+    origin_key: Option<OriginKeyConfig>,
     policy: ComputedPolicy,
     http: reqwest::Client,
     jwks_cache_ttl: Duration,
@@ -755,6 +861,7 @@ impl BouncerClient {
             request_name: options.request_name,
             request_username: options.request_username,
             min_age: options.min_age,
+            origin_key: options.origin_key,
             policy,
             http,
             jwks_cache_ttl: options.jwks_cache_ttl,
@@ -1238,13 +1345,44 @@ impl BouncerClient {
         path: &str,
         body: Option<&Req>,
     ) -> Result<Res, BouncerError> {
+        let full_url = format!("{}{}", self.issuer, path);
+        let raw_body = match body {
+            Some(b) => Some(serde_json::to_vec(b)?),
+            None => None,
+        };
+        let auth_header = if !access_token.is_empty() {
+            format!("Bearer {access_token}")
+        } else if let Some(ref ok) = self.origin_key {
+            let pq_tok = sign_app_auth_token(
+                &self.origin,
+                &self.issuer,
+                &ok.kid,
+                &ok.seed,
+                method.as_str(),
+                &full_url,
+                raw_body.as_deref().unwrap_or(&[]),
+                None,
+                ok.include_public_key_header,
+                60,
+            )?;
+            format!("{PQ_AUTH_SCHEME} {pq_tok}")
+        } else {
+            return Err(BouncerError::api(
+                "unauthorized",
+                "Provide either a Bearer access_token or configure origin_key (ML-DSA-65) on BouncerClient",
+                None,
+            ));
+        };
+
         let mut req = self
             .http
-            .request(method, format!("{}{}", self.issuer, path))
-            .bearer_auth(access_token)
+            .request(method, &full_url)
+            .header("Authorization", auth_header)
             .header("Accept", "application/json");
-        if let Some(b) = body {
-            req = req.json(b);
+        if let Some(bytes) = raw_body {
+            req = req
+                .header("Content-Type", "application/json")
+                .body(bytes);
         }
         let res = req.send().await?;
         let status = res.status();
@@ -1499,8 +1637,75 @@ impl BouncerClient {
         Ok(())
     }
 
+    // -----------------------------------------------------------------------
+    // Post-Quantum (NIST FIPS 204 ML-DSA-65) Origin Auth & Token Verification
+    // -----------------------------------------------------------------------
+
+    /// Builds the JSON document to serve at `https://<origin>/.well-known/bouncer.json`.
+    pub fn well_known_bouncer_json(&self) -> Result<serde_json::Value, BouncerError> {
+        let mut keys = Vec::new();
+        if let Some(ref ok) = self.origin_key {
+            let kp = derive_origin_key_pair(&ok.seed, Some(&ok.kid))?;
+            keys.push(kp.well_known_key);
+        }
+        let mut doc = serde_json::Map::new();
+        doc.insert("version".into(), serde_json::json!(1));
+        doc.insert("issuer".into(), serde_json::json!(self.issuer));
+        doc.insert("keys".into(), serde_json::to_value(keys)?);
+        if let Some(ref ok) = self.origin_key {
+            if ok.require_pq_app_auth {
+                doc.insert("require_pq_app_auth".into(), serde_json::json!(true));
+            }
+        }
+        if self.orgs {
+            doc.insert("orgs".into(), serde_json::json!(true));
+        }
+        if let Some(ref def) = self.default_role {
+            if !def.is_empty() && def != "member" {
+                doc.insert("default_role".into(), serde_json::json!(def));
+            }
+        }
+        if self.multiple_roles {
+            doc.insert("multiple_roles".into(), serde_json::json!(true));
+        }
+        if !self.roles.is_empty() {
+            doc.insert("roles".into(), serde_json::json!(self.roles));
+        }
+        Ok(serde_json::Value::Object(doc))
+    }
+
+    /// Cryptographically claims and verifies this origin with Bouncer using ML-DSA-65 (`Bouncer-PQ`).
+    pub async fn verify_origin(&self) -> Result<OriginVerificationResult, BouncerError> {
+        if self.origin_key.is_none() {
+            return Err(BouncerError::api(
+                "invalid_config",
+                "origin_key (ML-DSA-65) must be configured on BouncerClient to call verify_origin()",
+                None,
+            ));
+        }
+        let empty = serde_json::json!({});
+        self.api_json("", reqwest::Method::POST, "/api/v1/origin/verify", Some(&empty))
+            .await
+    }
+
     pub async fn verify_id_token(&self, id_token: &str) -> Result<IdTokenClaims, BouncerError> {
         self.verify_id_token_with_config(id_token, None).await
+    }
+
+    pub async fn verify_access_token(
+        &self,
+        access_token: &str,
+        options: &VerifyAccessTokenOptions,
+    ) -> Result<AccessTokenClaims, BouncerError> {
+        let jwks = self.get_jwks(false).await?;
+        match verify_mldsa65_access_token(access_token, &jwks, &self.issuer, options) {
+            Ok(claims) => Ok(claims),
+            Err(BouncerError::Api { ref code, .. }) if code == "unknown_kid" => {
+                let refreshed = self.get_jwks(true).await?;
+                verify_mldsa65_access_token(access_token, &refreshed, &self.issuer, options)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn verify_id_token_with_config(
@@ -1509,11 +1714,11 @@ impl BouncerClient {
         expected_config_id: Option<&str>,
     ) -> Result<IdTokenClaims, BouncerError> {
         let jwks = self.get_jwks(false).await?;
-        match verify_es256_jwt(id_token, &jwks, &self.issuer, &self.origin, expected_config_id) {
+        match verify_mldsa65_jwt(id_token, &jwks, &self.issuer, &self.origin, expected_config_id) {
             Ok(claims) => Ok(claims),
             Err(BouncerError::Api { ref code, .. }) if code == "unknown_kid" => {
                 let refreshed = self.get_jwks(true).await?;
-                verify_es256_jwt(
+                verify_mldsa65_jwt(
                     id_token,
                     &refreshed,
                     &self.issuer,
@@ -1653,13 +1858,140 @@ impl BouncerClient {
     }
 }
 
-fn verify_es256_jwt(
+fn sha256_bytes_b64url(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    URL_SAFE_NO_PAD.encode(hasher.finalize())
+}
+
+fn decode_pq_seed(raw: &str) -> Result<[u8; 32], BouncerError> {
+    let trimmed = raw.trim();
+    let b64 = trimmed.strip_prefix(PQ_SEED_PREFIX).unwrap_or(trimmed);
+    let bytes = URL_SAFE_NO_PAD.decode(b64).map_err(|_| {
+        BouncerError::api("invalid_config", "Invalid ML-DSA-65 seed base64url encoding", None)
+    })?;
+    let seed: [u8; 32] = bytes.try_into().map_err(|_| {
+        BouncerError::api("invalid_config", "ML-DSA-65 seed must be exactly 32 bytes", None)
+    })?;
+    Ok(seed)
+}
+
+/// Generates a new Post-Quantum NIST FIPS 204 `ML-DSA-65` origin keypair.
+pub fn generate_origin_key_pair(kid: Option<&str>) -> Result<OriginKeyPair, BouncerError> {
+    let mut seed = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut seed);
+    let seed_str = format!("{PQ_SEED_PREFIX}{}", URL_SAFE_NO_PAD.encode(seed));
+    derive_origin_key_pair(&seed_str, kid)
+}
+
+/// Deterministically derives a Post-Quantum NIST FIPS 204 `ML-DSA-65` origin keypair from a 32-byte `bqs_...` seed.
+pub fn derive_origin_key_pair(
+    seed_str: &str,
+    kid: Option<&str>,
+) -> Result<OriginKeyPair, BouncerError> {
+    let seed = decode_pq_seed(seed_str)?;
+    let (pk, _sk) = ml_dsa_65::KG::keygen_from_seed(&seed);
+    let pk_bytes = pk.into_bytes();
+    let pk_b64 = URL_SAFE_NO_PAD.encode(pk_bytes);
+    let pk_sha256 = sha256_bytes_b64url(&pk_bytes);
+    let resolved_kid = kid
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("pq_{}", &pk_sha256[..12]));
+    let normalized_seed = format!("{PQ_SEED_PREFIX}{}", URL_SAFE_NO_PAD.encode(seed));
+    Ok(OriginKeyPair {
+        alg: PQ_ALG.to_string(),
+        kid: resolved_kid.clone(),
+        seed: normalized_seed,
+        public_key: pk_b64.clone(),
+        public_key_sha256: pk_sha256.clone(),
+        well_known_key: WellKnownPqKey {
+            kid: resolved_kid.clone(),
+            alg: PQ_ALG.to_string(),
+            key_use: "sig".to_string(),
+            public_key: pk_b64,
+        },
+        dns_txt_record: format!(
+            "v=bouncer1; alg={PQ_ALG}; kid={resolved_kid}; pk_sha256={pk_sha256}"
+        ),
+    })
+}
+
+/// Signs a short-lived, single-use, request-bound NIST FIPS 204 `ML-DSA-65` assertion (`Bouncer-PQ`).
+#[allow(clippy::too_many_arguments)]
+pub fn sign_app_auth_token(
+    origin: &str,
+    issuer: &str,
+    kid: &str,
+    seed_str: &str,
+    method: &str,
+    request_url: &str,
+    body: &[u8],
+    act_sub: Option<&str>,
+    include_public_key_header: bool,
+    ttl_sec: i64,
+) -> Result<String, BouncerError> {
+    let seed = decode_pq_seed(seed_str)?;
+    let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&seed);
+    let parsed_url = Url::parse(request_url)?;
+    let htu = format!(
+        "{}{}",
+        parsed_url.origin().ascii_serialization(),
+        parsed_url.path()
+    );
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let ttl = if ttl_sec <= 0 || ttl_sec > 120 {
+        60
+    } else {
+        ttl_sec
+    };
+
+    let mut header = serde_json::Map::new();
+    header.insert("alg".into(), serde_json::json!(PQ_ALG));
+    header.insert("typ".into(), serde_json::json!("bouncer-app-auth+jwt"));
+    header.insert("kid".into(), serde_json::json!(kid));
+    if include_public_key_header {
+        header.insert(
+            "pk".into(),
+            serde_json::json!(URL_SAFE_NO_PAD.encode(pk.into_bytes())),
+        );
+    }
+
+    let mut payload = serde_json::Map::new();
+    payload.insert("iss".into(), serde_json::json!(origin));
+    payload.insert(
+        "aud".into(),
+        serde_json::json!(issuer.trim_end_matches('/')),
+    );
+    payload.insert("iat".into(), serde_json::json!(now));
+    payload.insert("exp".into(), serde_json::json!(now + ttl));
+    payload.insert("jti".into(), serde_json::json!(random_b64url(18)));
+    payload.insert("htm".into(), serde_json::json!(method.to_uppercase()));
+    payload.insert("htu".into(), serde_json::json!(htu));
+    payload.insert("bh".into(), serde_json::json!(sha256_bytes_b64url(body)));
+    if let Some(sub) = act_sub {
+        if !sub.is_empty() {
+            payload.insert("act_sub".into(), serde_json::json!(sub));
+        }
+    }
+
+    let h_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&serde_json::Value::Object(header))?);
+    let p_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&serde_json::Value::Object(payload))?);
+    let signing_input = format!("{h_b64}.{p_b64}");
+    let sig = sk.try_sign(signing_input.as_bytes(), &[]).map_err(|_| {
+        BouncerError::api("sign_failed", "ML-DSA-65 signing failed", None)
+    })?;
+    Ok(format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig)))
+}
+
+fn verify_mldsa65_jws(
     token: &str,
     jwks: &JwksDoc,
-    expected_issuer: &str,
-    expected_audience: &str,
-    expected_config_id: Option<&str>,
-) -> Result<IdTokenClaims, BouncerError> {
+) -> Result<(JwtHeader, Vec<u8>), BouncerError> {
     let parts: Vec<&str> = token.split('.').collect();
     if parts.len() != 3 {
         return Err(BouncerError::api("invalid_token", "Malformed JWT", None));
@@ -1669,7 +2001,7 @@ fn verify_es256_jwt(
         .decode(parts[0])
         .map_err(|_| BouncerError::api("invalid_token", "Invalid JWT header encoding", None))?;
     let header: JwtHeader = serde_json::from_slice(&header_bytes)?;
-    if header.alg != "ES256" {
+    if header.alg != PQ_ALG {
         return Err(BouncerError::api(
             "invalid_token",
             format!("Unsupported JWT algorithm: {}", header.alg),
@@ -1688,56 +2020,59 @@ fn verify_es256_jwt(
         .ok_or_else(|| BouncerError::api("unknown_kid", "Signing key not found in JWKS", None))?;
 
     let kty = jwk_val.get("kty").and_then(|v| v.as_str()).unwrap_or("");
-    let crv = jwk_val.get("crv").and_then(|v| v.as_str()).unwrap_or("");
-    if kty != "EC" || crv != "P-256" {
-        return Err(BouncerError::api("invalid_token", "Unsupported JWK key type", None));
+    let alg = jwk_val.get("alg").and_then(|v| v.as_str()).unwrap_or("");
+    if kty != "AKP" || alg != PQ_ALG {
+        return Err(BouncerError::api(
+            "invalid_token",
+            "Unsupported JWK key type (expected AKP/ML-DSA-65)",
+            None,
+        ));
     }
-    let x_b64 = jwk_val
-        .get("x")
+    let pub_b64 = jwk_val
+        .get("pub")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| BouncerError::api("invalid_token", "Missing JWK x coordinate", None))?;
-    let y_b64 = jwk_val
-        .get("y")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| BouncerError::api("invalid_token", "Missing JWK y coordinate", None))?;
+        .ok_or_else(|| BouncerError::api("invalid_token", "Missing JWK pub field", None))?;
 
-    let x = URL_SAFE_NO_PAD
-        .decode(x_b64)
-        .map_err(|_| BouncerError::api("invalid_token", "Invalid JWK x coordinate", None))?;
-    let y = URL_SAFE_NO_PAD
-        .decode(y_b64)
-        .map_err(|_| BouncerError::api("invalid_token", "Invalid JWK y coordinate", None))?;
-    if x.len() != 32 || y.len() != 32 {
-        return Err(BouncerError::api("invalid_token", "Invalid P-256 coordinate length", None));
-    }
-    let mut sec1 = [0u8; 65];
-    sec1[0] = 0x04;
-    sec1[1..33].copy_from_slice(&x);
-    sec1[33..65].copy_from_slice(&y);
-    let pub_key = PublicKey::from_sec1_bytes(&sec1)
-        .map_err(|_| BouncerError::api("invalid_token", "Invalid P-256 public key", None))?;
-    let verifying_key = VerifyingKey::from(&pub_key);
+    let pub_vec = URL_SAFE_NO_PAD
+        .decode(pub_b64)
+        .map_err(|_| BouncerError::api("invalid_token", "Invalid JWK pub encoding", None))?;
+    let pub_arr: [u8; ml_dsa_65::PK_LEN] = pub_vec.try_into().map_err(|_| {
+        BouncerError::api("invalid_token", "Invalid ML-DSA-65 public key length", None)
+    })?;
+    let pk = ml_dsa_65::PublicKey::try_from_bytes(pub_arr).map_err(|_| {
+        BouncerError::api("invalid_token", "Invalid ML-DSA-65 public key", None)
+    })?;
 
-    let sig_bytes = URL_SAFE_NO_PAD
+    let sig_vec = URL_SAFE_NO_PAD
         .decode(parts[2])
         .map_err(|_| BouncerError::api("invalid_signature", "Invalid signature encoding", None))?;
-    let signature = Signature::from_slice(&sig_bytes)
-        .map_err(|_| BouncerError::api("invalid_signature", "Invalid ES256 signature bytes", None))?;
+    let sig_arr: [u8; ml_dsa_65::SIG_LEN] = sig_vec.try_into().map_err(|_| {
+        BouncerError::api("invalid_signature", "Invalid ML-DSA-65 signature length", None)
+    })?;
 
     let signing_input = format!("{}.{}", parts[0], parts[1]);
-    verifying_key
-        .verify(signing_input.as_bytes(), &signature)
-        .map_err(|_| {
-            BouncerError::api(
-                "invalid_signature",
-                "ID token signature verification failed",
-                None,
-            )
-        })?;
+    if !pk.verify(signing_input.as_bytes(), &sig_arr, &[]) {
+        return Err(BouncerError::api(
+            "invalid_signature",
+            "JWT ML-DSA-65 signature verification failed",
+            None,
+        ));
+    }
 
     let payload_bytes = URL_SAFE_NO_PAD
         .decode(parts[1])
         .map_err(|_| BouncerError::api("invalid_token", "Invalid JWT payload encoding", None))?;
+    Ok((header, payload_bytes))
+}
+
+fn verify_mldsa65_jwt(
+    token: &str,
+    jwks: &JwksDoc,
+    expected_issuer: &str,
+    expected_audience: &str,
+    expected_config_id: Option<&str>,
+) -> Result<IdTokenClaims, BouncerError> {
+    let (_header, payload_bytes) = verify_mldsa65_jws(token, jwks)?;
     let claims: IdTokenClaims = serde_json::from_slice(&payload_bytes)?;
 
     if claims.iss != expected_issuer.trim_end_matches('/') {
@@ -1799,19 +2134,114 @@ fn verify_es256_jwt(
     Ok(claims)
 }
 
+fn verify_mldsa65_access_token(
+    token: &str,
+    jwks: &JwksDoc,
+    expected_issuer: &str,
+    options: &VerifyAccessTokenOptions,
+) -> Result<AccessTokenClaims, BouncerError> {
+    let (header, payload_bytes) = verify_mldsa65_jws(token, jwks)?;
+    let typ = header.typ.as_deref().unwrap_or("").to_lowercase();
+    if typ != "at+jwt" && typ != "application/at+jwt" {
+        return Err(BouncerError::api(
+            "invalid_token",
+            format!("Invalid access token typ \"{typ}\" (expected \"at+jwt\")"),
+            None,
+        ));
+    }
+    let claims: AccessTokenClaims = serde_json::from_slice(&payload_bytes)?;
+    if claims.iss != expected_issuer.trim_end_matches('/') {
+        return Err(BouncerError::api(
+            "invalid_issuer",
+            "Access token issuer mismatch",
+            None,
+        ));
+    }
+
+    let mut expected_auds = options.audience.clone();
+    if let Some(ref res) = options.resource {
+        if !res.trim().is_empty() {
+            expected_auds.push(res.trim().to_string());
+        }
+    }
+    if expected_auds.is_empty() {
+        return Err(BouncerError::api(
+            "invalid_config",
+            "verify_access_token requires audience or resource",
+            None,
+        ));
+    }
+    let aud_ok = expected_auds.iter().any(|want| match &claims.aud {
+        serde_json::Value::String(s) => s == want,
+        serde_json::Value::Array(arr) => arr.iter().any(|v| v.as_str() == Some(want.as_str())),
+        _ => false,
+    });
+    if !aud_ok {
+        return Err(BouncerError::api(
+            "invalid_audience",
+            "Access token audience mismatch",
+            None,
+        ));
+    }
+    if claims.sub.is_empty() || claims.client_id.is_empty() {
+        return Err(BouncerError::api(
+            "invalid_token",
+            "Access token missing sub or client_id",
+            None,
+        ));
+    }
+
+    let now_sec = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    const SKEW: i64 = 60;
+    if claims.exp + SKEW < now_sec {
+        return Err(BouncerError::api(
+            "token_expired",
+            "Access token has expired",
+            None,
+        ));
+    }
+    if claims.iat - SKEW > now_sec {
+        return Err(BouncerError::api(
+            "invalid_token",
+            "Access token issued in the future",
+            None,
+        ));
+    }
+
+    if !options.required_scopes.is_empty() {
+        let granted: BTreeSet<&str> = claims.scope.split_whitespace().collect();
+        for req_scope in &options.required_scopes {
+            if !granted.contains(req_scope.as_str()) {
+                return Err(BouncerError::api(
+                    "insufficient_scope",
+                    format!("Access token missing required scope: {req_scope}"),
+                    Some(403),
+                ));
+            }
+        }
+    }
+
+    Ok(claims)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use p256::ecdsa::signature::Signer as _;
-    use p256::ecdsa::SigningKey;
-    use p256::SecretKey;
 
-    fn sign_test_jwt(signing_key: &SigningKey, kid: &str, claims: &serde_json::Value) -> String {
-        let header = serde_json::json!({"alg": "ES256", "typ": "JWT", "kid": kid});
+    fn sign_test_jwt(
+        sk: &ml_dsa_65::PrivateKey,
+        kid: &str,
+        typ: &str,
+        claims: &serde_json::Value,
+    ) -> String {
+        let header = serde_json::json!({"alg": PQ_ALG, "typ": typ, "kid": kid});
         let h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
         let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap());
-        let sig: Signature = signing_key.sign(format!("{h}.{p}").as_bytes());
-        format!("{h}.{p}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
+        let sig = sk.try_sign(format!("{h}.{p}").as_bytes(), &[]).unwrap();
+        format!("{h}.{p}.{}", URL_SAFE_NO_PAD.encode(sig))
     }
 
     #[test]
@@ -1833,12 +2263,15 @@ mod tests {
     }
 
     #[test]
-    fn verifies_es256_and_rejects_policy_mismatch() {
-        let secret = SecretKey::random(&mut rand::thread_rng());
-        let signing = SigningKey::from(&secret);
-        let mut jwk: serde_json::Value =
-            serde_json::from_str(&secret.public_key().to_jwk_string()).unwrap();
-        jwk["kid"] = serde_json::json!("k1");
+    fn verifies_mldsa65_and_rejects_policy_mismatch() {
+        let (pk, sk) = ml_dsa_65::try_keygen().unwrap();
+        let jwk = serde_json::json!({
+            "kty": "AKP",
+            "alg": PQ_ALG,
+            "use": "sig",
+            "kid": "k1",
+            "pub": URL_SAFE_NO_PAD.encode(pk.into_bytes()),
+        });
         let jwks = JwksDoc { keys: vec![jwk] };
 
         let origin = "http://127.0.0.1";
@@ -1850,8 +2283,9 @@ mod tests {
             .as_secs() as i64;
 
         let good_jwt = sign_test_jwt(
-            &signing,
+            &sk,
             "k1",
+            "JWT",
             &serde_json::json!({
                 "iss": DEFAULT_ISSUER,
                 "sub": "usr_rust_1",
@@ -1863,24 +2297,25 @@ mod tests {
                 "policy_hash": pol.policy_hash,
             }),
         );
-        let claims = verify_es256_jwt(
+        let claims = verify_mldsa65_jwt(
             &good_jwt,
             &jwks,
             DEFAULT_ISSUER,
             origin,
             Some("cfg_good"),
         )
-        .expect("valid jwt should verify");
+        .expect("valid ML-DSA-65 jwt should verify");
         assert_eq!(claims.sub, "usr_rust_1");
         assert_eq!(claims.role, "admin");
 
         // Stored tokens stay valid when verifying without strict config_id
-        verify_es256_jwt(&good_jwt, &jwks, DEFAULT_ISSUER, origin, None)
+        verify_mldsa65_jwt(&good_jwt, &jwks, DEFAULT_ISSUER, origin, None)
             .expect("stored jwt should remain valid across config updates");
 
         let tampered_jwt = sign_test_jwt(
-            &signing,
+            &sk,
             "k1",
+            "JWT",
             &serde_json::json!({
                 "iss": DEFAULT_ISSUER,
                 "sub": "usr_rust_1",
@@ -1892,7 +2327,7 @@ mod tests {
                 "policy_hash": bad_pol.policy_hash,
             }),
         );
-        let err = verify_es256_jwt(
+        let err = verify_mldsa65_jwt(
             &tampered_jwt,
             &jwks,
             DEFAULT_ISSUER,
@@ -1901,6 +2336,72 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code(), Some("config_mismatch"));
+
+        // Verify ML-DSA-65 `at+jwt` access token
+        let at_jwt = sign_test_jwt(
+            &sk,
+            "k1",
+            "at+jwt",
+            &serde_json::json!({
+                "iss": DEFAULT_ISSUER,
+                "sub": "agt_rust_1",
+                "aud": "https://api.example.com/mcp",
+                "client_id": "bnc_cli_rs",
+                "scope": "mcp:tools read:data",
+                "iat": now,
+                "exp": now + 3600,
+                "actor_type": "agent",
+            }),
+        );
+        let at_claims = verify_mldsa65_access_token(
+            &at_jwt,
+            &jwks,
+            DEFAULT_ISSUER,
+            &VerifyAccessTokenOptions {
+                resource: Some("https://api.example.com/mcp".into()),
+                required_scopes: vec!["mcp:tools".into()],
+                ..Default::default()
+            },
+        )
+        .expect("valid ML-DSA-65 at+jwt should verify");
+        assert_eq!(at_claims.sub, "agt_rust_1");
+        assert_eq!(at_claims.actor_type.as_deref(), Some("agent"));
+    }
+
+    #[test]
+    fn pq_origin_keygen_matches_cross_sdk_fips204_vector() {
+        let vec_kp = derive_origin_key_pair(
+            "bqs_AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+            Some("vec_1"),
+        )
+        .unwrap();
+        assert_eq!(
+            vec_kp.public_key_sha256,
+            "6TNpf3o9ZxuMKURSRlIw1NQz0zev0luZ26iEF1VBqFU"
+        );
+        assert!(vec_kp
+            .dns_txt_record
+            .contains("v=bouncer1; alg=ML-DSA-65; kid=vec_1; pk_sha256="));
+
+        let fresh = generate_origin_key_pair(Some("pq_rs_1")).unwrap();
+        assert_eq!(fresh.alg, PQ_ALG);
+        assert!(fresh.seed.starts_with(PQ_SEED_PREFIX));
+
+        let client = BouncerClient::new(BouncerOptions {
+            origin: "https://rust-app.example.com".into(),
+            orgs: true,
+            origin_key: Some(OriginKeyConfig {
+                kid: fresh.kid.clone(),
+                seed: fresh.seed.clone(),
+                include_public_key_header: false,
+                require_pq_app_auth: true,
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        let wk = client.well_known_bouncer_json().unwrap();
+        assert_eq!(wk["require_pq_app_auth"], serde_json::json!(true));
+        assert_eq!(wk["orgs"], serde_json::json!(true));
     }
 
     #[test]

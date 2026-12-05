@@ -2,10 +2,7 @@ package bouncer
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/sha256"
+	"crypto/mldsa"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -17,35 +14,30 @@ import (
 	"time"
 )
 
-func signTestJWT(t *testing.T, priv *ecdsa.PrivateKey, kid string, claims map[string]any) string {
+func signTestJWT(t *testing.T, priv *mldsa.PrivateKey, kid string, claims map[string]any) string {
+	return signTestJWTWithTyp(t, priv, kid, "JWT", claims)
+}
+
+func signTestJWTWithTyp(t *testing.T, priv *mldsa.PrivateKey, kid, typ string, claims map[string]any) string {
 	t.Helper()
-	hBytes, _ := json.Marshal(map[string]string{"alg": "ES256", "typ": "JWT", "kid": kid})
+	hBytes, _ := json.Marshal(map[string]string{"alg": PQAlg, "typ": typ, "kid": kid})
 	pBytes, _ := json.Marshal(claims)
 	h := base64.RawURLEncoding.EncodeToString(hBytes)
 	p := base64.RawURLEncoding.EncodeToString(pBytes)
-	digest := sha256.Sum256([]byte(h + "." + p))
-	r, s, err := ecdsa.Sign(rand.Reader, priv, digest[:])
+	sig, err := priv.Sign(nil, []byte(h+"."+p), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sig := make([]byte, 64)
-	r.FillBytes(sig[:32])
-	s.FillBytes(sig[32:])
 	return h + "." + p + "." + base64.RawURLEncoding.EncodeToString(sig)
 }
 
-func pubJWK(priv *ecdsa.PrivateKey, kid string) jwkKey {
-	x := make([]byte, 32)
-	y := make([]byte, 32)
-	priv.PublicKey.X.FillBytes(x)
-	priv.PublicKey.Y.FillBytes(y)
+func pubJWK(priv *mldsa.PrivateKey, kid string) jwkKey {
 	return jwkKey{
-		Kty: "EC",
-		Crv: "P-256",
-		X:   base64.RawURLEncoding.EncodeToString(x),
-		Y:   base64.RawURLEncoding.EncodeToString(y),
+		Kty: "AKP",
+		Alg: PQAlg,
+		Use: "sig",
 		Kid: kid,
-		Alg: "ES256",
+		Pub: base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes()),
 	}
 }
 
@@ -64,7 +56,7 @@ func TestComputePolicyAndAdminHashes(t *testing.T) {
 }
 
 func TestExchangeRefreshDeviceAndPolicyMismatch(t *testing.T) {
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA65())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +211,7 @@ func TestOrgsPolicyParityAndAPI(t *testing.T) {
 		t.Fatalf("canonical JSON mismatch:\n got: %s\nwant: %s", rbac.CanonicalJSON, want)
 	}
 
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA65())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -392,5 +384,107 @@ func TestLogoutHelpers(t *testing.T) {
 		u.Query().Get("id_token_hint") != "id.jwt.hint" ||
 		u.Query().Get("state") != "bye_go" {
 		t.Fatalf("unexpected logout URL: %s", logoutURL)
+	}
+}
+
+func TestPostQuantumOriginAuthAndAccessToken(t *testing.T) {
+	// Cross-SDK FIPS 204 determinism check against @noble/post-quantum (TypeScript)
+	vec, err := DeriveOriginKeyPair("bqs_AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA", "vec_1")
+	if err != nil {
+		t.Fatalf("DeriveOriginKeyPair failed: %v", err)
+	}
+	const wantSHA256 = "6TNpf3o9ZxuMKURSRlIw1NQz0zev0luZ26iEF1VBqFU"
+	if vec.PublicKeySHA256 != wantSHA256 {
+		t.Fatalf("FIPS 204 ML-DSA-65 public key mismatch with TS SDK: got %s, want %s", vec.PublicKeySHA256, wantSHA256)
+	}
+
+	kp, err := GenerateOriginKeyPair("pq_go_1")
+	if err != nil {
+		t.Fatalf("GenerateOriginKeyPair failed: %v", err)
+	}
+	if kp.Alg != PQAlg || !strings.HasPrefix(kp.Seed, PQSeedPrefix) {
+		t.Fatalf("unexpected keypair: %+v", kp)
+	}
+
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const origin = "https://go-app.example.com"
+	var sawPQAuth bool
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/jwks.json":
+			_ = json.NewEncoder(w).Encode(jwksDoc{Keys: []jwkKey{pubJWK(priv, "k1")}})
+		case "/api/v1/origin/verify":
+			if strings.HasPrefix(r.Header.Get("Authorization"), PQAuthScheme+" ") {
+				sawPQAuth = true
+			}
+			_ = json.NewEncoder(w).Encode(OriginVerificationResult{
+				Verified:           true,
+				Origin:             origin,
+				AppID:              "app_go_1",
+				Algorithm:          PQAlg,
+				VerificationMethod: "well-known-bouncer",
+				SourceURL:          origin + "/.well-known/bouncer.json",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	client, err := New(Options{
+		Issuer: srvURL,
+		Origin: origin,
+		Orgs:   true,
+		OriginKey: &OriginKeyConfig{
+			Kid:              kp.Kid,
+			Seed:             kp.Seed,
+			RequirePQAppAuth: true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wk, err := client.WellKnownBouncerJSON()
+	if err != nil {
+		t.Fatalf("WellKnownBouncerJSON failed: %v", err)
+	}
+	if wk["require_pq_app_auth"] != true || wk["orgs"] != true {
+		t.Fatalf("unexpected well-known doc: %+v", wk)
+	}
+
+	ver, err := client.VerifyOrigin(context.Background())
+	if err != nil {
+		t.Fatalf("VerifyOrigin failed: %v", err)
+	}
+	if !sawPQAuth || !ver.Verified || ver.Algorithm != PQAlg {
+		t.Fatalf("unexpected verify origin result: sawPQ=%v res=%+v", sawPQAuth, ver)
+	}
+
+	now := time.Now().Unix()
+	at := signTestJWTWithTyp(t, priv, "k1", "at+jwt", map[string]any{
+		"iss":        srvURL,
+		"sub":        "agt_go_1",
+		"aud":        origin + "/mcp",
+		"client_id":  "bnc_cli_1",
+		"scope":      "mcp:tools read:data",
+		"iat":        now,
+		"exp":        now + 3600,
+		"actor_type": "agent",
+	})
+	claims, err := client.VerifyAccessToken(context.Background(), at, VerifyAccessTokenOptions{
+		Resource:       origin + "/mcp",
+		RequiredScopes: []string{"mcp:tools"},
+	})
+	if err != nil {
+		t.Fatalf("VerifyAccessToken failed: %v", err)
+	}
+	if claims.Sub != "agt_go_1" || claims.ActorType != "agent" {
+		t.Fatalf("unexpected access token claims: %+v", claims)
 	}
 }

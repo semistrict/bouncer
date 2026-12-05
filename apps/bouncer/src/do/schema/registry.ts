@@ -2,7 +2,7 @@ import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqli
 
 export const signingKeys = sqliteTable("signing_keys", {
   kid: text("kid").primaryKey(),
-  algorithm: text("algorithm").notNull().default("ES256"),
+  algorithm: text("algorithm").notNull().default("ML-DSA-65"),
   publicJwk: text("public_jwk").notNull(),
   privateJwk: text("private_jwk").notNull(),
   pairwiseSecret: text("pairwise_secret").notNull(),

@@ -122,7 +122,7 @@ const { url, state, codeVerifier } = await bouncer.createAuthorizationUrl({
   offlineAccess: true, // optional: also returns a rotating refresh_token
 });
 
-// 2. On callback — exchanges code and verifies ES256 signature + policy automatically:
+// 2. On callback — exchanges code and verifies ML-DSA-65 signature + policy automatically:
 const { user, idToken, refreshToken } = await bouncer.exchangeCode({ code, codeVerifier });
 // user -> { sub: "usr_...", role: "admin" | "member", isAdmin: boolean }
 
@@ -173,7 +173,7 @@ export function HomeLandingOverview() {
 
       <CodeCard
         title="TypeScript server quickstart"
-        description="No registration needed — exchangeCode() verifies the ES256 signature and policy automatically."
+        description="No registration needed — exchangeCode() verifies the Post-Quantum ML-DSA-65 signature and policy automatically."
         code={TS_SERVER_QUICKSTART}
       />
 

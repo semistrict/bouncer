@@ -2,14 +2,13 @@ export const DEFAULT_BOUNCER_ISSUER = "https://bouncer.semistrict.com";
 
 export type BouncerMetadata = Record<string, string | number | boolean | null>;
 
-export interface PublicJwk extends JsonWebKey {
-  kty: "EC";
-  crv: "P-256";
-  x: string;
-  y: string;
-  kid?: string;
-  alg?: string;
+export interface PublicJwk {
+  kty: "AKP";
+  alg: "ML-DSA-65";
   use?: string;
+  kid?: string;
+  /** Base64url-encoded 1952-byte FIPS 204 ML-DSA-65 public key (IETF JOSE AKP). */
+  pub: string;
 }
 
 export interface JwksDocument {
@@ -30,6 +29,8 @@ export interface OidcDiscoveryDocument {
   grant_types_supported?: string[];
   subject_types_supported: string[];
   id_token_signing_alg_values_supported: string[];
+  access_token_signing_alg_values_supported?: string[];
+  origin_auth_alg_values_supported?: string[];
   scopes_supported: string[];
   token_endpoint_auth_methods_supported: string[];
   code_challenge_methods_supported: string[];
@@ -78,7 +79,7 @@ export interface BouncerIdTokenClaims {
 }
 
 /**
- * Verified claims from an ES256 JWT access token (`typ: "at+jwt"`) issued by Bouncer
+ * Verified claims from a Post-Quantum ML-DSA-65 JWT access token (`typ: "at+jwt"`) issued by Bouncer
  * for an RFC 8707 `resource` or `client_credentials` grant.
  */
 export interface BouncerAccessTokenClaims {
@@ -288,9 +289,9 @@ export interface TokenResponse {
 export interface BouncerAuthResult {
   /** Verified anonymous user identity (including org, roles, and permissions). */
   user: BouncerUser;
-  /** Full cryptographically verified ES256 ID token claims. */
+  /** Full cryptographically verified ML-DSA-65 ID token claims. */
   claims: BouncerIdTokenClaims;
-  /** Verified ES256 ID token JWT. */
+  /** Verified ML-DSA-65 ID token JWT. */
   idToken: string;
   /** Opaque access token for `/oauth/userinfo`, `/api/v1/orgs/*`, or `/oauth/revoke`. */
   accessToken: string;
@@ -495,7 +496,7 @@ export interface CreateLogoutUrlOptions {
    * (e.g. `"https://myapp.com/"` or `"https://myapp.com/signed-out"`).
    */
   postLogoutRedirectUri?: string;
-  /** Optional previously issued ES256 ID token JWT for this client (expired tokens are accepted). */
+  /** Optional previously issued ML-DSA-65 ID token JWT for this client (expired tokens are accepted). */
   idTokenHint?: string;
   /** Optional opaque state echoed back as `?state=...` on `postLogoutRedirectUri`. */
   state?: string;

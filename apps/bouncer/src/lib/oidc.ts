@@ -10,12 +10,13 @@ import { meetsMinAge } from "./age";
 import { type AuthUser } from "./auth";
 import { getAppConfigByIdCached } from "./config-store";
 import {
+  BOUNCER_SIGNING_ALG,
   computePairwiseSub,
   randomBytes,
   randomId,
   randomToken,
   sha256Base64Url,
-  signEs256Jwt,
+  signJwt,
   verifyPkceS256,
 } from "./crypto";
 import {
@@ -1027,7 +1028,7 @@ async function mintTokens(params: {
       idTokenPayload.nonce = params.nonce;
     }
 
-    idToken = await signEs256Jwt(idTokenPayload, signingKey.privateJwk, "JWT");
+    idToken = await signJwt(idTokenPayload, signingKey.privateJwk, "JWT");
   }
 
   let rawAccessToken: string;
@@ -1069,7 +1070,7 @@ async function mintTokens(params: {
     if (resolvedUsername) {
       accessTokenPayload.preferred_username = resolvedUsername;
     }
-    rawAccessToken = await signEs256Jwt(accessTokenPayload, signingKey.privateJwk, "at+jwt");
+    rawAccessToken = await signJwt(accessTokenPayload, signingKey.privateJwk, "at+jwt");
   } else {
     rawAccessToken = randomToken(32);
   }
@@ -1690,7 +1691,7 @@ export async function exchangeClientCredentials(params: {
     accessTokenPayload.agent_kind = client.agentKind;
   }
 
-  const jwt = await signEs256Jwt(accessTokenPayload, signingKey.privateJwk, "at+jwt");
+  const jwt = await signJwt(accessTokenPayload, signingKey.privateJwk, "at+jwt");
 
   return {
     access_token: jwt,
@@ -2104,7 +2105,9 @@ export function buildDiscoveryDocument(issuer: string): Record<string, unknown> 
       "urn:ietf:params:oauth:grant-type:device_code",
     ],
     subject_types_supported: ["pairwise"],
-    id_token_signing_alg_values_supported: ["ES256"],
+    id_token_signing_alg_values_supported: [BOUNCER_SIGNING_ALG],
+    access_token_signing_alg_values_supported: [BOUNCER_SIGNING_ALG],
+    origin_auth_alg_values_supported: [BOUNCER_SIGNING_ALG],
     scopes_supported: ["openid", "offline_access"],
     token_endpoint_auth_methods_supported: [
       "none",

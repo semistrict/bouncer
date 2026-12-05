@@ -1,3 +1,4 @@
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 import { describe, expect, it } from "vitest";
 import {
   BouncerClient,
@@ -16,41 +17,31 @@ import {
 } from "../src";
 
 async function generateTestKeyPair() {
-  const pair = await crypto.subtle.generateKey(
-    { name: "ECDSA", namedCurve: "P-256" },
-    true,
-    ["sign", "verify"],
-  );
-  const pub = (await crypto.subtle.exportKey("jwk", pair.publicKey)) as Record<string, unknown>;
-  const priv = pair.privateKey;
+  const seed = new Uint8Array(32);
+  crypto.getRandomValues(seed);
+  const pair = ml_dsa65.keygen(seed);
   return {
     publicJwk: {
-      kty: "EC" as const,
-      crv: "P-256" as const,
-      x: String(pub.x),
-      y: String(pub.y),
-      kid: "test-key-1",
-      alg: "ES256",
+      kty: "AKP" as const,
+      alg: "ML-DSA-65" as const,
       use: "sig",
+      kid: "test-key-1",
+      pub: base64UrlEncode(pair.publicKey),
     },
-    privateKey: priv,
+    privateKey: pair.secretKey,
   };
 }
 
 async function signJwt(
   payload: Record<string, unknown>,
-  privateKey: CryptoKey,
+  privateKey: Uint8Array,
   kid = "test-key-1",
   typ = "JWT",
 ) {
   const enc = new TextEncoder();
-  const h = base64UrlEncode(enc.encode(JSON.stringify({ alg: "ES256", typ, kid })));
+  const h = base64UrlEncode(enc.encode(JSON.stringify({ alg: "ML-DSA-65", typ, kid })));
   const p = base64UrlEncode(enc.encode(JSON.stringify(payload)));
-  const sig = await crypto.subtle.sign(
-    { name: "ECDSA", hash: "SHA-256" },
-    privateKey,
-    enc.encode(`${h}.${p}`),
-  );
+  const sig = ml_dsa65.sign(enc.encode(`${h}.${p}`), privateKey);
   return `${h}.${p}.${base64UrlEncode(sig)}`;
 }
 
@@ -127,7 +118,7 @@ describe("@bouncer/client", () => {
     expect(auth1.url).not.toContain("admin@example.com");
   });
 
-  it("auto-verifies ES256 id_token and config_id inside exchangeCode, refresh, and pollDeviceLogin", async () => {
+  it("auto-verifies ML-DSA-65 id_token and config_id inside exchangeCode, refresh, and pollDeviceLogin", async () => {
     const { publicJwk, privateKey } = await generateTestKeyPair();
     const issuer = "https://bouncer.test";
     const origin = "https://myapp.example.com";
@@ -672,7 +663,7 @@ describe("@bouncer/client", () => {
     );
   });
 
-  it("verifies ES256 at+jwt access tokens for user & agent actors, enforces resource/audience, typ, and requiredScopes", async () => {
+  it("verifies ML-DSA-65 at+jwt access tokens for user & agent actors, enforces resource/audience, typ, and requiredScopes", async () => {
     const { publicJwk, privateKey } = await generateTestKeyPair();
     const nowSec = Math.floor(Date.now() / 1000);
 

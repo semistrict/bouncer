@@ -40,7 +40,7 @@ func main() {
 	//     fmt.Printf("Visit %s and enter code %s\\n", d.VerificationURI, d.UserCode)
 	// })
 
-	// Later, rotate refresh token (ES256 + policy_hash verified automatically):
+	// Later, rotate refresh token (ML-DSA-65 + policy_hash verified automatically):
 	refreshed, err := client.Refresh(context.Background(), auth.RefreshToken)
 	if err != nil {
 		log.Fatal(err)
@@ -67,8 +67,8 @@ function DocsGoPage() {
         <p className="text-sm text-muted-foreground leading-relaxed">
           Located in <code className="font-mono font-semibold text-foreground">packages/client-go</code>{" "}
           — zero external dependencies (pure Go standard library: <code className="font-mono">net/http</code>,{" "}
-          <code className="font-mono">crypto/ecdsa</code>, <code className="font-mono">crypto/sha256</code>).
-          Automatically verifies ES256 JWKS signatures and <code className="font-mono">policy_hash</code>.
+          <code className="font-mono">crypto/mldsa</code>, <code className="font-mono">crypto/sha256</code>).
+          Automatically verifies Post-Quantum ML-DSA-65 JWKS signatures and <code className="font-mono">policy_hash</code>.
         </p>
       </div>
 

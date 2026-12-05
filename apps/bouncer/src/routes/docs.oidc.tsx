@@ -33,7 +33,7 @@ function DocsOidcPage() {
         <CardContent className="space-y-2 font-mono text-xs">
           {[
             ["Discovery", `${base}/.well-known/openid-configuration`],
-            ["JWKS (ES256)", `${base}/.well-known/jwks.json`],
+            ["JWKS (ML-DSA-65)", `${base}/.well-known/jwks.json`],
             ["Config Store", `${base}/oauth/config`],
             ["Authorize", `${base}/oauth/authorize`],
             ["Token", `${base}/oauth/token`],
@@ -81,7 +81,7 @@ POST ${base}/oauth/config
 // -> 201 { "config_id": "cfg_...", "created": true }   (or 200 created: false on cache hit)
 
 // 2. Pass config_id on /oauth/authorize, /oauth/device_authorization, and refresh_token grants.
-// 3. On exchangeCode/refresh, assert ES256 id_token claims.config_id === your cached config_id.`}
+// 3. On exchangeCode/refresh, assert ML-DSA-65 id_token claims.config_id === your cached config_id.`}
           </div>
           <p className="font-sans text-xs pt-1">
             Creating <em>new</em> configurations is strictly rate-limited (10/hr per IP, 20/hr per
@@ -112,7 +112,7 @@ POST ${base}/oauth/config
 GET ${base}/oauth/logout
   ?client_id=https%3A%2F%2Fmyapp.com
   &post_logout_redirect_uri=https%3A%2F%2Fmyapp.com%2F
-  &id_token_hint=<optional ES256 id_token>
+  &id_token_hint=<optional ML-DSA-65 id_token>
   &state=<optional state>
 
 // POST ${base}/oauth/logout also accepts application/x-www-form-urlencoded, multipart/form-data,

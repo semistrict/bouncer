@@ -1,5 +1,13 @@
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+
+export const BOUNCER_SIGNING_ALG = "ML-DSA-65" as const;
+export const ML_DSA_65_SEED_LEN = 32;
+export const ML_DSA_65_PUBLIC_KEY_LEN = 1952;
+export const ML_DSA_65_SECRET_KEY_LEN = 4032;
+export const ML_DSA_65_SIGNATURE_LEN = 3309;
 
 export function base64UrlEncode(input: Uint8Array | ArrayBuffer): string {
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
@@ -98,18 +106,49 @@ export async function computePairwiseSub(
   return `usr_${base64UrlEncode(sig).slice(0, 28)}`;
 }
 
+/**
+ * Post-Quantum NIST FIPS 204 ML-DSA-65 public JWK following IETF JOSE AKP
+ * (`draft-ietf-cose-dilithium` / `draft-ietf-jose-akp`).
+ */
 export interface PublicJwk {
-  kty: "EC";
-  crv: "P-256";
-  x: string;
-  y: string;
-  kid: string;
+  kty: "AKP";
+  alg: "ML-DSA-65";
   use: "sig";
-  alg: "ES256";
+  kid: string;
+  /** Base64url-encoded 1952-byte FIPS 204 ML-DSA-65 public key. */
+  pub: string;
 }
 
 export interface PrivateJwk extends PublicJwk {
-  d: string;
+  /** Base64url-encoded 32-byte FIPS 204 ML-DSA-65 seed (per IETF JOSE AKP). */
+  priv: string;
+}
+
+const expandedSecretKeyCache = new Map<string, Uint8Array>();
+
+function expandMlDsa65SecretKey(privateJwk: PrivateJwk): Uint8Array {
+  const cacheKey = `${privateJwk.kid}:${privateJwk.priv}`;
+  const cached = expandedSecretKeyCache.get(cacheKey);
+  if (cached) return cached;
+
+  const rawPriv = base64UrlDecode(privateJwk.priv);
+  let secretKey: Uint8Array;
+  if (rawPriv.length === ML_DSA_65_SEED_LEN) {
+    secretKey = ml_dsa65.keygen(rawPriv).secretKey;
+  } else if (rawPriv.length === ML_DSA_65_SECRET_KEY_LEN) {
+    secretKey = rawPriv;
+  } else {
+    throw new Error(
+      `Invalid ML-DSA-65 private key length: expected ${ML_DSA_65_SEED_LEN}-byte seed or ${ML_DSA_65_SECRET_KEY_LEN}-byte secret key`,
+    );
+  }
+
+  if (expandedSecretKeyCache.size >= 32) {
+    const oldest = expandedSecretKeyCache.keys().next().value;
+    if (oldest !== undefined) expandedSecretKeyCache.delete(oldest);
+  }
+  expandedSecretKeyCache.set(cacheKey, secretKey);
+  return secretKey;
 }
 
 export async function generateSigningKeyPair(): Promise<{
@@ -118,28 +157,20 @@ export async function generateSigningKeyPair(): Promise<{
   privateJwk: PrivateJwk;
   pairwiseSecret: string;
 }> {
-  const kp = (await crypto.subtle.generateKey(
-    { name: "ECDSA", namedCurve: "P-256" },
-    true,
-    ["sign", "verify"],
-  )) as CryptoKeyPair;
-
-  const rawPublic = (await crypto.subtle.exportKey("jwk", kp.publicKey)) as JsonWebKey;
-  const rawPrivate = (await crypto.subtle.exportKey("jwk", kp.privateKey)) as JsonWebKey;
+  const seed = randomBytes(ML_DSA_65_SEED_LEN);
+  const kp = ml_dsa65.keygen(seed);
 
   const kid = randomId("key_", 8);
   const publicJwk: PublicJwk = {
-    kty: "EC",
-    crv: "P-256",
-    x: rawPublic.x!,
-    y: rawPublic.y!,
-    kid,
+    kty: "AKP",
+    alg: BOUNCER_SIGNING_ALG,
     use: "sig",
-    alg: "ES256",
+    kid,
+    pub: base64UrlEncode(kp.publicKey),
   };
   const privateJwk: PrivateJwk = {
     ...publicJwk,
-    d: rawPrivate.d!,
+    priv: base64UrlEncode(seed),
   };
 
   return {
@@ -150,13 +181,16 @@ export async function generateSigningKeyPair(): Promise<{
   };
 }
 
-export async function signEs256Jwt(
+export async function signJwt(
   payload: Record<string, unknown>,
   privateJwk: PrivateJwk,
   typ = "JWT",
 ): Promise<string> {
+  if (privateJwk.kty !== "AKP" || privateJwk.alg !== BOUNCER_SIGNING_ALG) {
+    throw new Error(`Unsupported signing key: expected AKP/${BOUNCER_SIGNING_ALG}`);
+  }
   const header = {
-    alg: "ES256",
+    alg: BOUNCER_SIGNING_ALG,
     typ,
     kid: privateJwk.kid,
   };
@@ -164,22 +198,12 @@ export async function signEs256Jwt(
   const payloadB64 = base64UrlEncode(encoder.encode(JSON.stringify(payload)));
   const signingInput = `${headerB64}.${payloadB64}`;
 
-  const key = await crypto.subtle.importKey(
-    "jwk",
-    privateJwk,
-    { name: "ECDSA", namedCurve: "P-256" },
-    false,
-    ["sign"],
-  );
-  const sig = await crypto.subtle.sign(
-    { name: "ECDSA", hash: "SHA-256" },
-    key,
-    encoder.encode(signingInput),
-  );
+  const secretKey = expandMlDsa65SecretKey(privateJwk);
+  const sig = ml_dsa65.sign(encoder.encode(signingInput), secretKey);
   return `${signingInput}.${base64UrlEncode(sig)}`;
 }
 
-export async function verifyEs256Jwt(
+export async function verifyJwt(
   token: string,
   publicJwk: PublicJwk,
 ): Promise<Record<string, unknown>> {
@@ -188,20 +212,26 @@ export async function verifyEs256Jwt(
     throw new Error("Invalid JWT format");
   }
   const [headerB64, payloadB64, sigB64] = parts;
-  const key = await crypto.subtle.importKey(
-    "jwk",
-    publicJwk,
-    { name: "ECDSA", namedCurve: "P-256" },
-    false,
-    ["verify"],
-  );
+  let header: { alg?: unknown };
+  try {
+    header = JSON.parse(decoder.decode(base64UrlDecode(headerB64))) as { alg?: unknown };
+  } catch {
+    throw new Error("Invalid JWT header");
+  }
+  if (header.alg !== BOUNCER_SIGNING_ALG) {
+    throw new Error(`Unsupported JWT algorithm: ${String(header.alg ?? "none")}`);
+  }
+  if (publicJwk.kty !== "AKP" || publicJwk.alg !== BOUNCER_SIGNING_ALG || !publicJwk.pub) {
+    throw new Error("Unsupported JWK key type (expected AKP/ML-DSA-65)");
+  }
+
+  const pubBytes = base64UrlDecode(publicJwk.pub);
   const sigBytes = base64UrlDecode(sigB64);
-  const valid = await crypto.subtle.verify(
-    { name: "ECDSA", hash: "SHA-256" },
-    key,
-    sigBytes.buffer as ArrayBuffer,
-    encoder.encode(`${headerB64}.${payloadB64}`),
-  );
+  if (pubBytes.length !== ML_DSA_65_PUBLIC_KEY_LEN || sigBytes.length !== ML_DSA_65_SIGNATURE_LEN) {
+    throw new Error("Invalid ML-DSA-65 key or signature length");
+  }
+
+  const valid = ml_dsa65.verify(sigBytes, encoder.encode(`${headerB64}.${payloadB64}`), pubBytes);
   if (!valid) {
     throw new Error("Invalid JWT signature");
   }

@@ -1,8 +1,9 @@
 import { DurableObject } from "cloudflare:workers";
-import { and, desc, eq, gt, isNull, lte } from "drizzle-orm";
+import { and, desc, eq, gt, isNull, lte, ne } from "drizzle-orm";
 import { type DrizzleSqliteDODatabase, drizzle } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import {
+  BOUNCER_SIGNING_ALG,
   type PrivateJwk,
   type PublicJwk,
   generateSigningKeyPair,
@@ -190,7 +191,12 @@ export class RegistryDO extends DurableObject<Env> {
     const existing = this.db
       .select()
       .from(schema.signingKeys)
-      .where(eq(schema.signingKeys.active, 1))
+      .where(
+        and(
+          eq(schema.signingKeys.active, 1),
+          eq(schema.signingKeys.algorithm, BOUNCER_SIGNING_ALG),
+        ),
+      )
       .orderBy(desc(schema.signingKeys.createdAt))
       .limit(1)
       .get();
@@ -204,12 +210,26 @@ export class RegistryDO extends DurableObject<Env> {
       };
     }
 
+    // Preserve any existing pairwiseSecret across classical -> ML-DSA-65 upgrade so
+    // existing users keep their exact same pairwise `sub` IDs across every app.
+    const priorKey = this.db
+      .select({ pairwiseSecret: schema.signingKeys.pairwiseSecret })
+      .from(schema.signingKeys)
+      .orderBy(desc(schema.signingKeys.createdAt))
+      .limit(1)
+      .get();
+
     const generated = await generateSigningKeyPair();
-    // Re-check after async keygen in case another call raced during WebCrypto await
+    // Re-check after async keygen in case another call raced
     const raced = this.db
       .select()
       .from(schema.signingKeys)
-      .where(eq(schema.signingKeys.active, 1))
+      .where(
+        and(
+          eq(schema.signingKeys.active, 1),
+          eq(schema.signingKeys.algorithm, BOUNCER_SIGNING_ALG),
+        ),
+      )
       .orderBy(desc(schema.signingKeys.createdAt))
       .limit(1)
       .get();
@@ -222,14 +242,23 @@ export class RegistryDO extends DurableObject<Env> {
       };
     }
 
+    const pairwiseSecret = priorKey?.pairwiseSecret || generated.pairwiseSecret;
+
+    // Deactivate any legacy non-ML-DSA-65 keys
+    this.db
+      .update(schema.signingKeys)
+      .set({ active: 0 })
+      .where(ne(schema.signingKeys.algorithm, BOUNCER_SIGNING_ALG))
+      .run();
+
     this.db
       .insert(schema.signingKeys)
       .values({
         kid: generated.kid,
-        algorithm: "ES256",
+        algorithm: BOUNCER_SIGNING_ALG,
         publicJwk: JSON.stringify(generated.publicJwk),
         privateJwk: JSON.stringify(generated.privateJwk),
-        pairwiseSecret: generated.pairwiseSecret,
+        pairwiseSecret,
         active: 1,
         createdAt: Date.now(),
       })
@@ -239,7 +268,7 @@ export class RegistryDO extends DurableObject<Env> {
       kid: generated.kid,
       publicJwk: generated.publicJwk,
       privateJwk: generated.privateJwk,
-      pairwiseSecret: generated.pairwiseSecret,
+      pairwiseSecret,
     };
   }
 
@@ -248,6 +277,7 @@ export class RegistryDO extends DurableObject<Env> {
     const rows = this.db
       .select({ publicJwk: schema.signingKeys.publicJwk })
       .from(schema.signingKeys)
+      .where(eq(schema.signingKeys.algorithm, BOUNCER_SIGNING_ALG))
       .orderBy(desc(schema.signingKeys.createdAt))
       .limit(5)
       .all();

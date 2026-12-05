@@ -1,3 +1,3 @@
 module github.com/semistrict/bouncer/packages/client-go
 
-go 1.24
+go 1.27

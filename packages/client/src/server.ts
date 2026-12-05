@@ -84,7 +84,7 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
  * Zero-dependency Bouncer OpenID Connect & Organizations client for servers and CLIs.
  *
  * Every token-returning method (`exchangeCode`, `refresh`, `pollDeviceLogin`)
- * automatically verifies the ES256 JWKS signature, `iss`, `aud`, `exp`, and
+ * automatically verifies the ML-DSA-65 JWKS signature, `iss`, `aud`, `exp`, and
  * cryptographic `policy_hash` before returning.
  */
 export class BouncerClient {
@@ -298,7 +298,7 @@ export class BouncerClient {
 
   /**
    * Exchanges an authorization code AND automatically verifies the returned
-   * ES256 `id_token` signature, `iss`, `aud`, `exp`, and `config_id`.
+   * ML-DSA-65 `id_token` signature, `iss`, `aud`, `exp`, and `config_id`.
    */
   async exchangeCode(params: ExchangeCodeParams): Promise<BouncerAuthResult> {
     const redirectUri = params.redirectUri ?? this.redirectUri;
@@ -329,7 +329,7 @@ export class BouncerClient {
 
   /**
    * Rotates a single-use refresh token against this client's current `config_id`
-   * AND automatically verifies the freshly minted ES256 `id_token`.
+   * AND automatically verifies the freshly minted ML-DSA-65 `id_token`.
    * Updating admins, allowedDomains, or roles never breaks existing refresh tokens.
    */
   async refresh(params: RefreshTokenParams): Promise<BouncerAuthResult> {
@@ -391,7 +391,7 @@ export class BouncerClient {
 
   /**
    * Polls `/oauth/token` for a Device Authorization Grant until the user completes
-   * approval in their browser, then verifies the ES256 `id_token` and `policy_hash`.
+   * approval in their browser, then verifies the ML-DSA-65 `id_token` and `policy_hash`.
    */
   async pollDeviceLogin(params: PollDeviceLoginParams): Promise<BouncerAuthResult> {
     let intervalMs = Math.max(1, params.intervalSec ?? 2) * 1000;
@@ -448,7 +448,7 @@ export class BouncerClient {
   }
 
   /**
-   * Verifies an ES256 ID token offline via cached JWKS (`iss`, `aud`, `exp`).
+   * Verifies an ML-DSA-65 ID token offline via cached JWKS (`iss`, `aud`, `exp`).
    * Stored ID tokens remain valid across config updates unless `expectedConfigId` is passed;
    * `exchangeCode`, `refresh`, and `pollDeviceLogin` enforce `config_id` automatically.
    */
@@ -481,7 +481,7 @@ export class BouncerClient {
   }
 
   /**
-   * Verifies an ES256 JWT access token (`typ: "at+jwt"`) issued by Bouncer for an RFC 8707
+   * Verifies an ML-DSA-65 JWT access token (`typ: "at+jwt"`) issued by Bouncer for an RFC 8707
    * `resource` or `client_credentials` grant via cached JWKS.
    * Defaults `audience` to this client's `origin` when neither `audience` nor `resource` is passed.
    */

@@ -77,7 +77,7 @@ async function signInWithMagicLink(
 }
 
 test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", () => {
-  test("1. OIDC discovery and ES256 JWKS endpoints", async ({ request }) => {
+  test("1. OIDC discovery and Post-Quantum ML-DSA-65 JWKS endpoints", async ({ request }) => {
     const discRes = await request.get(`${BASE}/.well-known/openid-configuration`);
     expect(discRes.ok()).toBeTruthy();
     const disc = (await discRes.json()) as Record<string, unknown>;
@@ -89,7 +89,9 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     expect(disc.jwks_uri).toBe(`${BASE}/.well-known/jwks.json`);
     expect(disc.revocation_endpoint).toBe(`${BASE}/oauth/revoke`);
     expect(disc.end_session_endpoint).toBe(`${BASE}/oauth/logout`);
-    expect(disc.id_token_signing_alg_values_supported).toEqual(["ES256"]);
+    expect(disc.id_token_signing_alg_values_supported).toEqual(["ML-DSA-65"]);
+    expect(disc.access_token_signing_alg_values_supported).toEqual(["ML-DSA-65"]);
+    expect(disc.origin_auth_alg_values_supported).toEqual(["ML-DSA-65"]);
     expect(disc.code_challenge_methods_supported).toEqual(["S256"]);
     expect(disc.scopes_supported).toEqual(["openid", "offline_access"]);
     expect(disc.grant_types_supported).toEqual([
@@ -132,10 +134,13 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
 
     const jwksRes = await request.get(`${BASE}/.well-known/jwks.json`);
     expect(jwksRes.ok()).toBeTruthy();
-    const jwks = (await jwksRes.json()) as { keys: Array<{ kty: string; crv: string; kid: string }> };
+    const jwks = (await jwksRes.json()) as {
+      keys: Array<{ kty: string; alg: string; pub: string; kid: string }>;
+    };
     expect(jwks.keys.length).toBeGreaterThanOrEqual(1);
-    expect(jwks.keys[0].kty).toBe("EC");
-    expect(jwks.keys[0].crv).toBe("P-256");
+    expect(jwks.keys[0].kty).toBe("AKP");
+    expect(jwks.keys[0].alg).toBe("ML-DSA-65");
+    expect(jwks.keys[0].pub).toBeTruthy();
     expect(jwks.keys[0].kid).toBeTruthy();
   });
 
@@ -275,7 +280,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       const cb = new URL(capturedUrl);
       expect(cb.searchParams.get("state")).toBe(authReq.state);
       const code = cb.searchParams.get("code")!;
-      // exchangeCode auto-verifies ES256 + policy_hash!
+      // exchangeCode auto-verifies ML-DSA-65 + policy_hash!
       return client.exchangeCode({ code, codeVerifier: authReq.codeVerifier });
     }
 
@@ -2083,7 +2088,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       expect(mcpTokens.token_type).toBe("Bearer");
       expect(mcpTokens.refresh_token).toBeTruthy();
 
-      // Verify ES256 JWT access token (`typ: "at+jwt"`) via @bouncer/client `verifyAccessToken`!
+      // Verify ML-DSA-65 JWT access token (`typ: "at+jwt"`) via @bouncer/client `verifyAccessToken`!
       const verifiedUserAt = await verifyAccessToken(mcpTokens.access_token, {
         issuer: BASE,
         resource: mcpResource,
@@ -2100,7 +2105,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       expect(verifiedUserAt.role).toBe("admin");
       expect(verifiedUserAt.permissions).toContain("mcp:admin");
 
-      // Also verify refresh token preserves RFC 8707 `resource` & mints a new ES256 JWT access token
+      // Also verify refresh token preserves RFC 8707 `resource` & mints a new ML-DSA-65 JWT access token
       const refreshedRes = await request.post(`${BASE}/oauth/token`, {
         form: {
           grant_type: "refresh_token",

@@ -145,7 +145,7 @@ function DocsOrgsPage() {
           <code className="font-mono text-foreground">org_id</code>,{" "}
           <code className="font-mono text-foreground">roles</code>, and{" "}
           <code className="font-mono text-foreground">permissions</code> claims straight out of the
-          ES256 <code className="font-mono text-foreground">id_token</code>.
+          ML-DSA-65 <code className="font-mono text-foreground">id_token</code>.
         </p>
       </div>
 
@@ -194,7 +194,7 @@ function DocsOrgsPage() {
             <code className="font-mono text-foreground">
               bouncer.refresh({`{ refreshToken, organizationId }`})
             </code>{" "}
-            to mint a fresh ES256 <code className="font-mono text-foreground">id_token</code> scoped
+            to mint a fresh ML-DSA-65 <code className="font-mono text-foreground">id_token</code> scoped
             to another organization the user belongs to. Subsequent refreshes without{" "}
             <code className="font-mono text-foreground">organizationId</code> remember the active
             org and re-evaluate live membership status and permissions.

@@ -91,7 +91,7 @@ async function loginLoopback(bouncer: BouncerClient): Promise<SavedSession> {
     });
   });
 
-  // Automatically verifies ES256 signature + policy_hash
+  // Automatically verifies ML-DSA-65 signature + policy_hash
   const auth = await bouncer.exchangeCode({ code, codeVerifier, redirectUri });
   return {
     sub: auth.user.sub,

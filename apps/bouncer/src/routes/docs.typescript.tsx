@@ -152,13 +152,13 @@ const METHODS: OptionRow[] = [
     name: "exchangeCode({ code, codeVerifier, redirectUri? })",
     type: "Promise<BouncerAuthResult>",
     description:
-      "Exchanges the authorization code AND automatically verifies the ES256 id_token signature, audience, expiry, and policy_hash. Returns { user, claims, idToken, accessToken, refreshToken?, expiresIn }.",
+      "Exchanges the authorization code AND automatically verifies the Post-Quantum ML-DSA-65 id_token signature, audience, expiry, and policy_hash. Returns { user, claims, idToken, accessToken, refreshToken?, expiresIn }.",
   },
   {
     name: "refresh({ refreshToken, organizationId? })",
     type: "Promise<BouncerAuthResult>",
     description:
-      "Rotates a refresh_token and automatically verifies the freshly minted ES256 id_token + policy_hash. Pass organizationId to switch active organization context. Throws immediately if the user was denied, deactivated, or revoked.",
+      "Rotates a refresh_token and automatically verifies the freshly minted ML-DSA-65 id_token + policy_hash. Pass organizationId to switch active organization context. Throws immediately if the user was denied, deactivated, or revoked.",
   },
   {
     name: "startDeviceLogin(options?)",
@@ -170,7 +170,7 @@ const METHODS: OptionRow[] = [
     name: "pollDeviceLogin({ deviceCode, intervalSec?, signal? })",
     type: "Promise<BouncerAuthResult>",
     description:
-      "Polls /oauth/token until approved and automatically verifies the returned ES256 id_token + policy_hash.",
+      "Polls /oauth/token until approved and automatically verifies the returned ML-DSA-65 id_token + policy_hash.",
   },
   {
     name: "verifyIdToken(idToken, { maxAge?, clockSkewSec? })",
@@ -255,7 +255,7 @@ function DocsTypeScriptPage() {
         <h1 className="font-display text-3xl tracking-tight">TypeScript SDK</h1>
         <p className="text-sm text-muted-foreground leading-relaxed">
           Zero dependencies — uses standard Fetch and Web Crypto. Every token-returning method
-          verifies the ES256 signature and policy hash before returning.
+          verifies the Post-Quantum ML-DSA-65 signature and policy hash before returning.
         </p>
       </div>
 

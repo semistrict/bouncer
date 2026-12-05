@@ -47,11 +47,11 @@ function DocsQuickstartPage() {
             3. Bouncer isolates the waitlist bucket to{" "}
             <code className="font-mono text-foreground">(origin, policy_hash)</code>, enforces the
             waitlist, and signs <code className="font-mono text-foreground">policy_hash</code> into
-            the ES256 <code className="font-mono text-foreground">id_token</code>.
+            the Post-Quantum ML-DSA-65 <code className="font-mono text-foreground">id_token</code>.
           </p>
           <p>
             4. <code className="font-mono text-foreground">exchangeCode()</code> automatically
-            verifies the ES256 signature and confirms{" "}
+            verifies the ML-DSA-65 signature and confirms{" "}
             <code className="font-mono text-foreground">claims.policy_hash</code> matches your
             client&apos;s exact config. If anyone tampers with the URL,{" "}
             <code className="font-mono text-foreground">exchangeCode()</code> throws immediately.

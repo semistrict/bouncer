@@ -17,7 +17,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     })?;
 
-    // Desktop CLI loopback flow (binds 127.0.0.1:0, verifies ES256 + policy_hash):
+    // Desktop CLI loopback flow (binds 127.0.0.1:0, verifies ML-DSA-65 + policy_hash):
     let auth = client.login_cli(|url| {
         println!("Open in browser: {url}");
     }).await?;
@@ -52,8 +52,8 @@ function DocsRustPage() {
         <h1 className="font-display text-3xl tracking-tight">Rust Client</h1>
         <p className="text-sm text-muted-foreground leading-relaxed">
           Located in <code className="font-mono font-semibold text-foreground">packages/client-rust</code>{" "}
-          (<code className="font-mono">bouncer-client</code>). Verifies ES256 JWKS signatures with{" "}
-          <code className="font-mono">p256</code> and enforces cryptographic policy commitments.
+          (<code className="font-mono">bouncer-client</code>). Verifies Post-Quantum ML-DSA-65 JWKS signatures with{" "}
+          <code className="font-mono">fips204</code> and enforces cryptographic policy commitments.
         </p>
       </div>
 

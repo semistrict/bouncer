@@ -46,7 +46,7 @@ Follow these steps to add Bouncer authentication to a project:
 
 ## Full Self-Contained Reference
 
-- [Full Guide (${base}/llms-full.txt)](${base}/llms-full.txt): Complete copy-pasteable setup code for TypeScript servers, TypeScript/Go/Rust CLIs, raw OIDC/HTTP integration, exact \`bouncer_policy\` / \`policy_hash\` math, and ES256 JWKS verification checklist.
+- [Full Guide (${base}/llms-full.txt)](${base}/llms-full.txt): Complete copy-pasteable setup code for TypeScript servers, TypeScript/Go/Rust CLIs, raw OIDC/HTTP integration, exact \`bouncer_policy\` / \`policy_hash\` math, and Post-Quantum ML-DSA-65 JWKS verification checklist.
 
 ## Branch Guides (HTML Docs)
 
@@ -61,7 +61,7 @@ Follow these steps to add Bouncer authentication to a project:
 ## Protocol Endpoints
 
 - Discovery: \`GET ${base}/.well-known/openid-configuration\`
-- JWKS (ES256 / P-256): \`GET ${base}/.well-known/jwks.json\`
+- JWKS (Post-Quantum ML-DSA-65 / IETF JOSE \`AKP\`): \`GET ${base}/.well-known/jwks.json\`
 - Config Store (idempotent; caches opaque \`config_id\` in memory): \`POST ${base}/oauth/config\`
 - Authorize (PKCE S256 required): \`GET ${base}/oauth/authorize\`
 - Token (authorization_code, refresh_token, device_code): \`POST ${base}/oauth/token\`
@@ -79,7 +79,7 @@ Follow these steps to add Bouncer authentication to a project:
 - SDKs push their config once via \`POST ${base}/oauth/config\` and cache the returned opaque \`config_id\` (\`cfg_...\`) in memory. Identical configs deduplicate without consuming creation quota; creating new configs is strictly rate-limited (10/hr per IP, 20/hr per origin).
 - Updating \`admins\`, \`allowedDomains\`, or \`roles\` never splits your app bucket or breaks existing tokens — \`refresh()\` sends your new \`config_id\` and seamlessly re-evaluates access.
 - Bouncer never sends user email addresses to apps; \`sub\` is pairwise per \`origin\` (\`usr_...\`), member listings return pairwise \`user_sub\`, and invitation listings return masked \`invited_hint\` (e.g. \`a***@acme.com\`).
-- SDK methods (\`exchangeCode\`, \`refresh\`, \`pollDeviceLogin\`) verify the ES256 JWKS signature, \`iss\`, \`aud\`, \`exp\`, and \`config_id\` automatically before returning.
+- SDK methods (\`exchangeCode\`, \`refresh\`, \`pollDeviceLogin\`) verify the Post-Quantum ML-DSA-65 JWKS signature, \`iss\`, \`aud\`, \`exp\`, and \`config_id\` automatically before returning.
 - Refresh tokens are single-use and rotate on every \`refresh\` call; pass \`organization_id\` to switch active org context; revoking, denying, or deactivating (\`status: "inactive"\`) a user immediately fails subsequent refreshes with \`access_denied\`.
 `;
 }
@@ -126,7 +126,7 @@ export async function callbackHandler(req: Request) {
     return new Response(params.get("error_description") || "Sign-in cancelled", { status: 400 });
   }
 
-  // Exchanges code AND automatically verifies ES256 JWKS signature, iss, aud, exp, and policy_hash.
+  // Exchanges code AND automatically verifies ML-DSA-65 JWKS signature, iss, aud, exp, and policy_hash.
   // Throws BouncerError("policy_mismatch") if anyone tampered with bouncer_policy in the URL.
   const auth = await bouncer.exchangeCode({
     code,
@@ -391,7 +391,7 @@ Response (200 JSON):
   "token_type": "Bearer",
   "expires_in": 3600,
   "scope": "openid offline_access",
-  "id_token": "<ES256 JWT>",
+  "id_token": "<ML-DSA-65 JWT>",
   "refresh_token": "..."
 }
 \`\`\`
@@ -417,8 +417,8 @@ Poll \`POST ${base}/oauth/token\` every \`interval\` seconds while error is \`au
 ### 5. Mandatory ID Token Verification Checklist
 
 When verifying \`id_token\` manually:
-1. Check JWT header \`alg === "ES256"\` and find matching \`kid\` in \`GET ${base}/.well-known/jwks.json\` (refresh JWKS once on unknown \`kid\`).
-2. Verify ECDSA P-256 SHA-256 signature (64-byte raw \`r || s\` format per JWS RFC 7515).
+1. Check JWT header \`alg === "ML-DSA-65"\` and find matching \`kid\` in \`GET ${base}/.well-known/jwks.json\` (\`kty: "AKP"\`, \`alg: "ML-DSA-65"\`, \`pub\`: 1952-byte base64url public key; refresh JWKS once on unknown \`kid\`).
+2. Verify NIST FIPS 204 ML-DSA-65 signature (3309-byte raw signature over ASCII \`header.payload\` with empty context).
 3. Assert \`claims.iss === "${base}"\`.
 4. Assert \`claims.aud === <your origin>\`.
 5. On \`exchangeCode\`, \`refresh\`, and \`pollDeviceLogin\`, assert \`claims.config_id === <your cached config_id>\` (prevents waitlist/admin/RBAC tampering). Stored \`id_token\`s remain valid across config updates.

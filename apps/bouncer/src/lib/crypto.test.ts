@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
+  ML_DSA_65_PUBLIC_KEY_LEN,
+  ML_DSA_65_SEED_LEN,
+  base64UrlDecode,
   computePairwiseSub,
   generateSigningKeyPair,
   randomNumericCode,
   sha256Base64Url,
-  signEs256Jwt,
+  signJwt,
   timingSafeEqual,
-  verifyEs256Jwt,
+  verifyJwt,
   verifyPkceS256,
 } from "./crypto";
 
@@ -38,11 +41,22 @@ describe("bouncer crypto", () => {
     expect(subA1).toMatch(/^usr_/);
   });
 
-  it("generates ES256 keypairs and signs/verifies JWTs", async () => {
+  it("generates Post-Quantum ML-DSA-65 AKP keypairs and signs/verifies JWTs", async () => {
     const kp = await generateSigningKeyPair();
-    const jwt = await signEs256Jwt({ sub: "u_1", aud: "bnc_1" }, kp.privateJwk);
-    const claims = await verifyEs256Jwt(jwt, kp.publicJwk);
+    expect(kp.publicJwk.kty).toBe("AKP");
+    expect(kp.publicJwk.alg).toBe("ML-DSA-65");
+    expect(base64UrlDecode(kp.publicJwk.pub).length).toBe(ML_DSA_65_PUBLIC_KEY_LEN);
+    expect(base64UrlDecode(kp.privateJwk.priv).length).toBe(ML_DSA_65_SEED_LEN);
+
+    const jwt = await signJwt({ sub: "u_1", aud: "bnc_1" }, kp.privateJwk);
+    const claims = await verifyJwt(jwt, kp.publicJwk);
     expect(claims.sub).toBe("u_1");
     expect(claims.aud).toBe("bnc_1");
+
+    // Wrong key or tampered payload must fail
+    const kp2 = await generateSigningKeyPair();
+    await expect(verifyJwt(jwt, kp2.publicJwk)).rejects.toThrow(/Invalid JWT signature/);
+    const parts = jwt.split(".");
+    await expect(verifyJwt(`${parts[0]}.${parts[1]}x.${parts[2]}`, kp.publicJwk)).rejects.toThrow();
   });
 });

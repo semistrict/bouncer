@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { generateSigningKeyPair, signEs256Jwt } from "./crypto";
+import { generateSigningKeyPair, signJwt } from "./crypto";
 import {
   LogoutValidationError,
   buildLogoutCorsHeaders,
@@ -112,13 +112,13 @@ describe("RP-Initiated Logout validation & helpers", () => {
     }
   });
 
-  it("verifies ES256 id_token_hint including expired tokens, and rejects tampered/wrong-issuer hints", async () => {
+  it("verifies ML-DSA-65 id_token_hint including expired tokens, and rejects tampered/wrong-issuer hints", async () => {
     const kp1 = await generateSigningKeyPair();
     const kp2 = await generateSigningKeyPair();
     const now = Math.floor(Date.now() / 1000);
 
     // Expired ID token hint must still be accepted per OIDC RP-Initiated Logout 1.0
-    const expiredHint = await signEs256Jwt(
+    const expiredHint = await signJwt(
       {
         iss: ISSUER,
         sub: "usr_abc",

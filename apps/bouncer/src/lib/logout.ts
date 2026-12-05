@@ -1,4 +1,4 @@
-import { type PublicJwk, base64UrlDecode, verifyEs256Jwt } from "./crypto";
+import { BOUNCER_SIGNING_ALG, type PublicJwk, base64UrlDecode, verifyJwt } from "./crypto";
 
 const decoder = new TextDecoder();
 
@@ -101,7 +101,7 @@ export async function verifyIdTokenHint(
     throw new LogoutValidationError("invalid_request", "Malformed id_token_hint header");
   }
 
-  if (header.alg !== "ES256") {
+  if (header.alg !== BOUNCER_SIGNING_ALG) {
     throw new LogoutValidationError("invalid_request", "Unsupported id_token_hint algorithm");
   }
 
@@ -117,7 +117,7 @@ export async function verifyIdTokenHint(
   let claims: Record<string, unknown> | null = null;
   for (const key of candidates) {
     try {
-      claims = await verifyEs256Jwt(token, key);
+      claims = await verifyJwt(token, key);
       break;
     } catch {
       // Try next candidate key if kid was omitted

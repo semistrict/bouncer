@@ -1,3 +1,4 @@
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 import { base64UrlDecode, decodeBase64UrlJson } from "./pkce";
 import {
   type BouncerAccessTokenClaims,
@@ -11,6 +12,62 @@ import {
 } from "./types";
 
 const encoder = new TextEncoder();
+const ML_DSA_65_ALG = "ML-DSA-65";
+const ML_DSA_65_PUBLIC_KEY_LEN = 1952;
+const ML_DSA_65_SIGNATURE_LEN = 3309;
+
+function verifyMlDsa65Jws(
+  headerB64: string,
+  payloadB64: string,
+  sigB64: string,
+  header: { alg?: string; kid?: string },
+  jwks: JwksDocument,
+  errorLabel: string,
+): void {
+  if (header.alg !== ML_DSA_65_ALG) {
+    throw new BouncerError("invalid_token", `Unsupported JWT algorithm: ${header.alg ?? "none"}`);
+  }
+
+  const jwk: PublicJwk | undefined = header.kid
+    ? jwks.keys.find((k) => k.kid === header.kid)
+    : jwks.keys[0];
+
+  if (!jwk) {
+    throw new BouncerError("unknown_kid", `Signing key "${header.kid ?? ""}" not found in JWKS`);
+  }
+
+  if (jwk.kty !== "AKP" || jwk.alg !== ML_DSA_65_ALG || typeof jwk.pub !== "string" || !jwk.pub) {
+    throw new BouncerError(
+      "invalid_token",
+      `Unsupported JWK key type "${String((jwk as { kty?: unknown }).kty ?? "")}" (expected AKP/ML-DSA-65)`,
+    );
+  }
+
+  let pubBytes: Uint8Array;
+  let sigBytes: Uint8Array;
+  try {
+    pubBytes = base64UrlDecode(jwk.pub);
+    sigBytes = base64UrlDecode(sigB64);
+  } catch {
+    throw new BouncerError("invalid_signature", `${errorLabel} has invalid key or signature encoding`);
+  }
+
+  if (
+    pubBytes.length !== ML_DSA_65_PUBLIC_KEY_LEN ||
+    sigBytes.length !== ML_DSA_65_SIGNATURE_LEN
+  ) {
+    throw new BouncerError("invalid_signature", `${errorLabel} has invalid ML-DSA-65 key or signature length`);
+  }
+
+  const verified = ml_dsa65.verify(
+    sigBytes,
+    encoder.encode(`${headerB64}.${payloadB64}`),
+    pubBytes,
+  );
+  if (!verified) {
+    throw new BouncerError("invalid_signature", `${errorLabel} signature verification failed`);
+  }
+}
 
 export interface VerifyIdTokenOptions {
   issuer: string;
@@ -43,37 +100,7 @@ export async function verifyIdTokenWithJwks(
     throw new BouncerError("invalid_token", "Malformed JWT encoding");
   }
 
-  if (header.alg !== "ES256") {
-    throw new BouncerError("invalid_token", `Unsupported JWT algorithm: ${header.alg ?? "none"}`);
-  }
-
-  const jwk: PublicJwk | undefined = header.kid
-    ? jwks.keys.find((k) => k.kid === header.kid)
-    : jwks.keys[0];
-
-  if (!jwk) {
-    throw new BouncerError("unknown_kid", `Signing key "${header.kid ?? ""}" not found in JWKS`);
-  }
-
-  const key = await crypto.subtle.importKey(
-    "jwk",
-    jwk,
-    { name: "ECDSA", namedCurve: "P-256" },
-    false,
-    ["verify"],
-  );
-
-  const sigBytes = base64UrlDecode(sigB64);
-  const verified = await crypto.subtle.verify(
-    { name: "ECDSA", hash: "SHA-256" },
-    key,
-    sigBytes.buffer as ArrayBuffer,
-    encoder.encode(`${headerB64}.${payloadB64}`),
-  );
-
-  if (!verified) {
-    throw new BouncerError("invalid_signature", "ID token signature verification failed");
-  }
+  verifyMlDsa65Jws(headerB64, payloadB64, sigB64, header, jwks, "ID token");
 
   const normalizedIssuer = options.issuer.replace(/\/+$/, "");
   if (payload.iss !== normalizedIssuer) {
@@ -158,8 +185,8 @@ function normalizeExpectedAudiences(
 }
 
 /**
- * Verifies an ES256 JWT access token (`typ: "at+jwt"`) issued by Bouncer against a JWKS document.
- * Enforces `alg === "ES256"`, `typ === "at+jwt"`, cryptographic signature, `iss`, `aud` / `resource`,
+ * Verifies a Post-Quantum ML-DSA-65 JWT access token (`typ: "at+jwt"`) issued by Bouncer against a JWKS document.
+ * Enforces `alg === "ML-DSA-65"`, `typ === "at+jwt"`, cryptographic signature, `iss`, `aud` / `resource`,
  * `exp`, `iat`, `sub`, `client_id`, and any `requiredScopes`.
  */
 export async function verifyAccessTokenWithJwks(
@@ -182,10 +209,6 @@ export async function verifyAccessTokenWithJwks(
     throw new BouncerError("invalid_token", "Malformed JWT access token encoding");
   }
 
-  if (header.alg !== "ES256") {
-    throw new BouncerError("invalid_token", `Unsupported JWT algorithm: ${header.alg ?? "none"}`);
-  }
-
   const normalizedTyp = typeof header.typ === "string" ? header.typ.toLowerCase() : "";
   if (normalizedTyp !== "at+jwt" && normalizedTyp !== "application/at+jwt") {
     throw new BouncerError(
@@ -194,33 +217,7 @@ export async function verifyAccessTokenWithJwks(
     );
   }
 
-  const jwk: PublicJwk | undefined = header.kid
-    ? jwks.keys.find((k) => k.kid === header.kid)
-    : jwks.keys[0];
-
-  if (!jwk) {
-    throw new BouncerError("unknown_kid", `Signing key "${header.kid ?? ""}" not found in JWKS`);
-  }
-
-  const key = await crypto.subtle.importKey(
-    "jwk",
-    jwk,
-    { name: "ECDSA", namedCurve: "P-256" },
-    false,
-    ["verify"],
-  );
-
-  const sigBytes = base64UrlDecode(sigB64);
-  const verified = await crypto.subtle.verify(
-    { name: "ECDSA", hash: "SHA-256" },
-    key,
-    sigBytes.buffer as ArrayBuffer,
-    encoder.encode(`${headerB64}.${payloadB64}`),
-  );
-
-  if (!verified) {
-    throw new BouncerError("invalid_signature", "Access token signature verification failed");
-  }
+  verifyMlDsa65Jws(headerB64, payloadB64, sigB64, header, jwks, "Access token");
 
   const normalizedIssuer = options.issuer.replace(/\/+$/, "");
   if (payload.iss !== normalizedIssuer) {
@@ -312,7 +309,7 @@ async function fetchJwksForIssuer(
 
 /**
  * Standalone helper for RFC 9728 Protected Resources (e.g. MCP servers) to verify Bouncer
- * ES256 JWT access tokens (`typ: "at+jwt"`) directly against Bouncer's JWKS endpoint with caching.
+ * Post-Quantum ML-DSA-65 JWT access tokens (`typ: "at+jwt"`) directly against Bouncer's JWKS endpoint with caching.
  */
 export async function verifyAccessToken(
   accessToken: string,
