@@ -88,8 +88,9 @@ function canonicalizeRolesMap(
 }
 
 /**
- * Computes the salted SHA-256 hash of an admin email scoped to an origin.
- * Identical to Bouncer server's `hashAdminEmail`.
+ * Computes the salted SHA-256 hash of an admin email scoped to an origin: the `admin_hash`
+ * Bouncer puts in tokens for that admin (identical to the server's `hashAdminEmail`). Hash your
+ * own admins with it to check a token's `admin_hash` (`expectedAdminHashes`).
  */
 export async function hashAdminEmail(origin: string, email: string): Promise<string> {
   return sha256Base64Url(`bouncer:admin:v1:${origin}:${email.trim().toLowerCase()}`);
@@ -98,6 +99,9 @@ export async function hashAdminEmail(origin: string, email: string): Promise<str
 /**
  * Computes the salted SHA-256 hash of an allowed email domain scoped to an origin.
  * Identical to Bouncer server's `hashAllowedDomain`.
+ *
+ * @deprecated Only the legacy `bouncer_policy` flow hashes domains locally; `BouncerClient`
+ * sends `allowedDomains` in the `POST /oauth/config` body.
  */
 export async function hashAllowedDomain(origin: string, domain: string): Promise<string> {
   const clean = domain.trim().toLowerCase().replace(/^@+/, "");
@@ -106,6 +110,9 @@ export async function hashAllowedDomain(origin: string, domain: string): Promise
 
 /**
  * Computes the canonical `bouncer_policy` query/body value and its SHA-256 `policy_hash`.
+ *
+ * @deprecated Legacy `bouncer_policy` flow only. `BouncerClient` registers its config with
+ * `POST /oauth/config` and sends a `config_id` instead.
  */
 export async function computeBouncerPolicy(options: {
   origin: string;

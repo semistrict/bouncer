@@ -17,7 +17,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     })?;
 
-    // Desktop CLI loopback flow (binds 127.0.0.1:0, verifies ML-DSA-65 + policy_hash):
+    // Desktop CLI loopback flow (binds 127.0.0.1:0, verifies ML-DSA-65 + config_id):
     let auth = client.login_cli(|url| {
         println!("Open in browser: {url}");
     }).await?;

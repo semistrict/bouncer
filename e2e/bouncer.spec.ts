@@ -527,7 +527,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       expect(res.ok(), `${txtPath} should return 200`).toBeTruthy();
       const text = await res.text();
       expect(text).toContain("# Bouncer");
-      expect(text).toContain("bouncer_policy");
+      expect(text).toContain("POST /oauth/config");
       expect(text.toLowerCase()).not.toContain("cloudflare");
     }
 

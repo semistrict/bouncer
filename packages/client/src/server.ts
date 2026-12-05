@@ -1,11 +1,12 @@
 import {
-  type JwksCacheEntry,
   bouncerJwksUri,
   fetchJwks,
+  sharedJwksCache,
   verifyAccessTokenWithJwks,
   verifyIdTokenWithJwks,
   verifyWithJwksRefresh,
 } from "./jwt.js";
+import { deepFreeze, setBounded } from "./cache.js";
 import { generatePkcePair, generateRandomString } from "./pkce.js";
 import { type ComputedBouncerPolicy, computeBouncerPolicy } from "./policy.js";
 import { PQ_AUTH_SCHEME, generateOriginKeyPair, signAppAuthToken } from "./pq.js";
@@ -15,6 +16,8 @@ import {
   type AuthorizationUrlResult,
   type BouncerAccessTokenClaims,
   type BouncerAuthResult,
+  type BouncerCacheEntry,
+  type BouncerClientCache,
   type BouncerClientConfig,
   BouncerError,
   type BouncerIdTokenClaims,
@@ -118,6 +121,43 @@ function parseDeviceAuthorizationResponse(data: Record<string, unknown>): Device
   };
 }
 
+/** A fresh, empty cache: pass it as `cache` to keep a client's lookups to itself. */
+export function createBouncerClientCache(): BouncerClientCache {
+  return { configIds: new Map(), discovery: new Map(), jwks: new Map() };
+}
+
+/** Shared by every client in the isolate that is not given its own `cache`. */
+const defaultClientCache: BouncerClientCache = {
+  configIds: new Map(),
+  discovery: new Map(),
+  jwks: sharedJwksCache,
+};
+
+/** How long a cached `config_id` or discovery document is reused before it is looked up again. */
+const LOOKUP_CACHE_TTL_MS = 60 * 60 * 1000;
+
+/**
+ * Returns `key`'s cached value while fresh, else runs `load` and caches its result (frozen,
+ * since every client sharing the cache gets the same object; at most 256 keys). Only
+ * settled values are shared: a request in flight belongs to the request that started it (a
+ * Worker request that is cancelled may never settle it), so concurrent misses each load.
+ */
+async function cachedLookup<T>(
+  cache: Map<string, BouncerCacheEntry<T>>,
+  key: string,
+  load: () => Promise<T>,
+): Promise<T> {
+  const now = Date.now();
+  const hit = cache.get(key);
+  if (hit && hit.expiresAt > now) {
+    setBounded(cache, key, hit);
+    return hit.value;
+  }
+  const value = deepFreeze(await load());
+  setBounded(cache, key, { value, expiresAt: Date.now() + LOOKUP_CACHE_TTL_MS });
+  return value;
+}
+
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -163,17 +203,15 @@ export class BouncerClient {
   readonly offlineAccess: boolean;
   readonly originKey?: BouncerOriginKeyConfig;
 
-  private readonly plainConfig: Omit<BouncerClientConfig, "fetch">;
+  private readonly plainConfig: Omit<BouncerClientConfig, "fetch" | "cache">;
   private readonly customFetch?: typeof fetch;
+  private readonly cache: BouncerClientCache;
   private readonly jwksCacheTtlMs: number;
-  private readonly jwksCache = new Map<string, JwksCacheEntry>();
-  private discoveryCache: OidcDiscoveryDocument | null = null;
   private policyPromise: Promise<ComputedBouncerPolicy> | null = null;
-  private configIdCache: string | null = null;
-  private configIdInflight: Promise<string> | null = null;
 
   constructor(config: BouncerClientConfig) {
-    const { fetch: customFetch, ...plainConfig } = config;
+    const { fetch: customFetch, cache, ...plainConfig } = config;
+    this.cache = cache ?? defaultClientCache;
     this.plainConfig = structuredClone(plainConfig);
     const rawOrigin = config.origin ?? config.clientId;
     if (!rawOrigin) {
@@ -214,37 +252,40 @@ export class BouncerClient {
     return (this.customFetch ?? globalThis.fetch)(input, init);
   }
 
+  /** The `POST /oauth/config` body for this client's configuration. */
+  private configPayload(): Record<string, unknown> {
+    const payload: Record<string, unknown> = {
+      origin: this.origin,
+      waitlist: this.waitlist,
+    };
+    if (this.waitlistMode !== "bouncer") payload.waitlist_mode = this.waitlistMode;
+    if (this.admins.length > 0) payload.admins = this.admins;
+    if (this.allowedDomains.length > 0) payload.allowed_domains = this.allowedDomains;
+    if (this.orgs) payload.orgs = true;
+    if (this.defaultRole && this.defaultRole !== "member") payload.default_role = this.defaultRole;
+    if (this.multipleRoles) payload.multiple_roles = true;
+    if (this.roles && Object.keys(this.roles).length > 0) payload.roles = this.roles;
+    if (this.requestName) payload.request_name = true;
+    if (this.requestUsername) payload.request_username = true;
+    if (this.minAge !== undefined) payload.min_age = this.minAge;
+    return payload;
+  }
+
   /**
    * Registers (idempotently) this client's configuration with Bouncer via `POST /oauth/config`
-   * and caches the resulting opaque `config_id` (`cfg_...`) in memory.
+   * and returns the opaque `config_id` (`cfg_...`). The id is cached per issuer and configuration
+   * in this client's `cache` for an hour, so clients rebuilt from the same config reuse it.
    */
-  async getConfigId(): Promise<string> {
-    if (this.configIdCache) return this.configIdCache;
-    if (this.configIdInflight) return this.configIdInflight;
-
-    this.configIdInflight = (async () => {
-      const payload: Record<string, unknown> = {
-        origin: this.origin,
-        waitlist: this.waitlist,
-      };
-      if (this.waitlistMode !== "bouncer") payload.waitlist_mode = this.waitlistMode;
-      if (this.admins.length > 0) payload.admins = this.admins;
-      if (this.allowedDomains.length > 0) payload.allowed_domains = this.allowedDomains;
-      if (this.orgs) payload.orgs = true;
-      if (this.defaultRole && this.defaultRole !== "member") payload.default_role = this.defaultRole;
-      if (this.multipleRoles) payload.multiple_roles = true;
-      if (this.roles && Object.keys(this.roles).length > 0) payload.roles = this.roles;
-      if (this.requestName) payload.request_name = true;
-      if (this.requestUsername) payload.request_username = true;
-      if (this.minAge !== undefined) payload.min_age = this.minAge;
-
+  getConfigId(): Promise<string> {
+    const body = JSON.stringify(this.configPayload());
+    return cachedLookup(this.cache.configIds, `${this.issuer} ${body}`, async () => {
       const res = await this.fetchImpl(`${this.issuer}/oauth/config`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           Accept: "application/json",
         },
-        body: JSON.stringify(payload),
+        body,
       });
       const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
       if (!res.ok || typeof data.config_id !== "string" || !data.config_id) {
@@ -257,13 +298,8 @@ export class BouncerClient {
           data,
         );
       }
-      this.configIdCache = data.config_id;
       return data.config_id;
-    })().finally(() => {
-      this.configIdInflight = null;
     });
-
-    return this.configIdInflight;
   }
 
   /**
@@ -286,20 +322,20 @@ export class BouncerClient {
     return this.policyPromise;
   }
 
-  async getDiscovery(): Promise<OidcDiscoveryDocument> {
-    if (this.discoveryCache) return this.discoveryCache;
-    const res = await this.fetchImpl(`${this.issuer}/.well-known/openid-configuration`, {
-      headers: { Accept: "application/json" },
+  getDiscovery(): Promise<OidcDiscoveryDocument> {
+    return cachedLookup(this.cache.discovery, this.issuer, async () => {
+      const res = await this.fetchImpl(`${this.issuer}/.well-known/openid-configuration`, {
+        headers: { Accept: "application/json" },
+      });
+      if (!res.ok) {
+        throw new BouncerError(
+          "discovery_failed",
+          `Failed to fetch OpenID configuration (${res.status})`,
+          res.status,
+        );
+      }
+      return (await res.json()) as OidcDiscoveryDocument;
     });
-    if (!res.ok) {
-      throw new BouncerError(
-        "discovery_failed",
-        `Failed to fetch OpenID configuration (${res.status})`,
-        res.status,
-      );
-    }
-    this.discoveryCache = (await res.json()) as OidcDiscoveryDocument;
-    return this.discoveryCache;
   }
 
   getJwks(forceRefresh = false): Promise<JwksDocument> {
@@ -307,7 +343,7 @@ export class BouncerClient {
       fetch: this.customFetch,
       cacheTtlMs: this.jwksCacheTtlMs,
       forceRefresh,
-      cache: this.jwksCache,
+      cache: this.cache.jwks,
     });
   }
 
@@ -658,10 +694,10 @@ export class BouncerClient {
   // -------------------------------------------------------------------------
 
   /**
-   * The plain (structured-cloneable) config this client was built from, without `fetch`:
-   * store or pass it (e.g. to a Durable Object) and rebuild with `new BouncerClient(config)`.
+   * The plain (structured-cloneable) config this client was built from, without `fetch` or
+   * `cache`: store or pass it (e.g. to a Durable Object) and rebuild with `new BouncerClient(config)`.
    */
-  toConfig(): Omit<BouncerClientConfig, "fetch"> {
+  toConfig(): Omit<BouncerClientConfig, "fetch" | "cache"> {
     return structuredClone(this.plainConfig);
   }
 

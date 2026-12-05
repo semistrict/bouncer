@@ -47,7 +47,7 @@ Follow these steps to add Bouncer authentication to a project:
 
 ## Full Self-Contained Reference
 
-- [Full Guide (${base}/llms-full.txt)](${base}/llms-full.txt): Complete copy-pasteable setup code for TypeScript servers, TypeScript/Go/Rust CLIs, raw OIDC/HTTP integration, exact \`bouncer_policy\` / \`policy_hash\` math, and Post-Quantum ML-DSA-65 JWKS verification checklist.
+- [Full Guide (${base}/llms-full.txt)](${base}/llms-full.txt): Complete copy-pasteable setup code for TypeScript servers, TypeScript/Go/Rust CLIs, raw OIDC/HTTP integration, the \`POST /oauth/config\` / \`config_id\` flow, and Post-Quantum ML-DSA-65 JWKS verification checklist.
 
 ## Branch Guides (HTML Docs)
 

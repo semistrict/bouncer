@@ -1,9 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   BouncerClient,
   BouncerError,
   PQ_AUTH_SCHEME,
   computeBouncerPolicy,
+  createBouncerClientCache,
+  fetchJwks,
   generateOriginKeyPair,
   hashAdminEmail,
   hashAllowedDomain,
@@ -13,7 +15,7 @@ import {
   verifyAppAuthToken,
   verifyIdTokenWithJwks,
 } from "../src/index.js";
-import { generateTestKeyPair, signJwt } from "./helpers.js";
+import { generateTestKeyPair, isolatedClient, signJwt } from "./helpers.js";
 
 describe("@bouncer/client", () => {
   it("computes deterministic origin-salted admin hashes and canonical policy_hash", async () => {
@@ -61,7 +63,7 @@ describe("@bouncer/client", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     };
 
-    const client = new BouncerClient({
+    const client = isolatedClient({
       origin: "https://demo.example.com",
       redirectUri: "https://demo.example.com/callback",
       waitlist: true,
@@ -163,7 +165,7 @@ describe("@bouncer/client", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     };
 
-    const client = new BouncerClient({
+    const client = isolatedClient({
       issuer,
       origin,
       redirectUri: `${origin}/cb`,
@@ -205,6 +207,155 @@ describe("@bouncer/client", () => {
     expect(deviceAuth.user.sub).toBe("usr_pairwise_123");
   });
 
+  it("shares config_id, discovery, and JWKS across clients rebuilt from the same config", async () => {
+    const kid = "shared-cache-key";
+    const { publicJwk, privateKey } = await generateTestKeyPair(kid);
+    // A fresh issuer, so the isolate-wide default cache starts empty for it.
+    const issuer = `https://shared-cache-${crypto.randomUUID()}.test`;
+    const origin = "https://shared.example";
+    const calls: string[] = [];
+    let failNextConfig = false;
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      calls.push(`${init?.method ?? "GET"} ${url}`);
+      const ok = (body: unknown) =>
+        new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+      if (url === `${issuer}/oauth/config`) {
+        if (failNextConfig) {
+          failNextConfig = false;
+          return new Response(JSON.stringify({ error: "server_error" }), { status: 500 });
+        }
+        const admins = (JSON.parse(String(init?.body)) as { admins?: string[] }).admins ?? [];
+        return ok({ config_id: `cfg_${admins.length}_admins`, created: true });
+      }
+      if (url === `${issuer}/.well-known/jwks.json`) return ok({ keys: [publicJwk] });
+      if (url === `${issuer}/.well-known/openid-configuration`) return ok({ issuer });
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+    const config = { issuer, origin, admins: ["alice@acme.com"], fetch: mockFetch };
+    const now = Math.floor(Date.now() / 1000);
+    const idToken = await signJwt(
+      { iss: issuer, sub: "usr_1", aud: origin, iat: now, exp: now + 3600, config_id: "cfg_1_admins" },
+      privateKey,
+      kid,
+    );
+
+    // Per-request clients rebuilt from the same config share one registration and one JWKS fetch.
+    for (let i = 0; i < 3; i++) {
+      const client = new BouncerClient(config);
+      expect(await client.getConfigId()).toBe("cfg_1_admins");
+      await expect(
+        client.verifyIdToken(idToken, { expectedConfigId: "cfg_1_admins" }),
+      ).resolves.toMatchObject({ sub: "usr_1" });
+      await expect(client.getDiscovery()).resolves.toEqual({ issuer });
+    }
+    expect(calls).toEqual([
+      `POST ${issuer}/oauth/config`,
+      `GET ${issuer}/.well-known/jwks.json`,
+      `GET ${issuer}/.well-known/openid-configuration`,
+    ]);
+
+    // A different config registers its own config_id; a failed registration is not cached.
+    calls.length = 0;
+    const noAdmins = { ...config, admins: [] };
+    failNextConfig = true;
+    await expect(new BouncerClient(noAdmins).getConfigId()).rejects.toMatchObject({
+      code: "server_error",
+    });
+    expect(await new BouncerClient(noAdmins).getConfigId()).toBe("cfg_0_admins");
+    expect(await new BouncerClient(noAdmins).getConfigId()).toBe("cfg_0_admins");
+    expect(calls).toEqual([`POST ${issuer}/oauth/config`, `POST ${issuer}/oauth/config`]);
+
+    // A client given its own cache shares nothing.
+    calls.length = 0;
+    expect(await isolatedClient(config).getConfigId()).toBe("cfg_1_admins");
+    expect(calls).toEqual([`POST ${issuer}/oauth/config`]);
+
+    // Only settled lookups are shared: concurrent misses each register (a pending request belongs
+    // to the Worker request that started it).
+    calls.length = 0;
+    const coldCache = createBouncerClientCache();
+    expect(
+      await Promise.all(
+        [1, 2].map(() => new BouncerClient({ ...config, cache: coldCache }).getConfigId()),
+      ),
+    ).toEqual(["cfg_1_admins", "cfg_1_admins"]);
+    expect(calls).toEqual([`POST ${issuer}/oauth/config`, `POST ${issuer}/oauth/config`]);
+  });
+
+  it("freezes shared JWKS and discovery documents and keeps at most 256 JWKS URIs", async () => {
+    const { publicJwk } = await generateTestKeyPair("frozen-key");
+    const issuer = `https://frozen-${crypto.randomUUID()}.test`;
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const body = url.endsWith("/openid-configuration") ? { issuer } : { keys: [publicJwk] };
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+    const shared = new BouncerClient({ issuer, origin: "https://frozen.example", fetch: mockFetch });
+    const jwks = await shared.getJwks();
+    expect(() => jwks.keys.push({ ...publicJwk, kid: "planted" })).toThrow(TypeError);
+    expect(() => {
+      (jwks.keys[0] as { pub?: string }).pub = "planted";
+    }).toThrow(TypeError);
+    const discovery = await shared.getDiscovery();
+    expect(() => {
+      (discovery as { issuer: string }).issuer = "https://planted.test";
+    }).toThrow(TypeError);
+    // Another client for the same issuer gets the untouched documents.
+    const other = new BouncerClient({ issuer, origin: "https://other.example", fetch: mockFetch });
+    expect((await other.getJwks()).keys).toEqual([publicJwk]);
+    expect(await other.getDiscovery()).toEqual({ issuer });
+
+    const cache = new Map();
+    for (let n = 0; n <= 256; n++) {
+      await fetchJwks(`https://jwks${n}.test/.well-known/jwks.json`, { fetch: mockFetch, cache });
+    }
+    expect(cache.size).toBe(256);
+    expect(cache.has("https://jwks0.test/.well-known/jwks.json")).toBe(false);
+    expect(cache.has("https://jwks256.test/.well-known/jwks.json")).toBe(true);
+  });
+
+  it("expires cached config_ids after an hour and keeps at most 256 per cache", async () => {
+    const issuer = "https://bounded-cache.test";
+    const posts: string[] = [];
+    const mockFetch: typeof fetch = async (_input, init) => {
+      const { origin } = JSON.parse(String(init?.body)) as { origin: string };
+      posts.push(origin);
+      return new Response(JSON.stringify({ config_id: `cfg_for_${new URL(origin).hostname}` }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+    const cache = createBouncerClientCache();
+    const client = (n: number) =>
+      new BouncerClient({ issuer, origin: `https://app${n}.example`, fetch: mockFetch, cache });
+
+    vi.useFakeTimers({ now: new Date("2026-12-05T12:00:00Z") });
+    try {
+      expect(await client(0).getConfigId()).toBe("cfg_for_app0.example");
+      vi.setSystemTime(new Date("2026-12-05T12:59:00Z"));
+      expect(await client(0).getConfigId()).toBe("cfg_for_app0.example");
+      expect(posts).toEqual(["https://app0.example"]);
+      vi.setSystemTime(new Date("2026-12-05T13:01:00Z"));
+      expect(await client(0).getConfigId()).toBe("cfg_for_app0.example");
+      expect(posts).toEqual(["https://app0.example", "https://app0.example"]);
+
+      // 256 more configs evict the least recently used one (app0), and only it.
+      for (let n = 1; n <= 256; n++) await client(n).getConfigId();
+      expect(cache.configIds.size).toBe(256);
+      posts.length = 0;
+      await client(256).getConfigId();
+      await client(1).getConfigId();
+      await client(0).getConfigId();
+      expect(posts).toEqual(["https://app0.example"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("rejects config_id tampering automatically during exchangeCode", async () => {
     const { publicJwk, privateKey } = await generateTestKeyPair();
     const issuer = "https://bouncer.test";
@@ -243,7 +394,7 @@ describe("@bouncer/client", () => {
       );
     };
 
-    const client = new BouncerClient({
+    const client = isolatedClient({
       issuer,
       origin,
       redirectUri: `${origin}/cb`,
@@ -431,7 +582,7 @@ describe("@bouncer/client", () => {
       throw new Error(`Unexpected fetch: ${method} ${url}`);
     };
 
-    const client = new BouncerClient({
+    const client = isolatedClient({
       issuer,
       origin,
       redirectUri: `${origin}/cb`,
@@ -597,7 +748,7 @@ describe("@bouncer/client", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     };
 
-    const client = new BouncerClient({
+    const client = isolatedClient({
       issuer: "https://bouncer.test",
       origin: "https://browsish.semistrict.com",
       redirectUri: "https://browsish.semistrict.com/auth/callback",
@@ -732,7 +883,7 @@ describe("@bouncer/client", () => {
     expect(userClaims.preferred_username).toBe("ada");
 
     // 2. BouncerClient.verifyAccessToken
-    const client = new BouncerClient({
+    const client = isolatedClient({
       issuer: "https://bouncer.test",
       origin: "https://flamingo.semistrict.com",
       fetch: mockFetch,
@@ -863,7 +1014,7 @@ describe("@bouncer/client", () => {
     ).resolves.toMatchObject({ sub: "usr_owner", admin_hash: ownAdminHashes[0] });
 
     // BouncerClient.verifyAccessToken forwards the binding options.
-    const client = new BouncerClient({
+    const client = isolatedClient({
       issuer,
       origin,
       fetch: async () =>
@@ -915,7 +1066,7 @@ describe("@bouncer/client", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     };
 
-    const client = new BouncerClient({
+    const client = isolatedClient({
       issuer: "https://bouncer.test",
       origin: "https://flamingo.semistrict.com",
       orgs: true,

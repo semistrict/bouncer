@@ -1,10 +1,12 @@
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
+import { deepFreeze, setBounded } from "./cache.js";
 import { base64UrlDecode, decodeBase64UrlJson } from "./pkce.js";
 import {
   type BouncerAccessTokenClaims,
   BouncerError,
   type BouncerIdTokenClaims,
   DEFAULT_BOUNCER_ISSUER,
+  type JwksCacheEntry,
   type JwksDocument,
   type PublicJwk,
   type StandaloneVerifyAccessTokenOptions,
@@ -309,11 +311,6 @@ export async function verifyAccessTokenWithJwks(
   return payload;
 }
 
-export interface JwksCacheEntry {
-  doc: JwksDocument;
-  fetchedAt: number;
-}
-
 export interface FetchJwksOptions {
   /** Custom `fetch` (default: the global `fetch`, resolved at call time). */
   fetch?: typeof fetch;
@@ -326,15 +323,20 @@ export interface FetchJwksOptions {
 }
 
 const DEFAULT_JWKS_CACHE_TTL_MS = 5 * 60 * 1000;
-const sharedJwksCache = new Map<string, JwksCacheEntry>();
+/** The module-wide JWKS cache, shared with `BouncerClient`'s default cache. */
+export const sharedJwksCache = new Map<string, JwksCacheEntry>();
 
-/** Fetches a JWKS document by URI, with an in-memory cache. Works for any OIDC provider. */
+/**
+ * Fetches a JWKS document by URI, with an in-memory cache (at most 256 URIs). Works for any OIDC
+ * provider. The returned document is frozen: it is shared with every other caller.
+ */
 export async function fetchJwks(jwksUri: string, options: FetchJwksOptions = {}): Promise<JwksDocument> {
   const cache = options.cache ?? sharedJwksCache;
   const ttlMs = options.cacheTtlMs ?? DEFAULT_JWKS_CACHE_TTL_MS;
   const now = Date.now();
   const cached = cache.get(jwksUri);
   if (!options.forceRefresh && cached && now - cached.fetchedAt < ttlMs) {
+    setBounded(cache, jwksUri, cached);
     return cached.doc;
   }
   const fetchImpl = options.fetch ?? globalThis.fetch;
@@ -346,7 +348,7 @@ export async function fetchJwks(jwksUri: string, options: FetchJwksOptions = {})
   if (!doc || !Array.isArray(doc.keys)) {
     throw new BouncerError("jwks_failed", "JWKS document has no keys array");
   }
-  cache.set(jwksUri, { doc, fetchedAt: now });
+  setBounded(cache, jwksUri, { doc: deepFreeze(doc), fetchedAt: now });
   return doc;
 }
 

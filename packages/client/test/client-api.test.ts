@@ -1,12 +1,11 @@
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  BouncerClient,
   BouncerError,
   decodeBase64UrlJson,
   generateOriginKeyPair,
   signAppAuthToken,
 } from "../src/index.js";
-import { generateTestKeyPair, json, requestUrl, signJwt } from "./helpers.js";
+import { generateTestKeyPair, isolatedClient, json, requestUrl, signJwt } from "./helpers.js";
 
 const ISSUER = "https://bouncer.test";
 const ORIGIN = "https://app.example";
@@ -97,7 +96,7 @@ describe("getClientCredentialsToken", () => {
       jwks,
       token: () => json({ access_token: accessToken, token_type: "Bearer", expires_in: 600, scope: "mcp:read" }),
     });
-    const client = new BouncerClient({ issuer: ISSUER, origin: ORIGIN, fetch: fetchImpl });
+    const client = isolatedClient({ issuer: ISSUER, origin: ORIGIN, fetch: fetchImpl });
 
     const result = await client.getClientCredentialsToken({
       clientId: "cli_1",
@@ -122,7 +121,7 @@ describe("getClientCredentialsToken", () => {
     const { fetchImpl, requests } = fakeBouncer({
       token: () => json({ access_token: "opaque", token_type: "Bearer", expires_in: 600, scope: "a b" }),
     });
-    const client = new BouncerClient({ issuer: ISSUER, origin: ORIGIN, fetch: fetchImpl });
+    const client = isolatedClient({ issuer: ISSUER, origin: ORIGIN, fetch: fetchImpl });
     const result = await client.getClientCredentialsToken({
       clientId: "cli_1",
       clientSecret: "bcs_x",
@@ -145,7 +144,7 @@ describe("device login", () => {
       deviceAuthorization: () =>
         json({ device_code: "dc", user_code: "ABCD-EFGH", verification_uri: `${ISSUER}/device`, expires_in: 600 }),
     });
-    const client = new BouncerClient({ issuer: ISSUER, origin: ORIGIN, fetch: ok.fetchImpl });
+    const client = isolatedClient({ issuer: ISSUER, origin: ORIGIN, fetch: ok.fetchImpl });
     expect(await client.startDeviceLogin()).toEqual({
       device_code: "dc",
       user_code: "ABCD-EFGH",
@@ -156,7 +155,7 @@ describe("device login", () => {
     });
 
     const bad = fakeBouncer({ deviceAuthorization: () => json({ user_code: "X" }) });
-    const badClient = new BouncerClient({ issuer: ISSUER, origin: ORIGIN, fetch: bad.fetchImpl });
+    const badClient = isolatedClient({ issuer: ISSUER, origin: ORIGIN, fetch: bad.fetchImpl });
     expect(await rejection(badClient.startDeviceLogin())).toEqual({
       code: "device_authorization_failed",
       message: "Device authorization response is missing device_code, user_code, verification_uri, or expires_in",
@@ -174,7 +173,7 @@ describe("device login", () => {
             ? json({ error: "slow_down" }, 400)
             : json({ access_token: "at", id_token: idToken, token_type: "Bearer", expires_in: 600, scope: "openid" }),
     });
-    const client = new BouncerClient({ issuer: ISSUER, origin: ORIGIN, fetch: fetchImpl });
+    const client = isolatedClient({ issuer: ISSUER, origin: ORIGIN, fetch: fetchImpl });
 
     expect(await client.pollDeviceLoginOnce({ deviceCode: "dc" })).toEqual({ status: "pending", intervalSec: 5 });
     expect(await client.pollDeviceLoginOnce({ deviceCode: "dc", intervalSec: 5 })).toEqual({
@@ -190,7 +189,7 @@ describe("device login", () => {
     const { fetchImpl } = fakeBouncer({
       token: () => json({ access_token: "at", token_type: "Bearer", expires_in: 600, scope: "openid" }),
     });
-    const client = new BouncerClient({ issuer: ISSUER, origin: ORIGIN, fetch: fetchImpl });
+    const client = isolatedClient({ issuer: ISSUER, origin: ORIGIN, fetch: fetchImpl });
     expect(await rejection(client.pollDeviceLoginOnce({ deviceCode: "dc" }))).toEqual({
       code: "invalid_token_response",
       message: "Token response has no id_token",
@@ -200,7 +199,7 @@ describe("device login", () => {
 
 describe("published documents and config", () => {
   it("includes requested claims and min_age in bouncer.json", async () => {
-    const client = new BouncerClient({
+    const client = isolatedClient({
       issuer: ISSUER,
       origin: ORIGIN,
       requestName: true,
@@ -223,7 +222,7 @@ describe("published documents and config", () => {
 
   it("builds RFC 9728 protected resource metadata with the config_id and policy", async () => {
     const { fetchImpl } = fakeBouncer({});
-    const client = new BouncerClient({
+    const client = isolatedClient({
       issuer: ISSUER,
       origin: ORIGIN,
       waitlist: true,
@@ -251,7 +250,7 @@ describe("published documents and config", () => {
 
   it("builds protected resource metadata with origin keys and no network call when config_id is skipped", async () => {
     const pair = await generateOriginKeyPair({ seed: new Uint8Array(32).fill(5) });
-    const client = new BouncerClient({
+    const client = isolatedClient({
       issuer: ISSUER,
       origin: ORIGIN,
       originKey: { seed: pair.seed },
@@ -284,7 +283,7 @@ describe("published documents and config", () => {
 
   it("round-trips a structured-cloneable config without fetch", () => {
     const seed = new Uint8Array(32).fill(1);
-    const client = new BouncerClient({
+    const client = isolatedClient({
       issuer: ISSUER,
       origin: ORIGIN,
       admins: ["a@example.com"],
@@ -298,7 +297,7 @@ describe("published documents and config", () => {
       admins: ["a@example.com"],
       originKey: { seed },
     });
-    expect(new BouncerClient(config).toConfig()).toEqual(config);
+    expect(isolatedClient(config).toConfig()).toEqual(config);
   });
 });
 
@@ -309,7 +308,7 @@ describe("fetch resolution", () => {
   });
 
   it("uses the global fetch at call time, not construction time", async () => {
-    const client = new BouncerClient({ issuer: ISSUER, origin: ORIGIN });
+    const client = isolatedClient({ issuer: ISSUER, origin: ORIGIN });
     const { fetchImpl } = fakeBouncer({});
     globalThis.fetch = fetchImpl;
     expect(await client.getConfigId()).toBe(CONFIG_ID);

@@ -1,4 +1,4 @@
-export { BouncerClient } from "./server.js";
+export { BouncerClient, createBouncerClientCache } from "./server.js";
 export { claimsToUser } from "./user.js";
 export {
   bouncerJwksUri,
@@ -8,7 +8,6 @@ export {
   verifyIdToken,
   verifyIdTokenWithJwks,
   type FetchJwksOptions,
-  type JwksCacheEntry,
   type StandaloneVerifyIdTokenOptions,
   type VerifyAccessTokenWithJwksOptions,
   type VerifyIdTokenOptions,
@@ -45,6 +44,8 @@ export {
   type AuthorizationUrlResult,
   type BouncerAccessTokenClaims,
   type BouncerAuthResult,
+  type BouncerCacheEntry,
+  type BouncerClientCache,
   type BouncerClientConfig,
   type BouncerIdTokenClaims,
   type BouncerMetadata,
@@ -70,6 +71,7 @@ export {
   type DeviceAuthorizationResponse,
   type DeviceLoginPollResult,
   type ExchangeCodeParams,
+  type JwksCacheEntry,
   type JwksDocument,
   type LogoutOptions,
   type LogoutResult,

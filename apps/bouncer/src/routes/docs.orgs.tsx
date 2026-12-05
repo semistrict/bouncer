@@ -151,7 +151,7 @@ function DocsOrgsPage() {
 
       <CodeCard
         title="1. Enable orgs and environment RBAC"
-        description="Committed cryptographically inside bouncer_policy and verified automatically via policy_hash."
+        description="Registered with your config_id and verified automatically via the token's config_id."
         code={ORG_CONFIG_SNIPPET}
       />
 

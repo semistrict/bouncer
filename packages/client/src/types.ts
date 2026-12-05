@@ -376,6 +376,33 @@ export interface UserInfoResponse {
   admin_hash?: string;
 }
 
+export interface JwksCacheEntry {
+  doc: JwksDocument;
+  fetchedAt: number;
+}
+
+/** A cached lookup result and when it stops being reused (ms since the epoch). */
+export interface BouncerCacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+/**
+ * Lookups `BouncerClient` caches. By default every client in the isolate shares one, so clients
+ * built per request (Workers, Durable Objects) reuse the `config_id`, discovery document, and
+ * JWKS instead of refetching them. Entries are keyed by issuer URL, not by `fetch`: give a client
+ * that reaches a different server under the same issuer URL its own `createBouncerClientCache()`.
+ * Only completed lookups are cached (never a request in flight), each for a bounded time.
+ */
+export interface BouncerClientCache {
+  /** `config_id` per issuer + `/oauth/config` payload (registration is idempotent). */
+  readonly configIds: Map<string, BouncerCacheEntry<string>>;
+  /** OpenID discovery document per issuer. */
+  readonly discovery: Map<string, BouncerCacheEntry<OidcDiscoveryDocument>>;
+  /** JWKS document per JWKS URI. */
+  readonly jwks: Map<string, JwksCacheEntry>;
+}
+
 export interface BouncerClientConfig {
   /**
    * Your app or CLI origin URL (e.g. `"https://myapp.com"` or `"http://127.0.0.1"`).
@@ -442,6 +469,8 @@ export interface BouncerClientConfig {
   issuer?: string;
   /** Custom `fetch` (default: the global `fetch`, looked up on every call so later overrides apply). */
   fetch?: typeof fetch;
+  /** Where `config_id`, discovery, and JWKS are cached (default: shared by every client in the isolate). */
+  cache?: BouncerClientCache;
   /** In-memory JWKS cache TTL in milliseconds (default 300000 = 5 minutes). */
   jwksCacheTtlMs?: number;
   /**

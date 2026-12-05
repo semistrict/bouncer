@@ -111,6 +111,13 @@ const CONSTRUCTOR_OPTIONS: OptionRow[] = [
     description: "In-memory JWKS cache TTL in milliseconds (auto-refreshes once on key rotation).",
   },
   {
+    name: "cache",
+    type: "BouncerClientCache",
+    defaultValue: "shared",
+    description:
+      "Where config_id, the discovery document, and JWKS are cached. By default every client in the isolate shares one cache, so clients built per request (Workers, Durable Objects) reuse the config_id (for an hour) and JWKS instead of refetching them. Pass createBouncerClientCache() to isolate a client, e.g. one whose custom fetch reaches a different Bouncer server.",
+  },
+  {
     name: "fetch",
     type: "typeof fetch",
     defaultValue: "globalThis.fetch",
@@ -208,7 +215,7 @@ const METHODS: OptionRow[] = [
     name: "toConfig()",
     type: "BouncerClientConfig",
     description:
-      "The plain, structured-cloneable config (without fetch), e.g. to hand to a Durable Object and rebuild with new BouncerClient(config).",
+      "The plain, structured-cloneable config (without fetch or cache), e.g. to hand to a Durable Object and rebuild with new BouncerClient(config); the rebuilt client reuses the isolate's cached config_id and JWKS.",
   },
   {
     name: "getUserInfo(accessToken)",

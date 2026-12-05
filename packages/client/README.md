@@ -43,6 +43,10 @@ const { url: logoutUrl } = await bouncer.logout({
 });
 ```
 
+## Workers and Durable Objects
+
+Build a client per request if that is simplest: every `BouncerClient` in the isolate shares one cache of `config_id` (per issuer and config), the discovery document, and JWKS, so later ones skip `POST /oauth/config` and the JWKS fetch (a `config_id` is reused for an hour; JWKS for `jwksCacheTtlMs`). Entries are keyed by issuer URL. `client.toConfig()` is a structured-cloneable config to rebuild it from. Pass `cache: createBouncerClientCache()` to give a client its own cache, e.g. one whose `fetch` reaches a different server under the same issuer URL.
+
 ## Headless / CLI Device Login (RFC 8628)
 
 ```ts

@@ -1,5 +1,18 @@
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
-import { base64UrlEncode } from "../src/index.js";
+import {
+  BouncerClient,
+  type BouncerClientConfig,
+  base64UrlEncode,
+  createBouncerClientCache,
+} from "../src/index.js";
+
+/**
+ * A client with its own cache. Tests reuse one issuer with fresh keys and mock responses, so the
+ * isolate-wide default cache would carry one test's config_id and JWKS into the next.
+ */
+export function isolatedClient(config: BouncerClientConfig): BouncerClient {
+  return new BouncerClient({ cache: createBouncerClientCache(), ...config });
+}
 
 export async function generateTestKeyPair(kid = "test-key-1") {
   const seed = new Uint8Array(32);

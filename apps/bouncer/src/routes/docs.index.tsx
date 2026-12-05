@@ -30,31 +30,33 @@ function DocsQuickstartPage() {
 
       <Card>
         <CardHeader>
-          <CardTitle className="text-base">How waitlist &amp; admins work without secrets</CardTitle>
+          <CardTitle className="text-base">How your config reaches Bouncer</CardTitle>
         </CardHeader>
         <CardContent className="space-y-3 text-sm text-muted-foreground leading-relaxed break-words">
           <p>
-            1. Your client hashes each email in <code className="font-mono text-foreground">admins</code>{" "}
-            with your origin (<code className="font-mono text-foreground break-all">SHA-256(&quot;bouncer:admin:v1:&quot; + origin + &quot;:&quot; + email)</code>)
-            so admin emails never appear in plaintext in redirect URLs.
+            1. Your client sends its config (<code className="font-mono text-foreground">waitlist</code>,{" "}
+            <code className="font-mono text-foreground">admins</code>,{" "}
+            <code className="font-mono text-foreground">allowedDomains</code>, roles, ...) in the body of{" "}
+            <code className="font-mono text-foreground">POST /oauth/config</code> and gets back an
+            opaque <code className="font-mono text-foreground">config_id</code>. Bouncer stores the
+            admin emails and domains as sent, so it sees them in plain text; they never appear in
+            URLs.
           </p>
           <p>
-            2. It encodes <code className="font-mono text-foreground">{`{ v: 1, waitlist, admin_hashes }`}</code>{" "}
-            as <code className="font-mono text-foreground">bouncer_policy</code> and sends it on{" "}
-            <code className="font-mono text-foreground">/oauth/authorize</code>.
+            2. <code className="font-mono text-foreground">/oauth/authorize</code> and the device flow
+            carry only the <code className="font-mono text-foreground">config_id</code>. Bouncer
+            enforces that config&apos;s waitlist and roles and signs the{" "}
+            <code className="font-mono text-foreground">config_id</code> into the Post-Quantum
+            ML-DSA-65 <code className="font-mono text-foreground">id_token</code> (and into RFC 8707
+            access tokens).
           </p>
           <p>
-            3. Bouncer isolates the waitlist bucket to{" "}
-            <code className="font-mono text-foreground">(origin, policy_hash)</code>, enforces the
-            waitlist, and signs <code className="font-mono text-foreground">policy_hash</code> into
-            the Post-Quantum ML-DSA-65 <code className="font-mono text-foreground">id_token</code>.
-          </p>
-          <p>
-            4. <code className="font-mono text-foreground">exchangeCode()</code> automatically
-            verifies the ML-DSA-65 signature and confirms{" "}
-            <code className="font-mono text-foreground">claims.policy_hash</code> matches your
-            client&apos;s exact config. If anyone tampers with the URL,{" "}
-            <code className="font-mono text-foreground">exchangeCode()</code> throws immediately.
+            3. <code className="font-mono text-foreground">exchangeCode()</code>,{" "}
+            <code className="font-mono text-foreground">refresh()</code> and the device-login methods
+            verify the signature and that <code className="font-mono text-foreground">claims.config_id</code>{" "}
+            is your client&apos;s own. Anyone can start a login for your origin with a config of their
+            own, so that check is what makes <code className="font-mono text-foreground">role</code>{" "}
+            and <code className="font-mono text-foreground">admin_hash</code> trustworthy.
           </p>
         </CardContent>
       </Card>
