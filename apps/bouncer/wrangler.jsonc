@@ -50,6 +50,30 @@
       "new_sqlite_classes": ["OrgDO"]
     }
   ],
+  // Rate limits (lib/rate-limit-core.ts RATE_LIMITS), one binding per limit. The binding counts
+  // per 10 or 60 s only, so each budget is its former 15-minute (or hourly) budget spread over
+  // 60 s, rounded up. Counts are per Cloudflare location and eventually consistent.
+  "ratelimits": [
+    { "name": "RL_MAGIC_SEND_IP",            "namespace_id": "2026120501", "simple": { "limit": 10, "period": 60 } }, // browser, per IP
+    { "name": "RL_MAGIC_SEND_EMAIL",         "namespace_id": "2026120502", "simple": { "limit": 2, "period": 60 } }, // per address: one resend a minute
+    { "name": "RL_MAGIC_VERIFY_IP",          "namespace_id": "2026120503", "simple": { "limit": 20, "period": 60 } }, // browser, per IP
+    { "name": "RL_TRANSFER_CREATE_IP",       "namespace_id": "2026120504", "simple": { "limit": 10, "period": 60 } }, // browser, per IP
+    { "name": "RL_TRANSFER_ACTION_IP",       "namespace_id": "2026120505", "simple": { "limit": 60, "period": 60 } }, // browser polling, per IP
+    { "name": "RL_OAUTH_AUTHORIZE_IP",       "namespace_id": "2026120506", "simple": { "limit": 60, "period": 60 } }, // browser, per IP; one sign-in counts ~3 times
+    { "name": "RL_OAUTH_TOKEN_IP",           "namespace_id": "2026120507", "simple": { "limit": 1000, "period": 60 } }, // app backends share egress IPs
+    { "name": "RL_OAUTH_DEVICE_IP",          "namespace_id": "2026120508", "simple": { "limit": 20, "period": 60 } }, // per IP
+    { "name": "RL_OAUTH_USERINFO_IP",        "namespace_id": "2026120509", "simple": { "limit": 1000, "period": 60 } }, // app backends share egress IPs
+    { "name": "RL_OAUTH_REVOKE_IP",          "namespace_id": "2026120510", "simple": { "limit": 300, "period": 60 } }, // app backends share egress IPs
+    { "name": "RL_OAUTH_INTROSPECT_MISS_IP", "namespace_id": "2026120511", "simple": { "limit": 120, "period": 60 } }, // misses only (unknown tokens)
+    { "name": "RL_OAUTH_LOGOUT_IP",          "namespace_id": "2026120512", "simple": { "limit": 30, "period": 60 } }, // browser, per IP
+    { "name": "RL_OAUTH_REGISTER_IP",        "namespace_id": "2026120513", "simple": { "limit": 5, "period": 60 } }, // dynamic client registration, per IP
+    { "name": "RL_MANAGEMENT_API_IP",        "namespace_id": "2026120514", "simple": { "limit": 2000, "period": 60 } }, // app backends share egress IPs
+    { "name": "RL_REDIRECT_URI_AUTHORIZE",   "namespace_id": "2026120515", "simple": { "limit": 120, "period": 60 } }, // per redirect URL
+    { "name": "RL_REDIRECT_URI_TOKEN",       "namespace_id": "2026120516", "simple": { "limit": 600, "period": 60 } }, // per redirect URL: an app's code exchanges
+    { "name": "RL_ORIGIN_AUTHORIZE",         "namespace_id": "2026120517", "simple": { "limit": 600, "period": 60 } }, // per app
+    { "name": "RL_ORIGIN_TOKEN",             "namespace_id": "2026120518", "simple": { "limit": 2000, "period": 60 } }, // per app: code exchanges and refreshes
+    { "name": "RL_ORIGIN_DEVICE",            "namespace_id": "2026120519", "simple": { "limit": 120, "period": 60 } }, // per app
+  ],
   "kv_namespaces": [
     {
       "binding": "CONFIG_KV",

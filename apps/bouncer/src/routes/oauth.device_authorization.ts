@@ -35,17 +35,12 @@ export const Route = createFileRoute("/oauth/device_authorization")({
       OPTIONS: async () => new Response(null, { status: 204, headers: CORS_HEADERS }),
       POST: async ({ request }) => {
         try {
-          await enforceIpRateLimit(request, "oauth-device", RATE_LIMITS.oauthDeviceIp);
+          await enforceIpRateLimit(request, RATE_LIMITS.oauthDeviceIp);
           const body = await parseBody(request);
           if (!body.client_id) {
             throw new OAuthError("invalid_request", "Missing client_id");
           }
-          await enforceOriginRateLimit(
-            request,
-            body.client_id,
-            "device",
-            RATE_LIMITS.originDevice,
-          );
+          await enforceOriginRateLimit(request, RATE_LIMITS.originDevice, body.client_id);
           const result = await startDeviceAuthorization({
             request,
             clientId: body.client_id,

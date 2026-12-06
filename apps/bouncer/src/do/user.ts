@@ -1,11 +1,12 @@
 import { DurableObject } from "cloudflare:workers";
-import { and, desc, eq, gt, isNotNull, isNull, or } from "drizzle-orm";
+import { and, desc, eq, gt, isNotNull, isNull, lte, or } from "drizzle-orm";
 import { type DrizzleSqliteDODatabase, drizzle } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import { decideRefreshRotation } from "@/lib/refresh-rotation";
 import migrations from "./migrations/user/migrations.js";
 import * as schema from "./schema/user";
 import {
+  type AuthCodeRecord,
   type MembershipRecord,
   type OrgMembershipRecord,
   type RefreshTokenRecord,
@@ -60,9 +61,27 @@ function toRefreshTokenRecord(row: typeof schema.refreshTokens.$inferSelect): Re
   };
 }
 
+function toAuthCodeRecord(row: typeof schema.authCodes.$inferSelect): AuthCodeRecord {
+  return {
+    codeHash: row.codeHash,
+    clientId: row.clientId,
+    appId: row.appId,
+    orgId: row.orgId ?? null,
+    resource: row.resource ?? null,
+    redirectUri: row.redirectUri,
+    scope: row.scope,
+    nonce: row.nonce ?? null,
+    codeChallenge: row.codeChallenge,
+    authTime: row.authTime,
+    shareName: row.shareName === 1,
+    expiresAt: row.expiresAt,
+    consumedAt: row.consumedAt ?? null,
+  };
+}
+
 /**
  * Per-user Durable Object keyed by `userId`.
- * Holds the user's global profile across all apps, their sessions,
+ * Holds the user's global profile across all apps, their sessions, their authorization codes,
  * their refresh tokens (with remembered active orgId), and pointer references
  * (`appRefs`, `orgRefs`) to shared MembershipDO instances.
  */
@@ -403,6 +422,62 @@ export class UserDO extends DurableObject<Env> {
       .run();
     return true;
   }
+
+  // --- Authorization Codes ---
+
+  /** Stores a code, pruning this user's expired ones. */
+  async createAuthCode(input: Omit<AuthCodeRecord, "consumedAt">): Promise<void> {
+    this.db.delete(schema.authCodes).where(lte(schema.authCodes.expiresAt, Date.now())).run();
+    this.db
+      .insert(schema.authCodes)
+      .values({
+        codeHash: input.codeHash,
+        clientId: input.clientId,
+        appId: input.appId,
+        orgId: input.orgId,
+        resource: input.resource,
+        redirectUri: input.redirectUri,
+        scope: input.scope,
+        nonce: input.nonce,
+        codeChallenge: input.codeChallenge,
+        authTime: input.authTime,
+        shareName: input.shareName ? 1 : 0,
+        expiresAt: input.expiresAt,
+        consumedAt: null,
+      })
+      .run();
+  }
+
+  /** The code, consumed or not, expired or not: the caller tells the client which. */
+  async getAuthCode(codeHash: string): Promise<AuthCodeRecord | null> {
+    const row = this.db
+      .select()
+      .from(schema.authCodes)
+      .where(eq(schema.authCodes.codeHash, codeHash))
+      .limit(1)
+      .get();
+    return row ? toAuthCodeRecord(row) : null;
+  }
+
+  /** Uses up the code; false when it is unknown, expired or already used. */
+  async consumeAuthCode(codeHash: string): Promise<boolean> {
+    const now = Date.now();
+    const row = this.db
+      .select({ consumedAt: schema.authCodes.consumedAt, expiresAt: schema.authCodes.expiresAt })
+      .from(schema.authCodes)
+      .where(eq(schema.authCodes.codeHash, codeHash))
+      .limit(1)
+      .get();
+    if (!row || row.consumedAt !== null || row.expiresAt <= now) return false;
+    this.db
+      .update(schema.authCodes)
+      .set({ consumedAt: now })
+      .where(eq(schema.authCodes.codeHash, codeHash))
+      .run();
+    return true;
+  }
+
+  // --- Refresh Tokens ---
 
   /**
    * Stores a refresh token unless its family was revoked (by sign-out, `/oauth/revoke` or reuse

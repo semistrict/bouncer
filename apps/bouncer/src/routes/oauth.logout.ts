@@ -27,7 +27,7 @@ async function handleLogout(request: Request): Promise<Response> {
   const corsHeaders = buildLogoutCorsHeaders(request);
 
   try {
-    await enforceIpRateLimit(request, "oauth-logout", RATE_LIMITS.oauthLogoutIp);
+    await enforceIpRateLimit(request, RATE_LIMITS.oauthLogoutIp);
 
     const issuer = getIssuer(request);
     const params = await parseLogoutRequestParams(request);

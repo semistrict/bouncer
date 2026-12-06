@@ -1,31 +1,49 @@
-export const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
-export const REGISTRATION_WINDOW_MS = 60 * 60 * 1000; // 1 hour
+/** A Workers Rate Limiting binding on `Env` (wrangler.jsonc `ratelimits`). */
+export type RateLimitBinding = {
+  [K in keyof Env]: Env[K] extends RateLimit ? K : never;
+}[keyof Env];
 
+/**
+ * The window of every limit (the binding counts per 10 or 60 seconds only). Budgets live in
+ * wrangler.jsonc next to their bindings: browser-originated limits are per client IP and sized
+ * for many users behind one NAT; server-to-server limits (token, userinfo, management API) are
+ * wide per IP because app backends share Cloudflare's egress IPs, and are bounded per app.
+ */
+export const RATE_LIMIT_PERIOD_SEC = 60;
+
+/**
+ * Every rate limit, by the binding that counts it. Bindings are approximate: each Cloudflare
+ * location counts on its own and shares counts with others eventually, so a client spread over
+ * locations, or racing one, can exceed a budget. They bound abuse cheaply; nothing relies on
+ * them being exact.
+ */
 export const RATE_LIMITS = {
-  // Per-IP limits (15-minute windows)
-  magicSendIp: { max: 30, windowMs: RATE_LIMIT_WINDOW_MS },
-  magicSendEmail: { max: 8, windowMs: RATE_LIMIT_WINDOW_MS },
-  magicVerifyIp: { max: 40, windowMs: RATE_LIMIT_WINDOW_MS },
-  transferCreateIp: { max: 30, windowMs: RATE_LIMIT_WINDOW_MS },
-  transferActionIp: { max: 60, windowMs: RATE_LIMIT_WINDOW_MS },
-  oauthAuthorizeIp: { max: 120, windowMs: RATE_LIMIT_WINDOW_MS },
-  oauthTokenIp: { max: 180, windowMs: RATE_LIMIT_WINDOW_MS },
-  oauthDeviceIp: { max: 60, windowMs: RATE_LIMIT_WINDOW_MS },
-  oauthUserInfoIp: { max: 300, windowMs: RATE_LIMIT_WINDOW_MS },
-  managementApiIp: { max: 3000, windowMs: RATE_LIMIT_WINDOW_MS },
-  oauthRevokeIp: { max: 120, windowMs: RATE_LIMIT_WINDOW_MS },
+  // Per client IP
+  magicSendIp: "RL_MAGIC_SEND_IP",
+  magicVerifyIp: "RL_MAGIC_VERIFY_IP",
+  transferCreateIp: "RL_TRANSFER_CREATE_IP",
+  transferActionIp: "RL_TRANSFER_ACTION_IP",
+  oauthAuthorizeIp: "RL_OAUTH_AUTHORIZE_IP",
+  oauthTokenIp: "RL_OAUTH_TOKEN_IP",
+  oauthDeviceIp: "RL_OAUTH_DEVICE_IP",
+  oauthUserInfoIp: "RL_OAUTH_USERINFO_IP",
+  oauthRevokeIp: "RL_OAUTH_REVOKE_IP",
   // Introspection KV misses (unknown or not-yet-propagated tokens) fall through to RegistryDO
-  oauthIntrospectMissIp: { max: 600, windowMs: RATE_LIMIT_WINDOW_MS },
-  oauthLogoutIp: { max: 120, windowMs: RATE_LIMIT_WINDOW_MS },
-  oauthRegisterIp: { max: 40, windowMs: REGISTRATION_WINDOW_MS },
+  oauthIntrospectMissIp: "RL_OAUTH_INTROSPECT_MISS_IP",
+  oauthLogoutIp: "RL_OAUTH_LOGOUT_IP",
+  oauthRegisterIp: "RL_OAUTH_REGISTER_IP",
+  managementApiIp: "RL_MANAGEMENT_API_IP",
 
-  // High but bounded per-redirect-URL and per-origin limits (15-minute windows)
-  redirectUriAuthorize: { max: 600, windowMs: RATE_LIMIT_WINDOW_MS },
-  redirectUriToken: { max: 600, windowMs: RATE_LIMIT_WINDOW_MS },
-  originAuthorize: { max: 1200, windowMs: RATE_LIMIT_WINDOW_MS },
-  originToken: { max: 1200, windowMs: RATE_LIMIT_WINDOW_MS },
-  originDevice: { max: 300, windowMs: RATE_LIMIT_WINDOW_MS },
-} as const;
+  // Per email address
+  magicSendEmail: "RL_MAGIC_SEND_EMAIL",
+
+  // High but bounded, per normalized redirect URL and per client origin
+  redirectUriAuthorize: "RL_REDIRECT_URI_AUTHORIZE",
+  redirectUriToken: "RL_REDIRECT_URI_TOKEN",
+  originAuthorize: "RL_ORIGIN_AUTHORIZE",
+  originToken: "RL_ORIGIN_TOKEN",
+  originDevice: "RL_ORIGIN_DEVICE",
+} as const satisfies Record<string, RateLimitBinding>;
 
 export class RateLimitError extends Error {
   constructor(

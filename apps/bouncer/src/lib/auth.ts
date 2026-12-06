@@ -258,14 +258,12 @@ export async function startMagicLinkChallenge(params: {
 
   await enforceRateLimit({
     request: params.request,
-    key: `rl:magic:email:${email}`,
-    maxCount: RATE_LIMITS.magicSendEmail.max,
-    windowMs: RATE_LIMITS.magicSendEmail.windowMs,
+    binding: RATE_LIMITS.magicSendEmail,
+    key: email,
     message: "Too many sign-in emails sent to this address. Try again shortly.",
   });
   await enforceIpRateLimit(
     params.request,
-    "magic-send",
     RATE_LIMITS.magicSendIp,
     "Too many sign-in requests from this IP. Try again shortly.",
   );
@@ -329,7 +327,6 @@ export async function verifyMagicLinkToken(params: {
 }> {
   await enforceIpRateLimit(
     params.request,
-    "magic-verify",
     RATE_LIMITS.magicVerifyIp,
     "Too many verification attempts. Try again shortly.",
   );
@@ -387,7 +384,6 @@ export async function verifyMagicCode(params: {
 }> {
   await enforceIpRateLimit(
     params.request,
-    "magic-verify",
     RATE_LIMITS.magicVerifyIp,
     "Too many verification attempts. Try again shortly.",
   );
@@ -569,7 +565,6 @@ export async function startLoginTransfer(params: {
 }> {
   await enforceIpRateLimit(
     params.request,
-    "transfer-create",
     RATE_LIMITS.transferCreateIp,
     "Too many scan sign-in codes requested. Try again shortly.",
   );
@@ -656,7 +651,6 @@ export async function claimLoginTransfer(params: {
 }): Promise<{ valid: true } | { valid: false; error: string }> {
   await enforceIpRateLimit(
     params.request,
-    "transfer-action",
     RATE_LIMITS.transferActionIp,
     "Too many scan attempts. Try again shortly.",
   );
@@ -697,7 +691,6 @@ export async function lookupLoginTransferByToken(params: {
 > {
   await enforceIpRateLimit(
     params.request,
-    "transfer-action",
     RATE_LIMITS.transferActionIp,
     "Too many scan attempts. Try again shortly.",
   );
@@ -723,7 +716,6 @@ export async function approveLoginTransferByToken(params: {
 }): Promise<{ status: "approved" | "denied" }> {
   await enforceIpRateLimit(
     params.request,
-    "transfer-action",
     RATE_LIMITS.transferActionIp,
     "Too many scan attempts. Try again shortly.",
   );

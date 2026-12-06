@@ -44,7 +44,7 @@ export const Route = createFileRoute("/oauth/token")({
       POST: async ({ request }) => {
         let usedBasicAuth = false;
         try {
-          await enforceIpRateLimit(request, "oauth-token", RATE_LIMITS.oauthTokenIp);
+          await enforceIpRateLimit(request, RATE_LIMITS.oauthTokenIp);
 
           const body = await parseTokenBody(request);
           const clientAuth = extractClientAuth(request, body);
@@ -52,24 +52,14 @@ export const Route = createFileRoute("/oauth/token")({
           const grantType = body.grant_type;
 
           if (clientAuth.clientId) {
-            await enforceOriginRateLimit(
-              request,
-              clientAuth.clientId,
-              "token",
-              RATE_LIMITS.originToken,
-            );
+            await enforceOriginRateLimit(request, RATE_LIMITS.originToken, clientAuth.clientId);
           }
 
           if (grantType === "authorization_code") {
             if (!body.code || !body.redirect_uri) {
               throw new OAuthError("invalid_request", "Missing code or redirect_uri");
             }
-            await enforceRedirectUrlRateLimit(
-              request,
-              body.redirect_uri,
-              "token",
-              RATE_LIMITS.redirectUriToken,
-            );
+            await enforceRedirectUrlRateLimit(request, RATE_LIMITS.redirectUriToken, body.redirect_uri);
             const tokens = await exchangeAuthorizationCode({
               request,
               code: body.code,

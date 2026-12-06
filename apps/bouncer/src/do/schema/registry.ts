@@ -86,6 +86,10 @@ export const sessionIndex = sqliteTable(
   ],
 );
 
+/**
+ * LEGACY: routes refresh tokens minted before they named their UserDO themselves. Read-only;
+ * drop 30 days (the refresh token lifetime) after routed refresh tokens shipped.
+ */
 export const refreshTokenIndex = sqliteTable(
   "refresh_token_index",
   {
@@ -116,30 +120,6 @@ export const magicChallenges = sqliteTable(
     expiresAt: integer("expires_at").notNull(),
   },
   (table) => [index("idx_magic_expires").on(table.expiresAt)],
-);
-
-export const authCodes = sqliteTable(
-  "auth_codes",
-  {
-    codeHash: text("code_hash").primaryKey(),
-    clientId: text("client_id").notNull(),
-    appId: text("app_id").notNull(),
-    orgId: text("org_id"),
-    resource: text("resource"),
-    userId: text("user_id").notNull(),
-    redirectUri: text("redirect_uri").notNull(),
-    scope: text("scope").notNull(),
-    nonce: text("nonce"),
-    codeChallenge: text("code_challenge"),
-    codeChallengeMethod: text("code_challenge_method"),
-    authTime: integer("auth_time").notNull(),
-    // 1 when the user agreed, at authorization, to share their name with this app.
-    shareName: integer("share_name").notNull().default(0),
-    rememberMe: integer("remember_me").notNull().default(0),
-    expiresAt: integer("expires_at").notNull(),
-    consumedAt: integer("consumed_at"),
-  },
-  (table) => [index("idx_auth_codes_expires").on(table.expiresAt)],
 );
 
 export const accessTokens = sqliteTable(
@@ -186,12 +166,6 @@ export const deviceCodes = sqliteTable(
   },
   (table) => [index("idx_device_codes_expires").on(table.expiresAt)],
 );
-
-export const rateLimits = sqliteTable("rate_limits", {
-  key: text("key").primaryKey(),
-  count: integer("count").notNull(),
-  resetAt: integer("reset_at").notNull(),
-});
 
 export const devOutbox = sqliteTable(
   "dev_outbox",

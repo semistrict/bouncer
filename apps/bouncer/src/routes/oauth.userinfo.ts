@@ -9,7 +9,7 @@ import {
 
 async function handleUserInfo(request: Request): Promise<Response> {
   try {
-    await enforceIpRateLimit(request, "oauth-userinfo", RATE_LIMITS.oauthUserInfoIp);
+    await enforceIpRateLimit(request, RATE_LIMITS.oauthUserInfoIp);
   } catch (err) {
     if (err instanceof RateLimitError) {
       return rateLimitJsonResponse(err, CORS_HEADERS);

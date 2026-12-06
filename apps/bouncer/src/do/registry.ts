@@ -24,7 +24,6 @@ import {
   type AccessTokenClaims,
   type AccessTokenRecord,
   type AppRecord,
-  type AuthCodeRecord,
   type DevOutboxRecord,
   type DeviceCodeRecord,
   type EncryptionKeyRecord,
@@ -143,8 +142,10 @@ const EXPIRED_ACCESS_TOKEN_PRUNE_BATCH = 100;
 
 /**
  * Global RegistryDO (singleton keyed by "global").
- * Holds signing keys, global app & user directories, pending invite links,
- * token-to-UserDO routing indexes, and short-lived OAuth/magic-link records.
+ * Holds signing keys, global app & user directories, OAuth clients, access tokens, pending
+ * invite links, the session routing index, and short-lived records looked up before a user is
+ * known (magic links, device codes, login transfers). Refresh tokens and authorization codes
+ * live in their user's UserDO and name it themselves.
  */
 export class RegistryDO extends DurableObject<Env> {
   private readonly db: DrizzleSqliteDODatabase<typeof schema>;
@@ -292,48 +293,6 @@ export class RegistryDO extends DurableObject<Env> {
       .limit(1)
       .get();
     return row ? toEncryptionKeyRecord(row) : null;
-  }
-
-  // --- Rate Limits ---
-
-  async checkRateLimit(
-    key: string,
-    maxCount: number,
-    windowMs: number,
-  ): Promise<{ allowed: boolean; retryAfterSec: number }> {
-    const now = Date.now();
-    const row = this.db
-      .select()
-      .from(schema.rateLimits)
-      .where(eq(schema.rateLimits.key, key))
-      .limit(1)
-      .get();
-
-    if (!row || row.resetAt <= now) {
-      this.db
-        .insert(schema.rateLimits)
-        .values({ key, count: 1, resetAt: now + windowMs })
-        .onConflictDoUpdate({
-          target: schema.rateLimits.key,
-          set: { count: 1, resetAt: now + windowMs },
-        })
-        .run();
-      return { allowed: true, retryAfterSec: 0 };
-    }
-
-    if (row.count >= maxCount) {
-      return {
-        allowed: false,
-        retryAfterSec: Math.max(1, Math.ceil((row.resetAt - now) / 1000)),
-      };
-    }
-
-    this.db
-      .update(schema.rateLimits)
-      .set({ count: row.count + 1 })
-      .where(eq(schema.rateLimits.key, key))
-      .run();
-    return { allowed: true, retryAfterSec: 0 };
   }
 
   // --- Users Directory (routes to per-user UserDO via Workers RPC) ---
@@ -776,28 +735,14 @@ export class RegistryDO extends DurableObject<Env> {
     }));
   }
 
-  // --- Refresh Token Routing Index (routes tokenHash -> UserDO) ---
+  // --- Refresh Token Routing Index (LEGACY) ---
 
-  async registerRefreshTokenIndex(input: {
-    tokenHash: string;
-    userId: string;
-    clientId: string;
-    appId: string;
-    expiresAt: number;
-  }): Promise<void> {
-    this.db
-      .insert(schema.refreshTokenIndex)
-      .values({
-        tokenHash: input.tokenHash,
-        userId: input.userId,
-        clientId: input.clientId,
-        appId: input.appId,
-        expiresAt: input.expiresAt,
-        revokedAt: null,
-      })
-      .run();
-  }
-
+  /**
+   * The owner of a refresh token minted before tokens named their UserDO themselves
+   * (lib/routed-token-core.ts). Nothing writes this index any more: delete it, and its table,
+   * once the last such token has expired, 30 days (REFRESH_TOKEN_TTL_MS) after routed refresh
+   * tokens shipped.
+   */
   async lookupRefreshTokenUser(tokenHash: string): Promise<string | null> {
     const row = this.db
       .select({ userId: schema.refreshTokenIndex.userId })
@@ -806,19 +751,6 @@ export class RegistryDO extends DurableObject<Env> {
       .limit(1)
       .get();
     return row?.userId ?? null;
-  }
-
-  async markRefreshTokenRevoked(tokenHash: string): Promise<void> {
-    this.db
-      .update(schema.refreshTokenIndex)
-      .set({ revokedAt: Date.now() })
-      .where(
-        and(
-          eq(schema.refreshTokenIndex.tokenHash, tokenHash),
-          isNull(schema.refreshTokenIndex.revokedAt),
-        ),
-      )
-      .run();
   }
 
   // --- Magic Challenges ---
@@ -909,66 +841,6 @@ export class RegistryDO extends DurableObject<Env> {
         ...(input.verifiedUserId ? { verifiedUserId: input.verifiedUserId } : {}),
       })
       .where(eq(schema.magicChallenges.id, input.id))
-      .run();
-    return true;
-  }
-
-  // --- Authorization Codes ---
-
-  async createAuthCode(input: AuthCodeRecord): Promise<void> {
-    this.db
-      .insert(schema.authCodes)
-      .values({
-        codeHash: input.codeHash,
-        clientId: input.clientId,
-        appId: input.appId,
-        orgId: input.orgId ?? null,
-        resource: input.resource ?? null,
-        userId: input.userId,
-        redirectUri: input.redirectUri,
-        scope: input.scope,
-        nonce: input.nonce,
-        codeChallenge: input.codeChallenge,
-        codeChallengeMethod: input.codeChallengeMethod,
-        authTime: input.authTime,
-        shareName: input.shareName ? 1 : 0,
-        rememberMe: input.rememberMe ? 1 : 0,
-        expiresAt: input.expiresAt,
-        consumedAt: null,
-      })
-      .run();
-  }
-
-  async getAuthCode(codeHash: string): Promise<AuthCodeRecord | null> {
-    const row = this.db
-      .select()
-      .from(schema.authCodes)
-      .where(eq(schema.authCodes.codeHash, codeHash))
-      .limit(1)
-      .get();
-    if (!row) return null;
-    return {
-      ...row,
-      orgId: row.orgId ?? null,
-      resource: row.resource ?? null,
-      shareName: row.shareName === 1,
-      rememberMe: row.rememberMe === 1,
-    };
-  }
-
-  async consumeAuthCode(codeHash: string): Promise<boolean> {
-    const existing = this.db
-      .select({ consumedAt: schema.authCodes.consumedAt })
-      .from(schema.authCodes)
-      .where(eq(schema.authCodes.codeHash, codeHash))
-      .limit(1)
-      .get();
-    if (!existing || existing.consumedAt !== null) return false;
-
-    this.db
-      .update(schema.authCodes)
-      .set({ consumedAt: Date.now() })
-      .where(eq(schema.authCodes.codeHash, codeHash))
       .run();
     return true;
   }

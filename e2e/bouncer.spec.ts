@@ -15,9 +15,12 @@ import {
 } from "../packages/client/src";
 import {
   BASE,
+  RATE_LIMIT_BUDGETS,
   SUPERADMIN,
   clearOutbox,
+  expectRateLimited,
   openConsoleApp,
+  rateLimited,
   readScanQr,
   signInWithMagicLink,
   waitForEmail,
@@ -350,7 +353,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       const memberAuth = await signInToApp(memberPage, app);
       expect(memberAuth.user.role).toBe("member");
       expect(memberAuth.user.isAdmin).toBe(false);
-      expect(memberAuth.refreshToken).toMatch(/^[A-Za-z0-9_-]{48}$/);
+      expect(memberAuth.refreshToken).toMatch(/^brt_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/);
 
       // 6) Refresh token rotation with a short overlap: a concurrent request presenting the
       // same (just rotated) token still gets its own fresh pair instead of signing the user out.
@@ -360,7 +363,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       ]);
       expect(rotated.user.sub).toBe(memberAuth.user.sub);
       expect(concurrent.user.sub).toBe(memberAuth.user.sub);
-      expect(rotated.refreshToken).toMatch(/^[A-Za-z0-9_-]{48}$/);
+      expect(rotated.refreshToken).toMatch(/^brt_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/);
       expect(new Set([memberAuth.refreshToken, rotated.refreshToken, concurrent.refreshToken]).size).toBe(3);
 
       // 7) Admin denies member -> future refresh MUST fail immediately with access_denied
@@ -418,7 +421,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     expect(loopAuth.user.sub).toMatch(/^usr_/);
     expect(loopAuth.claims.aud).toBe(app.origin);
     expect(loopAuth.claims.client_auth).toBe("none");
-    expect(loopAuth.refreshToken).toMatch(/^[A-Za-z0-9_-]{48}$/);
+    expect(loopAuth.refreshToken).toMatch(/^brt_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/);
 
     // A public refresh token rotates without a client assertion
     const loopRefreshed = await cli.refresh({ refreshToken: loopAuth.refreshToken! });
@@ -444,7 +447,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
 
     const deviceAuth = await pollPromise;
     expect(deviceAuth.user.sub).toBe(loopAuth.user.sub);
-    expect(deviceAuth.refreshToken).toMatch(/^[A-Za-z0-9_-]{48}$/);
+    expect(deviceAuth.refreshToken).toMatch(/^brt_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/);
     expect(deviceAuth.claims.aud).toBe(app.origin);
     expect(deviceAuth.claims.client_auth).toBe("none");
 
@@ -669,69 +672,21 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     }
   });
 
-  test("10. Rate limiting by IP address, normalized redirect_uri, and the management API bucket returns 429 with Retry-After", async ({
+  test("10. Rate limiting by normalized redirect_uri returns 429 with Retry-After", async ({
     request,
   }) => {
     const ts = Date.now();
     const redirectBase = `https://rl-${ts}.example.com/auth/callback`;
     const ipOctet = Math.floor(Math.random() * 200) + 10;
-    const limited = (ip: string) => ({
-      "cf-connecting-ip": ip,
-      "x-bouncer-enforce-ratelimit": "1",
-      "x-bouncer-test-limit": "3",
-    });
 
-    // 10a. Per-redirect_uri limit: vary IP & query params so ONLY redirect_uri bucket triggers 429
-    for (let i = 0; i < 3; i++) {
-      const res = await request.get(
-        `${BASE}/oauth/authorize?client_id=https://rl-${ts}.example.com&redirect_uri=${encodeURIComponent(`${redirectBase}?attempt=${i}`)}`,
-        { maxRedirects: 0, headers: limited(`198.51.${ipOctet}.${i + 1}`) },
-      );
-      expect(res.status()).toBe(302);
-    }
-    const blockedRedir = await request.get(
-      `${BASE}/oauth/authorize?client_id=https://rl-${ts}.example.com&redirect_uri=${encodeURIComponent(`${redirectBase}?attempt=4`)}`,
-      { maxRedirects: 0, headers: limited(`198.51.${ipOctet}.99`) },
+    // Per-redirect_uri limit: vary IP, client and query params so ONLY the redirect_uri bucket
+    // (normalized: no query string) can refuse. The other bindings are pinned by unit tests.
+    await expectRateLimited(RATE_LIMIT_BUDGETS.redirectUriAuthorize, 302, (i) =>
+      request.get(
+        `${BASE}/oauth/authorize?client_id=https://rl-${ts}-${i}.example.com&redirect_uri=${encodeURIComponent(`${redirectBase}?attempt=${i}`)}`,
+        { maxRedirects: 0, headers: rateLimited(`198.51.${ipOctet}.${i + 1}`) },
+      ),
     );
-    expect(blockedRedir.status()).toBe(429);
-    expect(Number(blockedRedir.headers()["retry-after"])).toBeGreaterThan(0);
-    const redirBody = (await blockedRedir.json()) as { error: string };
-    expect(redirBody.error).toBe("rate_limit_exceeded");
-
-    // 10b. Per-IP limit on /oauth/token across distinct clients
-    const sharedIp = `203.0.${ipOctet}.${(ts % 200) + 10}`;
-    for (let i = 0; i < 3; i++) {
-      const res = await request.post(`${BASE}/oauth/token`, {
-        headers: limited(sharedIp),
-        form: {
-          grant_type: "refresh_token",
-          refresh_token: `invalid_${i}`,
-          client_id: `https://ip-${ts}-${i}.example.com`,
-        },
-      });
-      expect(res.status()).toBe(400);
-    }
-    const blockedIp = await request.post(`${BASE}/oauth/token`, {
-      headers: limited(sharedIp),
-      form: {
-        grant_type: "refresh_token",
-        refresh_token: "invalid_blocked",
-        client_id: `https://ip-${ts}-99.example.com`,
-      },
-    });
-    expect(blockedIp.status()).toBe(429);
-    expect(Number(blockedIp.headers()["retry-after"])).toBeGreaterThan(0);
-
-    // 10c. The management API has its own per-IP bucket, counted before authentication
-    const apiIp = `192.0.${ipOctet}.${(ts % 200) + 10}`;
-    for (let i = 0; i < 3; i++) {
-      const res = await request.get(`${BASE}/api/v1/orgs`, { headers: limited(apiIp) });
-      expect(res.status()).toBe(401);
-    }
-    const blockedApi = await request.get(`${BASE}/api/v1/orgs`, { headers: limited(apiIp) });
-    expect(blockedApi.status()).toBe(429);
-    expect(Number(blockedApi.headers()["retry-after"])).toBeGreaterThan(0);
-    expect(((await blockedApi.json()) as { error: string }).error).toBe("rate_limit_exceeded");
   });
 
   test("11. Organizations, RBAC, custom org-* roles, invitations, JIT domain auto-join, org picker, and refresh org switching (management API acting for users)", async ({
@@ -1049,7 +1004,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       expect(queuedAuth.user.sub).toMatch(/^usr_/);
       expect(queuedAuth.user.waitlisted).toBe(true);
       expect(queuedAuth.claims.waitlisted).toBe(true);
-      expect(queuedAuth.refreshToken).toMatch(/^[A-Za-z0-9_-]{48}$/);
+      expect(queuedAuth.refreshToken).toMatch(/^brt_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/);
 
       // /oauth/userinfo reflects waitlisted: true, and the management API refuses to act for them
       const queuedInfo = await appModeApp.client.getUserInfo(queuedAuth.accessToken);
@@ -1177,7 +1132,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     // 5) Failed attempts did not consume the code: the app's own exchange succeeds
     const auth = await app.client.exchangeCode({ code, codeVerifier });
     expect(auth.claims.aud).toBe(app.origin);
-    expect(auth.refreshToken).toMatch(/^[A-Za-z0-9_-]{48}$/);
+    expect(auth.refreshToken).toMatch(/^brt_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/);
 
     // 6) A confidentially issued refresh token needs the assertion too, and an
     //    unauthenticated attempt does not burn it
@@ -1595,7 +1550,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
 
     // 1) Sign in with Remember Me and obtain id_token + access_token + refresh_token
     const auth1 = await signInAndAuthorize();
-    expect(auth1.refreshToken).toMatch(/^[A-Za-z0-9_-]{48}$/);
+    expect(auth1.refreshToken).toMatch(/^brt_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/);
     expect((await sessionCookie())?.value).toMatch(/.{20,}/);
 
     // 2) Open-redirect protections MUST reject mismatched or unauthenticated external redirects
@@ -1857,7 +1812,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     expect(mcpTokenRes.status).toBe(200);
     const mcpTokens = mcpTokenRes.body as unknown as TokenResponse;
     expect(mcpTokens.token_type).toBe("Bearer");
-    expect(mcpTokens.refresh_token).toMatch(/^[A-Za-z0-9_-]{48}$/);
+    expect(mcpTokens.refresh_token).toMatch(/^brt_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/);
     // The claims belong to the resource's tenant, not the client's: no ID token addressed to the
     // client may carry them (the access token is for the resource).
     expect(mcpTokens).not.toHaveProperty("id_token");
@@ -2616,22 +2571,18 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     expect((await apiGet(request, "/oauth/userinfo", mcpAppToken)).status).toBe(401);
 
     // 4. KV serves known tokens without touching RegistryDO; only cache misses are rate limited.
-    //    With a limit of 1 per IP, repeated hits all pass while a second miss is refused.
-    const limited = {
-      "cf-connecting-ip": `203.0.113.${(uniq % 200) + 10}`,
-      "x-bouncer-enforce-ratelimit": "1",
-      "x-bouncer-test-limit": "1",
-    };
+    //    Misses spend the per-IP budget until they are refused; hits still pass after that.
+    const limited = rateLimited(`203.0.113.${(uniq % 200) + 10}`);
+    await expectRateLimited(RATE_LIMIT_BUDGETS.oauthIntrospectMissIp, 200, (i) =>
+      request.post(`${BASE}/oauth/introspect`, {
+        headers: { ...limited, Authorization: `Bearer ${mcpAppToken}` },
+        form: { token: `bat_miss${uniq}${i}`, resource: mcpApp.origin },
+      }),
+    );
     for (let i = 0; i < 3; i++) {
       const hit = await introspect({ token: web.accessToken, resource: mcpApp.origin }, mcpAppToken, limited);
       expect([hit.status, hit.body.active]).toEqual([200, true]);
     }
-    const missStatuses: number[] = [];
-    for (let i = 0; i < 2; i++) {
-      const miss = await introspect({ token: `bat_miss${uniq}${i}`, resource: mcpApp.origin }, mcpAppToken, limited);
-      missStatuses.push(miss.status);
-    }
-    expect(missStatuses).toEqual([200, 429]);
 
     // 5. Agent tokens are opaque too, and introspect for the app's resource
     const agent = await mcpApp.client.createClient({

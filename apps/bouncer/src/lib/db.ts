@@ -69,17 +69,6 @@ export function isSuperadminEmail(email: string | null | undefined): boolean {
   return email.trim().toLowerCase() === getSuperadminEmail();
 }
 
-export async function checkRateLimit(
-  key: string,
-  maxCount: number,
-  windowMs: number,
-): Promise<{ allowed: boolean; retryAfterSec: number }> {
-  if (isDevMode()) {
-    return { allowed: true, retryAfterSec: 0 };
-  }
-  return getRegistryStub().checkRateLimit(key, maxCount, windowMs);
-}
-
 export async function ensureSuperadminUser(): Promise<{ id: string; email: string }> {
   const superadminEmail = getSuperadminEmail();
   const profile = await getRegistryStub().upsertUserByEmail(superadminEmail, {

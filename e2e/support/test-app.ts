@@ -300,7 +300,7 @@ export async function authorizeInBrowser(
   const callback = received[before];
   expect(callback.searchParams.get("state")).toBe(authReq.state);
   const code = callback.searchParams.get("code");
-  expect(code).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  expect(code).toMatch(/^bac_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/);
   return {
     code: code!,
     codeVerifier: authReq.codeVerifier,

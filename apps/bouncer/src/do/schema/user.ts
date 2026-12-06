@@ -83,3 +83,29 @@ export const refreshTokens = sqliteTable(
     index("idx_user_refresh_family").on(table.familyId),
   ],
 );
+
+/**
+ * Authorization codes. A code names this UserDO itself (lib/routed-token-core.ts), so redeeming
+ * it touches no global object. Rows outlive consumption until they expire, so a replay is told
+ * apart from an unknown code.
+ */
+export const authCodes = sqliteTable(
+  "auth_codes",
+  {
+    codeHash: text("code_hash").primaryKey(),
+    clientId: text("client_id").notNull(),
+    appId: text("app_id").notNull(),
+    orgId: text("org_id"),
+    resource: text("resource"),
+    redirectUri: text("redirect_uri").notNull(),
+    scope: text("scope").notNull(),
+    nonce: text("nonce"),
+    codeChallenge: text("code_challenge").notNull(),
+    authTime: integer("auth_time").notNull(),
+    // 1 when the user agreed, at authorization, to share their name with this app.
+    shareName: integer("share_name").notNull().default(0),
+    expiresAt: integer("expires_at").notNull(),
+    consumedAt: integer("consumed_at"),
+  },
+  (table) => [index("idx_user_auth_codes_expires").on(table.expiresAt)],
+);

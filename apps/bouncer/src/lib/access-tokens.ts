@@ -158,7 +158,7 @@ export async function introspectAccessToken(params: {
   if (cached) {
     found = cached.active ? cached : null;
   } else {
-    await enforceIpRateLimit(params.request, "oauth-introspect-miss", RATE_LIMITS.oauthIntrospectMissIp);
+    await enforceIpRateLimit(params.request, RATE_LIMITS.oauthIntrospectMissIp);
     found = await loadFromRegistry(tokenHash);
   }
 

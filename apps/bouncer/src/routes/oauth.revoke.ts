@@ -13,7 +13,7 @@ export const Route = createFileRoute("/oauth/revoke")({
       OPTIONS: async () => new Response(null, { status: 204, headers: CORS_HEADERS }),
       POST: async ({ request }) => {
         try {
-          await enforceIpRateLimit(request, "oauth-revoke", RATE_LIMITS.oauthRevokeIp);
+          await enforceIpRateLimit(request, RATE_LIMITS.oauthRevokeIp);
         } catch (err) {
           if (err instanceof RateLimitError) {
             return rateLimitJsonResponse(err, CORS_HEADERS);

@@ -1,111 +1,90 @@
-import { getRegistryStub, isDevMode } from "./db";
+import { getEnv, isDevMode } from "./db";
 import {
   RATE_LIMITS,
-  RATE_LIMIT_WINDOW_MS,
+  RATE_LIMIT_PERIOD_SEC,
+  type RateLimitBinding,
   RateLimitError,
   getClientIp,
   normalizeRedirectUrlKey,
   rateLimitJsonResponse,
 } from "./rate-limit-core";
 
-export {
-  RATE_LIMITS,
-  RATE_LIMIT_WINDOW_MS,
-  RateLimitError,
-  getClientIp,
-  normalizeRedirectUrlKey,
-  rateLimitJsonResponse,
-};
+export { RATE_LIMITS, RateLimitError, getClientIp, normalizeRedirectUrlKey, rateLimitJsonResponse };
 
-function shouldEnforceInDev(request?: Request): boolean {
+/** In development, limits apply only to requests that ask for them (the e2e rate-limit tests). */
+function shouldEnforce(request?: Request): boolean {
   if (!isDevMode()) return true;
   return request?.headers.get("x-bouncer-enforce-ratelimit") === "1";
 }
 
-function getTestLimitOverride(request?: Request): number | null {
-  if (!isDevMode() || !request) return null;
-  const raw = request.headers.get("x-bouncer-test-limit");
-  if (!raw) return null;
-  const parsed = Number.parseInt(raw, 10);
-  return Number.isFinite(parsed) && parsed > 0 && parsed <= 100 ? parsed : null;
-}
-
+/**
+ * Counts one request against `binding` for `key`; throws {@link RateLimitError} once the budget
+ * is spent. The binding does not say when its window resets, so Retry-After is a whole period.
+ */
 export async function enforceRateLimit(params: {
   request?: Request;
+  binding: RateLimitBinding;
   key: string;
-  maxCount: number;
-  windowMs: number;
   message?: string;
-  allowTestOverride?: boolean;
 }): Promise<void> {
-  if (!shouldEnforceInDev(params.request)) {
-    return;
-  }
-  const effectiveMax =
-    params.allowTestOverride === false
-      ? params.maxCount
-      : (getTestLimitOverride(params.request) ?? params.maxCount);
-  const result = await getRegistryStub().checkRateLimit(
-    params.key,
-    effectiveMax,
-    params.windowMs,
-  );
-  if (!result.allowed) {
+  if (!shouldEnforce(params.request)) return;
+  const { success } = await getEnv()[params.binding].limit({ key: params.key });
+  if (!success) {
     throw new RateLimitError(
-      result.retryAfterSec,
-      params.message ?? `Too many requests. Try again in ${result.retryAfterSec}s.`,
+      RATE_LIMIT_PERIOD_SEC,
+      params.message ?? `Too many requests. Try again in ${RATE_LIMIT_PERIOD_SEC}s.`,
     );
   }
 }
 
 export async function enforceIpRateLimit(
   request: Request | undefined,
-  bucket: string,
-  limit: { max: number; windowMs: number },
+  binding: RateLimitBinding,
   message?: string,
-  allowTestOverride = true,
 ): Promise<void> {
-  const ip = getClientIp(request);
-  await enforceRateLimit({
-    request,
-    key: `rl:ip:${bucket}:${ip}`,
-    maxCount: limit.max,
-    windowMs: limit.windowMs,
-    message,
-    allowTestOverride,
-  });
+  await enforceRateLimit({ request, binding, key: getClientIp(request), message });
 }
 
 export async function enforceRedirectUrlRateLimit(
   request: Request | undefined,
+  binding: RateLimitBinding,
   redirectUri: string,
-  bucket: string,
-  limit: { max: number; windowMs: number },
 ): Promise<void> {
   const normalized = normalizeRedirectUrlKey(redirectUri);
   if (!normalized) return;
   await enforceRateLimit({
     request,
-    key: `rl:redir:${bucket}:${normalized}`,
-    maxCount: limit.max,
-    windowMs: limit.windowMs,
-    message: `Too many requests for this redirect URL. Try again shortly.`,
+    binding,
+    key: normalized,
+    message: "Too many requests for this redirect URL. Try again shortly.",
   });
 }
 
 export async function enforceOriginRateLimit(
   request: Request | undefined,
+  binding: RateLimitBinding,
   origin: string,
-  bucket: string,
-  limit: { max: number; windowMs: number },
 ): Promise<void> {
   const clean = origin.trim().toLowerCase().slice(0, 160);
   if (!clean) return;
   await enforceRateLimit({
     request,
-    key: `rl:origin:${bucket}:${clean}`,
-    maxCount: limit.max,
-    windowMs: limit.windowMs,
-    message: `Too many requests for this app origin. Try again shortly.`,
+    binding,
+    key: clean,
+    message: "Too many requests for this app origin. Try again shortly.",
   });
+}
+
+/** The limits of an authorization request: per IP, per redirect URL and per client origin. */
+export async function enforceAuthorizeRateLimits(
+  request: Request,
+  params: { clientId: string | null; redirectUri: string | null },
+): Promise<void> {
+  await enforceIpRateLimit(request, RATE_LIMITS.oauthAuthorizeIp);
+  if (params.redirectUri) {
+    await enforceRedirectUrlRateLimit(request, RATE_LIMITS.redirectUriAuthorize, params.redirectUri);
+  }
+  if (params.clientId) {
+    await enforceOriginRateLimit(request, RATE_LIMITS.originAuthorize, params.clientId);
+  }
 }

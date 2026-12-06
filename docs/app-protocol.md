@@ -191,7 +191,14 @@ without a resource are always opaque. Either kind carries the same claims, fixed
 Bouncer's superadmin) or `"member"`, and never depends on `org_id`. `role`/`roles`/`permissions` are the org
 role whenever `org_id` is present, so anyone who creates an organization is `role: "admin"` in
 it. Decide app-wide admin rights from `app_role` only; the SDKs' `isAdmin` does. `at+jwt` access
-tokens and `/oauth/userinfo` carry `app_role` too. There are no `config_id`, `policy_hash` or `admin_hash`
+tokens and `/oauth/userinfo` carry `app_role` too.
+
+Refresh tokens are `brt_` + a sealed segment + `.` + 43 base64url characters, and authorization
+codes are `bac_` + a sealed segment + `.` + 43 characters. Treat both as opaque: their length and
+inner format may change.
+
+Rate limits are counted per 60-second window; a `429 rate_limit_exceeded` response carries
+`Retry-After: 60`. There are no `config_id`, `policy_hash` or `admin_hash`
 claims: the policy now reaches Bouncer only from the app's own origin, so there is nothing for
 the app to re-check.
 

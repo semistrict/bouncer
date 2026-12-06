@@ -121,7 +121,7 @@ export function maskEmailHint(email: string): string {
  * by `Bouncer-Act-Sub: <pairwise sub>`.
  */
 export async function authenticateApiRequest(request: Request): Promise<ApiAuthContext> {
-  await enforceIpRateLimit(request, "management-api", RATE_LIMITS.managementApiIp);
+  await enforceIpRateLimit(request, RATE_LIMITS.managementApiIp);
 
   const rawToken = readBearerToken(request);
   if (!rawToken) {

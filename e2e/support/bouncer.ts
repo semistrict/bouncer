@@ -1,4 +1,4 @@
-import { type APIRequestContext, type Page, expect } from "@playwright/test";
+import { type APIRequestContext, type APIResponse, type Page, expect } from "@playwright/test";
 import jsQR from "jsqr";
 import { PNG } from "pngjs";
 import { BASE } from "../base-url";
@@ -43,6 +43,43 @@ export async function waitForEmail(
     )
     .toBe(true);
   return found!;
+}
+
+/** Rate limit budgets per 60 s window, as declared in apps/bouncer/wrangler.jsonc. */
+export const RATE_LIMIT_BUDGETS = {
+  oauthIntrospectMissIp: 120,
+  redirectUriAuthorize: 120,
+} as const;
+
+/** Rate limit headers for a request from `ip`, which the dev server limits only when asked. */
+export function rateLimited(ip: string): Record<string, string> {
+  return { "cf-connecting-ip": ip, "x-bouncer-enforce-ratelimit": "1" };
+}
+
+/**
+ * Sends `2 × budget + 1` requests to one rate limit bucket (`send(i)` for the i-th), and expects
+ * the first `budget` to get `allowedStatus` and a later one a 429 with Retry-After and
+ * `rate_limit_exceeded`.
+ *
+ * Rate limit windows are fixed 60 s spans of the wall clock, and a burst may cross one boundary.
+ * Either way the first `budget` requests pass, and of the next `budget + 1` at least one is
+ * refused: the window holding more of the burst holds more than `budget` of it.
+ */
+export async function expectRateLimited(
+  budget: number,
+  allowedStatus: number,
+  send: (i: number) => Promise<APIResponse>,
+): Promise<void> {
+  const responses: APIResponse[] = [];
+  for (let i = 0; i < 2 * budget + 1; i++) responses.push(await send(i));
+  const statuses = responses.map((r) => r.status());
+
+  expect(statuses.slice(0, budget)).toEqual(Array(budget).fill(allowedStatus));
+  expect(statuses.slice(budget)).toContain(429);
+  expect(new Set(statuses)).toEqual(new Set([allowedStatus, 429]));
+  const refused = responses[statuses.indexOf(429)];
+  expect(refused.headers()["retry-after"]).toBe("60");
+  expect(((await refused.json()) as { error: string }).error).toBe("rate_limit_exceeded");
 }
 
 export async function clearOutbox(request: APIRequestContext): Promise<void> {

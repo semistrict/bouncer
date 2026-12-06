@@ -23,13 +23,7 @@ import {
   verifyMagicLinkToken,
 } from "./auth";
 import { isLoginTransferToken } from "./login-transfer-core";
-import {
-  RATE_LIMITS,
-  RateLimitError,
-  enforceIpRateLimit,
-  enforceOriginRateLimit,
-  enforceRedirectUrlRateLimit,
-} from "./rate-limit";
+import { RateLimitError, enforceAuthorizeRateLimits } from "./rate-limit";
 import {
   BOUNCER_SELF_APP_ID,
   ensureBouncerSelfApp,
@@ -513,23 +507,7 @@ export const getAuthorizeContextFn = createServerFn({ method: "POST" })
     let effectiveScope: string;
     let effectiveRequestedOrgId: string | null;
     try {
-      await enforceIpRateLimit(request, "oauth-authorize", RATE_LIMITS.oauthAuthorizeIp);
-      if (params.redirectUri) {
-        await enforceRedirectUrlRateLimit(
-          request,
-          params.redirectUri,
-          "authorize",
-          RATE_LIMITS.redirectUriAuthorize,
-        );
-      }
-      if (params.clientId) {
-        await enforceOriginRateLimit(
-          request,
-          params.clientId,
-          "authorize",
-          RATE_LIMITS.originAuthorize,
-        );
-      }
+      await enforceAuthorizeRateLimits(request, params);
       client = await resolveOidcClient(params.clientId, params.redirectUri, params.resource);
       const validated = validateAuthorizeRequest(params, client);
       effectiveScope = validated.effectiveScope;
@@ -679,23 +657,7 @@ export const approveAuthorizeFn = createServerFn({ method: "POST" })
     }
 
     const params = toOidcAuthorizeRequest(data);
-    await enforceIpRateLimit(request, "oauth-authorize", RATE_LIMITS.oauthAuthorizeIp);
-    if (params.redirectUri) {
-      await enforceRedirectUrlRateLimit(
-        request,
-        params.redirectUri,
-        "authorize",
-        RATE_LIMITS.redirectUriAuthorize,
-      );
-    }
-    if (params.clientId) {
-      await enforceOriginRateLimit(
-        request,
-        params.clientId,
-        "authorize",
-        RATE_LIMITS.originAuthorize,
-      );
-    }
+    await enforceAuthorizeRateLimits(request, params);
     const client = await resolveOidcClient(params.clientId, params.redirectUri, params.resource);
     const { effectiveScope } = validateAuthorizeRequest(params, client);
     const { policy } = client;
@@ -763,9 +725,7 @@ export const approveAuthorizeFn = createServerFn({ method: "POST" })
       scope: effectiveScope,
       nonce: params.nonce,
       codeChallenge: params.codeChallenge!,
-      codeChallengeMethod: params.codeChallengeMethod!,
       authTimeSec: Math.floor(current.session.createdAt / 1000),
-      rememberMe: current.session.rememberMe,
       shareName,
     });
 

@@ -52,6 +52,7 @@ import { grantManifestRequirement, mayIssueIdToken, resolveRequestedOrg } from "
 import { OAuthError } from "./oauth-error";
 import { resolveOrgClaimsForToken } from "./orgs";
 import { resolvePermissionsForRoles } from "./policy";
+import { isRoutedToken, mintUserToken, userOfToken } from "./routed-token";
 
 export { OAuthError, resolveRequestedOrg };
 
@@ -573,35 +574,28 @@ export async function issueAuthorizationCode(params: {
   redirectUri: string;
   scope: string;
   nonce: string | null;
+  /** The PKCE S256 challenge (validateAuthorizeRequest requires S256). */
   codeChallenge: string;
-  codeChallengeMethod: string;
   authTimeSec: number;
-  rememberMe: boolean;
   /** The user agreed to share their name (`consentedName` in lib/consent.ts). */
   shareName: boolean;
 }): Promise<string> {
-  const rawCode = randomToken(32);
-  const codeHash = await sha256Base64Url(rawCode);
-
-  await getRegistryStub().createAuthCode({
-    codeHash,
+  // Stored in the user's UserDO, which the code names (sealed), so redemption needs no index.
+  const rawCode = await mintUserToken("code", params.user.id);
+  await getUserStub(params.user.id).createAuthCode({
+    codeHash: await sha256Base64Url(rawCode),
     clientId: params.client.clientId,
     appId: params.client.app.id,
     orgId: params.orgId ?? null,
     resource: params.client.resource,
-    userId: params.user.id,
     redirectUri: params.redirectUri,
     scope: params.scope,
     nonce: params.nonce,
     codeChallenge: params.codeChallenge,
-    codeChallengeMethod: params.codeChallengeMethod,
     authTime: params.authTimeSec,
     shareName: params.shareName,
-    rememberMe: params.rememberMe,
     expiresAt: Date.now() + AUTH_CODE_TTL_MS,
-    consumedAt: null,
   });
-
   return rawCode;
 }
 
@@ -807,13 +801,12 @@ async function mintTokens(params: {
     ...(username ? { preferred_username: username } : {}),
   };
 
-  const registry = getRegistryStub();
   const shouldIssueRefresh =
     (params.allowRefreshToken ?? true) &&
     (scopes.has("offline_access") || Boolean(normalizedResource && params.issueRefreshForResource));
   let refresh: { raw: string; hash: string; expiresAt: number } | undefined;
   if (shouldIssueRefresh) {
-    const raw = randomToken(36);
+    const raw = await mintUserToken("refresh", user.id);
     refresh = { raw, hash: await sha256Base64Url(raw), expiresAt: now + REFRESH_TOKEN_TTL_MS };
     // First, and alone: the one write that can be refused, when a sign-out or reuse detection
     // revoked the family while this rotation was minting.
@@ -851,24 +844,11 @@ async function mintTokens(params: {
       scope: params.scope,
     },
   });
-  const writes: Promise<unknown>[] = [
+  await Promise.all([
     accessToken,
     // Lets the management API resolve this sub for `Bouncer-Act-Sub`.
     getAppStub(app.id).recordSubjects([{ sub, userId: user.id }]),
-  ];
-
-  if (refresh) {
-    writes.push(
-      registry.registerRefreshTokenIndex({
-        tokenHash: refresh.hash,
-        userId: user.id,
-        clientId: params.clientId,
-        appId: app.id,
-        expiresAt: refresh.expiresAt,
-      }),
-    );
-  }
-  await Promise.all(writes);
+  ]);
 
   return {
     access_token: await accessToken,
@@ -975,11 +955,15 @@ export async function exchangeAuthorizationCode(params: {
   resource?: string | null;
   clientAuth: ExtractedClientAuth;
 }): Promise<TokenResponsePayload> {
-  const registry = getRegistryStub();
   const now = Date.now();
+  const userId = await userOfToken("code", params.code);
+  if (!userId) {
+    throw new OAuthError("invalid_grant", "Authorization code is invalid");
+  }
+  const userStub = getUserStub(userId);
   const codeHash = await sha256Base64Url(params.code);
 
-  const codeRow = await registry.getAuthCode(codeHash);
+  const codeRow = await userStub.getAuthCode(codeHash);
   if (!codeRow) {
     throw new OAuthError("invalid_grant", "Authorization code is invalid");
   }
@@ -997,7 +981,7 @@ export async function exchangeAuthorizationCode(params: {
   const nativeRedirect = Boolean(
     originInfo && isNativeRedirect(originInfo.origin, codeRow.redirectUri),
   );
-  const registered = originInfo ? null : await registry.getOAuthClient(codeRow.clientId);
+  const registered = originInfo ? null : await getRegistryStub().getOAuthClient(codeRow.clientId);
   const { assertedOrigin } = await authenticateGrantClient({
     request: params.request,
     grantClientId: codeRow.clientId,
@@ -1012,7 +996,7 @@ export async function exchangeAuthorizationCode(params: {
     await requireNativeClientsEnabled(originInfo.origin);
   }
 
-  if (!codeRow.codeChallenge || !params.codeVerifier) {
+  if (!params.codeVerifier) {
     throw new OAuthError("invalid_grant", "PKCE code_verifier is required");
   }
   if (!(await verifyPkceS256(params.codeVerifier, codeRow.codeChallenge))) {
@@ -1031,11 +1015,11 @@ export async function exchangeAuthorizationCode(params: {
     grantManifestRequirement(codeRow.clientId, app.origin, resource),
   );
 
-  if (!(await registry.consumeAuthCode(codeHash))) {
+  if (!(await userStub.consumeAuthCode(codeHash))) {
     throw new OAuthError("invalid_grant", "Authorization code has already been used");
   }
 
-  const user = await getUserStub(codeRow.userId).getProfile();
+  const user = await userStub.getProfile();
   if (!user) {
     throw new OAuthError("invalid_grant", "User not found");
   }
@@ -1069,11 +1053,9 @@ export async function exchangeRefreshToken(params: {
   clientAuth: ExtractedClientAuth;
 }): Promise<TokenResponsePayload> {
   const requestedOrg = parseOrganizationIdParam(params.organizationId);
-  const registry = getRegistryStub();
-  const now = Date.now();
   const tokenHash = await sha256Base64Url(params.refreshToken);
 
-  const userId = await registry.lookupRefreshTokenUser(tokenHash);
+  const userId = await refreshTokenOwner(params.refreshToken, tokenHash);
   if (!userId) {
     throw new OAuthError("invalid_grant", "Refresh token is invalid or expired");
   }
@@ -1099,7 +1081,7 @@ export async function exchangeRefreshToken(params: {
   // A legacy token's original authentication time is unknown: report 0 so any max_age check
   // demands a fresh sign-in instead of treating the session as recent.
   const authTime = record.authTime ?? 0;
-  const registered = recordOrigin ? null : await registry.getOAuthClient(record.clientId);
+  const registered = recordOrigin ? null : await getRegistryStub().getOAuthClient(record.clientId);
   if (registered && !registered.grantTypes.includes("refresh_token")) {
     throw new OAuthError("unauthorized_client", "Client is not authorized for refresh_token grant");
   }
@@ -1143,8 +1125,7 @@ export async function exchangeRefreshToken(params: {
     );
   }
 
-  // Rotation, with a short overlap for concurrent refreshes (lib/refresh-rotation.ts). The
-  // rotated token is not revoked, so the registry's routing index stays as it is.
+  // Rotation, with a short overlap for concurrent refreshes (lib/refresh-rotation.ts).
   const consumed = await userStub.consumeRefreshToken(tokenHash, record.clientId);
   if (!consumed.ok) {
     throw new OAuthError(consumed.error, consumed.description);
@@ -1685,19 +1666,26 @@ export async function resolveUserInfoFromAccessToken(
   };
 }
 
-export async function revokeToken(rawToken: string): Promise<void> {
-  const registry = getRegistryStub();
-  const tokenHash = await sha256Base64Url(rawToken);
-  const refreshOwner = await registry.lookupRefreshTokenUser(tokenHash);
+/**
+ * The user whose UserDO holds a refresh token: named (sealed) by the token itself, or, for a
+ * token minted before that, looked up in the registry's legacy index. Delete the fallback, with
+ * RegistryDO `lookupRefreshTokenUser` and `refresh_token_index`, 30 days (REFRESH_TOKEN_TTL_MS)
+ * after routed refresh tokens shipped.
+ */
+async function refreshTokenOwner(rawToken: string, tokenHash: string): Promise<string | null> {
+  if (isRoutedToken("refresh", rawToken)) return userOfToken("refresh", rawToken);
+  return getRegistryStub().lookupRefreshTokenUser(tokenHash);
+}
 
-  const ops: Promise<unknown>[] = [
-    revokeAccessToken(tokenHash),
-    registry.markRefreshTokenRevoked(tokenHash),
-  ];
-  if (refreshOwner) {
-    ops.push(getUserStub(refreshOwner).revokeRefreshToken(tokenHash));
-  }
-  await Promise.all(ops);
+/** RFC 7009 revocation of an access or refresh token (a refresh token's whole family). */
+export async function revokeToken(rawToken: string): Promise<void> {
+  const tokenHash = await sha256Base64Url(rawToken);
+  const refreshOwner = await refreshTokenOwner(rawToken, tokenHash);
+  await Promise.all([
+    refreshOwner ? getUserStub(refreshOwner).revokeRefreshToken(tokenHash) : null,
+    // A routed refresh token is never an access token.
+    isRoutedToken("refresh", rawToken) ? null : revokeAccessToken(tokenHash),
+  ]);
 }
 
 export function buildDiscoveryDocument(issuer: string): Record<string, unknown> {

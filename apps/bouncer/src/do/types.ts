@@ -181,22 +181,21 @@ export interface MagicChallengeRecord {
   expiresAt: number;
 }
 
+/** An authorization code, kept in its user's UserDO until it expires. */
 export interface AuthCodeRecord {
   codeHash: string;
   clientId: string;
   appId: string;
   orgId: string | null;
-  resource?: string | null;
-  userId: string;
+  resource: string | null;
   redirectUri: string;
   scope: string;
   nonce: string | null;
-  codeChallenge: string | null;
-  codeChallengeMethod: string | null;
+  /** PKCE S256 challenge (PKCE is required). */
+  codeChallenge: string;
   authTime: number;
   /** The user agreed at authorization to share their name with the app. */
   shareName: boolean;
-  rememberMe: boolean;
   expiresAt: number;
   consumedAt: number | null;
 }

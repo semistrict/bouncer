@@ -18,7 +18,7 @@ export const Route = createFileRoute("/oauth/register")({
       OPTIONS: async () => new Response(null, { status: 204, headers: CORS_HEADERS }),
       POST: async ({ request }) => {
         try {
-          await enforceIpRateLimit(request, "oauth-register", RATE_LIMITS.oauthRegisterIp);
+          await enforceIpRateLimit(request, RATE_LIMITS.oauthRegisterIp);
 
           const ct = (request.headers.get("content-type") || "").toLowerCase();
           if (ct && !ct.includes("application/json")) {

@@ -37,9 +37,9 @@ Never depend on `@bouncer/client` without the `.npmrc` line: npm would then look
 
 `apps/bouncer` runs on TanStack Start + SQLite-backed Durable Objects managed with **Drizzle ORM** (`drizzle-orm/durable-sqlite`) and **`drizzle-kit`** migrations, communicating exclusively via **Workers RPC**:
 
-- **`RegistryDO`** (`global`): Post-Quantum `ML-DSA-65` signing and `ML-KEM-768` policy-encryption keys, app & user directories, pending pre-invites, token routing indexes, and short-lived OAuth/magic-link records.
+- **`RegistryDO`** (`global`): Post-Quantum `ML-DSA-65` signing and `ML-KEM-768` policy-encryption keys, app & user directories, pending pre-invites, OAuth clients, access tokens, the session routing index, and short-lived records looked up before a user is known (magic links, device codes, login transfers). Rate limiting uses Workers Rate Limiting bindings (`ratelimits` in `apps/bouncer/wrangler.jsonc`), not a Durable Object.
 - **`AppDO`** (per `appId`): App record (origin, display name, owner) and `memberRefs` pointers referencing each member's shared `MembershipDO`.
-- **`UserDO`** (per `userId`): Global user profile, sessions, rotating refresh tokens, and `appRefs` pointers referencing each app's shared `MembershipDO`.
+- **`UserDO`** (per `userId`): Global user profile, sessions, authorization codes and rotating refresh tokens (both name their UserDO in a sealed segment, so redeeming them needs no global lookup), and `appRefs` pointers referencing each app's shared `MembershipDO`.
 - **`OrgDO`** (per `orgId`): Organization settings, JIT auto-join domains, org-scoped custom roles (`org-*`), email invitations, and `memberRefs` pointers to each member's shared `MembershipDO`.
 - **`MembershipDO`** (per `${appId}:${email}` and `${appId}:org:${orgId}:${email}`): Atomic single source of truth for app waitlist status and org memberships (roles, active/inactive status, custom attributes).
 
