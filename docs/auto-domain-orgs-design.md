@@ -1,6 +1,6 @@
 # Organizations per work email domain (design)
 
-Status: proposed; revised after design review #788. Requested by Flamingo (for Ramon): every
+Status: proposed; revised after design reviews #788 and #789. Requested by Flamingo (for Ramon): every
 company that signs in to an app gets its own organization automatically, the first person from the
 company is its admin, and CLI and MCP logins (device flow) land in that organization just as
 browser sign-ins do. The normative spec will be docs/app-protocol.md; this note keeps the reasoning.
@@ -72,7 +72,10 @@ created (`{ choice: "auto_domain", name: "Team" }`, labelled "new organization f
 address"). The picker sends the user's choice as `org_choice` (an org id, or `"auto_domain"`); an
 `organization_id` request parameter (or a pinned org) still wins and hides the picker, as today.
 
-On approval: provision (below), list the user's active orgs, then select:
+On approval, first check the request against a fresh preview, so a refused approval grants
+nothing: a requested or pinned org, or an `org_choice`, must be in it (`"auto_domain"`: any entry
+for the user's own domain), and several entries with no choice is refused. Then provision (below),
+list the user's active orgs, and select:
 
 - a requested or pinned org (`organization_id`, `row.orgId`): the user must be an active member;
 - else `org_choice`: `"auto_domain"` means the org that now holds `d` (whoever created it, even if
@@ -101,8 +104,10 @@ even a later user's — finishes it:
    `auto_domain: d`). On an org that already exists it re-registers its indexes (`AppDO` org ref,
    `RegistryDO` org index) from its current config before returning, instead of returning at once.
 2. The creator's membership, **only if they have none** (`active`, `roles: ["admin"]`), with
-   `MembershipDO.ensureOrgMembership({ resync: true })`, which re-registers the membership's
-   pointers (OrgDO member ref, UserDO org ref) when it already exists.
+   `MembershipDO.ensureOrgMembership({ once: "founder" })`. The founder grant is one-time: the
+   MembershipDO records it (`membership_grants`) in the same synchronous step as the membership, and
+   keeps the record when the membership is removed, so a retried completion never restores a
+   founder an admin has removed since.
 3. `completed_at`, set only on the row with this exact `domain` **and** `org_id`.
 
 If step 1 finds the org deleted (below), completion stops and drops the claim (again by exact
@@ -112,19 +117,32 @@ Then **auto-join** runs, as today, matching every org of the app with `auto_join
 `domains` contain `d`, plus — only while `d` is eligible — the org whose claim is for `d`. The
 creator already has their membership; later users get `policy.defaultRole`. Memberships are
 created only if absent, atomically (`ensureOrgMembership`): an existing one — `inactive` included,
-or one an admin changed since — is never overwritten or reactivated. This also closes today's
-read-then-upsert window in `provisionAutoJoinOrgs`.
+or one an admin changed since — is never overwritten or reactivated, but its pointers (OrgDO
+member ref, UserDO org ref) are registered again, repairing an earlier call interrupted after its
+write. This also closes today's read-then-upsert window in `provisionAutoJoinOrgs`.
+
+On `/device`, approval first moves the code from `pending` to `approving` (atomic, in RegistryDO),
+then grants (username, orgs), then moves it to `approved` with the org; a failure moves it back to
+`pending`. A denial in another tab therefore either wins before anything is granted or is refused
+("already decided"); the CLI polling meanwhile sees `authorization_pending`. (`/authorize` has no
+shared decision to race: a denial there only redirects.)
 
 ### Deletion
 
-`OrgDO.destroy` first writes a **tombstone** (an `org_meta` row) before any `await`, and keeps it:
-`init` of a tombstoned org refuses (returns `deleted`), and `registerMemberRef` on it refuses, so a
-completion or auto-join racing a delete cannot resurrect the org. A membership row written in that
-window before its pointer sync is inert: every reader requires the org's config, which is gone.
+`OrgDO.destroy` first, before any `await`, deletes the org's config (and invitations, custom roles)
+and writes a **tombstone** (an `org_meta` row naming the org and its app), which it keeps. From that
+instant nothing authorizes against the org (`resolveOrgClaimsForToken`, `requireOrgAccess`, the
+picker and invitations all need the config), `init` of it returns null, and `registerMemberRef`
+on it is a no-op, so a completion or auto-join racing a delete cannot resurrect it; a membership row
+written in that window is inert. The cleanup that follows (memberships, the app's org ref, the
+registry's org index) can run again from the tombstone. An index write that lands after the
+tombstone is removed again (`syncIndexes` re-checks it).
 `AppDO.removeOrgRef(orgId)` also deletes the claim with that `org_id`, releasing `d`: the next
 eligible user creates a new org. To stop a domain getting an org for good, keep the org and turn
 `auto_join_domains` off (it still claims the domain), or set `autoDomainOrgs: false`.
-`AppDO.destroy` also destroys the orgs of incomplete claims and deletes `domain_orgs`.
+`AppDO.destroy` first marks the app as being destroyed (no `await` before its snapshot of orgs), so
+`ensureDomainOrg` claims nothing after it; it destroys the orgs of its refs and of every claim
+(complete or not) and deletes `domain_orgs`.
 
 ### Consumer and shared mailbox domains
 
@@ -194,7 +212,11 @@ age are checked before provisioning) becomes the admin of the app's org for `d`.
 - org roles never become `app_role` (unchanged), so an auto org admin cannot touch the app's other
   orgs, the app's waitlist or app-level API calls;
 - in the org they can rename it, manage members and roles, and invite people (invitations may name
-  outside addresses, as for any org admin). `domains` and `auto_join_domains` stay app-admin only.
+  outside addresses, as for any org admin). `domains` and `auto_join_domains` stay app-admin only;
+- accepting an invitation to an org the app created also approves the invitee into an invite-only
+  app (today's behaviour); for an auto domain org it does not: its admin is whoever signed in first
+  from a domain, not someone the app trusts to admit people. The invitee joins the org and waits on
+  the app's waitlist like anyone else.
 
 A real company admin who arrives later (or a company whose first user was the wrong person) is
 promoted by the current org admin, or by the app (as itself, or an app admin acting with
@@ -260,10 +282,11 @@ Two parts of this change reach existing apps **at deploy**, independent of the p
 
 - `AppDO`: new table `domain_orgs` (migration); `ensureDomainOrg`; `findAutoJoinOrgsForEmail`
   takes whether `d` is eligible; `removeOrgRef` and `destroy` handle claims.
-- `OrgDO`: `org_config.auto_domain` (nullable, migration) and the tombstone (`org_meta`, migration);
-  `init` takes `autoDomain`, repairs indexes on an existing org and refuses a tombstoned one.
-- `MembershipDO`: new RPC `ensureOrgMembership` (no schema change).
-- `RegistryDO`: `updateDeviceCodeStatus` takes `orgId` (no schema change).
+- `OrgDO`: `org_config.auto_domain` (nullable) and `org_meta` (the tombstone), one migration;
+  `init` takes `autoDomain`, repairs indexes on an existing org and refuses a deleted one.
+- `MembershipDO`: new RPC `ensureOrgMembership`; `membership_grants` (migration).
+- `RegistryDO`: `updateDeviceCodeStatus` takes `orgId`; device code status `approving` (no schema
+  change; `exchangeDeviceCode` treats it as pending).
 - Deploy with `--durable-objects-code-update-mode immediate` (new RPC methods).
 
 ## Tests
