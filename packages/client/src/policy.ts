@@ -23,10 +23,11 @@ const MAX_PRIVACY_POLICY_URI_LENGTH = 2048;
  */
 const WHITESPACE_OR_CONTROL = /[\s\\\u0000-\u001f\u007f-\u009f]/;
 /**
- * Written with its scheme and authority (`https://host`): a URL parser would otherwise read
- * `https:/privacy` or `https:privacy` as the host `privacy`.
+ * Written with its scheme and a non-empty authority (`https://host`): a URL parser would otherwise
+ * read `https:/privacy` or `https:privacy` as the host `privacy`, and `https:///legal.example/x`
+ * as the host `legal.example`.
  */
-const HTTP_URL_PREFIX = /^https?:\/\//i;
+const HTTP_URL_PREFIX = /^https?:\/\/[^/?#]/i;
 
 /**
  * Validates `privacyPolicyUri` for the app at `origin` exactly as Bouncer does, and returns it

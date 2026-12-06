@@ -103,10 +103,11 @@ function optionalStringArray(obj: Record<string, unknown>, key: string, max: num
  */
 const WHITESPACE_OR_CONTROL = /[\s\\\u0000-\u001f\u007f-\u009f]/;
 /**
- * Written with its scheme and authority (`https://host`): a URL parser would otherwise read
- * `https:/privacy` or `https:privacy` as the host `privacy`.
+ * Written with its scheme and a non-empty authority (`https://host`): a URL parser would otherwise
+ * read `https:/privacy` or `https:privacy` as the host `privacy`, and `https:///legal.example/x`
+ * as the host `legal.example`.
  */
-const HTTP_URL_PREFIX = /^https?:\/\//i;
+const HTTP_URL_PREFIX = /^https?:\/\/[^/?#]/i;
 
 /**
  * Validates the privacy policy link of the app at `appOrigin` and returns it normalized (its
