@@ -76,6 +76,7 @@ import {
   normalizeUsername,
 } from "./username-store";
 import { addWaitlistBypass, listWaitlistBypass, removeWaitlistBypass } from "./waitlist-bypass";
+import { listAppAllowlists, moveAppAllowlist } from "./app-allowlist-migration";
 import {
   OAuthError,
   type OidcAuthorizeRequest,
@@ -1581,4 +1582,17 @@ export const removeWaitlistBypassFn = createServerFn({ method: "POST" })
   .handler(async ({ data }) => {
     await requireSuperadmin();
     return { entries: await removeWaitlistBypass(data.entry) };
+  });
+
+/** Apps whose live policy still lists `allowed_domains`, to move onto the global list (transitional). */
+export const listAppAllowlistsFn = createServerFn({ method: "GET" }).handler(async () => {
+  await requireSuperadmin();
+  return listAppAllowlists();
+});
+
+export const moveAppAllowlistFn = createServerFn({ method: "POST" })
+  .validator(z.object({ appId: z.string().min(1) }))
+  .handler(async ({ data }) => {
+    const { user } = await requireSuperadmin();
+    return { added: await moveAppAllowlist(data.appId, user.email) };
   });

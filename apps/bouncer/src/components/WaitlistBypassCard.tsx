@@ -20,7 +20,7 @@ import {
 import { formatRelativeTime } from "@/lib/utils";
 import { waitlistBypassKind } from "@/lib/waitlist-bypass-core";
 
-const QUERY_KEY = ["waitlist-bypass"];
+export const WAITLIST_BYPASS_QUERY_KEY = ["waitlist-bypass"];
 
 /** Superadmin console: emails and domains that skip the waitlist of every app. */
 export function WaitlistBypassCard() {
@@ -28,11 +28,11 @@ export function WaitlistBypassCard() {
   const [entry, setEntry] = useState("");
   const [note, setNote] = useState("");
 
-  const listQuery = useQuery({ queryKey: QUERY_KEY, queryFn: () => listWaitlistBypassFn() });
+  const listQuery = useQuery({ queryKey: WAITLIST_BYPASS_QUERY_KEY, queryFn: () => listWaitlistBypassFn() });
   const entries = listQuery.data?.entries ?? [];
 
   const onListChanged = (data: Awaited<ReturnType<typeof listWaitlistBypassFn>>) => {
-    queryClient.setQueryData(QUERY_KEY, data);
+    queryClient.setQueryData(WAITLIST_BYPASS_QUERY_KEY, data);
   };
 
   const addMutation = useMutation({
