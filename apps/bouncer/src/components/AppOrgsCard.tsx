@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw, SearchCheck } from "lucide-react";
 import { useState } from "react";
 import { Alert } from "@/components/ui/alert";
+import { QueryStatus, countOf } from "@/components/QueryStatus";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -33,18 +34,14 @@ export function AppOrgsCard({ appId, viewerId }: { appId: string; viewerId: stri
   return (
     <Card data-testid="app-orgs-card">
       <CardHeader>
-        <CardTitle className="text-base">Organizations ({orgs.length})</CardTitle>
+        <CardTitle className="text-base">Organizations ({countOf(orgsQuery, orgs.length)})</CardTitle>
         <CardDescription>
           An organization with auto-join takes in its email domains&apos; app members: at sign-in,
           and, for members who signed in before it did, by a backfill that runs in the background.
         </CardDescription>
       </CardHeader>
       <CardContent className="divide-y">
-        {orgsQuery.error && (
-          <Alert variant="destructive">
-            {orgsQuery.error instanceof Error ? orgsQuery.error.message : "Failed to load"}
-          </Alert>
-        )}
+        <QueryStatus query={orgsQuery} what="organizations" testId="app-orgs" />
         {orgsQuery.isSuccess && orgs.length === 0 && (
           <p className="text-sm text-muted-foreground">No organizations yet.</p>
         )}

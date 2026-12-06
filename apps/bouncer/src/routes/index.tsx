@@ -17,6 +17,7 @@ import { HomeLandingOverview } from "@/components/DocsContent";
 import { MagicLoginCard } from "@/components/MagicLoginCard";
 import { WaitlistBypassCard } from "@/components/WaitlistBypassCard";
 import { Alert } from "@/components/ui/alert";
+import { QueryStatus, countOf } from "@/components/QueryStatus";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -245,7 +246,7 @@ function DashboardView({
         <Tabs defaultValue="apps">
           <TabsList>
             <TabsTrigger value="apps" data-testid="tab-apps">
-              Apps ({apps.length})
+              Apps ({countOf(appsQuery, apps.length)})
             </TabsTrigger>
             <TabsTrigger value="sessions" data-testid="tab-sessions">
               Account &amp; Sessions ({me.sessions.length})
@@ -270,7 +271,8 @@ function DashboardView({
               </span>
             </Alert>
 
-            {apps.length === 0 ? (
+            <QueryStatus query={appsQuery} what="apps" testId="apps" />
+            {!appsQuery.isSuccess ? null : apps.length === 0 ? (
               <Card>
                 <CardContent className="py-12 text-center space-y-3">
                   <KeyRound className="size-8 mx-auto text-muted-foreground" />
@@ -415,9 +417,10 @@ function DashboardView({
               <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                 <Card className="min-w-0">
                   <CardHeader>
-                    <CardTitle>Users ({superadminQuery.data?.users.length ?? 0})</CardTitle>
+                    <CardTitle>Users ({countOf(superadminQuery, superadminQuery.data?.users.length ?? 0)})</CardTitle>
                   </CardHeader>
                   <CardContent className="divide-y text-sm">
+                    <QueryStatus query={superadminQuery} what="users" testId="superadmin-users" />
                     {(superadminQuery.data?.users ?? []).map((u) => (
                       <div key={u.id} className="py-2.5 flex items-center justify-between gap-2">
                         <div className="min-w-0">
@@ -437,10 +440,11 @@ function DashboardView({
                 <Card>
                   <CardHeader>
                     <CardTitle>
-                      Active Sessions ({superadminQuery.data?.sessions.length ?? 0})
+                      Active Sessions ({countOf(superadminQuery, superadminQuery.data?.sessions.length ?? 0)})
                     </CardTitle>
                   </CardHeader>
                   <CardContent className="divide-y text-sm">
+                    <QueryStatus query={superadminQuery} what="sessions" testId="superadmin-sessions" />
                     {(superadminQuery.data?.sessions ?? []).map((s) => (
                       <div key={s.id} className="py-2.5 flex items-center justify-between gap-2">
                         <div className="min-w-0">

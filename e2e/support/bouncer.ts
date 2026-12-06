@@ -136,3 +136,18 @@ export async function signInWithMagicLink(
   await page.goto(mail.meta!.magicLink!);
   await page.waitForURL((url) => !url.pathname.startsWith("/magic"));
 }
+
+/**
+ * The export a dev-server `/_serverFn/<id>` request calls (e.g. "listWaitlistBypassFn_…"), or
+ * null for any other URL. In dev, TanStack Start's id is base64url JSON `{ file, export }`.
+ */
+export function devServerFnExport(url: string): string | null {
+  const id = new URL(url).pathname.match(/\/_serverFn\/([^/]+)$/)?.[1];
+  if (!id) return null;
+  try {
+    const fn = JSON.parse(Buffer.from(id, "base64url").toString("utf8")) as { export?: unknown };
+    return typeof fn.export === "string" ? fn.export : null;
+  } catch {
+    return null;
+  }
+}

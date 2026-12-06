@@ -19,6 +19,7 @@ import {
   RATE_LIMIT_BUDGETS,
   SUPERADMIN,
   clearOutbox,
+  devServerFnExport,
   expectRateLimited,
   openConsoleApp,
   rateLimited,
@@ -2830,10 +2831,29 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
 
     // The superadmin manages the list in the console's Superadmin tab.
     await signInWithMagicLink(page, request, SUPERADMIN);
+    // Until the list has loaded, the card never claims it is empty: hold its request back.
+    let releaseList!: () => void;
+    const listHeld = new Promise<void>((resolve) => (releaseList = resolve));
+    let heldRequests = 0;
+    await page.route("**/_serverFn/**", async (route) => {
+      if (devServerFnExport(route.request().url())?.startsWith("listWaitlistBypassFn")) {
+        heldRequests++;
+        await listHeld;
+      }
+      await route.fallback();
+    });
     await page.goto(`${BASE}/`);
     await page.getByTestId("tab-superadmin").click();
     const card = page.getByTestId("waitlist-bypass-card");
     await expect(card).toBeVisible();
+    await expect(card.getByTestId("waitlist-bypass-list-loading")).toBeVisible();
+    await expect(card).toContainText("Global waitlist bypass (…)");
+    await expect(card.getByTestId("waitlist-bypass-empty")).toHaveCount(0);
+    expect(heldRequests).toBeGreaterThan(0);
+    releaseList();
+    await expect(card.getByTestId("waitlist-bypass-list-loading")).toHaveCount(0);
+    await expect(card).not.toContainText("(…)");
+    await page.unrouteAll({ behavior: "wait" });
 
     const entryInput = card.getByTestId("waitlist-bypass-entry-input");
     async function submitEntry(entry: string, note = "") {

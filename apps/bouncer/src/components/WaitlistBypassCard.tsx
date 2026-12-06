@@ -12,6 +12,7 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { QueryStatus, countOf } from "@/components/QueryStatus";
 import {
   addWaitlistBypassFn,
   listWaitlistBypassFn,
@@ -52,7 +53,7 @@ export function WaitlistBypassCard() {
   return (
     <Card data-testid="waitlist-bypass-card">
       <CardHeader>
-        <CardTitle>Global waitlist bypass ({entries.length})</CardTitle>
+        <CardTitle>Global waitlist bypass ({countOf(listQuery, entries.length)})</CardTitle>
         <CardDescription>
           These emails and email domains skip the waitlist of every app on Bouncer, as
           if each app listed them in <code className="font-mono">allowed_domains</code>. An app
@@ -99,8 +100,9 @@ export function WaitlistBypassCard() {
           </Alert>
         )}
 
-        {entries.length === 0 ? (
-          <p className="text-sm text-muted-foreground">
+        <QueryStatus query={listQuery} what="waitlist bypass list" testId="waitlist-bypass-list" />
+        {listQuery.isSuccess && entries.length === 0 ? (
+          <p className="text-sm text-muted-foreground" data-testid="waitlist-bypass-empty">
             No entries yet.
           </p>
         ) : (
