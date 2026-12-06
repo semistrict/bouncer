@@ -36,6 +36,7 @@ import {
   type SigningKeyRecord,
   type TokenEndpointAuthMethod,
   type UserProfileRecord,
+  type WaitlistBypassRecord,
 } from "./types";
 
 function toAppRecord(row: typeof schema.appsIndex.$inferSelect): AppRecord {
@@ -466,6 +467,32 @@ export class RegistryDO extends DurableObject<Env> {
         ),
       )
       .run();
+  }
+
+  // --- Global Waitlist Bypass ---
+
+  async listWaitlistBypass(): Promise<WaitlistBypassRecord[]> {
+    return this.db
+      .select()
+      .from(schema.waitlistBypass)
+      .orderBy(schema.waitlistBypass.entry)
+      .all();
+  }
+
+  /** Adds (or re-notes) a normalized entry; returns the whole list. */
+  async addWaitlistBypass(input: WaitlistBypassRecord): Promise<WaitlistBypassRecord[]> {
+    this.db
+      .insert(schema.waitlistBypass)
+      .values(input)
+      .onConflictDoUpdate({ target: schema.waitlistBypass.entry, set: { note: input.note } })
+      .run();
+    return this.listWaitlistBypass();
+  }
+
+  /** Removes an entry; returns the whole list. */
+  async removeWaitlistBypass(entry: string): Promise<WaitlistBypassRecord[]> {
+    this.db.delete(schema.waitlistBypass).where(eq(schema.waitlistBypass.entry, entry)).run();
+    return this.listWaitlistBypass();
   }
 
   // --- Apps Directory (routes to per-app AppDO via Workers RPC) ---

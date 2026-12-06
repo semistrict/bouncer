@@ -1,4 +1,3 @@
-import { waitUntil } from "cloudflare:workers";
 import type { AppPublicKeyRecord } from "@/do";
 import { type AppManifestDocument, fetchManifestDocument } from "./app-manifest-core";
 import {
@@ -8,6 +7,7 @@ import {
   ManifestStore,
 } from "./app-manifest-store";
 import { DEFAULT_APP_POLICY, parseAppPolicy } from "./app-policy";
+import { background } from "./background";
 import { sha256Base64Url } from "./crypto";
 import { getEnv, isDevMode } from "./db";
 import { getDecryptionKey } from "./issuer-keys";
@@ -61,14 +61,6 @@ async function openManifest(doc: AppManifestDocument): Promise<ManifestOutcome> 
       ok: false,
       error: `${where}: policy is invalid (${err instanceof Error && err.name === "AppPolicyError" ? err.message : "not valid JSON"})`,
     };
-  }
-}
-
-function background(work: Promise<unknown>): void {
-  try {
-    waitUntil(work);
-  } catch {
-    void work; // Outside a request (tests): let it run unattended.
   }
 }
 

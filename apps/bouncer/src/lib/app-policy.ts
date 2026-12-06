@@ -1,7 +1,6 @@
 import type { AccessTokenFormat } from "@/do";
 import { validateMinAge } from "./age";
-import { emailDomain, isValidEmail, normalizeEmail } from "./email-address";
-import { isBarePublicSuffix } from "./host-display";
+import { emailDomain, isValidEmail, normalizeEmail, normalizeEmailDomain } from "./email-address";
 import { canonicalizeRolesMap, normalizeRoleSlug } from "./policy";
 
 /**
@@ -50,8 +49,6 @@ export const DEFAULT_APP_POLICY: AppPolicy = Object.freeze({
 const MAX_ADMINS = 50;
 const MAX_ALLOWED_DOMAINS = 50;
 const MAX_NAME_LENGTH = 80;
-const DOMAIN_RE =
-  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 
 export class AppPolicyError extends Error {
   constructor(message: string) {
@@ -127,8 +124,8 @@ export function parseAppPolicy(raw: unknown): AppPolicy {
 
   const allowedDomains = new Set<string>();
   for (const [index, item] of optionalStringArray(obj, "allowed_domains", MAX_ALLOWED_DOMAINS).entries()) {
-    const domain = item.trim().toLowerCase().replace(/^@+/, "");
-    if (!DOMAIN_RE.test(domain) || isBarePublicSuffix(domain)) {
+    const domain = normalizeEmailDomain(item);
+    if (!domain) {
       throw new AppPolicyError(
         `"allowed_domains" entry ${index + 1} is not a registrable domain (e.g. "example.com")`,
       );

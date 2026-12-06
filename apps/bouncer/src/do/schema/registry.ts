@@ -294,3 +294,14 @@ export const oauthClients = sqliteTable(
     index("idx_oauth_clients_type").on(table.registrationType),
   ],
 );
+
+/**
+ * Bouncer's global waitlist bypass: emails (`alice@example.com`) and email domains (`acme.com`)
+ * that skip the waitlist of every app, managed by the superadmin.
+ */
+export const waitlistBypass = sqliteTable("waitlist_bypass", {
+  entry: text("entry").primaryKey(),
+  note: text("note"),
+  createdBy: text("created_by").notNull(),
+  createdAt: integer("created_at").notNull(),
+});

@@ -1,4 +1,3 @@
-import { waitUntil } from "cloudflare:workers";
 import type { AppRecord, MembershipStatus } from "@/do";
 import { loadAppManifest, loadOptionalAppManifest, tryLoadAppManifest } from "./app-manifest";
 import {
@@ -7,6 +6,7 @@ import {
   isPolicyAdmin,
   isPolicyDomainAllowed,
 } from "./app-policy";
+import { background } from "./background";
 import { sha256Base64Url } from "./crypto";
 import {
   BOUNCER_SELF_APP_ID,
@@ -17,6 +17,7 @@ import {
   isSuperadminEmail,
 } from "./db";
 import { IsolateCache } from "./isolate-cache";
+import { isOnWaitlistBypass } from "./waitlist-bypass";
 
 /**
  * Apps and their policies. An app is identified by its origin; its policy comes from the
@@ -46,14 +47,6 @@ const appsByOrigin = new IsolateCache<AppRecord>(500);
 
 async function appKvKey(origin: string): Promise<string> {
   return `${APP_KV_PREFIX}${await sha256Base64Url(origin)}`;
-}
-
-function background(work: Promise<unknown>): void {
-  try {
-    waitUntil(work);
-  } catch {
-    void work; // Outside a request (tests): let it run unattended.
-  }
 }
 
 /** The app for `origin` from the isolate cache or KV, without asking the registry. */
@@ -160,6 +153,15 @@ export function isAppAdmin(policy: AppPolicy, email: string): boolean {
   return isSuperadminEmail(email) || isPolicyAdmin(policy, email);
 }
 
+/**
+ * Whether `email` skips `policy`'s waitlist without an admin's approval: its domain is one of the
+ * policy's `allowed_domains`, or the email or its domain is on Bouncer's global waitlist bypass
+ * list. An admin's explicit denial still wins (MembershipDO).
+ */
+export async function bypassesWaitlist(policy: AppPolicy, email: string): Promise<boolean> {
+  return isPolicyDomainAllowed(policy, email) || (await isOnWaitlistBypass(email));
+}
+
 export interface AccessResult {
   allowed: boolean;
   status: MembershipStatus;
@@ -185,7 +187,7 @@ export async function evaluateAccess(
     userId: user.id,
     accessMode: policy.waitlist ? "waitlist" : "open",
     isAppAdmin: isAdmin,
-    isDomainAllowed: isPolicyDomainAllowed(policy, user.email),
+    bypassesWaitlist: policy.waitlist && !isAdmin && (await bypassesWaitlist(policy, user.email)),
   });
   return {
     allowed: decision.allowed,

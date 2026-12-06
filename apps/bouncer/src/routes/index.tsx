@@ -13,6 +13,7 @@ import { AppHeader } from "@/components/AppHeader";
 import { BouncerLogo } from "@/components/BouncerLogo";
 import { HomeLandingOverview } from "@/components/DocsContent";
 import { MagicLoginCard } from "@/components/MagicLoginCard";
+import { WaitlistBypassCard } from "@/components/WaitlistBypassCard";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -456,6 +457,8 @@ function DashboardView({
                   </CardContent>
                 </Card>
               </div>
+
+              <WaitlistBypassCard />
             </TabsContent>
           )}
         </Tabs>

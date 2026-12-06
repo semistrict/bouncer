@@ -37,11 +37,12 @@ import {
 } from "./db";
 import { sha256Base64Url } from "./crypto";
 import { AppManifestError } from "./app-manifest";
-import { type AppPolicy, isPolicyDomainAllowed } from "./app-policy";
+import type { AppPolicy } from "./app-policy";
 import {
   type AccessResult,
   SELF_APP_POLICY,
   appDisplayName,
+  bypassesWaitlist,
   loadAppDisplayName,
   evaluateAccess,
   getAppPolicy,
@@ -62,6 +63,7 @@ import {
   claimAndPersistAppUsername,
   normalizeUsername,
 } from "./username-store";
+import { addWaitlistBypass, listWaitlistBypass, removeWaitlistBypass } from "./waitlist-bypass";
 import {
   OAuthError,
   type OidcAuthorizeRequest,
@@ -80,6 +82,14 @@ async function requireAuth() {
     throw new Error("Unauthorized");
   }
   return { ...current, request };
+}
+
+async function requireSuperadmin() {
+  const auth = await requireAuth();
+  if (!auth.user.isSuperadmin) {
+    throw new Error("Forbidden: superadmin access required");
+  }
+  return auth;
 }
 
 async function requireAppAdmin(appId: string) {
@@ -585,7 +595,7 @@ export const getAuthorizeContextFn = createServerFn({ method: "POST" })
       const canProvisionOrgs =
         !policy.waitlist ||
         isAppAdmin(policy, activeUser.email) ||
-        isPolicyDomainAllowed(policy, activeUser.email) ||
+        (await bypassesWaitlist(policy, activeUser.email)) ||
         (await getMembershipStub(client.app.id, activeUser.email).get())?.status === "approved";
       if (canProvisionOrgs) {
         await provisionAutoJoinOrgs(client.app, policy, activeUser);
@@ -1325,10 +1335,7 @@ export const removeMemberFn = createServerFn({ method: "POST" })
   });
 
 export const getSuperadminOverviewFn = createServerFn({ method: "GET" }).handler(async () => {
-  const { user } = await requireAuth();
-  if (!user.isSuperadmin) {
-    throw new Error("Forbidden: superadmin access required");
-  }
+  await requireSuperadmin();
   const registry = getRegistryStub();
   const [users, sessions] = await Promise.all([
     registry.listUsers(100),
@@ -1337,3 +1344,27 @@ export const getSuperadminOverviewFn = createServerFn({ method: "GET" }).handler
 
   return { users, sessions };
 });
+
+export const listWaitlistBypassFn = createServerFn({ method: "GET" }).handler(async () => {
+  await requireSuperadmin();
+  return { entries: await listWaitlistBypass() };
+});
+
+export const addWaitlistBypassFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      entry: z.string().max(254),
+      note: z.string().max(200).optional(),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { user } = await requireSuperadmin();
+    return { entries: await addWaitlistBypass({ ...data, createdBy: user.email }) };
+  });
+
+export const removeWaitlistBypassFn = createServerFn({ method: "POST" })
+  .validator(z.object({ entry: z.string().min(1).max(254) }))
+  .handler(async ({ data }) => {
+    await requireSuperadmin();
+    return { entries: await removeWaitlistBypass(data.entry) };
+  });

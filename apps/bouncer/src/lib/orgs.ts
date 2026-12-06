@@ -12,8 +12,8 @@ import { authenticateAppToken, isAppTokenRejection, readBearerToken } from "./ap
 import { evaluateAccess, getAppPolicy, isAppAdmin } from "./apps";
 import { meetsMinAge } from "./age";
 import { computePairwiseSub } from "./crypto";
+import { normalizeEmailDomain } from "./email-address";
 import { parseActSubHeader } from "./grant-rules";
-import { isBarePublicSuffix } from "./host-display";
 import {
   getAppStub,
   getOrgMembershipStub,
@@ -90,17 +90,12 @@ export function normalizeDomains(domains?: string[]): string[] {
   if (!domains) return [];
   const out = new Set<string>();
   for (const raw of domains) {
-    const clean = raw.trim().toLowerCase().replace(/^@/, "");
-    if (!clean) continue;
-    if (
-      !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(
-        clean,
-      ) ||
-      isBarePublicSuffix(clean)
-    ) {
+    if (!raw.trim()) continue;
+    const domain = normalizeEmailDomain(raw);
+    if (!domain) {
       throw new ApiError("invalid_request", `Invalid domain: "${raw}"`, 400);
     }
-    out.add(clean);
+    out.add(domain);
   }
   if (out.size > 20) {
     throw new ApiError("invalid_request", "At most 20 domains per organization", 400);

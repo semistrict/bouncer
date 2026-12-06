@@ -47,6 +47,19 @@ export interface AppRecord {
   updatedAt: number;
 }
 
+/**
+ * One entry of Bouncer's global waitlist bypass: an email address or an email domain whose users
+ * skip every app's waitlist (see `lib/waitlist-bypass.ts`).
+ */
+export interface WaitlistBypassRecord {
+  /** A lowercased email (`alice@example.com`) or registrable email domain (`acme.com`). */
+  entry: string;
+  note: string | null;
+  /** Email of the superadmin who added it. */
+  createdBy: string;
+  createdAt: number;
+}
+
 export interface UserProfileRecord {
   id: string;
   email: string;

@@ -2685,4 +2685,108 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       (await resourceServerWithoutKey.verifyAccessToken(jwtToken.accessToken, { resource: `${jwtApp.origin}/mcp` })).sub,
     ).toBe(`agt_${jwtAgent.client_id}`);
   });
+
+  test("22. Global waitlist bypass: the superadmin lists emails and domains that skip every app's waitlist, an admin's denial still wins, and removal stops new users only", async ({
+    browser,
+    page,
+    request,
+    local,
+  }) => {
+    const ts = Date.now();
+    const domain = `bypass-${ts}.test`;
+    const vipEmail = `vip-${ts}@public.test`;
+    const domainEmail = `dev@${domain}`;
+    const deniedEmail = `denied@${domain}`;
+    const lateEmail = `late@${domain}`;
+    const queuedEmail = `queued-${ts}@public.test`;
+    const adminEmail = `bypass-admin-${ts}@founder.test`;
+
+    // Two unrelated invite-only apps, neither of which lists anyone in allowed_domains.
+    const first = await local.app({
+      waitlist: true,
+      waitlistMode: "app",
+      admins: [adminEmail],
+      offlineAccess: true,
+    });
+    const second = await local.app({ waitlist: true, waitlistMode: "app" });
+
+    async function signInAs(email: string, app: TestApp) {
+      const ctx = await browser.newContext();
+      try {
+        const userPage = await ctx.newPage();
+        await signInWithMagicLink(userPage, request, email);
+        return await signInToApp(userPage, app);
+      } finally {
+        await ctx.close();
+      }
+    }
+
+    // The superadmin manages the list in the console's Superadmin tab.
+    await signInWithMagicLink(page, request, SUPERADMIN);
+    await page.goto(`${BASE}/`);
+    await page.getByTestId("tab-superadmin").click();
+    const card = page.getByTestId("waitlist-bypass-card");
+    await expect(card).toBeVisible();
+
+    const entryInput = card.getByTestId("waitlist-bypass-entry-input");
+    async function submitEntry(entry: string, note = "") {
+      await entryInput.fill(entry);
+      await card.getByTestId("waitlist-bypass-note-input").fill(note);
+      await card.getByTestId("waitlist-bypass-add-button").click();
+    }
+    async function addEntry(entry: string, note = "") {
+      await submitEntry(entry, note);
+      await expect(entryInput).toHaveValue(""); // cleared once added
+    }
+
+    try {
+      await submitEntry("com");
+      await expect(card.getByTestId("waitlist-bypass-error")).toContainText("public suffix");
+
+      await addEntry(`@${domain.toUpperCase()}`, "e2e partner");
+      await addEntry(vipEmail.toUpperCase());
+      await expect(card.getByTestId(`waitlist-bypass-row-${domain}`)).toContainText("Domain");
+      await expect(card.getByTestId(`waitlist-bypass-row-${domain}`)).toContainText("e2e partner");
+      await expect(card.getByTestId(`waitlist-bypass-row-${vipEmail}`)).toContainText("Email");
+
+      // Listed domain and listed email skip both apps' waitlists as members; others still queue.
+      for (const app of [first, second]) {
+        const byDomain = await signInAs(domainEmail, app);
+        expect(byDomain.user.waitlisted).toBe(false);
+        expect(byDomain.user.appRole).toBe("member");
+        expect((await signInAs(vipEmail, app)).user.waitlisted).toBe(false);
+      }
+      expect((await signInAs(queuedEmail, first)).user.waitlisted).toBe(true);
+
+      // An app admin's explicit denial beats the global list.
+      const denied = await signInAs(deniedEmail, first);
+      expect(denied.user.waitlisted).toBe(false);
+      const adminCtx = await browser.newContext();
+      try {
+        const adminPage = await adminCtx.newPage();
+        await signInWithMagicLink(adminPage, request, adminEmail);
+        await signInToApp(adminPage, first);
+        await openConsoleApp(adminPage, first.origin);
+        await adminPage.getByTestId(`deny-member-${deniedEmail}`).click();
+        await expect(adminPage.getByTestId(`member-status-${deniedEmail}`)).toHaveText("denied");
+      } finally {
+        await adminCtx.close();
+      }
+      await expect(first.client.refresh({ refreshToken: denied.refreshToken! })).rejects.toMatchObject({
+        code: "access_denied",
+      });
+
+      // Removing the domain queues new users from it, and keeps those it already let in.
+      await card.getByTestId(`waitlist-bypass-remove-${domain}`).click();
+      await expect(card.getByTestId(`waitlist-bypass-row-${domain}`)).toHaveCount(0);
+      expect((await signInAs(lateEmail, first)).user.waitlisted).toBe(true);
+      expect((await signInAs(domainEmail, first)).user.waitlisted).toBe(false);
+    } finally {
+      for (const entry of [domain, vipEmail]) {
+        const remove = card.getByTestId(`waitlist-bypass-remove-${entry}`);
+        if (await remove.count()) await remove.click();
+        await expect(card.getByTestId(`waitlist-bypass-row-${entry}`)).toHaveCount(0);
+      }
+    }
+  });
 });

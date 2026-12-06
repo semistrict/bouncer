@@ -120,7 +120,8 @@ export class MembershipDO extends DurableObject<Env> {
     accessMode: "open" | "waitlist";
     /** App admins (`isAppAdmin` in lib/apps.ts) are always let in. */
     isAppAdmin: boolean;
-    isDomainAllowed?: boolean;
+    /** Skips the waitlist unless denied (`bypassesWaitlist` in lib/apps.ts). */
+    bypassesWaitlist?: boolean;
   }): Promise<AccessDecision> {
     const email = input.email.trim().toLowerCase();
     const now = Date.now();
@@ -182,7 +183,7 @@ export class MembershipDO extends DurableObject<Env> {
         allowed = false;
       } else if (nextStatus === "approved") {
         allowed = true;
-      } else if (input.accessMode === "open" || input.isDomainAllowed) {
+      } else if (input.accessMode === "open" || input.bypassesWaitlist) {
         nextStatus = "approved";
         allowed = true;
       } else {
@@ -209,7 +210,7 @@ export class MembershipDO extends DurableObject<Env> {
     } else {
       const id = randomId("mem_", 10);
       const status: MembershipStatus =
-        input.accessMode === "waitlist" && !input.isDomainAllowed ? "waitlisted" : "approved";
+        input.accessMode === "waitlist" && !input.bypassesWaitlist ? "waitlisted" : "approved";
       allowed = status === "approved";
 
       this.db
