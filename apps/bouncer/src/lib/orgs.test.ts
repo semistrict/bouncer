@@ -107,13 +107,13 @@ describe("serializeOrgMembers", () => {
   async function mint(email: string, userId: string, sharedName: string | null, membershipId?: string) {
     const sub = await computePairwiseSub(signingKey.pairwiseSecret, app.clientId, userId);
     const id = membershipId ?? (await getMembershipStub(APP_ID, email).get())!.id;
-    await t.APP_DO.getByName(APP_ID).recordTokenIssued({
-      sub,
-      userId,
-      email,
-      membershipId: id,
-      sharedName,
-    });
+    await t.APP_DO.getByName(APP_ID).recordSubjects([
+      {
+        sub,
+        userId,
+        ...(sharedName ? { sharedName: { email, membershipId: id, name: sharedName } } : {}),
+      },
+    ]);
   }
 
   async function list(flags: PolicyFlags) {
@@ -207,10 +207,25 @@ describe("serializeOrgMembers", () => {
     await getMembershipStub(APP_ID, "ada@example.test").setStatus("denied");
     // The approved mirror, sent before the denial, arrives after it
     await t.APP_DO.getByName(APP_ID).registerMemberRef({
+      email: ada.email,
       membershipKey: membershipDoKey(APP_ID, "ada@example.test"),
+      userId: ada.userId,
       membership: { ...ada, updatedAt: ada.updatedAt - 1 },
     });
     expect((await list(all))["ada@example.test"]).toEqual(blank);
+  });
+
+  it("re-mirrors a ref that a membership on pre-mirror code rewrote during a deploy", async () => {
+    await getMembershipStub(APP_ID, "ada@example.test").setStatus("denied");
+    // The pre-mirror payload: no membership. The ref is read from the membership next time.
+    await t.APP_DO.getByName(APP_ID).registerMemberRef({
+      email: "ada@example.test",
+      membershipKey: membershipDoKey(APP_ID, "ada@example.test"),
+      userId: "u_ada",
+    });
+    expect((await list(all))["ada@example.test"]).toEqual(blank);
+    await getMembershipStub(APP_ID, "ada@example.test").setStatus("approved");
+    expect((await list(all))["ada@example.test"]).toEqual({ username: "ada_01", name: "Ada Lovelace" });
   });
 
   it("forgets the username and name of a member removed from the app", async () => {

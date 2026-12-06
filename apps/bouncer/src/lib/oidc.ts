@@ -857,7 +857,7 @@ async function mintTokens(params: {
 
   const scopes = new Set(params.scope.split(/\s+/).filter(Boolean));
   // Checked above: requestName implies consent and both names. Every token of this mint carries
-  // exactly these, and org member listings show the same name (`recordTokenIssued`).
+  // exactly these, and org member listings show the same name (`recordSubjects`).
   const nameClaims =
     policy.requestName && params.shareName && user.firstName && user.lastName
       ? {
@@ -982,13 +982,21 @@ async function mintTokens(params: {
     accessToken,
     // Lets the management API resolve this sub for `Bouncer-Act-Sub`, and org member listings show
     // the name these tokens share.
-    getAppStub(app.id).recordTokenIssued({
-      sub,
-      userId: user.id,
-      email: user.email,
-      membershipId: access.membershipId,
-      sharedName: nameClaims?.name ?? null,
-    }),
+    getAppStub(app.id).recordSubjects([
+      {
+        sub,
+        userId: user.id,
+        ...(nameClaims
+          ? {
+              sharedName: {
+                email: user.email,
+                membershipId: access.membershipId,
+                name: nameClaims.name,
+              },
+            }
+          : {}),
+      },
+    ]),
   ]);
 
   const deviceCert = params.device

@@ -39,6 +39,14 @@ const STATUS_ORDER: Record<MembershipStatus, number> = {
   denied: 2,
 };
 
+/** A pairwise `sub` issued to the app (see `AppDO.recordSubjects`). */
+export interface SubjectEntry {
+  sub: string;
+  userId: string;
+  /** The name a token minted for this subject shares, and the membership it was minted on. */
+  sharedName?: { email: string; membershipId: string; name: string };
+}
+
 export interface AppOrgRefRecord {
   orgId: string;
   name: string;
@@ -111,14 +119,29 @@ export class AppDO extends DurableObject<Env> {
 
   /** Mirrors an app membership (`MembershipDO.syncPointers`, on every write of it). */
   async registerMemberRef(input: {
+    email: string;
     membershipKey: string;
-    membership: Pick<
+    userId: string | null;
+    /**
+     * Absent from objects still running code from before the mirror (while a deploy rolls out):
+     * the ref then waits to be mirrored from its membership (`memberDisclosures`).
+     */
+    membership?: Pick<
       MembershipRecord,
       "id" | "email" | "userId" | "status" | "username" | "updatedAt"
     >;
   }): Promise<void> {
+    const email = input.email.trim().toLowerCase();
     const { membership } = input;
-    const email = membership.email.trim().toLowerCase();
+    if (!membership) {
+      const legacy = { membershipKey: input.membershipKey, userId: input.userId, synced: 0 };
+      this.db
+        .insert(schema.memberRefs)
+        .values({ email, ...legacy, addedAt: Date.now() })
+        .onConflictDoUpdate({ target: schema.memberRefs.email, set: legacy })
+        .run();
+      return;
+    }
     const existing = this.db
       .select()
       .from(schema.memberRefs)
@@ -279,8 +302,13 @@ export class AppDO extends DurableObject<Env> {
 
   // --- Pairwise subject index ---
 
-  /** Remembers which user each issued pairwise `sub` belongs to (idempotent). */
-  async recordSubjects(entries: Array<{ sub: string; userId: string }>): Promise<void> {
+  /**
+   * Remembers which user each issued pairwise `sub` belongs to (idempotent), so the management API
+   * can resolve it for `Bouncer-Act-Sub`. A token mint also passes the name the token shares, if
+   * any, which org member listings then show: it is kept only on the membership the mint checked
+   * access against. A token without a name leaves the last shared one in place.
+   */
+  async recordSubjects(entries: SubjectEntry[]): Promise<void> {
     if (entries.length === 0) return;
     const now = Date.now();
     for (const entry of entries) {
@@ -289,35 +317,20 @@ export class AppDO extends DurableObject<Env> {
         .values({ sub: entry.sub, userId: entry.userId, createdAt: now })
         .onConflictDoNothing()
         .run();
+      const shared = entry.sharedName;
+      if (!shared) continue;
+      this.db
+        .update(schema.memberRefs)
+        .set({ sharedName: shared.name })
+        .where(
+          and(
+            eq(schema.memberRefs.email, shared.email.trim().toLowerCase()),
+            eq(schema.memberRefs.userId, entry.userId),
+            eq(schema.memberRefs.membershipId, shared.membershipId),
+          ),
+        )
+        .run();
     }
-  }
-
-  /**
-   * Records what a token minted for a member discloses to the app: its `sub` (so the management
-   * API can resolve it for `Bouncer-Act-Sub`) and the name it shares, if any, which org member
-   * listings then show. The name is kept only on the membership the mint checked access against.
-   * A token without a name leaves the last shared one in place.
-   */
-  async recordTokenIssued(input: {
-    sub: string;
-    userId: string;
-    email: string;
-    membershipId: string;
-    sharedName: string | null;
-  }): Promise<void> {
-    await this.recordSubjects([{ sub: input.sub, userId: input.userId }]);
-    if (!input.sharedName) return;
-    this.db
-      .update(schema.memberRefs)
-      .set({ sharedName: input.sharedName })
-      .where(
-        and(
-          eq(schema.memberRefs.email, input.email.trim().toLowerCase()),
-          eq(schema.memberRefs.userId, input.userId),
-          eq(schema.memberRefs.membershipId, input.membershipId),
-        ),
-      )
-      .run();
   }
 
   async resolveSubject(sub: string): Promise<string | null> {

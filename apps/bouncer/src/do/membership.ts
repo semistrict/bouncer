@@ -89,7 +89,13 @@ export class MembershipDO extends DurableObject<Env> {
     const record = toRecord(row);
     const key = membershipDoKey(record.appId, record.email);
     const ops: Promise<unknown>[] = [
-      this.env.APP_DO.getByName(record.appId).registerMemberRef({ membershipKey: key, membership: record }),
+      // `email` and `userId` too, for AppDOs still on code from before the mirror (during a deploy).
+      this.env.APP_DO.getByName(record.appId).registerMemberRef({
+        email: record.email,
+        membershipKey: key,
+        userId: record.userId,
+        membership: record,
+      }),
     ];
     if (record.userId) {
       ops.push(
