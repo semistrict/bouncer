@@ -286,7 +286,8 @@ const METHODS: OptionRow[] = [
   {
     name: "listOrgMembers / addOrgMember / updateOrgMember / removeOrgMember",
     type: "Memberships",
-    description: "Members are listed by pairwise user_sub, never by email.",
+    description:
+      "Members are listed by pairwise user_sub, never by email, with the username and name their ID tokens carry (null unless the policy requests them and the member shared them).",
   },
   {
     name: "listOrgRoles / upsertOrgRole / deleteOrgRole",

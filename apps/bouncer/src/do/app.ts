@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { and, eq, lte } from "drizzle-orm";
+import { and, eq, inArray, lte } from "drizzle-orm";
 import { type DrizzleSqliteDODatabase, drizzle } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import { isWithinAcceptance } from "@/lib/client-assertion-core";
@@ -8,6 +8,7 @@ import migrations from "./migrations/app/migrations.js";
 import * as schema from "./schema/app";
 import {
   type AppRecord,
+  type MemberDisclosure,
   type MembershipRecord,
   type MembershipStatus,
   REGISTRY_DO_NAME,
@@ -112,25 +113,77 @@ export class AppDO extends DurableObject<Env> {
     email: string;
     membershipKey: string;
     userId: string | null;
+    username: string | null;
   }): Promise<void> {
     const email = input.email.trim().toLowerCase();
     const now = Date.now();
+    const mirrored = { userId: input.userId, username: input.username, usernameSynced: 1 };
     this.db
       .insert(schema.memberRefs)
-      .values({
-        email,
-        membershipKey: input.membershipKey,
-        userId: input.userId,
-        addedAt: now,
-      })
+      .values({ email, membershipKey: input.membershipKey, ...mirrored, addedAt: now })
       .onConflictDoUpdate({
         target: schema.memberRefs.email,
-        set: {
-          membershipKey: input.membershipKey,
-          userId: input.userId,
-        },
+        set: { membershipKey: input.membershipKey, ...mirrored },
       })
       .run();
+  }
+
+  /**
+   * What the app's tokens disclose about the members with these emails: the per-app username and
+   * the name they last shared. Policy decides which of them the app may see (`serializeOrgMembers`).
+   */
+  async memberDisclosures(emails: string[]): Promise<MemberDisclosure[]> {
+    const wanted = Array.from(new Set(emails.map((e) => e.trim().toLowerCase())));
+    let rows = this.selectMemberRefs(wanted);
+    const unsynced = rows.filter((r) => r.usernameSynced === 0);
+    if (unsynced.length > 0) {
+      await this.syncUsernames(unsynced);
+      rows = this.selectMemberRefs(wanted);
+    }
+    return rows.map((r) => ({
+      email: r.email,
+      userId: r.userId,
+      username: r.username,
+      sharedName: r.sharedName,
+    }));
+  }
+
+  private selectMemberRefs(emails: string[]) {
+    const rows: Array<typeof schema.memberRefs.$inferSelect> = [];
+    // Durable Object SQLite binds at most 100 parameters per statement.
+    for (let i = 0; i < emails.length; i += 100) {
+      rows.push(
+        ...this.db
+          .select()
+          .from(schema.memberRefs)
+          .where(inArray(schema.memberRefs.email, emails.slice(i, i + 100)))
+          .all(),
+      );
+    }
+    return rows;
+  }
+
+  /**
+   * Fills in `username` on rows written before it was mirrored, reading each from its membership.
+   * A row the membership rewrote (or removed) meanwhile keeps that write.
+   */
+  private async syncUsernames(rows: Array<typeof schema.memberRefs.$inferSelect>): Promise<void> {
+    const records = await Promise.all(
+      rows.map((r) => this.env.MEMBERSHIP_DO.getByName(r.membershipKey).get()),
+    );
+    rows.forEach((row, i) => {
+      this.db
+        .update(schema.memberRefs)
+        .set({ username: records[i]?.username ?? null, usernameSynced: 1 })
+        .where(
+          and(
+            eq(schema.memberRefs.email, row.email),
+            eq(schema.memberRefs.membershipKey, row.membershipKey),
+            eq(schema.memberRefs.usernameSynced, 0),
+          ),
+        )
+        .run();
+    });
   }
 
   async removeMemberRef(email: string): Promise<void> {
@@ -201,6 +254,31 @@ export class AppDO extends DurableObject<Env> {
         .onConflictDoNothing()
         .run();
     }
+  }
+
+  /**
+   * Records what a token minted for a member discloses to the app: its `sub` (so the management
+   * API can resolve it for `Bouncer-Act-Sub`) and the name it shares, if any, which org member
+   * listings then show. A token without a name leaves the last shared one in place.
+   */
+  async recordTokenIssued(input: {
+    sub: string;
+    userId: string;
+    email: string;
+    sharedName: string | null;
+  }): Promise<void> {
+    await this.recordSubjects([{ sub: input.sub, userId: input.userId }]);
+    if (!input.sharedName) return;
+    this.db
+      .update(schema.memberRefs)
+      .set({ sharedName: input.sharedName })
+      .where(
+        and(
+          eq(schema.memberRefs.email, input.email.trim().toLowerCase()),
+          eq(schema.memberRefs.userId, input.userId),
+        ),
+      )
+      .run();
   }
 
   async resolveSubject(sub: string): Promise<string | null> {

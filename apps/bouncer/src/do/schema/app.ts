@@ -15,12 +15,22 @@ export const appConfig = sqliteTable("app_config", {
 
 /**
  * Pointer table inside each AppDO referencing the common MembershipDO
- * (`${appId}:${email}`) that atomically owns membership state.
+ * (`${appId}:${email}`) that atomically owns membership state. It also holds what the app's tokens
+ * disclose about each member, so org member listings read every member's in one call.
  */
 export const memberRefs = sqliteTable("member_refs", {
   email: text("email").primaryKey(),
   membershipKey: text("membership_key").notNull().unique(),
   userId: text("user_id"),
+  /** The membership's per-app username, mirrored by every write of the membership. */
+  username: text("username"),
+  /**
+   * 0 on rows written before `username` was mirrored: their username is read from the membership
+   * the first time it is needed (`memberDisclosures`).
+   */
+  usernameSynced: integer("username_synced").notNull().default(0),
+  /** The full name (`name` claim) the app's tokens last carried, with the user's consent. */
+  sharedName: text("shared_name"),
   addedAt: integer("added_at").notNull(),
 });
 

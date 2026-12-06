@@ -86,6 +86,7 @@ export class MembershipDO extends DurableObject<Env> {
         email: record.email,
         membershipKey: key,
         userId: record.userId,
+        username: record.username ?? null,
       }),
     ];
     if (record.userId) {

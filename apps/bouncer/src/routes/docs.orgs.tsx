@@ -92,7 +92,7 @@ const REST_ENDPOINTS: OptionRow[] = [
     name: "GET / POST /api/v1/orgs/:orgId/members",
     type: "org:members:manage (POST)",
     description:
-      "List members (pairwise user_sub, never emails) or add/upsert one by email with role_slug / role_slugs / status / custom_attributes.",
+      "List members (pairwise user_sub, never emails) or add/upsert one by email with role_slug / role_slugs / status / custom_attributes. Each member has username (with request_username) and name (with request_name, once they shared it with the app), exactly as their ID tokens carry them, or null.",
   },
   {
     name: "PATCH / DELETE /api/v1/orgs/:orgId/members/:memberId",

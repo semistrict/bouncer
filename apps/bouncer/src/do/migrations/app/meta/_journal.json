@@ -57,6 +57,13 @@
       "when": 1796589901695,
       "tag": "0007_auto_domain_orgs",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1796593248370,
+      "tag": "0008_member_ref_disclosures",
+      "breakpoints": true
     }
   ]
 }

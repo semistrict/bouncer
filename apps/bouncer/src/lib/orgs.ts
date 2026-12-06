@@ -1,5 +1,6 @@
 import type {
   AppRecord,
+  MemberDisclosure,
   OrgCustomRoleRecord,
   OrgInvitationRecord,
   OrgMembershipRecord,
@@ -710,15 +711,45 @@ export function serializeOrg(org: OrgRecord) {
   };
 }
 
+/** A member's profile as the app's ID tokens disclose it. */
+export interface DisclosedMemberProfile {
+  username: string | null;
+  name: string | null;
+}
+
+/**
+ * What an org member listing may show of a member: exactly what the app's ID tokens carry. The
+ * username (`preferred_username`) only while the policy requests it, the name only while the
+ * policy requests it and the member shared one with this app. `disclosure` must be this member's
+ * (same user), or null.
+ */
+export function discloseMemberProfile(
+  policy: Pick<AppPolicy, "requestUsername" | "requestName">,
+  disclosure: Pick<MemberDisclosure, "username" | "sharedName"> | null,
+): DisclosedMemberProfile {
+  return {
+    username: (policy.requestUsername && disclosure?.username) || null,
+    name: (policy.requestName && disclosure?.sharedName) || null,
+  };
+}
+
 /**
  * Serializes org memberships for the API. Each member's `user_sub` is their pairwise sub for
- * this app, recorded so the app can later act for them with `Bouncer-Act-Sub`.
+ * this app, recorded so the app can later act for them with `Bouncer-Act-Sub`; `username` and
+ * `name` are what the app's ID tokens disclose (`discloseMemberProfile`), read for every member in
+ * one call to the app's Durable Object.
  */
 export async function serializeOrgMembers(
   ctx: Pick<ApiAuthContext, "app" | "policy" | "signingKey">,
   members: OrgMembershipRecord[],
   customRoles: Record<string, string[]>,
 ) {
+  const appStub = getAppStub(ctx.app.id);
+  const signedUp = members.filter((m) => m.userId);
+  const disclosures =
+    ctx.policy.requestUsername || ctx.policy.requestName
+      ? appStub.memberDisclosures(signedUp.map((m) => m.email))
+      : Promise.resolve([]);
   const subs = await Promise.all(
     members.map((m) =>
       m.userId
@@ -730,13 +761,22 @@ export async function serializeOrgMembers(
     const sub = subs[i];
     return m.userId && sub ? [{ sub, userId: m.userId }] : [];
   });
-  await getAppStub(ctx.app.id).recordSubjects(known);
+  const [, disclosed] = await Promise.all([appStub.recordSubjects(known), disclosures]);
+  const byEmail = new Map(disclosed.map((d) => [d.email, d]));
+
+  // Matched on the user too: an app membership under the same email but another account is not
+  // this member's.
+  const disclosureOf = (member: OrgMembershipRecord) => {
+    const d = byEmail.get(member.email.trim().toLowerCase());
+    return d && member.userId && d.userId === member.userId ? d : null;
+  };
 
   return members.map((member, i) => ({
     object: "organization_membership" as const,
     id: member.id,
     organization_id: member.orgId,
     user_sub: subs[i],
+    ...discloseMemberProfile(ctx.policy, disclosureOf(member)),
     status: member.status,
     role: { slug: member.role },
     roles: member.roles.map((slug) => ({ slug })),

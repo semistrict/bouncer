@@ -1,6 +1,7 @@
 import type { APIRequestContext, Page } from "@playwright/test";
 import {
   BouncerClient,
+  type BouncerOrgMember,
   CLIENT_ASSERTION_TYPE,
   type DeviceAuthorizationResponse,
   type JwksDocument,
@@ -1549,6 +1550,91 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       await expect(
         appC.client.refresh({ refreshToken: plainAuth.refreshToken! }),
       ).rejects.toMatchObject({ code: "interaction_required" });
+    } finally {
+      await aliceCtx.close();
+      await bobCtx.close();
+    }
+  });
+
+  test("16b. Org member listings show each member's username and shared name exactly as their ID tokens carry them", async ({
+    browser,
+    request,
+    local,
+  }) => {
+    const ts = Date.now();
+    const aliceEmail = `om-alice-${ts}@example.test`;
+    const bobEmail = `om-bob-${ts}@example.test`;
+    const danEmail = `om-dan-${ts}@example.test`;
+    const policy = {
+      admins: [aliceEmail],
+      orgs: true,
+      requestUsername: true,
+      requestName: true,
+      offlineAccess: true,
+    };
+    const app = await local.app(policy);
+    const client = app.client;
+    const consent = (first: string, last: string, username: string) => async (p: Page) => {
+      await p.getByTestId("authorize-first-name").fill(first);
+      await p.getByTestId("authorize-last-name").fill(last);
+      await p.getByTestId("authorize-username").fill(username);
+      await expect(p.getByTestId("username-status-available")).toContainText(username);
+    };
+
+    const aliceCtx = await browser.newContext();
+    const bobCtx = await browser.newContext();
+    try {
+      const alicePage = await aliceCtx.newPage();
+      await signInWithMagicLink(alicePage, request, aliceEmail);
+      const aliceAuth = await signInToApp(alicePage, app, {
+        beforeContinue: consent("Ada", "Lovelace", "ada_om"),
+      });
+      const bobPage = await bobCtx.newPage();
+      await signInWithMagicLink(bobPage, request, bobEmail);
+      const bobAuth = await signInToApp(bobPage, app, {
+        beforeContinue: consent("Bob", "Babbage", "bob_om"),
+      });
+      expect(bobAuth.claims.preferred_username).toBe("bob_om");
+      expect(bobAuth.claims.name).toBe("Bob Babbage");
+
+      const asAlice = { actSub: aliceAuth.user.sub };
+      const org = await client.createOrg({ name: "Members Co" }, asAlice);
+      // Adding a member returns their profile too; Dan is invited but has not signed up.
+      const bobAdded = await client.addOrgMember(org.id, { email: bobEmail }, asAlice);
+      expect(bobAdded).toMatchObject({
+        user_sub: bobAuth.user.sub,
+        username: "bob_om",
+        name: "Bob Babbage",
+      });
+      await client.addOrgMember(org.id, { email: danEmail }, asAlice);
+
+      const profiles = (members: BouncerOrgMember[]) =>
+        members
+          .map((m) => ({ user_sub: m.user_sub, username: m.username, name: m.name }))
+          .sort((a, b) => String(a.user_sub).localeCompare(String(b.user_sub)));
+      const asTokens = [
+        { user_sub: null, username: null, name: null },
+        ...[aliceAuth, bobAuth].map((auth) => ({
+          user_sub: auth.user.sub,
+          username: auth.claims.preferred_username,
+          name: auth.claims.name,
+        })),
+      ].sort((a, b) => String(a.user_sub).localeCompare(String(b.user_sub)));
+
+      // The admin, a plain member and the app itself all see what the ID tokens carry, never emails
+      for (const options of [asAlice, { actSub: bobAuth.user.sub }, undefined]) {
+        const members = await client.listOrgMembers(org.id, options);
+        expect(profiles(members)).toEqual(asTokens);
+        for (const email of [aliceEmail, bobEmail, danEmail]) {
+          expect(JSON.stringify(members)).not.toContain(email);
+        }
+      }
+
+      // A policy that stops requesting names stops disclosing them; usernames stay
+      await app.rotate({ ...policy, requestName: false });
+      expect(
+        profiles(await app.client.listOrgMembers(org.id, asAlice)).map((m) => [m.username, m.name]),
+      ).toEqual(asTokens.map((m) => [m.username, null]));
     } finally {
       await aliceCtx.close();
       await bobCtx.close();

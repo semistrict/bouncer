@@ -943,6 +943,17 @@ export interface BouncerOrgMember {
   organization_id: string;
   /** Pairwise anonymous user subject (`usr_...`), or `null` if user hasn't signed up yet. */
   user_sub: string | null;
+  /**
+   * The member's username for this app, as in their ID token's `preferred_username`: set only
+   * when the policy has `request_username` and the member has picked one, otherwise `null`.
+   */
+  username: string | null;
+  /**
+   * The member's full name, as in their ID token's `name`: set only when the policy has
+   * `request_name` and the member shared their name with this app, otherwise `null`. It is the
+   * name the app's tokens last carried.
+   */
+  name: string | null;
   status: OrgMembershipStatus;
   role: { slug: string };
   roles: Array<{ slug: string }>;

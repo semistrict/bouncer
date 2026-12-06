@@ -170,6 +170,16 @@ With that header the call runs with that user's permissions (their organizations
 roles and permissions, "my orgs", the creator of an org becoming its admin). A `sub` Bouncer
 has never issued to this app is rejected with `403 invalid_act_sub`.
 
+Organization members (`GET /api/v1/orgs/:orgId/members`, and the member that adding or updating
+one returns) are named by their pairwise `user_sub`, never by email. Each also carries what the
+member's ID tokens carry, and nothing else:
+
+- `username`: their `preferred_username`, while the policy has `request_username`.
+- `name`: their `name` claim as the app's tokens last carried it, while the policy has
+  `request_name` and the member has shared their name with this app.
+
+Both are `null` otherwise, and for an invited member who has not signed in yet.
+
 ## Organizations per work email domain
 
 With `orgs` and `auto_domain_orgs`, every work email domain that signs in gets its own

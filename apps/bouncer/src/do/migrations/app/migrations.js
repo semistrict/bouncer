@@ -7,6 +7,7 @@ import m0004 from './0004_sparkling_blindfold.sql';
 import m0005 from './0005_assertion_jtis_and_meta.sql';
 import m0006 from './0006_private_apps.sql';
 import m0007 from './0007_auto_domain_orgs.sql';
+import m0008 from './0008_member_ref_disclosures.sql';
 
   export default {
     journal,
@@ -18,7 +19,8 @@ m0003,
 m0004,
 m0005,
 m0006,
-m0007
+m0007,
+m0008
     }
   }
   

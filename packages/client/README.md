@@ -193,6 +193,7 @@ signed-in user (their org roles and permissions apply); without it the call runs
 ```ts
 const org = await bouncer.createOrg({ name: "Acme", domains: ["acme.com"] });
 const members = await bouncer.listOrgMembers(org.id, { actSub: auth.user.sub });
+// Each member: user_sub, plus username / name exactly as their ID tokens carry them (else null)
 const token = await bouncer.getAppToken(); // bapp_..., if you need it directly
 ```
 

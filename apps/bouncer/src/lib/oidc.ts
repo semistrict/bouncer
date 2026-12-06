@@ -984,8 +984,14 @@ async function mintTokens(params: {
   });
   await Promise.all([
     accessToken,
-    // Lets the management API resolve this sub for `Bouncer-Act-Sub`.
-    getAppStub(app.id).recordSubjects([{ sub, userId: user.id }]),
+    // Lets the management API resolve this sub for `Bouncer-Act-Sub`, and org member listings show
+    // the name these tokens share.
+    getAppStub(app.id).recordTokenIssued({
+      sub,
+      userId: user.id,
+      email: user.email,
+      sharedName,
+    }),
   ]);
 
   const deviceCert = params.device

@@ -118,7 +118,7 @@ export function buildLlmsTxt(issuer: string): string {
 - Web apps sign one client assertion per token request (never per API call). App tokens last 10 minutes and only while the signing key is still published, so removing a key from \`bouncer.json\` revokes its tokens.
 - Native clients need \`native_clients: true\`, use the app's origin as \`client_id\`, hold no secret, and receive tokens with \`"client_auth": "none"\`. Their device login can certify the device's public keys (\`device_cert\`, see Device certificates).
 - \`/oauth/device_authorization\`, \`/oauth/token\`, \`/oauth/revoke\` and the discovery documents answer CORS for any origin, never with credentials (they read no cookies).
-- Bouncer never sends user emails to apps: \`sub\` is pairwise per app (\`client_id\`) (\`usr_...\`), member listings return pairwise \`user_sub\`, invitation listings return a masked \`invited_hint\`.
+- Bouncer never sends user emails to apps: \`sub\` is pairwise per app (\`client_id\`) (\`usr_...\`), member listings return pairwise \`user_sub\` (plus \`username\` / \`name\` exactly as the member's ID tokens carry them, else null), invitation listings return a masked \`invited_hint\`.
 - SDK sign-in methods (\`exchangeCode\`, \`refresh\`, \`pollDeviceLogin\`) verify the ML-DSA-65 \`id_token\` (signature, \`iss\`, \`aud\`, \`exp\`) before returning.
 - Access tokens are opaque by default (~47-character \`bat_...\` strings, not ~4.6KB ML-DSA JWTs). Resource servers check them with the SDK's \`verifyAccessToken\`, which introspects opaque tokens with the app's own app token, verifies JWTs offline, and enforces the audience and scopes; don't hand-roll this. An app opts out to \`at+jwt\` for its resources with the policy field \`access_token_format: "jwt"\` (\`accessTokenFormat: "jwt"\` in the SDK). ID tokens are always ML-DSA-65 JWTs: verify once at sign-in, never store them in cookies.
 - Refresh tokens are single use and rotate on every refresh; \`organization_id\` switches the active org; denying, revoking or deactivating a user fails later refreshes with \`access_denied\`.
@@ -237,7 +237,7 @@ Auto domain orgs (\`autoDomainOrgs\`, on by default with \`orgs: true\` in @boun
 - \`GET ${base}/api/v1/orgs\`: as the app, all orgs; acting for a user, theirs with membership and permissions.
 - \`POST ${base}/api/v1/orgs\`: create (\`{ name, slug?, domains?, auto_join_domains?, metadata?, admin_email? }\`); \`domains\` / \`auto_join_domains\` need the app or an app admin.
 - \`GET / PATCH / DELETE ${base}/api/v1/orgs/:orgId\`: read, update (\`org:manage\`), delete (\`org:manage\`).
-- \`GET / POST ${base}/api/v1/orgs/:orgId/members\`: list (pairwise \`user_sub\`) or add/upsert by \`email\` (\`org:members:manage\`).
+- \`GET / POST ${base}/api/v1/orgs/:orgId/members\`: list (pairwise \`user_sub\`, \`username\` with \`request_username\`, \`name\` with \`request_name\` once shared, else null) or add/upsert by \`email\` (\`org:members:manage\`).
 - \`PATCH / DELETE ${base}/api/v1/orgs/:orgId/members/:memberId\`: update \`role_slug\` / \`role_slugs\` / \`status\` / \`custom_attributes\`, or remove (\`org:members:manage\`).
 - \`GET / POST ${base}/api/v1/orgs/:orgId/roles\`: list policy + custom roles, or upsert an \`org-*\` role (\`org:roles:manage\`).
 - \`DELETE ${base}/api/v1/orgs/:orgId/roles/:slug\`: delete an \`org-*\` role; members fall back to the default role (\`org:roles:manage\`).

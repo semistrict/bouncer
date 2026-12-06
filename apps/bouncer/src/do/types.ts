@@ -94,6 +94,16 @@ export interface MembershipRecord {
   updatedAt: number;
 }
 
+/** What an app's tokens disclose about one member (see `AppDO.memberDisclosures`). */
+export interface MemberDisclosure {
+  email: string;
+  userId: string | null;
+  /** The per-app username, or null if none was chosen. */
+  username: string | null;
+  /** The full name the app's tokens last carried, or null if the member never shared one. */
+  sharedName: string | null;
+}
+
 export type MetadataValue = string | number | boolean | null;
 export type MetadataMap = Record<string, MetadataValue>;
 
