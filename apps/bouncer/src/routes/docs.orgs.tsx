@@ -11,7 +11,6 @@ import {
 } from "@/components/DocsContent";
 import {
   DEFAULT_DOCS_ISSUER,
-  GO_MANAGEMENT,
   TS_MANAGEMENT,
   managementRequests,
 } from "@/lib/docs-snippets";
@@ -194,7 +193,6 @@ function DocsOrgsPage() {
       </ProseCard>
 
       <CodeCard title="TypeScript" code={TS_MANAGEMENT} />
-      <CodeCard title="Go" code={GO_MANAGEMENT} />
       <CodeCard title="HTTP" code={managementRequests(base)} />
 
       <CodeCard

@@ -240,7 +240,7 @@ export function HomeLandingOverview() {
         <div className="rounded-lg bg-card p-4 brutal-card space-y-1.5">
           <div className="font-display text-sm">Web &amp; CLIs</div>
           <p className="text-xs text-muted-foreground leading-relaxed">
-            Refresh tokens, loopback and device login for your CLIs, in TypeScript, Go, and Rust.
+            Refresh tokens, loopback and device login for your CLIs.
           </p>
         </div>
       </div>

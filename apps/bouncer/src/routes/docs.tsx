@@ -10,8 +10,6 @@ export const Route = createFileRoute("/docs")({
 const DOC_NAV = [
   { to: "/docs", label: "Quickstart", exact: true },
   { to: "/docs/typescript", label: "TypeScript SDK", exact: false },
-  { to: "/docs/go", label: "Go SDK", exact: false },
-  { to: "/docs/rust", label: "Rust SDK", exact: false },
   { to: "/docs/cli", label: "CLIs & Native Apps", exact: false },
   { to: "/docs/orgs", label: "Management API & Orgs", exact: false },
   { to: "/docs/oidc", label: "Raw Protocol (No SDK)", exact: false },

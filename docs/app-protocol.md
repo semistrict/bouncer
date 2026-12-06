@@ -1,8 +1,8 @@
 # App protocol
 
 How an app (a "client") identifies itself to Bouncer, tells Bouncer its policy, and
-authenticates. Every SDK (`packages/client`, `packages/client-go`, `packages/client-rust`)
-and the server (`apps/bouncer`) implement exactly this document.
+authenticates. The SDK (`packages/client`) and the server (`apps/bouncer`) implement
+exactly this document; it is also the reference for integrating from other languages.
 
 ## Identity
 

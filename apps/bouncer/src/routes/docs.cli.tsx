@@ -46,9 +46,6 @@ function DocsCliPage() {
             <C>http://127.0.0.1:&lt;port&gt;/callback</C> (or <C>localhost</C>) as the redirect.
             The code exchange needs the PKCE verifier and no client assertion.
           </p>
-          <p>
-            Go <C>LoginCLI</C> and Rust <C>login_cli</C> do all of it.
-          </p>
         </ProseCard>
         <ProseCard title="Device code (SSH, headless)">
           <p>
@@ -56,15 +53,13 @@ function DocsCliPage() {
             <C>/device</C> on any device, and the CLI polls until approved.
           </p>
           <p>
-            Go <C>LoginDevice</C>, Rust <C>login_device</C>, TypeScript{" "}
-            <C>startDeviceLogin</C> + <C>pollDeviceLogin</C>.
+            <C>startDeviceLogin</C> + <C>pollDeviceLogin</C> in the TypeScript SDK.
           </p>
         </ProseCard>
       </div>
 
       <CodeCard
         title="2. TypeScript CLI (see examples/cli-ts)"
-        description="Go and Rust: see their SDK pages and packages/client-go/examples/cli, packages/client-rust/examples/cli.rs."
         code={TS_NATIVE_CLIENT}
       />
 

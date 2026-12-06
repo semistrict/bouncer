@@ -1,16 +1,8 @@
 import { npmInstallSnippet } from "@/npm/install";
 import {
-  GO_GENERATE_KEY,
-  GO_MANAGEMENT,
-  GO_NATIVE_CLI,
-  GO_WEB_APP,
   MANAGEMENT_ERRORS,
   POLICY_FIELDS,
   POLICY_PLAINTEXT_EXAMPLE,
-  RUST_GENERATE_KEY,
-  RUST_NATIVE_CLI,
-  RUST_SERVE_WELL_KNOWN,
-  RUST_WEB_APP,
   TS_GENERATE_KEY,
   TS_MANAGEMENT,
   TS_NATIVE_CLIENT,
@@ -54,7 +46,7 @@ export function buildLlmsTxt(issuer: string): string {
   const base = issuer.replace(/\/+$/, "");
   return `# Bouncer
 
-> Passwordless email magic-link and OpenID Connect 1.0 identity provider at ${base}. No app registration and no client secrets: an app is its https origin and publishes \`/.well-known/bouncer.json\` (its ML-DSA-65 public key plus its policy sealed to Bouncer). Anonymous pairwise user IDs, private waitlist and admin lists, RBAC, multi-tenant Organizations, rotating refresh tokens, and CLI login. SDKs: TypeScript (\`@bouncer/client\`), Go, Rust.
+> Passwordless email magic-link and OpenID Connect 1.0 identity provider at ${base}. No app registration and no client secrets: an app is its https origin and publishes \`/.well-known/bouncer.json\` (its ML-DSA-65 public key plus its policy sealed to Bouncer). Anonymous pairwise user IDs, private waitlist and admin lists, RBAC, multi-tenant Organizations, rotating refresh tokens, and CLI login. SDK: TypeScript (\`@bouncer/client\`); other languages use the raw protocol.
 
 ## How an app identifies itself
 
@@ -69,7 +61,7 @@ export function buildLlmsTxt(issuer: string): string {
 
 1. **Fix the origin**: the exact https origin of the web app (e.g. \`https://myapp.com\`). Bouncer must be able to fetch \`https://<origin>/.well-known/bouncer.json\`.
    - Done when: \`origin\` is set in server configuration and the callback URL is on it.
-2. **Generate the origin key and store the seed as a secret**: TypeScript \`generateOriginKeyPair()\`, Go \`bouncer.GenerateOriginKeyPair("")\`, Rust \`OriginKeyConfig::generate()\`. Store the \`bqs_...\` seed as \`BOUNCER_ORIGIN_SEED\` in the secret store; never commit it.
+2. **Generate the origin key and store the seed as a secret**: \`generateOriginKeyPair()\`. Store the \`bqs_...\` seed as \`BOUNCER_ORIGIN_SEED\` in the secret store; never commit it.
    - Done when: the server reads the seed from its secrets and passes it as \`originKey\` / \`OriginKey\` / \`origin_key\`.
 3. **Declare the policy in client options** (all optional; sealed into \`bouncer.json\`):
    - Open access: nothing to set. Invite-only: \`waitlist: true\`, \`admins: ["owner@example.com"]\`, optional \`allowedDomains\`, \`waitlistMode: "bouncer" | "app"\` (\`"app"\` returns queued users with \`user.waitlisted === true\`).
@@ -77,25 +69,23 @@ export function buildLlmsTxt(issuer: string): string {
    - Profile: \`requestName\`, \`requestUsername\`, \`minAge\` (1-120, private date-of-birth check).
    - Resource servers (MCP): \`accessTokenFormat: "jwt"\` opts out of opaque access tokens. CLIs: \`nativeClients: true\`. Long sessions: \`offlineAccess: true\` (rotating 30-day refresh tokens).
    - Done when: the options are in code; no dashboard step exists.
-4. **Serve \`/.well-known/bouncer.json\`**: TypeScript \`const res = await bouncer.handleWellKnownRequest(request); if (res) return res;\`, Go \`mux.Handle(bouncer.WellKnownPath, client.WellKnownHandler())\`, Rust \`well_known_bouncer_json()\` served at \`WELL_KNOWN_PATH\` with \`WELL_KNOWN_RESPONSE_HEADERS\`.
+4. **Serve \`/.well-known/bouncer.json\`**: \`const res = await bouncer.handleWellKnownRequest(request); if (res) return res;\`.
    - Done when: \`curl https://<origin>/.well-known/bouncer.json\` returns 200 JSON with \`origin\`, \`keys\`, \`policy\`.
 5. **Wire login and callback**: \`createAuthorizationUrl()\` -> store \`state\` + \`codeVerifier\` in an \`HttpOnly; SameSite=Lax\` cookie -> redirect -> on callback check \`state\` and call \`exchangeCode({ code, codeVerifier })\` (signs the client assertion and verifies the ML-DSA-65 \`id_token\`).
    - Done when: \`exchangeCode\` returns \`{ user: { sub, appRole, isAdmin, role, roles, permissions, waitlisted, orgId?, orgName? }, idToken, accessToken, refreshToken? }\`.
 6. **Sessions and signout**: key users by \`user.sub\` (\`usr_...\`, pairwise per origin, never an email); after \`refresh()\` always store the new \`refreshToken\`; sign out with \`bouncer.logout({ refreshToken, accessToken, idTokenHint, postLogoutRedirectUri })\` and redirect the browser to the returned \`${base}/oauth/logout?...\` URL.
    - Done when: signout clears both the app session and Bouncer's session cookie.
-7. **CLIs (optional)**: \`new BouncerClient({ origin: "https://myapp.com" })\` without \`originKey\`; loopback (\`createAuthorizationUrl({ redirectUri: "http://127.0.0.1:<port>/callback" })\`, Go \`LoginCLI\`, Rust \`login_cli\`) or device flow (\`startDeviceLogin\` + \`pollDeviceLogin\`, Go \`LoginDevice\`, Rust \`login_device\`).
-8. **Management API (optional)**: SDK methods (\`createOrg\`, \`listOrgMembers\`, ...) get and cache the app token automatically; pass \`{ actSub: user.sub }\` (Go \`bouncer.ActingUser(sub)\`, Rust \`management(Some(&sub))\`) to act for a user.
+7. **CLIs (optional)**: \`new BouncerClient({ origin: "https://myapp.com" })\` without \`originKey\`; loopback (\`createAuthorizationUrl({ redirectUri: "http://127.0.0.1:<port>/callback" })\`) or device flow (\`startDeviceLogin\` + \`pollDeviceLogin\`).
+8. **Management API (optional)**: SDK methods (\`createOrg\`, \`listOrgMembers\`, ...) get and cache the app token automatically; pass \`{ actSub: user.sub }\` to act for a user.
 
 ## Full Self-Contained Reference
 
-- [Full Guide (${base}/llms-full.txt)](${base}/llms-full.txt): Copy-pasteable TypeScript, Go and Rust code for web apps, CLIs and the management API, plus the raw protocol (\`bouncer.json\` format, policy sealing, client assertions, token requests, ID token verification) for other languages.
+- [Full Guide (${base}/llms-full.txt)](${base}/llms-full.txt): Copy-pasteable TypeScript code for web apps, CLIs and the management API, plus the raw protocol (\`bouncer.json\` format, policy sealing, client assertions, token requests, ID token verification) for other languages.
 
 ## Branch Guides (HTML Docs)
 
 - [Quickstart](${base}/docs): Origin key, \`bouncer.json\`, policy fields, key rotation.
 - [TypeScript SDK](${base}/docs/typescript): \`@bouncer/client\` options, methods and helpers.
-- [Go SDK](${base}/docs/go): \`packages/client-go\` (standard library only).
-- [Rust SDK](${base}/docs/rust): \`packages/client-rust\` (\`bouncer-client\`).
 - [CLIs & Native Apps](${base}/docs/cli): Loopback and device login as a public client of the web app.
 - [Management API & Organizations](${base}/docs/orgs): App token, \`Bouncer-Act-Sub\`, orgs, memberships, custom \`org-*\` roles, invitations, errors.
 - [Raw Protocol](${base}/docs/oidc): Implementing Bouncer in another language without an SDK.
@@ -125,7 +115,7 @@ export function buildLlmsTxt(issuer: string): string {
 - Native clients need \`native_clients: true\`, use the app's origin as \`client_id\`, hold no secret, and receive tokens with \`"client_auth": "none"\`.
 - Bouncer never sends user emails to apps: \`sub\` is pairwise per origin (\`usr_...\`), member listings return pairwise \`user_sub\`, invitation listings return a masked \`invited_hint\`.
 - SDK sign-in methods (\`exchangeCode\`, \`refresh\`, \`pollDeviceLogin\`) verify the ML-DSA-65 \`id_token\` (signature, \`iss\`, \`aud\`, \`exp\`) before returning.
-- Access tokens are opaque by default (~47-character \`bat_...\` strings, not ~4.6KB ML-DSA JWTs). Resource servers check them with the SDKs' \`verifyAccessToken\` (TypeScript, Go and Rust), which introspects opaque tokens with the app's own app token, verifies JWTs offline, and enforces the audience and scopes; don't hand-roll this. An app opts out to \`at+jwt\` for its resources with the policy field \`access_token_format: "jwt"\` (\`accessTokenFormat: "jwt"\` in the SDKs). ID tokens are always ML-DSA-65 JWTs: verify once at sign-in, never store them in cookies.
+- Access tokens are opaque by default (~47-character \`bat_...\` strings, not ~4.6KB ML-DSA JWTs). Resource servers check them with the SDK's \`verifyAccessToken\`, which introspects opaque tokens with the app's own app token, verifies JWTs offline, and enforces the audience and scopes; don't hand-roll this. An app opts out to \`at+jwt\` for its resources with the policy field \`access_token_format: "jwt"\` (\`accessTokenFormat: "jwt"\` in the SDK). ID tokens are always ML-DSA-65 JWTs: verify once at sign-in, never store them in cookies.
 - Refresh tokens are single use and rotate on every refresh; \`organization_id\` switches the active org; denying, revoking or deactivating a user fails later refreshes with \`access_denied\`.
 `;
 }
@@ -229,10 +219,6 @@ A call runs as the app (full control of its organizations) unless it sends \`Bou
 ${TS_MANAGEMENT}
 \`\`\`
 
-\`\`\`go
-${GO_MANAGEMENT}
-\`\`\`
-
 \`\`\`http
 ${managementRequests(base)}
 \`\`\`
@@ -263,46 +249,6 @@ ${managementErrorsList()}
 
 \`\`\`ts
 ${TS_NATIVE_CLIENT}
-\`\`\`
-
----
-
-## Go SDK (\`packages/client-go\`, standard library only)
-
-\`\`\`go
-${GO_GENERATE_KEY}
-\`\`\`
-
-\`\`\`go
-${GO_WEB_APP}
-\`\`\`
-
-CLI (native client, \`LoginCLI\` / \`LoginDevice\`):
-
-\`\`\`go
-${GO_NATIVE_CLI}
-\`\`\`
-
----
-
-## Rust SDK (\`packages/client-rust\`, crate \`bouncer-client\`, imported as \`bouncer_client\`)
-
-\`\`\`rust
-${RUST_GENERATE_KEY}
-\`\`\`
-
-\`\`\`rust
-${RUST_SERVE_WELL_KNOWN}
-\`\`\`
-
-\`\`\`rust
-${RUST_WEB_APP}
-\`\`\`
-
-CLI (native client, \`login_cli\` / \`login_device\`):
-
-\`\`\`rust
-${RUST_NATIVE_CLI}
 \`\`\`
 
 ---
@@ -380,7 +326,7 @@ Nothing else needs checking: the policy reaches Bouncer only from the app's own 
 
 ### 9. Access tokens for resource servers (MCP) & introspection
 
-Access tokens are opaque (\`bat_\` + 43 base64url characters) unless the app that owns the resource sets \`access_token_format: "jwt"\` in its policy. Check them with the SDK's \`verifyAccessToken\` (\`BouncerClient.verifyAccessToken\` in TypeScript, \`Client.VerifyAccessToken\` in Go, \`verify_access_token\` in Rust): it applies every check below. The wire protocol, for languages without an SDK:
+Access tokens are opaque (\`bat_\` + 43 base64url characters) unless the app that owns the resource sets \`access_token_format: "jwt"\` in its policy. Check them with the SDK's \`verifyAccessToken\` (\`BouncerClient.verifyAccessToken\`): it applies every check below. The wire protocol, for languages without an SDK:
 
 \`\`\`
 POST ${base}/oauth/introspect

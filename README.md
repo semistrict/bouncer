@@ -9,7 +9,7 @@ Passwordless email magic-link & OpenID Connect 1.0 identity provider deployed at
 - **Private waitlist, admins & RBAC**: Declare `waitlist`, `admins`, `allowedDomains`, `orgs`, `defaultRole`, `multipleRoles`, `roles`, `requestName`, `requestUsername`, `minAge` and `nativeClients` in client code; the SDK seals them into `bouncer.json`, and Bouncer reads them only from there.
 - **Management API**: The app trades a client assertion for a 10-minute app token (`client_credentials`) and manages organizations, members, custom roles (`org-*`), invitations and static OAuth clients under `/api/v1`, as itself or acting for one of its users (`Bouncer-Act-Sub`). Plus JIT domain auto-join, a built-in Organization Picker, and refresh-token org switching.
 - **Offline access & CLIs**: Rotating 30-day refresh tokens (`offline_access`). CLIs and desktop apps are public native clients of their web app (same origin as `client_id`, `native_clients: true`, no secret in the binary) using an RFC 8252 loopback redirect or the RFC 8628 Device Code Flow.
-- **Multi-language SDKs**: TypeScript (`packages/client`), Go (`packages/client-go`), Rust (`packages/client-rust`), and runnable CLI examples (`examples/cli-ts`, `packages/client-go/examples/cli`, `packages/client-rust/examples/cli.rs`).
+- **TypeScript SDK**: `@bouncer/client` (`packages/client`) and a runnable CLI example (`examples/cli-ts`). Other languages use the raw protocol in `docs/app-protocol.md`.
 
 ## Using `@bouncer/client` from another project
 
@@ -47,8 +47,6 @@ Never depend on `@bouncer/client` without the `.npmrc` line: npm would then look
 
 - `apps/bouncer` — Web app, OIDC endpoints, multi-page `/docs/*`, the `/npm/` package registry, and Durable Objects (`@bouncer/web`)
 - `packages/client` — TypeScript SDK (`@bouncer/client`) with `ML-DSA-65` token verification and the well-known app protocol
-- `packages/client-go` — Zero-dependency Go 1.27 stdlib (`crypto/mldsa`) client & CLI example
-- `packages/client-rust` — Pure-Rust `bouncer-client` crate (`fips204` `ML-DSA-65`) & CLI example
 - `examples/cli-ts` — Runnable TypeScript CLI example (loopback + `--device` + `--refresh`)
 - `e2e/` — Playwright end-to-end test suite
 
@@ -60,12 +58,6 @@ pnpm typecheck
 pnpm test
 pnpm test:e2e
 pnpm run deploy
-
-# Go client tests
-cd packages/client-go && go test ./...
-
-# Rust client tests
-cd packages/client-rust && cargo test
 ```
 
 ## License

@@ -493,8 +493,9 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
 
     const fullText = await (await request.get(`${BASE}/llms-full.txt`)).text();
     expect(fullText).toContain("BouncerClient");
-    expect(fullText).toContain("LoginCLI");
-    expect(fullText).toContain("bouncer_client");
+    for (const removed of ["LoginCLI", "bouncer_client", "packages/client-go", "packages/client-rust"]) {
+      expect(fullText).not.toContain(removed);
+    }
     expect(fullText).toContain("ML-KEM-768+A256GCM");
     expect(fullText).toContain("client_assertion");
     for (const retired of ["policy_hash", "config_id", "admin_hash", "Bouncer-PQ", "bouncer_policy"]) {
@@ -505,8 +506,6 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       "/docs",
       "/docs/typescript",
       "/docs/cli",
-      "/docs/go",
-      "/docs/rust",
       "/docs/oidc",
     ];
 
@@ -546,8 +545,6 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       "/docs/orgs",
       "/docs/typescript",
       "/docs/cli",
-      "/docs/go",
-      "/docs/rust",
       "/docs/oidc",
       "/device",
       "/invite",

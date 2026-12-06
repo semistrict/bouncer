@@ -9,8 +9,6 @@ import {
 } from "@/components/DocsContent";
 import { Button } from "@/components/ui/button";
 import {
-  GO_SERVE_WELL_KNOWN,
-  RUST_SERVE_WELL_KNOWN,
   TS_GENERATE_KEY,
   TS_SERVE_WELL_KNOWN,
   TS_SERVER_QUICKSTART,
@@ -22,8 +20,6 @@ export const Route = createFileRoute("/docs/")({
 
 const NEXT_LINKS = [
   { to: "/docs/typescript", label: "TypeScript SDK" },
-  { to: "/docs/go", label: "Go SDK" },
-  { to: "/docs/rust", label: "Rust SDK" },
   { to: "/docs/cli", label: "CLIs & native apps" },
   { to: "/docs/orgs", label: "Management API & orgs" },
   { to: "/docs/oidc", label: "Raw protocol" },
@@ -50,7 +46,7 @@ function DocsQuickstartPage() {
 
       <CodeCard
         title="2. Configure the client and sign users in"
-        description="The SDK signs one client assertion per token request and verifies every id_token. Go and Rust work the same way."
+        description="The SDK signs one client assertion per token request and verifies every id_token."
         code={TS_SERVER_QUICKSTART}
       />
 
@@ -58,15 +54,11 @@ function DocsQuickstartPage() {
         title="3. Serve /.well-known/bouncer.json"
         description="The SDK builds the document (public key + sealed policy) and re-seals it when Bouncer rotates its encryption key."
       >
-        <div className="grid gap-4">
-          <CodeCard title="TypeScript" code={TS_SERVE_WELL_KNOWN} />
-          <CodeCard title="Go (net/http)" code={GO_SERVE_WELL_KNOWN} />
-          <CodeCard title="Rust (axum)" code={RUST_SERVE_WELL_KNOWN} />
-        </div>
+        <CodeCard title="TypeScript" code={TS_SERVE_WELL_KNOWN} />
         <p>
           Bouncer must be able to fetch <C>https://&lt;origin&gt;/.well-known/bouncer.json</C>{" "}
           directly (a 2xx JSON response, no redirect, at most 64 KiB). It caches the document for
-          its <C>Cache-Control: max-age</C> (clamped to 60–3600 s; the SDKs send 300), so policy
+          its <C>Cache-Control: max-age</C> (clamped to 60–3600 s; the SDK sends 300), so policy
           changes take effect within that time.
         </p>
       </ProseCard>
@@ -104,8 +96,7 @@ function DocsQuickstartPage() {
         title="Policy fields"
         description={
           <>
-            Set them as <C>BouncerClient</C> options (names in parentheses; Go and Rust use the same
-            names in their own casing). Every field is optional.
+            Set them as <C>BouncerClient</C> options (names in parentheses). Every field is optional.
           </>
         }
       />
