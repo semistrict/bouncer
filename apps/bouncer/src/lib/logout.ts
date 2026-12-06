@@ -93,11 +93,12 @@ export async function verifyIdTokenHint(
     throw new LogoutValidationError("invalid_request", "Malformed id_token_hint");
   }
 
-  let header: { alg?: unknown; kid?: unknown };
+  let header: { alg?: unknown; kid?: unknown; typ?: unknown };
   try {
     header = JSON.parse(decoder.decode(base64UrlDecode(parts[0]))) as {
       alg?: unknown;
       kid?: unknown;
+      typ?: unknown;
     };
   } catch {
     throw new LogoutValidationError("invalid_request", "Malformed id_token_hint header");
@@ -105,6 +106,10 @@ export async function verifyIdTokenHint(
 
   if (header.alg !== BOUNCER_SIGNING_ALG) {
     throw new LogoutValidationError("invalid_request", "Unsupported id_token_hint algorithm");
+  }
+  // Bouncer signs access tokens and device certificates with the same keys: only an ID token.
+  if (header.typ !== "JWT") {
+    throw new LogoutValidationError("invalid_request", "id_token_hint is not an ID token");
   }
 
   const candidates =

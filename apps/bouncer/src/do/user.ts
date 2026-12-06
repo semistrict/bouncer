@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { and, desc, eq, gt, isNotNull, isNull, lte, or } from "drizzle-orm";
+import { and, desc, eq, gt, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import { type DrizzleSqliteDODatabase, drizzle } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import { decideRefreshRotation } from "@/lib/refresh-rotation";
@@ -7,10 +7,12 @@ import migrations from "./migrations/user/migrations.js";
 import * as schema from "./schema/user";
 import {
   type AuthCodeRecord,
+  type DeviceBinding,
   type MembershipRecord,
   type OrgMembershipRecord,
   type RefreshTokenRecord,
   type SessionRecord,
+  type UserDeviceRecord,
   type UserProfileRecord,
 } from "./types";
 
@@ -43,7 +45,10 @@ function toSession(
   };
 }
 
-function toRefreshTokenRecord(row: typeof schema.refreshTokens.$inferSelect): RefreshTokenRecord {
+function toRefreshTokenRecord(
+  row: typeof schema.refreshTokens.$inferSelect,
+  device: DeviceBinding | null,
+): RefreshTokenRecord {
   return {
     tokenHash: row.tokenHash,
     clientId: row.clientId,
@@ -58,6 +63,7 @@ function toRefreshTokenRecord(row: typeof schema.refreshTokens.$inferSelect): Re
     scope: row.scope,
     expiresAt: row.expiresAt,
     createdAt: row.createdAt,
+    device,
   };
 }
 
@@ -78,6 +84,12 @@ function toAuthCodeRecord(row: typeof schema.authCodes.$inferSelect): AuthCodeRe
     consumedAt: row.consumedAt ?? null,
   };
 }
+
+/**
+ * How long a device removal is remembered: longer than any device code lives, so a code approved
+ * before the removal can never be redeemed after it.
+ */
+const DEVICE_REMOVAL_RETENTION_MS = 60 * 60 * 1000;
 
 /**
  * Per-user Durable Object keyed by `userId`.
@@ -485,7 +497,16 @@ export class UserDO extends DurableObject<Env> {
    * it lands first and the successor is refused, or it lands after and covers the successor.
    * Returns false when refused.
    */
-  async createRefreshToken(input: Omit<RefreshTokenRecord, "rotatedAt">): Promise<boolean> {
+  async createRefreshToken(
+    input: Omit<RefreshTokenRecord, "rotatedAt">,
+    options: {
+      /**
+       * A new keyed family: when its device code was created. Refused if the user removed the
+       * device since (the approval was for a device they no longer trust).
+       */
+      deviceEnrolledAt?: number;
+    } = {},
+  ): Promise<boolean> {
     const revoked = this.db
       .select({ tokenHash: schema.refreshTokens.tokenHash })
       .from(schema.refreshTokens)
@@ -493,6 +514,14 @@ export class UserDO extends DurableObject<Env> {
       .limit(1)
       .get();
     if (revoked) return false;
+    if (
+      input.device &&
+      options.deviceEnrolledAt !== undefined &&
+      this.removedSince(input.appId, input.device.deviceId, options.deviceEnrolledAt)
+    ) {
+      return false;
+    }
+    this.pruneDeadDevices(Date.now());
     this.db
       .insert(schema.refreshTokens)
       .values({
@@ -512,6 +541,26 @@ export class UserDO extends DurableObject<Env> {
         createdAt: input.createdAt,
       })
       .run();
+    if (input.device) {
+      // Written once, with the family's first token; every rotation only marks it refreshed.
+      this.db
+        .insert(schema.refreshDevices)
+        .values({
+          familyId: input.familyId,
+          deviceId: input.device.deviceId,
+          clientId: input.clientId,
+          appId: input.appId,
+          deviceName: input.device.deviceName,
+          deviceKeys: input.device.deviceKeys,
+          createdAt: input.createdAt,
+          lastRefreshedAt: input.createdAt,
+        })
+        .onConflictDoUpdate({
+          target: schema.refreshDevices.familyId,
+          set: { lastRefreshedAt: input.createdAt },
+        })
+        .run();
+    }
     return true;
   }
 
@@ -528,7 +577,90 @@ export class UserDO extends DurableObject<Env> {
       .limit(1)
       .get();
     if (!row || row.revokedAt !== null || row.expiresAt <= Date.now()) return null;
-    return toRefreshTokenRecord(row);
+    return toRefreshTokenRecord(row, this.familyDevice(row.familyId ?? row.tokenHash));
+  }
+
+  private familyDevice(familyId: string): DeviceBinding | null {
+    const device = this.db
+      .select()
+      .from(schema.refreshDevices)
+      .where(eq(schema.refreshDevices.familyId, familyId))
+      .limit(1)
+      .get();
+    return device
+      ? { deviceId: device.deviceId, deviceName: device.deviceName ?? null, deviceKeys: device.deviceKeys }
+      : null;
+  }
+
+  /**
+   * The certified devices with a live refresh family (one entry per app and `device_id`, however
+   * many times the same keys signed in), for the user's "Your devices" list.
+   */
+  async listDevices(): Promise<UserDeviceRecord[]> {
+    const now = Date.now();
+    const rows = this.db
+      .select()
+      .from(schema.refreshDevices)
+      .where(this.hasLiveFamilyToken(now))
+      .orderBy(desc(schema.refreshDevices.lastRefreshedAt))
+      .all();
+    const devices = new Map<string, UserDeviceRecord>();
+    for (const row of rows) {
+      const key = `${row.appId} ${row.deviceId}`;
+      const seen = devices.get(key);
+      if (seen) {
+        seen.createdAt = Math.min(seen.createdAt, row.createdAt);
+        continue;
+      }
+      devices.set(key, {
+        deviceId: row.deviceId,
+        deviceName: row.deviceName ?? null,
+        deviceKeys: row.deviceKeys,
+        clientId: row.clientId,
+        appId: row.appId,
+        createdAt: row.createdAt,
+        lastRefreshedAt: row.lastRefreshedAt,
+      });
+    }
+    return [...devices.values()];
+  }
+
+  /**
+   * Removes a certified device: revokes every refresh family of `deviceId` in `appId` (the same
+   * keys may have signed in more than once). Returns how many families were revoked.
+   */
+  async revokeDevice(appId: string, deviceId: string): Promise<number> {
+    const families = this.db
+      .select({ familyId: schema.refreshDevices.familyId })
+      .from(schema.refreshDevices)
+      .where(and(eq(schema.refreshDevices.appId, appId), eq(schema.refreshDevices.deviceId, deviceId)))
+      .all();
+    const now = Date.now();
+    for (const { familyId } of families) this.revokeRefreshFamily(familyId, now);
+    this.db
+      .delete(schema.deviceRemovals)
+      .where(lte(schema.deviceRemovals.removedAt, now - DEVICE_REMOVAL_RETENTION_MS))
+      .run();
+    this.db
+      .insert(schema.deviceRemovals)
+      .values({ appId, deviceId, removedAt: now })
+      .onConflictDoUpdate({
+        target: [schema.deviceRemovals.appId, schema.deviceRemovals.deviceId],
+        set: { removedAt: now },
+      })
+      .run();
+    return families.length;
+  }
+
+  /** Whether the user removed this device at or after `since`. */
+  private removedSince(appId: string, deviceId: string, since: number): boolean {
+    const removal = this.db
+      .select({ removedAt: schema.deviceRemovals.removedAt })
+      .from(schema.deviceRemovals)
+      .where(and(eq(schema.deviceRemovals.appId, appId), eq(schema.deviceRemovals.deviceId, deviceId)))
+      .limit(1)
+      .get();
+    return removal !== undefined && removal.removedAt >= since;
   }
 
   async consumeRefreshToken(
@@ -592,6 +724,24 @@ export class UserDO extends DurableObject<Env> {
       .update(schema.refreshTokens)
       .set({ revokedAt: now })
       .where(and(this.inRefreshFamily(familyId), isNull(schema.refreshTokens.revokedAt)))
+      .run();
+    // A revoked family never mints again (createRefreshToken refuses it), so its device goes.
+    this.db.delete(schema.refreshDevices).where(eq(schema.refreshDevices.familyId, familyId)).run();
+  }
+
+  /** Whether the device row's family still has a live (unrevoked, unexpired) token. */
+  private hasLiveFamilyToken(now: number) {
+    // Raw SQL: the correlation to the outer `refresh_devices` row must stay qualified.
+    return sql`exists (select 1 from refresh_tokens t
+      where (t.family_id = refresh_devices.family_id or t.token_hash = refresh_devices.family_id)
+        and t.revoked_at is null and t.expires_at > ${now})`;
+  }
+
+  /** Deletes the devices of families whose every token has expired or been revoked. */
+  private pruneDeadDevices(now: number): void {
+    this.db
+      .delete(schema.refreshDevices)
+      .where(sql`not ${this.hasLiveFamilyToken(now)}`)
       .run();
   }
 

@@ -37,14 +37,15 @@ async function rejection(promise: Promise<unknown>): Promise<{ code: string; mes
 }
 
 describe("verifyIdTokenWithJwks", () => {
-  it("rejects an at+jwt access token presented as an ID token", async () => {
+  it("accepts only an ID token's typ (JWT, or none), never an access token or device certificate", async () => {
     const { publicJwk, privateKey } = await generateTestKeyPair();
-    const token = await signJwt(idClaims(), privateKey, "test-key-1", "at+jwt");
-    expect(
-      await rejection(
-        verifyIdTokenWithJwks(token, { keys: [publicJwk] }, { issuer: ISSUER, audience: "https://app.example", nowSec: NOW }),
-      ),
-    ).toEqual({ code: "invalid_token", message: 'An access token (typ "at+jwt") is not an ID token' });
+    const verify = (token: string) =>
+      verifyIdTokenWithJwks(token, { keys: [publicJwk] }, { issuer: ISSUER, audience: "https://app.example", nowSec: NOW });
+    for (const typ of ["at+jwt", "bouncer-device-cert+jwt", "JOSE"]) {
+      const token = await signJwt(idClaims(), privateKey, "test-key-1", typ);
+      expect(await rejection(verify(token))).toEqual({ code: "invalid_token", message: `Not an ID token (typ "${typ}")` });
+    }
+    await expect(verify(await signJwt(idClaims(), privateKey, "test-key-1", "jwt"))).resolves.toMatchObject({ sub: "usr_1" });
   });
 
   it("rejects an ID token without sub", async () => {

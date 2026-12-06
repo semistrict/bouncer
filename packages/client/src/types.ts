@@ -84,6 +84,8 @@ export interface BouncerIdTokenClaims {
   min_age_verified?: number;
   /** `"none"` when the token came from a native (public) client flow: loopback redirect or device login. */
   client_auth?: string;
+  /** The certified device this sign-in was issued to (see `deviceCert`). */
+  device_id?: string;
   [key: string]: unknown;
 }
 
@@ -136,6 +138,11 @@ export interface BouncerAccessTokenClaims {
   /** `"none"` when the token came from a native (public) client flow: loopback redirect or device login. */
   client_auth?: string;
   waitlisted?: boolean;
+  /**
+   * The certified device the grant was issued to. Provenance only: a copied token carries it too,
+   * so it does not prove which device is calling.
+   */
+  device_id?: string;
   [key: string]: unknown;
 }
 
@@ -369,6 +376,8 @@ export interface TokenResponse {
   scope: string;
   id_token: string;
   refresh_token?: string;
+  /** A keyed device grant's certificate (docs/app-protocol.md, "Device certificates"). */
+  device_cert?: string;
 }
 
 export interface BouncerAuthResult {
@@ -386,6 +395,13 @@ export interface BouncerAuthResult {
   expiresIn: number;
   /** Granted scope string (e.g. `"openid"` or `"openid offline_access"`). */
   scope: string;
+  /**
+   * A keyed device login's certificate (`startDeviceLogin({ deviceKeys })`), verified: hand it to
+   * your other devices, which check it with `verifyDeviceCert`. Renewed on every refresh.
+   */
+  deviceCert?: string;
+  /** `deviceCert`'s verified contents. */
+  device?: VerifiedDeviceCert;
 }
 
 /**
@@ -400,6 +416,8 @@ export interface DeviceAuthorizationResponse {
   verification_uri_complete: string;
   expires_in: number;
   interval: number;
+  /** With `deviceKeys`: the keys' fingerprint, as Bouncer's approval page shows it. Show it too. */
+  device_fingerprint?: string;
 }
 
 export interface UserInfoResponse {
@@ -772,11 +790,19 @@ export interface RefreshTokenParams {
   /** Switch active organization context without re-authenticating (when `orgs: true`). */
   organizationId?: string;
   clockSkewSec?: number;
+  /** A keyed device grant: the device's keys, which the renewed certificate must certify. */
+  deviceKeys?: DeviceKeys;
 }
 
 export interface StartDeviceLoginOptions {
-  /** Override `offlineAccess` (defaults to `true` for device login). */
+  /** Override `offlineAccess` (defaults to `true` for device login; keyed logins require it). */
   offlineAccess?: boolean;
+  /** The device's name, shown on Bouncer's approval page (and certified, with keys). */
+  deviceName?: string;
+  /** The device's public keys, for Bouncer to certify (docs/app-protocol.md, "Device certificates"). */
+  deviceKeys?: DeviceKeys;
+  /** Signs the device proof with the private key of `deviceKeys.sig` (required with `deviceKeys`). */
+  signDeviceProof?: DeviceProofSigner;
 }
 
 export interface PollDeviceLoginParams {
@@ -786,6 +812,8 @@ export interface PollDeviceLoginParams {
   /** Optional AbortSignal to cancel polling. */
   signal?: AbortSignal;
   clockSkewSec?: number;
+  /** A keyed device login: the keys it submitted, which the certificate must certify. */
+  deviceKeys?: DeviceKeys;
 }
 
 /**
@@ -986,6 +1014,53 @@ export interface CreateOrgInvitationParams {
   expires_in_days?: number;
   /** Set `false` to skip sending the Bouncer email and deliver `accept_invitation_url` yourself. */
   send_email?: boolean;
+}
+
+export type DeviceKeysValue =
+  | string
+  | number
+  | boolean
+  | null
+  | DeviceKeysValue[]
+  | { [member: string]: DeviceKeysValue };
+
+export type DeviceSigAlg = "ML-DSA-65" | "ML-DSA-87";
+
+/**
+ * A device's public-key bundle. Bouncer reads `suite`, `key_id` and `sig` (it verifies the device
+ * proof with `sig`); every other member is the app's, certified verbatim. Values are strings,
+ * safe integers, booleans, null, arrays and objects, at most 8 deep and 12 KiB canonical.
+ */
+export interface DeviceKeys {
+  /** App-defined label, 1–64 printable ASCII characters. */
+  suite: string;
+  /** App-defined key identifier, 1–128 printable ASCII characters. */
+  key_id: string;
+  /** The device's signing public key (unpadded base64url, 1952 or 2592 bytes). */
+  sig: { alg: DeviceSigAlg; pub: string };
+  [member: string]: DeviceKeysValue;
+}
+
+/** Signs the proof's signing input with the private key of `deviceKeys.sig`. */
+export type DeviceProofSigner = (data: Uint8Array) => Uint8Array | Promise<Uint8Array>;
+
+/** A device certificate whose signature and claims checked out. */
+export interface VerifiedDeviceCert {
+  /** The user's pairwise `sub` for the app. */
+  sub: string;
+  /** The app's `client_id`. */
+  clientId: string;
+  /** `dev_…`: the same for the same user, app and keys; different per user and per app. */
+  deviceId: string;
+  /** The name the device gave itself, or null. */
+  deviceName: string | null;
+  deviceKeys: DeviceKeys;
+  /** `deviceKeysFingerprint(deviceKeys)`, as the approval page showed it. */
+  fingerprint: string;
+  /** The app is a private app (`clientId` is a `urn:bouncer:private:…`). */
+  privateApp: boolean;
+  iat: number;
+  exp: number;
 }
 
 export class BouncerError extends Error {

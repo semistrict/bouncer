@@ -264,6 +264,33 @@ console.log(\`Visit \${device.verification_uri} and enter \${device.user_code}\`
 const auth = await cli.pollDeviceLogin({ deviceCode: device.device_code, intervalSec: device.interval });
 console.log(auth.user.sub, auth.claims.client_auth); // client_auth: "none"`;
 
+export const TS_DEVICE_CERTS = `// Device certificates: Bouncer certifies each device's public keys at device login, so the
+// user's devices trust each other's keys without trusting your backend. Talk to Bouncer directly
+// (never through your backend). The slim entry runs in Node, browsers and MV3 service workers.
+import { BouncerDeviceClient, mlDsaDeviceProofSigner } from "@bouncer/client/device";
+
+const bouncer = new BouncerDeviceClient({ clientId: "https://myapp.com" });
+const deviceKeys = {
+  suite: "myapp-v1", key_id: "k_2026-12",
+  sig: { alg: "ML-DSA-87", pub: sigPublicKeyB64 },     // Bouncer checks the device holds this key
+  kem: { alg: "ML-KEM-1024+P-384", pub: kemPublicKeyB64 }, // yours: certified as-is
+};
+
+const start = await bouncer.startDeviceLogin({
+  deviceName: "Ada's laptop",
+  deviceKeys,
+  signDeviceProof: mlDsaDeviceProofSigner("ML-DSA-87", sigSecretKey),
+});
+console.log(\`Visit \${start.verification_uri}, enter \${start.user_code}, check \${start.device_fingerprint}\`);
+
+// Pass deviceKeys whenever you poll or refresh: the certificate must certify exactly them.
+const auth = await bouncer.pollDeviceLogin({ deviceCode: start.device_code, intervalSec: start.interval, deviceKeys });
+auth.deviceCert; // hand it to your other devices (it renews on every refresh, lives 24 h)
+
+// On another device: trust a peer's keys only for your own user, re-checked before each use.
+const peer = await bouncer.verifyDeviceCert(peerCert, { expectedSub: auth.user.sub });
+peer.deviceKeys.kem; peer.deviceId; peer.fingerprint;`;
+
 // ---------------------------------------------------------------------------
 // Raw protocol (no SDK)
 // ---------------------------------------------------------------------------
@@ -388,7 +415,18 @@ client_id=https://myapp.com&scope=openid offline_access   # optional: &organizat
      "verification_uri_complete", "expires_in": 600, "interval": 2 }
 POST ${base}/oauth/token     # every interval seconds
 grant_type=urn:ietf:params:oauth:grant-type:device_code&device_code=...&client_id=https://myapp.com
-# keep polling on authorization_pending; stop on waitlist_pending, access_denied, expired_token`;
+# keep polling on authorization_pending; stop on waitlist_pending, access_denied, expired_token
+
+# Device certificates: add the device's keys (JSON text) and its proof of holding device_keys.sig
+POST ${base}/oauth/device_authorization
+client_id=https://myapp.com&scope=openid offline_access&device_name=Ada's laptop
+  &device_keys={"suite":"myapp-v1","key_id":"k_1","sig":{"alg":"ML-DSA-87","pub":"..."},...}
+  &device_proof=<JWS typ bouncer-device-proof+jwt: iss client_id, aud ${base}/oauth/device_authorization,
+                 iat, exp <= iat+120, jti, device_keys_sha256 = b64url(SHA-256(JCS(device_keys)))>
+-> { ..., "device_fingerprint": "3f9a-1c07-b2e4-90dd-5a61" }
+# the token response (device_code and every refresh) adds
+#   "device_cert": <JWS typ bouncer-device-cert+jwt: iss, sub, client_id, device_id, device_name,
+#                   device_keys, iat, exp = iat + 86400>`;
 }
 
 export function managementRequests(issuer: string): string {

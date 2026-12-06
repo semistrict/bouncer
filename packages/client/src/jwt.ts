@@ -47,15 +47,15 @@ function verifyMlDsa65Jws(
   headerB64: string,
   payloadB64: string,
   sigB64: string,
-  header: { alg?: string; kid?: string },
+  header: JwsHeader,
   jwks: JwksDocument,
   errorLabel: string,
 ): void {
   if (header.alg !== ML_DSA_65_ALG) {
-    throw new BouncerError("invalid_token", `Unsupported JWT algorithm: ${header.alg ?? "none"}`);
+    throw new BouncerError("invalid_token", `Unsupported JWT algorithm: ${String(header.alg ?? "none")}`);
   }
 
-  const jwk = selectMlDsa65Key(jwks, header.kid);
+  const jwk = selectMlDsa65Key(jwks, typeof header.kid === "string" ? header.kid : undefined);
 
   let pubBytes: Uint8Array;
   let sigBytes: Uint8Array;
@@ -81,6 +81,42 @@ function verifyMlDsa65Jws(
   if (!verified) {
     throw new BouncerError("invalid_signature", `${errorLabel} signature verification failed`);
   }
+}
+
+export interface JwsHeader {
+  alg?: unknown;
+  typ?: unknown;
+  kid?: unknown;
+}
+
+/**
+ * Decodes a compact JWS signed by an ML-DSA-65 key of `jwks` and verifies its signature. The
+ * caller checks `typ` and the claims: Bouncer signs ID tokens, access tokens and device
+ * certificates with the same keys.
+ */
+export function verifyBouncerJws(
+  token: string,
+  jwks: JwksDocument,
+  errorLabel: string,
+): { header: JwsHeader; payload: Record<string, unknown> } {
+  const parts = token.split(".");
+  if (parts.length !== 3) {
+    throw new BouncerError("invalid_token", `Malformed ${errorLabel}: expected 3 segments`);
+  }
+  const [headerB64, payloadB64, sigB64] = parts;
+  let header: JwsHeader;
+  let payload: Record<string, unknown>;
+  try {
+    header = decodeBase64UrlJson<JwsHeader>(headerB64);
+    payload = decodeBase64UrlJson<Record<string, unknown>>(payloadB64);
+  } catch {
+    throw new BouncerError("invalid_token", `Malformed ${errorLabel} encoding`);
+  }
+  if (!header || typeof header !== "object" || !payload || typeof payload !== "object" || Array.isArray(payload)) {
+    throw new BouncerError("invalid_token", `Malformed ${errorLabel} encoding`);
+  }
+  verifyMlDsa65Jws(headerB64, payloadB64, sigB64, header, jwks, errorLabel);
+  return { header, payload };
 }
 
 /** Strips trailing slashes so `https://idp.example/` and `https://idp.example` compare equal. */
@@ -134,27 +170,13 @@ export async function verifyIdTokenWithJwks(
   jwks: JwksDocument,
   options: VerifyIdTokenOptions,
 ): Promise<BouncerIdTokenClaims> {
-  const parts = idToken.split(".");
-  if (parts.length !== 3) {
-    throw new BouncerError("invalid_token", "Malformed JWT: expected 3 segments");
+  // Bouncer signs access tokens and device certificates with the same keys: only an ID token's
+  // own typ ("JWT", or none from other providers) is accepted.
+  const { header, payload: rawPayload } = verifyBouncerJws(idToken, jwks, "ID token");
+  if (header.typ !== undefined && (typeof header.typ !== "string" || header.typ.toUpperCase() !== "JWT")) {
+    throw new BouncerError("invalid_token", `Not an ID token (typ "${String(header.typ)}")`);
   }
-
-  const [headerB64, payloadB64, sigB64] = parts;
-  let header: { alg?: string; typ?: string; kid?: string };
-  let payload: BouncerIdTokenClaims;
-  try {
-    header = decodeBase64UrlJson<{ alg?: string; typ?: string; kid?: string }>(headerB64);
-    payload = decodeBase64UrlJson<BouncerIdTokenClaims>(payloadB64);
-  } catch {
-    throw new BouncerError("invalid_token", "Malformed JWT encoding");
-  }
-
-  // Bouncer signs access tokens with the same keys; never accept one as an ID token.
-  if (isAccessTokenTyp(header.typ)) {
-    throw new BouncerError("invalid_token", `An access token (typ "${header.typ}") is not an ID token`);
-  }
-
-  verifyMlDsa65Jws(headerB64, payloadB64, sigB64, header, jwks, "ID token");
+  const payload = rawPayload as unknown as BouncerIdTokenClaims;
 
   assertIssuer(payload.iss, options.issuer, "ID token");
 
@@ -201,30 +223,14 @@ export async function verifyAccessTokenWithJwks(
   jwks: JwksDocument,
   options: VerifyAccessTokenWithJwksOptions,
 ): Promise<BouncerAccessTokenClaims> {
-  const parts = accessToken.split(".");
-  if (parts.length !== 3) {
-    throw new BouncerError("invalid_token", "Malformed JWT access token: expected 3 segments");
-  }
-
-  const [headerB64, payloadB64, sigB64] = parts;
-  let header: { alg?: string; typ?: string; kid?: string };
-  let payload: BouncerAccessTokenClaims;
-  try {
-    header = decodeBase64UrlJson<{ alg?: string; typ?: string; kid?: string }>(headerB64);
-    payload = decodeBase64UrlJson<BouncerAccessTokenClaims>(payloadB64);
-  } catch {
-    throw new BouncerError("invalid_token", "Malformed JWT access token encoding");
-  }
-
+  const { header, payload } = verifyBouncerJws(accessToken, jwks, "JWT access token");
   if (!isAccessTokenTyp(header.typ)) {
     throw new BouncerError(
       "invalid_token",
-      `Invalid access token typ "${header.typ ?? ""}" (expected "at+jwt")`,
+      `Invalid access token typ "${String(header.typ ?? "")}" (expected "at+jwt")`,
     );
   }
-
-  verifyMlDsa65Jws(headerB64, payloadB64, sigB64, header, jwks, "Access token");
-  return assertAccessTokenClaims(payload, options);
+  return assertAccessTokenClaims(payload as unknown as BouncerAccessTokenClaims, options);
 }
 
 /**

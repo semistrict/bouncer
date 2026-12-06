@@ -5,6 +5,19 @@ export {
 } from "./access-token.js";
 export { BouncerClient, WELL_KNOWN_BOUNCER_PATH, createBouncerClientCache } from "./server.js";
 export { claimsToUser } from "./user.js";
+export { BouncerDeviceClient, type BouncerDeviceClientOptions } from "./device-client.js";
+export {
+  DEVICE_CERT_TYP,
+  canonicalizeDeviceKeys,
+  deviceKeysFingerprint,
+  mlDsaDeviceProofSigner,
+  sameDeviceKeys,
+  signDeviceProof,
+  verifyDeviceCert,
+  verifyDeviceCertWithJwks,
+  type StandaloneVerifyDeviceCertOptions,
+  type VerifyDeviceCertOptions,
+} from "./device.js";
 export {
   BouncerTokenClient,
   type BouncerTokenClientOptions,
@@ -78,6 +91,11 @@ export {
   type CreateOrgParams,
   type CreateStaticClientParams,
   type DeviceAuthorizationResponse,
+  type DeviceKeys,
+  type DeviceKeysValue,
+  type DeviceProofSigner,
+  type DeviceSigAlg,
+  type VerifiedDeviceCert,
   type DevicePollResponse,
   type DeviceStartResponse,
   type DeviceLoginPollResult,

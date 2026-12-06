@@ -24,10 +24,13 @@ import {
 } from "./auth";
 import { isLoginTransferToken } from "./login-transfer-core";
 import {
+  RATE_LIMITS,
   RateLimitError,
   enforceAuthorizeRateLimits,
+  enforceIpRateLimit,
   enforcePrivateAppEmailBudget,
 } from "./rate-limit";
+import { deviceKeysFingerprint } from "./device-keys-core";
 import {
   BOUNCER_SELF_APP_ID,
   ensureBouncerSelfApp,
@@ -901,6 +904,8 @@ export const acceptInvitationFn = createServerFn({ method: "POST" })
 export const getDeviceCodeContextFn = createServerFn({ method: "POST" })
   .validator(z.object({ userCode: z.string().min(4) }))
   .handler(async ({ data }) => {
+    // Lookups tell live codes from guesses: budgeted per IP.
+    await enforceIpRateLimit(getRequest(), RATE_LIMITS.deviceCodeIp);
     const normalized = normalizeUserCode(data.userCode);
     const row = await getRegistryStub().getDeviceCodeByUserCode(normalized);
 
@@ -967,6 +972,9 @@ export const getDeviceCodeContextFn = createServerFn({ method: "POST" })
       userUsername,
       userHasDateOfBirth: hasDateOfBirth,
       ageRequirementMet,
+      // What the device says it is, and the keys it asks to have certified.
+      deviceName: row.deviceName,
+      deviceFingerprint: row.deviceKeys ? await deviceKeysFingerprint(row.deviceKeys) : null,
     };
   });
 
@@ -980,9 +988,12 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
       last_name: z.string().optional(),
       username: z.string().optional(),
       date_of_birth: z.string().optional(),
+      /** The device-key fingerprint this page showed and the user confirmed. */
+      device_fingerprint: z.string().optional(),
     }),
   )
   .handler(async ({ data }) => {
+    await enforceIpRateLimit(getRequest(), RATE_LIMITS.deviceCodeIp);
     const { user, session } = await requireAuth();
     const registry = getRegistryStub();
     const normalized = normalizeUserCode(data.userCode);
@@ -991,15 +1002,28 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
     if (!row || row.expiresAt <= Date.now() || row.status !== "pending") {
       throw new Error("Device code is invalid, expired, or already used.");
     }
-
-    if (!data.approve) {
-      await registry.updateDeviceCodeStatus({
+    /** Moves the code out of pending; another tab may have decided it first. */
+    const decide = async (
+      toStatus: "approved" | "denied" | "waitlisted",
+      extra: { authTime?: number; shareName?: boolean } = {},
+    ) => {
+      const moved = await registry.updateDeviceCodeStatus({
         deviceCodeHash: row.deviceCodeHash,
         fromStatus: "pending",
-        toStatus: "denied",
+        toStatus,
         userId: user.id,
+        ...extra,
       });
+      if (!moved) throw new Error("This device code was already decided, in another tab or window.");
+    };
+
+    if (!data.approve) {
+      await decide("denied");
       return { status: "denied" as const };
+    }
+    // Keys are approved only as the page showed them, with the user's confirmation.
+    if (row.deviceKeys && data.device_fingerprint !== (await deviceKeysFingerprint(row.deviceKeys))) {
+      throw new Error("Confirm the device's key fingerprint before approving.");
     }
 
     const app = await getAppStub(row.appId).getConfig();
@@ -1011,12 +1035,7 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
 
     const { dob, shareName } = await collectConsentedProfile(user, policy, data);
     if (policy.minAge && !meetsMinAge(dob, policy.minAge)) {
-      await registry.updateDeviceCodeStatus({
-        deviceCodeHash: row.deviceCodeHash,
-        fromStatus: "pending",
-        toStatus: "denied",
-        userId: user.id,
-      });
+      await decide("denied");
       return { status: "age_restricted" as const, minAge: policy.minAge, appName };
     }
 
@@ -1024,12 +1043,7 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
     if (!access.allowed && !access.passthroughWaitlisted) {
       const nextStatus: "waitlisted" | "denied" =
         access.status === "denied" ? "denied" : "waitlisted";
-      await registry.updateDeviceCodeStatus({
-        deviceCodeHash: row.deviceCodeHash,
-        fromStatus: "pending",
-        toStatus: nextStatus,
-        userId: user.id,
-      });
+      await decide(nextStatus);
       return { status: nextStatus, appName };
     }
 
@@ -1052,16 +1066,44 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
       });
     }
 
-    await registry.updateDeviceCodeStatus({
-      deviceCodeHash: row.deviceCodeHash,
-      fromStatus: "pending",
-      toStatus: "approved",
-      userId: user.id,
-      authTime: Math.floor(session.createdAt / 1000),
-      shareName,
-    });
+    await decide("approved", { authTime: Math.floor(session.createdAt / 1000), shareName });
 
     return { status: "approved" as const, appName };
+  });
+
+/**
+ * The signed-in user's certified devices (docs/app-protocol.md, "Device certificates"): every
+ * device whose keys Bouncer still certifies, in every app.
+ */
+export const listMyDevicesFn = createServerFn({ method: "GET" }).handler(async () => {
+  const { user } = await requireAuth();
+  const devices = await getUserStub(user.id).listDevices();
+  return Promise.all(
+    devices.map(async (d) => {
+      const app = await getAppStub(d.appId).getConfig();
+      const party = app ? appParty(app, await getAppPolicyOrDefault(app)) : null;
+      return {
+        appId: d.appId,
+        deviceId: d.deviceId,
+        deviceName: d.deviceName,
+        fingerprint: await deviceKeysFingerprint(d.deviceKeys),
+        appName: party?.name ?? d.clientId,
+        appOrigin: party?.origin ?? null,
+        unverifiedApp: party?.unverified ?? false,
+        createdAt: d.createdAt,
+        lastRefreshedAt: d.lastRefreshedAt,
+      };
+    }),
+  );
+});
+
+/** Removes a certified device: no new certificate or token for it, from any of its sign-ins. */
+export const removeMyDeviceFn = createServerFn({ method: "POST" })
+  .validator(z.object({ appId: z.string().min(1), deviceId: z.string().regex(/^dev_[A-Za-z0-9_-]{28}$/) }))
+  .handler(async ({ data }) => {
+    const { user } = await requireAuth();
+    const families = await getUserStub(user.id).revokeDevice(data.appId, data.deviceId);
+    return { ok: true, families };
   });
 
 export const listAppsFn = createServerFn({ method: "GET" }).handler(async () => {

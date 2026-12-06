@@ -2,11 +2,13 @@
 // against a live Bouncer issuer in development mode: it serves its own
 // /.well-known/bouncer.json (ML-DSA-65 key + policy sealed with ML-KEM-768, exercising the
 // @noble/post-quantum runtime dependency) on a loopback origin, gets an app token with a
-// client assertion, calls the management API, and builds an authorization URL.
+// client assertion, calls the management API, and builds an authorization URL. It also loads the
+// slim `@bouncer/client/device` entry and fingerprints a device-key bundle with it.
 //
 //   node consumer.ts <issuer-url>
 import { createServer } from "node:http";
 import { BouncerClient, type BouncerClientConfig, generateOriginKeyPair } from "@bouncer/client";
+import { deviceKeysFingerprint } from "@bouncer/client/device";
 
 const issuer = process.argv[2];
 if (!issuer) throw new Error("usage: node consumer.ts <issuer-url>");
@@ -48,6 +50,11 @@ try {
   const appToken = await bouncer.getAppToken();
   const orgs = await bouncer.listOrgs();
   const authorizeUrl = new URL((await bouncer.createAuthorizationUrl()).url);
+  const deviceFingerprint = await deviceKeysFingerprint({
+    suite: "consumer",
+    key_id: "k_1",
+    sig: { alg: "ML-DSA-65", pub: key.publicKey },
+  });
 
   console.log(
     JSON.stringify({
@@ -65,6 +72,7 @@ try {
         clientIsOrigin: authorizeUrl.searchParams.get("client_id") === origin,
         codeChallengeMethod: authorizeUrl.searchParams.get("code_challenge_method"),
       },
+      deviceFingerprint,
     }),
   );
 } finally {

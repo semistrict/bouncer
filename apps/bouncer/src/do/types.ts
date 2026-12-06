@@ -183,6 +183,27 @@ export interface RefreshTokenRecord {
   scope: string;
   expiresAt: number;
   createdAt: number;
+  /** The device whose keys the family certifies (docs/app-protocol.md, "Device certificates"). */
+  device: DeviceBinding | null;
+}
+
+/** A certified device, fixed for its refresh family's lifetime. */
+export interface DeviceBinding {
+  /** `dev_...`, derived from the app, the user and the keys (lib/crypto.ts `computeDeviceId`). */
+  deviceId: string;
+  deviceName: string | null;
+  /** The RFC 8785 canonical JSON of the device's keys. */
+  deviceKeys: string;
+}
+
+/** A certified device with a live refresh family, as the user's "Your devices" list shows it. */
+export interface UserDeviceRecord extends DeviceBinding {
+  clientId: string;
+  appId: string;
+  /** When its first live family was certified. */
+  createdAt: number;
+  /** When any of its families last minted a certificate. */
+  lastRefreshedAt: number;
 }
 
 export interface MagicChallengeRecord {
@@ -258,6 +279,8 @@ export interface AccessTokenClaims {
   preferred_username?: string;
   agent_name?: string;
   agent_kind?: string;
+  /** The certified device the grant was issued to (provenance, not proof of the caller). */
+  device_id?: string;
 }
 
 export interface AccessTokenRecord {
@@ -292,6 +315,12 @@ export interface DeviceCodeRecord {
   authTime: number | null;
   /** Set at approval: the user agreed to share their name with the app. */
   shareName: boolean;
+  /** The name the device gave itself, if any. */
+  deviceName: string | null;
+  /** The RFC 8785 canonical JSON of the device's keys, when it asked for a certificate. */
+  deviceKeys: string | null;
+  /** The used-up `jti` of the device's proof of possession. */
+  deviceProofJti: string | null;
   expiresAt: number;
   createdAt: number;
 }

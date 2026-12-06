@@ -1,0 +1,36 @@
+/**
+ * `@bouncer/client/device`: everything a native client needs to talk to Bouncer directly (device
+ * login with certified keys, refresh, revocation, checking other devices' certificates), and
+ * nothing of the web app, server or policy code. Runs in Node, browsers and MV3 service workers.
+ */
+export { BouncerDeviceClient, type BouncerDeviceClientOptions } from "./device-client.js";
+export {
+  DEVICE_CERT_TYP,
+  canonicalizeDeviceKeys,
+  deviceKeysFingerprint,
+  mlDsaDeviceProofSigner,
+  sameDeviceKeys,
+  signDeviceProof,
+  verifyDeviceCert,
+  verifyDeviceCertWithJwks,
+  type StandaloneVerifyDeviceCertOptions,
+  type VerifyDeviceCertOptions,
+} from "./device.js";
+export {
+  BouncerError,
+  DEFAULT_BOUNCER_ISSUER,
+  type BouncerAuthResult,
+  type BouncerIdTokenClaims,
+  type BouncerUser,
+  type DeviceAuthorizationResponse,
+  type DeviceKeys,
+  type DeviceKeysValue,
+  type DeviceLoginPollResult,
+  type DeviceProofSigner,
+  type DeviceSigAlg,
+  type JwksDocument,
+  type PollDeviceLoginParams,
+  type RefreshTokenParams,
+  type StartDeviceLoginOptions,
+  type VerifiedDeviceCert,
+} from "./types.js";

@@ -167,6 +167,11 @@ export const deviceCodes = sqliteTable(
     authTime: integer("auth_time"),
     // 1 when the user agreed, at authorization, to share their name with this app.
     shareName: integer("share_name").notNull().default(0),
+    // What the device asked to have certified (docs/app-protocol.md, "Device certificates"):
+    // its name, its keys' canonical JSON, and its proof's jti (unique: each proof is used once).
+    deviceName: text("device_name"),
+    deviceKeys: text("device_keys"),
+    deviceProofJti: text("device_proof_jti").unique(),
     expiresAt: integer("expires_at").notNull(),
     createdAt: integer("created_at").notNull(),
   },

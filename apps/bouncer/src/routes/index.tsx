@@ -11,6 +11,7 @@ import {
 import { useState } from "react";
 import { AppHeader } from "@/components/AppHeader";
 import { BouncerLogo } from "@/components/BouncerLogo";
+import { DevicesCard } from "@/components/DevicesCard";
 import { HomeLandingOverview } from "@/components/DocsContent";
 import { MagicLoginCard } from "@/components/MagicLoginCard";
 import { WaitlistBypassCard } from "@/components/WaitlistBypassCard";
@@ -214,6 +215,7 @@ function DashboardView({
               ))}
             </CardContent>
           </Card>
+          <DevicesCard />
         </main>
       </div>
     );
@@ -396,6 +398,7 @@ function DashboardView({
                 ))}
               </CardContent>
             </Card>
+            <DevicesCard />
           </TabsContent>
 
           {me.user.isSuperadmin && (

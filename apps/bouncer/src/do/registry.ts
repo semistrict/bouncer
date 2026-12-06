@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { type SQL, and, desc, eq, gt, inArray, isNull, lte, ne, notInArray, sql } from "drizzle-orm";
+import { type SQL, and, desc, eq, gt, inArray, isNull, lt, lte, ne, notInArray, sql } from "drizzle-orm";
 import { type DrizzleSqliteDODatabase, drizzle } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import {
@@ -97,6 +97,9 @@ function toDeviceCodeRecord(row: typeof schema.deviceCodes.$inferSelect): Device
     orgId: row.orgId ?? null,
     resource: row.resource ?? null,
     shareName: row.shareName === 1,
+    deviceName: row.deviceName ?? null,
+    deviceKeys: row.deviceKeys ?? null,
+    deviceProofJti: row.deviceProofJti ?? null,
   };
 }
 
@@ -141,6 +144,12 @@ function toOAuthClientRecord(row: typeof schema.oauthClients.$inferSelect): OAut
 
 /** Expired access token rows pruned per insert. */
 const EXPIRED_ACCESS_TOKEN_PRUNE_BATCH = 100;
+/**
+ * How long an expired device code is kept: long enough that a device still polling is told
+ * `expired_token` rather than an unknown code, and far longer than a device proof lives (so its
+ * `jti` stays used up for as long as the proof could verify).
+ */
+const DEVICE_CODE_RETENTION_MS = 60 * 60 * 1000;
 
 /**
  * Global RegistryDO (singleton keyed by "global").
@@ -958,7 +967,24 @@ export class RegistryDO extends DurableObject<Env> {
 
   // --- Device Authorization Codes (RFC 8628) ---
 
-  async createDeviceCode(input: DeviceCodeRecord): Promise<void> {
+  /**
+   * Stores a new device code, first pruning codes that expired more than an hour ago. Returns
+   * false (storing nothing) when the device proof's `jti` was already used.
+   */
+  async createDeviceCode(input: DeviceCodeRecord): Promise<boolean> {
+    this.db
+      .delete(schema.deviceCodes)
+      .where(lt(schema.deviceCodes.expiresAt, input.createdAt - DEVICE_CODE_RETENTION_MS))
+      .run();
+    if (input.deviceProofJti !== null) {
+      const used = this.db
+        .select({ hash: schema.deviceCodes.deviceCodeHash })
+        .from(schema.deviceCodes)
+        .where(eq(schema.deviceCodes.deviceProofJti, input.deviceProofJti))
+        .limit(1)
+        .get();
+      if (used) return false;
+    }
     this.db
       .insert(schema.deviceCodes)
       .values({
@@ -973,10 +999,14 @@ export class RegistryDO extends DurableObject<Env> {
         userId: input.userId,
         authTime: input.authTime,
         shareName: input.shareName ? 1 : 0,
+        deviceName: input.deviceName,
+        deviceKeys: input.deviceKeys,
+        deviceProofJti: input.deviceProofJti,
         expiresAt: input.expiresAt,
         createdAt: input.createdAt,
       })
       .run();
+    return true;
   }
 
   async getDeviceCodeByUserCode(userCode: string): Promise<DeviceCodeRecord | null> {

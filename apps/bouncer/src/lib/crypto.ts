@@ -107,6 +107,32 @@ export async function computePairwiseSub(
 }
 
 /**
+ * A certified device's ID (docs/app-protocol.md, "Device certificates"): the same for the same user
+ * signing in to the same app with exactly the same keys, different per user and per app, and not
+ * linkable across apps without Bouncer's secret.
+ */
+export async function computeDeviceId(
+  pairwiseSecret: string,
+  appClientId: string,
+  userId: string,
+  deviceKeysSha256: string,
+): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(pairwiseSecret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sig = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    encoder.encode(`device:v1:${appClientId}:${userId}:${deviceKeysSha256}`),
+  );
+  return `dev_${base64UrlEncode(sig).slice(0, 28)}`;
+}
+
+/**
  * Post-Quantum NIST FIPS 204 ML-DSA-65 public JWK following IETF JOSE AKP
  * (`draft-ietf-cose-dilithium` / `draft-ietf-jose-akp`).
  */

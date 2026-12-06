@@ -1,6 +1,7 @@
 # Device certificates (design)
 
-Status: design, revised after reviews #778 and #780. Requested by loopin (post-quantum end-to-end
+Status: implemented (`@bouncer/client` 0.8.0); revised after design reviews #778 and #780. The
+normative spec is docs/app-protocol.md, "Device certificates"; this note keeps the reasoning. Requested by loopin (post-quantum end-to-end
 encryption between its Chrome extension and its CLI; the loopin backend must stay a blind relay).
 
 ## Problem
@@ -111,7 +112,7 @@ New optional parameters (form or JSON body, all strings): `device_name`, `device
 - `client_id` is an app (`https://` origin or private URN) with `native_clients: true` (registered
   third-party device clients are refused: the cert binds a sub pairwise to the app to the app's
   `client_id`, and a third-party client is a different party), and
-- the grant signs in to that same app (no `resource` on another app), and
+- the request names no `resource` (the grant signs in to the app itself), and
 - the scope includes `openid offline_access`: every certified device then has an ID token (whose
   `sub` and `device_id` the SDK checks the cert against) and a refresh family (so it appears in
   "Your devices" and can be removed there). There are no one-shot certificates.

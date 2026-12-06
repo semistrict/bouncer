@@ -20,7 +20,14 @@ function token(tokenHash: string, familyId: string): Omit<RefreshTokenRecord, "r
     scope: "openid offline_access",
     expiresAt: NOW + 3_600_000,
     createdAt: NOW,
+    device: null,
   };
+}
+
+const DEVICE = { deviceId: "dev_AAAAAAAAAAAAAAAAAAAAAAAAAAAA", deviceName: "laptop", deviceKeys: '{"k":1}' };
+
+function keyed(tokenHash: string, familyId: string, expiresAt = NOW + 3_600_000) {
+  return { ...token(tokenHash, familyId), device: DEVICE, expiresAt, createdAt: Date.now() };
 }
 
 let user: UserDO;
@@ -116,5 +123,65 @@ describe("UserDO authorization codes", () => {
     await user.createAuthCode(code("ac_2", NOW + 240_000));
     expect(await user.getAuthCode("ac_1")).toBeNull();
     expect(await user.getAuthCode("ac_2")).toEqual({ ...code("ac_2", NOW + 240_000), consumedAt: null });
+  });
+});
+
+describe("UserDO certified devices", () => {
+  it("binds a device to its family and returns it on every token of the family", async () => {
+    expect(await user.createRefreshToken(keyed("rt_1", "rt_1"))).toBe(true);
+    expect((await user.getRefreshToken("rt_1"))?.device).toEqual(DEVICE);
+    await user.consumeRefreshToken("rt_1", "https://app.example.com");
+    vi.setSystemTime(NOW + 60_000);
+    expect(await user.createRefreshToken(keyed("rt_2", "rt_1"))).toBe(true);
+    expect((await user.getRefreshToken("rt_2"))?.device).toEqual(DEVICE);
+    // Unkeyed families carry none.
+    await user.createRefreshToken(token("rt_9", "rt_9"));
+    expect((await user.getRefreshToken("rt_9"))?.device).toBeNull();
+
+    expect(await user.listDevices()).toEqual([
+      { ...DEVICE, clientId: "https://app.example.com", appId: "app_1", createdAt: NOW, lastRefreshedAt: NOW + 60_000 },
+    ]);
+  });
+
+  it("lists a device once however many families certify it, and forgets revoked ones", async () => {
+    await user.createRefreshToken(keyed("rt_1", "rt_1"));
+    vi.setSystemTime(NOW + 1000);
+    await user.createRefreshToken(keyed("rt_5", "rt_5"));
+    expect(await user.listDevices()).toHaveLength(1);
+    expect((await user.listDevices())[0]).toMatchObject({ createdAt: NOW, lastRefreshedAt: NOW + 1000 });
+
+    await user.revokeRefreshToken("rt_1");
+    await user.revokeRefreshToken("rt_5");
+    expect(await user.listDevices()).toEqual([]);
+  });
+
+  it("prunes devices whose families have all expired", async () => {
+    await user.createRefreshToken(keyed("rt_1", "rt_1", NOW + 1000));
+    vi.setSystemTime(NOW + 2000);
+    expect(await user.listDevices()).toEqual([]);
+    await user.createRefreshToken(token("rt_2", "rt_2"));
+    vi.setSystemTime(NOW);
+    // The row is gone, not just hidden: its token would still look live at NOW.
+    expect(await user.listDevices()).toEqual([]);
+  });
+
+  it("removes a device across all its families, and refuses approvals from before the removal", async () => {
+    await user.createRefreshToken(keyed("rt_1", "rt_1"));
+    await user.createRefreshToken(keyed("rt_5", "rt_5"));
+    vi.setSystemTime(NOW + 5000);
+    expect(await user.revokeDevice("app_1", DEVICE.deviceId)).toBe(2);
+    expect(await user.getRefreshToken("rt_1")).toBeNull();
+    expect(await user.getRefreshToken("rt_5")).toBeNull();
+    expect(await user.listDevices()).toEqual([]);
+
+    // A device code created before the removal (approved earlier) cannot start a new family...
+    expect(await user.createRefreshToken(keyed("rt_7", "rt_7"), { deviceEnrolledAt: NOW + 4000 })).toBe(false);
+    expect(await user.getRefreshToken("rt_7")).toBeNull();
+    // ...one created after it can (a fresh approval).
+    expect(await user.createRefreshToken(keyed("rt_8", "rt_8"), { deviceEnrolledAt: NOW + 6000 })).toBe(true);
+    // Another app's device of the same id is unaffected.
+    expect(
+      await user.createRefreshToken({ ...keyed("rt_9", "rt_9"), appId: "app_2" }, { deviceEnrolledAt: NOW }),
+    ).toBe(true);
   });
 });

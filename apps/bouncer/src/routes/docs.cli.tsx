@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
 import { C, CodeCard, DocsPageHeader, ProseCard } from "@/components/DocsContent";
-import { DEFAULT_DOCS_ISSUER, TS_NATIVE_CLIENT, nativeClientRequests } from "@/lib/docs-snippets";
+import { DEFAULT_DOCS_ISSUER, TS_DEVICE_CERTS, TS_NATIVE_CLIENT, nativeClientRequests } from "@/lib/docs-snippets";
 import { getMeFn } from "@/lib/server-fns";
 
 export const Route = createFileRoute("/docs/cli")({
@@ -73,6 +73,27 @@ function DocsCliPage() {
           With <C>offline_access</C> the CLI gets a rotating 30-day refresh token. Refresh tokens
           are single use: store the new one after every refresh. If you later turn{" "}
           <C>native_clients</C> off, these refresh tokens stop working.
+        </p>
+      </ProseCard>
+
+      <CodeCard
+        title="3. Device certificates (end-to-end encryption between devices)"
+        description="Bouncer certifies each device's public keys at device login, so the user's devices verify each other's keys offline, without trusting your backend."
+        code={TS_DEVICE_CERTS}
+      />
+
+      <ProseCard title="What certified devices must do">
+        <p>
+          The approval page shows the device name and a key fingerprint the user confirms against the
+          device in front of them. A certificate binds the user&apos;s pairwise <C>sub</C>, your{" "}
+          <C>client_id</C>, a <C>device_id</C> and the keys; it renews on every refresh and expires
+          after 24 hours. Users see and remove their certified devices on Bouncer&apos;s home page.
+        </p>
+        <p>
+          Verify every peer certificate with your own <C>sub</C> as <C>expectedSub</C>, re-check it
+          before each use, sign handshakes and messages with the certified <C>sig</C> key (with a
+          nonce or sequence number against replays), and announce new devices to the user&apos;s
+          other devices.
         </p>
       </ProseCard>
 

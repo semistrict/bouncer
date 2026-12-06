@@ -182,6 +182,122 @@ the app's policy has `native_clients: true`:
 There is no `http://127.0.0.1` *public* client identity; a private app on loopback has its own
 `client_id` (below).
 
+## Device certificates
+
+A native client can have Bouncer **certify its public keys** during device login. Two devices of
+the same user on the same app then trust each other's keys offline, with Bouncer's JWKS as the only
+trust root, so an app whose backend relays end-to-end encrypted messages never has to be trusted
+with keys. The device talks to Bouncer directly (never through the app's backend, which could swap
+the keys); every endpoint below answers CORS (`Access-Control-Allow-Origin: *`, no credentials).
+
+### Device keys
+
+`device_keys` is a JSON object. Bouncer reads three members; every other member is the app's,
+certified verbatim (e.g. `kem` below):
+
+```json
+{ "suite": "lp2", "key_id": "k_9f2c",
+  "sig": { "alg": "ML-DSA-87", "pub": "<base64url>" },
+  "kem": { "alg": "ML-KEM-1024+P-384", "pub": "<base64url>" } }
+```
+
+| Member | Rule |
+|---|---|
+| `suite` | 1–64 printable ASCII characters (app-defined). |
+| `key_id` | 1–128 printable ASCII characters (app-defined). |
+| `sig` | `{ alg, pub }`: `"ML-DSA-65"` (1952-byte key) or `"ML-DSA-87"` (2592-byte key), unpadded base64url. The device proves it holds this key. |
+
+It is sent as **JSON text** and parsed strictly: no duplicate member names, numbers only as plain
+integers (`-?(0\|[1-9][0-9]*)`, no fraction or exponent) within ±(2^53−1), no lone surrogates,
+nesting ≤ 8. Its **canonical form** is RFC 8785 (JCS): members sorted by UTF-16 code units at every
+level, scalars as `JSON.stringify` writes them, no whitespace; at most 12 KiB. Hashes cover the
+canonical form, so formatting and member order never matter. The **fingerprint** is the first 10
+bytes of `SHA-256(canonical)` as lowercase hex in groups of four: `3f9a-1c07-b2e4-90dd-5a61`. Test
+vector: `docs/testdata/device-keys-v1.json`.
+
+### Device login with keys
+
+```
+POST <issuer>/oauth/device_authorization
+
+client_id=<the app's client_id>
+scope=openid offline_access
+device_name=<optional, 1–128 characters>
+device_keys=<JSON text>
+device_proof=<JWS>
+```
+
+- `device_name` (optional, also without keys): trimmed, 1–128 code points, no control characters
+  and no bidirectional formatting (U+061C, U+200E–U+200F, U+202A–U+202E, U+2066–U+2069). It is the
+  device's own claim, labelled as such.
+- `device_keys` only for a **native client of an app** (`client_id` an app with `native_clients`;
+  registered clients are refused), **without `resource`**, and with the scope **`openid
+  offline_access`** (every certificate comes with an ID token and a refresh family).
+- `device_proof` (required with keys), signed with the private key of `device_keys.sig`:
+
+  ```
+  header  = { "alg": sig.alg, "typ": "bouncer-device-proof+jwt" }          (no "crit")
+  payload = { "iss": <client_id>, "aud": "<issuer>/oauth/device_authorization",
+              "iat": now, "exp": ≤ iat + 120, "jti": <16–128 printable ASCII, single use>,
+              "device_keys_sha256": base64url(SHA-256(canonical device_keys)) }
+  ```
+
+  It shows the submitter holds the signing key, so nobody can get someone else's public keys
+  certified as their device. It says nothing about the app's other members (KEM keys): the app
+  validates those itself.
+
+Errors are `400 invalid_request` (`invalid_scope` for the scope); bodies over 32 KiB are `413`. The
+response adds `device_fingerprint`: show it on the device.
+
+The approval page shows the device name and the fingerprint, says that approving lets the device
+read and send end-to-end encrypted data in the app as the user, and enables **Approve** only once
+the user confirms the device in front of them shows that fingerprint. A private app is marked
+**Unverified app** as always.
+
+### The certificate
+
+`/oauth/token` returns `device_cert` on the `device_code` grant and on every refresh of that grant:
+
+```
+header = { "alg": "ML-DSA-65", "typ": "bouncer-device-cert+jwt", "kid": <Bouncer signing kid> }
+claims = { "iss": <issuer>, "sub": <pairwise sub>, "client_id": <the app's client_id>,
+           "device_id": "dev_<28 base64url>", "device_name": <if sent>,
+           "device_keys": { ...as sent... }, "iat": now, "exp": now + 86400 }
+```
+
+- It has **no `aud`**: it is public and signed with the ID-token key, and every ID-token verifier
+  requires an `aud`, so it can never pass as an ID token. `typ` is checked positively everywhere:
+  ID tokens `JWT`, access tokens `at+jwt`, certificates `bouncer-device-cert+jwt`.
+- `device_id` = `"dev_"` + the first 28 characters of base64url(HMAC-SHA256(Bouncer's pairwise
+  secret, `"device:v1:" || client_id || ":" || user_id || ":" || base64url(SHA-256(canonical))`)):
+  the same whenever the same user signs in to the same app with exactly the same keys, different per
+  user and per app. The ID token and access token of a keyed grant carry it too, as **provenance**
+  (which device the grant was issued to): bearer tokens prove nothing about who presents them.
+- A private app's certificates have its `urn:bouncer:private:…` as `client_id`.
+- 24 hours: offline verification cannot see revocation, so `exp` bounds how long peers keep
+  trusting a removed device. Devices refresh at least hourly while active, renewing it.
+
+### Removal and revocation
+
+Revoking a keyed grant (`/oauth/revoke`, sign-out, refresh-token reuse) stops its certificates.
+Every signed-in user sees their certified devices on Bouncer's home page (**Your devices**: app,
+device name, fingerprint) and can **Remove** one, which revokes every sign-in of that device in that
+app — including a sign-in approved before the removal but not yet redeemed. A relay can hide a new
+device from a user's other devices, but not from this list.
+
+### What apps must do
+
+- **Verify every peer certificate** (`verifyDeviceCert`) with your `client_id` and **your own `sub`**
+  from your own verified sign-in (`expectedSub`, required): an app-only check accepts other users'
+  devices.
+- **Re-check before use**: a cached peer certificate must be unexpired (±60 s) whenever you encrypt
+  new data to it or accept a new authenticated message from it; ask the peer for a fresh one.
+- **Authenticate with the certified key**: a certificate is public. Sign handshakes and messages with
+  the certified `sig` key, including the peer's `device_id` and the session context in the signed
+  data, and give every authenticated action a nonce or sequence number so a replay is refused.
+- **Announce new devices** on existing devices (best effort), and tell users to compare fingerprints
+  only against a device in front of them and to check **Your devices** on Bouncer.
+
 ## Tokens the app receives
 
 `id_token` (ML-DSA-65 JWT, verify with the JWKS `use: "sig"` keys) carries `sub` (pairwise per

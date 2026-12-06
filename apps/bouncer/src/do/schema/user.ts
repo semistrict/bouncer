@@ -1,4 +1,4 @@
-import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { index, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 export const profile = sqliteTable("profile", {
   id: text("id").primaryKey(),
@@ -82,6 +82,42 @@ export const refreshTokens = sqliteTable(
     index("idx_user_refresh_app").on(table.appId),
     index("idx_user_refresh_family").on(table.familyId),
   ],
+);
+
+/**
+ * The device a refresh family certifies (docs/app-protocol.md, "Device certificates"), written
+ * with the family's first token and fixed for its lifetime. Deleted when the family is revoked, or
+ * once every token of the family has expired.
+ */
+export const refreshDevices = sqliteTable(
+  "refresh_devices",
+  {
+    familyId: text("family_id").primaryKey(),
+    deviceId: text("device_id").notNull(),
+    clientId: text("client_id").notNull(),
+    appId: text("app_id").notNull(),
+    deviceName: text("device_name"),
+    // RFC 8785 canonical JSON.
+    deviceKeys: text("device_keys").notNull(),
+    createdAt: integer("created_at").notNull(),
+    lastRefreshedAt: integer("last_refreshed_at").notNull(),
+  },
+  (table) => [index("idx_user_refresh_devices_device").on(table.appId, table.deviceId)],
+);
+
+/**
+ * Devices the user removed recently: a keyed device code created before the removal can no longer
+ * be redeemed (it was approved for a device the user has since removed). Kept an hour, longer than
+ * any device code lives.
+ */
+export const deviceRemovals = sqliteTable(
+  "device_removals",
+  {
+    appId: text("app_id").notNull(),
+    deviceId: text("device_id").notNull(),
+    removedAt: integer("removed_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.appId, table.deviceId] })],
 );
 
 /**

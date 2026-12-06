@@ -213,6 +213,56 @@ const auth = await cli.pollDeviceLogin({ deviceCode: device.device_code, interva
 
 See [`examples/cli-ts`](../../examples/cli-ts) for loopback and device login.
 
+## Device certificates (end-to-end keys between a user's devices)
+
+At device login, Bouncer can certify a device's public keys. The user's other devices then check
+those keys offline, with only Bouncer's JWKS as the trust root, so an app whose backend relays
+end-to-end encrypted messages never has to be trusted with keys. Devices talk to Bouncer directly
+(never through the backend). `@bouncer/client/device` is a slim entry with no web-app, server or
+policy code: it runs in Node, browsers and MV3 service workers.
+
+```ts
+import { BouncerDeviceClient, mlDsaDeviceProofSigner } from "@bouncer/client/device";
+
+const bouncer = new BouncerDeviceClient({ clientId: "https://myapp.com" });
+const deviceKeys = {
+  suite: "myapp-v1",
+  key_id: "k_2026-12",
+  sig: { alg: "ML-DSA-87", pub: sigPublicKeyB64 },          // the device proves it holds this key
+  kem: { alg: "ML-KEM-1024+P-384", pub: kemPublicKeyB64 },  // yours, certified verbatim
+};
+
+const start = await bouncer.startDeviceLogin({
+  deviceName: "Ada's laptop",
+  deviceKeys,
+  signDeviceProof: mlDsaDeviceProofSigner("ML-DSA-87", sigSecretKey), // or any (data) => signature
+});
+// Show start.user_code and start.device_fingerprint: the approval page shows the same fingerprint.
+
+// Pass deviceKeys on every poll and refresh: the certificate must certify exactly these keys.
+const auth = await bouncer.pollDeviceLogin({ deviceCode: start.device_code, intervalSec: start.interval, deviceKeys });
+auth.deviceCert; // give it to your other devices; it renews on every refresh and lives 24 hours
+auth.device;     // { sub, clientId, deviceId, deviceName, deviceKeys, fingerprint, privateApp, iat, exp }
+
+const next = await bouncer.refresh({ refreshToken: auth.refreshToken!, deviceKeys });
+
+// Another device of the same user checks a peer's certificate before every use:
+const peer = await bouncer.verifyDeviceCert(peerCert, { expectedSub: auth.user.sub });
+```
+
+- `verifyDeviceCert(cert, { clientId, expectedSub, issuer?, jwks?, maxAgeSec? })` is also standalone,
+  and `BouncerClient` has `verifyDeviceCert(cert, { expectedSub })` and the same `deviceName` /
+  `deviceKeys` / `signDeviceProof` options on `startDeviceLogin`, `pollDeviceLogin*` and `refresh`.
+- `expectedSub` is required: it is your own `sub`, from your own verified sign-in. Checking only the
+  app would accept another user's device.
+- A certificate is public: authenticate handshakes and messages with the certified `sig` key, with a
+  nonce or sequence number so replays are refused. Re-check a peer's certificate before you encrypt
+  to it again, and announce new devices to the user's other devices.
+- `canonicalizeDeviceKeys`, `deviceKeysFingerprint` and `signDeviceProof` implement the wire format
+  (docs/app-protocol.md, "Device certificates").
+- Users see and remove their certified devices on Bouncer's home page. Removal and `/oauth/revoke`
+  stop new certificates; peers stop trusting a removed device when its last certificate expires.
+
 ## Workers and Durable Objects
 
 Build a client per request if that is simplest: every `BouncerClient` in the isolate shares one cache of the discovery document, JWKS, app token, derived origin key, and sealed `bouncer.json`, so later ones skip that work. Entries are keyed by issuer URL. `client.toConfig()` is a structured-cloneable config to rebuild it from. Pass `cache: createBouncerClientCache()` to give a client its own cache, e.g. one whose `fetch` reaches a different server under the same issuer URL.
@@ -252,6 +302,14 @@ A resource server without the origin key needs `accessTokenFormat: "jwt"` and ve
 - `sealPolicy({ clientId, policy, key })` seals a policy plaintext for an app (its origin, or a private app's `urn:bouncer:private:…`) to a Bouncer JWKS encryption key (`findPolicyEncryptionKey(jwks)`).
 - `signClientAssertion({ clientId, issuer, originKey })` signs one RFC 7523 client assertion (send it with `client_assertion_type = CLIENT_ASSERTION_TYPE`).
 - `derivePrivateClientId(origin, publicKey)` and `isPrivateClientId(id)` compute and recognize a private app's `client_id`.
+
+## Changes in 0.8.0
+
+- Device certificates (above): `startDeviceLogin({ deviceName, deviceKeys, signDeviceProof })`,
+  `deviceCert` / `device` on auth results, `verifyDeviceCert`, and the slim `@bouncer/client/device`
+  entry with `BouncerDeviceClient`.
+- The ID-token verifier accepts only `typ` `JWT` (or none); it used to reject only `at+jwt`.
+- Direct calls to Bouncer's form endpoints send `credentials: "omit"`.
 
 ## Changes in 0.7.0
 

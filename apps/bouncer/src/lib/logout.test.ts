@@ -190,6 +190,18 @@ describe("RP-Initiated Logout validation & helpers", () => {
     await expect(
       verifyIdTokenHint("not-a-jwt", { keys: [kp1.publicJwk] }, ISSUER),
     ).rejects.toThrow(LogoutValidationError);
+
+    // Access tokens and device certificates are signed by the same key, but are not ID tokens
+    for (const typ of ["at+jwt", "bouncer-device-cert+jwt"]) {
+      const other = await signJwt(
+        { iss: ISSUER, sub: "usr_abc", aud: "https://browsish.semistrict.com", iat: now, exp: now + 60 },
+        kp1.privateJwk,
+        typ,
+      );
+      await expect(verifyIdTokenHint(other, { keys: [kp1.publicJwk] }, ISSUER)).rejects.toThrow(
+        "id_token_hint is not an ID token",
+      );
+    }
   });
 
   it("parses GET query and POST form/JSON/multipart bodies including Origin: null", async () => {

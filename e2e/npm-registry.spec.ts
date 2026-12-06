@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { expect, test } from "@playwright/test";
 import {
   type JwksDocument,
+  deviceKeysFingerprint,
   findPolicyEncryptionKey,
   generateOriginKeyPair,
 } from "../packages/client/src";
@@ -96,6 +97,11 @@ test.describe("npm registry (/npm/)", () => {
           clientIsOrigin: true,
           codeChallengeMethod: "S256",
         },
+        deviceFingerprint: await deviceKeysFingerprint({
+          suite: "consumer",
+          key_id: "k_1",
+          sig: { alg: "ML-DSA-65", pub: (await generateOriginKeyPair({ seed: new Uint8Array(32).fill(7) })).publicKey },
+        }),
       });
     } finally {
       rmSync(project, { recursive: true, force: true });

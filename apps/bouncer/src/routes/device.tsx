@@ -7,6 +7,7 @@ import {
   Clock,
   EyeOff,
   Globe,
+  KeyRound,
   Loader2,
   ShieldAlert,
   Terminal,
@@ -22,6 +23,7 @@ import { ThemeToggle } from "@/components/ThemeToggle";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Card,
   CardContent,
@@ -57,6 +59,7 @@ function DevicePage() {
   const [editingName, setEditingName] = useState(false);
   const [username, setUsername] = useState("");
   const [dateOfBirth, setDateOfBirth] = useState("");
+  const [fingerprintConfirmed, setFingerprintConfirmed] = useState(false);
   const [result, setResult] = useState<
     | { status: "approved"; appName: string }
     | { status: "waitlisted"; appName: string }
@@ -106,6 +109,10 @@ function DevicePage() {
             : {}),
           ...(approve && ctx?.valid && ctx.minAge && !ctx.userHasDateOfBirth
             ? { date_of_birth: dateOfBirth.trim() }
+            : {}),
+          // The fingerprint this page showed: Bouncer certifies only those keys.
+          ...(approve && ctx?.valid && ctx.deviceFingerprint && fingerprintConfirmed
+            ? { device_fingerprint: ctx.deviceFingerprint }
             : {}),
         },
       }),
@@ -270,6 +277,13 @@ function DevicePage() {
                   </span>
                 </div>
               </div>
+              {(ctx.deviceName || ctx.deviceFingerprint) && (
+                <DeviceKeysPanel
+                  deviceName={ctx.deviceName}
+                  fingerprint={ctx.deviceFingerprint}
+                  appName={ctx.target.name}
+                />
+              )}
               <UnverifiedAppNotice party={ctx.requester} testId="device-requester-notice" />
               {!ctx.sameParty && (
                 <UnverifiedAppNotice party={ctx.target} testId="device-target-notice" />
@@ -430,6 +444,24 @@ function DevicePage() {
                           />
                         </div>
                       )}
+                      {ctx.deviceFingerprint && (
+                        <label
+                          className="flex items-start gap-2 rounded-md border-2 border-border bg-card px-3 py-2 text-xs cursor-pointer"
+                          htmlFor="device-fingerprint-confirm"
+                        >
+                          <Checkbox
+                            id="device-fingerprint-confirm"
+                            data-testid="device-fingerprint-confirm"
+                            checked={fingerprintConfirmed}
+                            onCheckedChange={(v) => setFingerprintConfirmed(v === true)}
+                            className="mt-0.5"
+                          />
+                          <span>
+                            The device in front of me shows the fingerprint{" "}
+                            <span className="font-mono font-semibold">{ctx.deviceFingerprint}</span>
+                          </span>
+                        </label>
+                      )}
                       {decisionMutation.error && (
                         <Alert variant="destructive" data-testid="device-error">
                           {decisionMutation.error instanceof Error
@@ -445,7 +477,8 @@ function DevicePage() {
                             decisionMutation.isPending ||
                             (ctx.requestName && (!effectiveFirstName || !effectiveLastName)) ||
                             (ctx.requestUsername && !hasSavedUsername && !username.trim()) ||
-                            (Boolean(ctx.minAge) && !ctx.userHasDateOfBirth && !dateOfBirth.trim())
+                            (Boolean(ctx.minAge) && !ctx.userHasDateOfBirth && !dateOfBirth.trim()) ||
+                            (Boolean(ctx.deviceFingerprint) && !fingerprintConfirmed)
                           }
                           data-testid="device-approve-button"
                         >
@@ -478,6 +511,55 @@ function DevicePage() {
           );
         })() : null}
       </div>
+    </div>
+  );
+}
+
+/**
+ * What the device says about itself, and the keys Bouncer will certify. The name is the device's
+ * own claim; the fingerprint is what the user compares against the device in front of them.
+ */
+function DeviceKeysPanel({
+  deviceName,
+  fingerprint,
+  appName,
+}: {
+  deviceName: string | null;
+  fingerprint: string | null;
+  appName: string;
+}) {
+  return (
+    <div
+      className="rounded-md border-2 border-border bg-muted/60 px-3 py-2.5 space-y-2 text-xs"
+      data-testid="device-keys-panel"
+    >
+      {deviceName && (
+        <div className="flex flex-wrap items-baseline gap-x-1.5 min-w-0">
+          <span className="text-muted-foreground shrink-0">Device name (set by the device):</span>
+          <span className="font-semibold text-foreground break-all" data-testid="device-name-claimed">
+            {deviceName}
+          </span>
+        </div>
+      )}
+      {fingerprint && (
+        <>
+          <div className="flex items-center gap-1.5 text-muted-foreground">
+            <KeyRound className="size-3.5 shrink-0" />
+            End-to-end encryption keys
+          </div>
+          <div
+            className="font-mono text-lg font-semibold tracking-wider text-foreground break-all"
+            data-testid="device-fingerprint"
+          >
+            {fingerprint}
+          </div>
+          <p className="leading-relaxed">
+            Approving lets this device read and send <strong>end-to-end encrypted data in {appName}</strong>{" "}
+            as you. Approve only if you started this sign-in yourself, just now, on a device in front of
+            you, and it shows this same fingerprint. Never approve a fingerprint or code someone sent you.
+          </p>
+        </>
+      )}
     </div>
   );
 }

@@ -102,7 +102,7 @@ export const Route = createFileRoute("/oauth/token")({
             const tokens = await exchangeDeviceCode({
               request,
               deviceCode: body.device_code,
-              clientId: clientAuth.clientId,
+              clientAuth,
             });
             return jsonResponse(tokens, { headers: CORS_HEADERS });
           }

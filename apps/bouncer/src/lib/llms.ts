@@ -4,6 +4,7 @@ import {
   POLICY_FIELDS,
   POLICY_PLAINTEXT_EXAMPLE,
   TS_GENERATE_KEY,
+  TS_DEVICE_CERTS,
   TS_MANAGEMENT,
   TS_NATIVE_CLIENT,
   WELL_KNOWN_EXAMPLE,
@@ -115,7 +116,8 @@ export function buildLlmsTxt(issuer: string): string {
 - Bouncer reads an app's policy only from that app's own \`bouncer.json\`, cached for its \`Cache-Control: max-age\` (60-3600 s; the SDKs send 300). Policy changes take effect within that time; no tokens break.
 - The policy is sealed to Bouncer's ML-KEM-768 key and bound to the origin; only Bouncer can read \`admins\` and \`allowed_domains\`.
 - Web apps sign one client assertion per token request (never per API call). App tokens last 10 minutes and only while the signing key is still published, so removing a key from \`bouncer.json\` revokes its tokens.
-- Native clients need \`native_clients: true\`, use the app's origin as \`client_id\`, hold no secret, and receive tokens with \`"client_auth": "none"\`.
+- Native clients need \`native_clients: true\`, use the app's origin as \`client_id\`, hold no secret, and receive tokens with \`"client_auth": "none"\`. Their device login can certify the device's public keys (\`device_cert\`, see Device certificates).
+- \`/oauth/device_authorization\`, \`/oauth/token\`, \`/oauth/revoke\` and the discovery documents answer CORS for any origin, never with credentials (they read no cookies).
 - Bouncer never sends user emails to apps: \`sub\` is pairwise per app (\`client_id\`) (\`usr_...\`), member listings return pairwise \`user_sub\`, invitation listings return a masked \`invited_hint\`.
 - SDK sign-in methods (\`exchangeCode\`, \`refresh\`, \`pollDeviceLogin\`) verify the ML-DSA-65 \`id_token\` (signature, \`iss\`, \`aud\`, \`exp\`) before returning.
 - Access tokens are opaque by default (~47-character \`bat_...\` strings, not ~4.6KB ML-DSA JWTs). Resource servers check them with the SDK's \`verifyAccessToken\`, which introspects opaque tokens with the app's own app token, verifies JWTs offline, and enforces the audience and scopes; don't hand-roll this. An app opts out to \`at+jwt\` for its resources with the policy field \`access_token_format: "jwt"\` (\`accessTokenFormat: "jwt"\` in the SDK). ID tokens are always ML-DSA-65 JWTs: verify once at sign-in, never store them in cookies.
@@ -253,6 +255,21 @@ ${managementErrorsList()}
 \`\`\`ts
 ${TS_NATIVE_CLIENT}
 \`\`\`
+
+---
+
+## Device certificates (end-to-end encryption between a user's devices)
+
+At device login a native client can have Bouncer certify its public keys, so the user's devices trust each other's keys offline without trusting the app's backend (which only relays). Use \`BouncerDeviceClient\` from \`@bouncer/client/device\` (Node, browsers, MV3 service workers); talk to Bouncer directly, never through your backend; don't hand-roll the proof or the checks.
+
+\`\`\`ts
+${TS_DEVICE_CERTS}
+\`\`\`
+
+- \`device_keys\`: a JSON object with \`suite\` (1-64 printable ASCII), \`key_id\` (1-128) and \`sig: { alg: "ML-DSA-65" | "ML-DSA-87", pub }\`; any other member is yours, certified verbatim. Sent as JSON text, parsed strictly (no duplicate names, integers only); hashed as its RFC 8785 canonical form (at most 12 KiB). Fingerprint: the first 10 bytes of SHA-256(canonical) as hex groups (\`3f9a-1c07-b2e4-90dd-5a61\`).
+- Only for a native client of an app (\`native_clients: true\`), without \`resource\`, with scope \`openid offline_access\`, plus \`device_proof\` (a JWS by the \`sig\` key, \`typ: "bouncer-device-proof+jwt"\`) and an optional \`device_name\` (1-128 characters).
+- The user confirms the fingerprint on Bouncer's approval page. \`/oauth/token\` (device_code and every refresh) returns \`device_cert\`: ML-DSA-65 JWS, \`typ: "bouncer-device-cert+jwt"\`, claims \`iss\`, \`sub\` (pairwise), \`client_id\`, \`device_id\` (\`dev_...\`), \`device_name\`, \`device_keys\`, \`iat\`, \`exp\` (24 h). No \`aud\`: it can never pass as an ID token. The ID and access tokens carry \`device_id\` (provenance only).
+- Peers call \`verifyDeviceCert(cert, { clientId, expectedSub })\` with their own \`sub\` (required), re-check before each use, authenticate messages with the certified \`sig\` key (with a nonce or sequence number), and announce new devices. Users list and remove certified devices on Bouncer's home page; removal and \`/oauth/revoke\` stop new certificates.
 
 ---
 

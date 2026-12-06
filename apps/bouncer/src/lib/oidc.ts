@@ -1,4 +1,10 @@
-import type { AccessTokenClaims, AppRecord, OAuthClientRecord, UserProfileRecord } from "@/do";
+import type {
+  AccessTokenClaims,
+  AppRecord,
+  DeviceBinding,
+  OAuthClientRecord,
+  UserProfileRecord,
+} from "@/do";
 import { accessTokenFormatFor } from "./access-token-core";
 import { issueAccessToken, revokeAccessToken } from "./access-tokens";
 import { meetsMinAge } from "./age";
@@ -25,6 +31,7 @@ import {
 import { authenticateAppClient } from "./client-assertion";
 import {
   BOUNCER_SIGNING_ALG,
+  computeDeviceId,
   computePairwiseSub,
   randomBytes,
   randomId,
@@ -42,6 +49,14 @@ import {
   getUserStub,
   isDevMode,
 } from "./db";
+import { mintDeviceCert } from "./device-cert";
+import {
+  DeviceKeysError,
+  type ParsedDeviceKeys,
+  parseDeviceKeysParam,
+  parseDeviceName,
+  verifyDeviceProof,
+} from "./device-keys-core";
 import { getSigningKey } from "./issuer-keys";
 import {
   type ExtractedClientAuth,
@@ -139,6 +154,8 @@ export interface TokenResponsePayload {
   scope: string;
   id_token?: string;
   refresh_token?: string;
+  /** Docs/app-protocol.md, "Device certificates": the device's keys, certified for this user. */
+  device_cert?: string;
 }
 
 export function isLocalhostOrigin(hostname: string): boolean {
@@ -744,6 +761,13 @@ async function mintTokens(params: {
   /** When the user originally authenticated; carried across refreshes. */
   authTime: number;
   nonce?: string | null;
+  /**
+   * The device whose keys the grant certifies: its tokens carry `device_id`, and the response a
+   * `device_cert`. Only on grants with a refresh family (keyed grants require `offline_access`).
+   */
+  device?: DeviceBinding | null;
+  /** A new keyed grant: when its device code was created (a later device removal refuses it). */
+  deviceEnrolledAt?: number;
 }): Promise<TokenResponsePayload> {
   const { app, policy, user } = params;
   const now = Date.now();
@@ -856,6 +880,7 @@ async function mintTokens(params: {
       permissions,
     };
     if (params.publicClient) claims.client_auth = "none";
+    if (params.device) claims.device_id = params.device.deviceId;
     if (isWaitlisted) claims.waitlisted = true;
     if (orgId) {
       claims.org_id = orgId;
@@ -897,6 +922,7 @@ async function mintTokens(params: {
       ? { given_name: user.firstName, family_name: user.lastName, name: sharedName }
       : {}),
     ...(username ? { preferred_username: username } : {}),
+    ...(params.device ? { device_id: params.device.deviceId } : {}),
   };
 
   const shouldIssueRefresh =
@@ -908,23 +934,37 @@ async function mintTokens(params: {
     refresh = { raw, hash: await sha256Base64Url(raw), expiresAt: now + REFRESH_TOKEN_TTL_MS };
     // First, and alone: the one write that can be refused, when a sign-out or reuse detection
     // revoked the family while this rotation was minting.
-    const created = await getUserStub(user.id).createRefreshToken({
-      tokenHash: refresh.hash,
-      clientId: params.clientId,
-      appId: app.id,
-      orgId,
-      resource: normalizedResource,
-      publicClient: params.publicClient,
-      nameConsent: params.shareName,
-      authTime: params.authTime,
-      familyId: params.refreshFamilyId ?? refresh.hash,
-      scope: params.scope,
-      expiresAt: refresh.expiresAt,
-      createdAt: now,
-    });
+    const created = await getUserStub(user.id).createRefreshToken(
+      {
+        tokenHash: refresh.hash,
+        clientId: params.clientId,
+        appId: app.id,
+        orgId,
+        resource: normalizedResource,
+        publicClient: params.publicClient,
+        nameConsent: params.shareName,
+        authTime: params.authTime,
+        familyId: params.refreshFamilyId ?? refresh.hash,
+        scope: params.scope,
+        expiresAt: refresh.expiresAt,
+        createdAt: now,
+        device: params.device ?? null,
+      },
+      { deviceEnrolledAt: params.deviceEnrolledAt },
+    );
     if (!created) {
-      throw new OAuthError("invalid_grant", "Refresh token is invalid or expired");
+      // A new family is refused only when the user removed its device after approving it.
+      throw new OAuthError(
+        "invalid_grant",
+        params.grantType === "device_code"
+          ? "This device was removed after its sign-in was approved — start the login again"
+          : "Refresh token is invalid or expired",
+      );
     }
+  }
+  if (params.device && !refresh) {
+    // Every certificate belongs to a refresh family, so the user can see and remove its device.
+    throw new OAuthError("invalid_grant", "A device certificate requires offline_access");
   }
 
   const accessToken = issueAccessToken({
@@ -948,6 +988,17 @@ async function mintTokens(params: {
     getAppStub(app.id).recordSubjects([{ sub, userId: user.id }]),
   ]);
 
+  const deviceCert = params.device
+    ? await mintDeviceCert({
+        issuer,
+        sub,
+        clientId: params.clientId,
+        device: params.device,
+        iat,
+        signingJwk: signingKey.privateJwk,
+      })
+    : undefined;
+
   return {
     access_token: await accessToken,
     token_type: "Bearer",
@@ -955,6 +1006,7 @@ async function mintTokens(params: {
     scope: params.scope,
     ...(idToken ? { id_token: idToken } : {}),
     ...(refresh ? { refresh_token: refresh.raw } : {}),
+    ...(deviceCert ? { device_cert: deviceCert } : {}),
   };
 }
 
@@ -1254,6 +1306,7 @@ export async function exchangeRefreshToken(params: {
     scope: record.scope,
     authTime,
     refreshFamilyId: record.familyId,
+    device: record.device,
   });
 }
 
@@ -1504,12 +1557,78 @@ async function requireDeviceClient(clientId: string): Promise<OAuthClientRecord>
   return registered;
 }
 
+/** A `DeviceKeysError` is the client's: `400 invalid_request`. */
+async function asInvalidRequest<T>(run: () => T | Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (err) {
+    if (err instanceof DeviceKeysError) throw new OAuthError("invalid_request", err.message);
+    throw err;
+  }
+}
+
+/**
+ * What a device asks to have certified (docs/app-protocol.md, "Device certificates"): only a
+ * native client of an app, signing in to that app itself, with `openid offline_access` (so every
+ * certificate comes with an ID token and a refresh family), holding the keys' signing key.
+ */
+async function parseDeviceEnrollment(params: {
+  request: Request;
+  clientId: string;
+  appClient: boolean;
+  resource: string | null;
+  scope: string;
+  deviceKeys: string | null;
+  deviceProof: string | null;
+}): Promise<{ keys: ParsedDeviceKeys; proofJti: string } | null> {
+  if (params.deviceKeys === null) {
+    if (params.deviceProof !== null) {
+      throw new OAuthError("invalid_request", "device_proof is only sent with device_keys");
+    }
+    return null;
+  }
+  if (!params.appClient) {
+    throw new OAuthError(
+      "invalid_request",
+      "device_keys is only for native clients of an app (client_id an app with native_clients)",
+    );
+  }
+  if (params.resource) {
+    throw new OAuthError("invalid_request", "device_keys cannot be combined with resource");
+  }
+  const scopes = new Set(params.scope.split(/\s+/));
+  if (!scopes.has("openid") || !scopes.has("offline_access")) {
+    throw new OAuthError("invalid_scope", "device_keys requires the scope openid offline_access");
+  }
+  if (params.deviceProof === null) {
+    throw new OAuthError("invalid_request", "device_proof is required with device_keys");
+  }
+  const proof = params.deviceProof;
+  return asInvalidRequest(async () => {
+    const keys = await parseDeviceKeysParam(params.deviceKeys);
+    const { jti } = verifyDeviceProof({
+      proof,
+      keys,
+      clientId: params.clientId,
+      audience: `${getIssuer(params.request)}/oauth/device_authorization`,
+      nowSec: Math.floor(Date.now() / 1000),
+    });
+    return { keys, proofJti: jti };
+  });
+}
+
 export async function startDeviceAuthorization(params: {
   request: Request;
   clientId: string;
   scope?: string | null;
   resource?: string | null;
   organizationId?: string | null;
+  /** The device's own name, shown on the approval page (and certified, with keys). */
+  deviceName?: string | null;
+  /** JSON text of the device's public keys, to certify. */
+  deviceKeys?: string | null;
+  /** The device's proof that it holds `deviceKeys.sig`'s private key. */
+  deviceProof?: string | null;
 }): Promise<{
   device_code: string;
   user_code: string;
@@ -1517,9 +1636,14 @@ export async function startDeviceAuthorization(params: {
   verification_uri_complete: string;
   expires_in: number;
   interval: number;
+  device_fingerprint?: string;
 }> {
   const { resource, resourceOrigin } = parseResourceParam(params.resource);
   const requestedOrgId = parseOrganizationIdParam(params.organizationId);
+  const deviceName =
+    params.deviceName === null || params.deviceName === undefined
+      ? null
+      : await asInvalidRequest(() => parseDeviceName(params.deviceName));
 
   let app: AppRecord;
   let clientId: string;
@@ -1562,11 +1686,20 @@ export async function startDeviceAuthorization(params: {
   const scope = normalizeScopes(params.scope || "openid offline_access", {
     preserveExact: Boolean(resource),
   });
+  const enrollment = await parseDeviceEnrollment({
+    request: params.request,
+    clientId,
+    appClient: isAppClientId(requestedClientId),
+    resource,
+    scope,
+    deviceKeys: params.deviceKeys ?? null,
+    deviceProof: params.deviceProof ?? null,
+  });
   const rawDeviceCode = randomToken(32);
   const userCode = generateUserCode();
   const now = Date.now();
 
-  await getRegistryStub().createDeviceCode({
+  const created = await getRegistryStub().createDeviceCode({
     deviceCodeHash: await sha256Base64Url(rawDeviceCode),
     userCode,
     clientId,
@@ -1578,9 +1711,15 @@ export async function startDeviceAuthorization(params: {
     userId: null,
     authTime: null,
     shareName: false,
+    deviceName,
+    deviceKeys: enrollment?.keys.canonical ?? null,
+    deviceProofJti: enrollment?.proofJti ?? null,
     expiresAt: now + DEVICE_CODE_TTL_MS,
     createdAt: now,
   });
+  if (!created) {
+    throw new OAuthError("invalid_request", "device_proof was already used: sign a new one");
+  }
 
   const verificationUri = `${getIssuer(params.request)}/device`;
   return {
@@ -1590,13 +1729,14 @@ export async function startDeviceAuthorization(params: {
     verification_uri_complete: `${verificationUri}?code=${encodeURIComponent(userCode)}`,
     expires_in: Math.floor(DEVICE_CODE_TTL_MS / 1000),
     interval: DEVICE_POLL_INTERVAL_SEC,
+    ...(enrollment ? { device_fingerprint: enrollment.keys.fingerprint } : {}),
   };
 }
 
 export async function exchangeDeviceCode(params: {
   request: Request;
   deviceCode: string;
-  clientId: string | null;
+  clientAuth: ExtractedClientAuth;
 }): Promise<TokenResponsePayload> {
   const registry = getRegistryStub();
   const now = Date.now();
@@ -1606,8 +1746,19 @@ export async function exchangeDeviceCode(params: {
   if (!row) {
     throw new OAuthError("invalid_grant", "Unknown device_code");
   }
-  if (params.clientId && params.clientId !== row.clientId) {
+  if (params.clientAuth.clientId && params.clientAuth.clientId !== row.clientId) {
     throw new OAuthError("invalid_grant", "client_id does not match device_code");
+  }
+  // A registered client authenticates as its registration requires (a confidential one with its
+  // secret) before learning anything about the code. An app's native client is public.
+  const appClient = isAppClientId(row.clientId);
+  const registered = appClient ? null : await requireDeviceClient(row.clientId);
+  if (registered) {
+    try {
+      await authenticateRegisteredClient(registered, params.clientAuth);
+    } catch (err) {
+      toOAuthClientError(err);
+    }
   }
   if (row.expiresAt <= now) {
     throw new OAuthError("expired_token", "The device code has expired");
@@ -1625,10 +1776,8 @@ export async function exchangeDeviceCode(params: {
     throw new OAuthError("invalid_grant", "Device code has already been used");
   }
 
-  // The client's registration as it stands now: it may have been revoked, lost the device
-  // grant, or been bound to an organization since the code was issued.
-  const appClient = isAppClientId(row.clientId);
-  const registered = appClient ? null : await requireDeviceClient(row.clientId);
+  // The client's registration as it stands now (`registered`, above): it may have been revoked,
+  // lost the device grant, or been bound to an organization since the code was issued.
   const orgId = registered ? resolveRequestedOrg(row.orgId, registered.orgId) : row.orgId;
 
   // Everything that can fail and be fixed (an app that must register again, a policy that must
@@ -1652,6 +1801,18 @@ export async function exchangeDeviceCode(params: {
   if (!user) {
     throw new OAuthError("invalid_grant", "Account no longer exists");
   }
+  const device = row.deviceKeys
+    ? {
+        deviceId: await computeDeviceId(
+          (await getSigningKey()).pairwiseSecret,
+          app.clientId,
+          user.id,
+          await sha256Base64Url(row.deviceKeys),
+        ),
+        deviceName: row.deviceName,
+        deviceKeys: row.deviceKeys,
+      }
+    : null;
 
   // mintTokens checks the user's active membership in `orgId`.
   return mintTokens({
@@ -1668,6 +1829,8 @@ export async function exchangeDeviceCode(params: {
     user,
     scope: row.scope,
     authTime: row.authTime ?? Math.floor(now / 1000),
+    device,
+    deviceEnrolledAt: row.createdAt,
   });
 }
 
@@ -1864,14 +2027,21 @@ export function buildDiscoveryDocument(issuer: string): Record<string, unknown> 
       "agent_kind",
       "age_verified",
       "min_age_verified",
+      "device_id",
     ],
   };
 }
 
+/**
+ * Every OAuth, discovery and API response. Never `Access-Control-Allow-Credentials`: these
+ * endpoints authenticate only by what a request carries and never read cookies.
+ */
 export const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Authorization, Content-Type, Bouncer-Act-Sub",
+  "Access-Control-Expose-Headers": "Retry-After, WWW-Authenticate",
+  "Access-Control-Max-Age": "7200",
 };
 
 export function jsonResponse(

@@ -28,8 +28,19 @@ import {
   isLoopbackHost,
   isPrivateClientId,
 } from "./private-app.js";
+import { verifyDeviceCertWithJwks } from "./device.js";
+import {
+  DEFAULT_DEVICE_POLL_INTERVAL_SEC,
+  DEVICE_CODE_GRANT,
+  buildAuthResult,
+  deviceAuthorizationForm,
+  errorFromResponse,
+  parseDeviceAuthorizationResponse,
+  pollDeviceCodeOnce,
+  postBouncerForm,
+  toDeviceLoginPollResult,
+} from "./native-flow.js";
 import { sleep } from "./sleep.js";
-import { claimsToUser } from "./user.js";
 import { BouncerWeb } from "./web.js";
 import {
   type AddOrgMemberParams,
@@ -64,6 +75,7 @@ import {
   type CreateStaticClientParams,
   DEFAULT_BOUNCER_ISSUER,
   type DeviceAuthorizationResponse,
+  type DeviceKeys,
   type DeviceLoginPollResult,
   type ExchangeCodeParams,
   type GetSessionOptions,
@@ -82,6 +94,7 @@ import {
   type UpdateStaticClientParams,
   type UpsertOrgRoleParams,
   type UserInfoResponse,
+  type VerifiedDeviceCert,
   type VerifyAccessTokenOptions,
   type VerifyBearerRequestOptions,
   WELL_KNOWN_BOUNCER_PATH,
@@ -137,49 +150,9 @@ function normalizeOrigin(
   return { origin: parsed.origin, privateApp };
 }
 
-/** RFC 8628 §3.2: clients poll every 5 seconds when the server sends no `interval`. */
-const DEFAULT_DEVICE_POLL_INTERVAL_SEC = 5;
-
 /** `application/x-www-form-urlencoded` encoding, as RFC 6749 §2.3.1 requires for Basic credentials. */
 function formEncode(value: string): string {
   return encodeURIComponent(value).replace(/%20/g, "+");
-}
-
-function parseDeviceAuthorizationResponse(data: Record<string, unknown>): DeviceAuthorizationResponse {
-  const { device_code, user_code, verification_uri, expires_in } = data;
-  if (
-    typeof device_code !== "string" ||
-    !device_code ||
-    typeof user_code !== "string" ||
-    !user_code ||
-    typeof verification_uri !== "string" ||
-    !verification_uri ||
-    typeof expires_in !== "number"
-  ) {
-    throw new BouncerError(
-      "device_authorization_failed",
-      "Device authorization response is missing device_code, user_code, verification_uri, or expires_in",
-      undefined,
-      data,
-    );
-  }
-  let verificationUriComplete = data.verification_uri_complete;
-  if (typeof verificationUriComplete !== "string" || !verificationUriComplete) {
-    const url = new URL(verification_uri);
-    url.searchParams.set("user_code", user_code);
-    verificationUriComplete = url.toString();
-  }
-  return {
-    device_code,
-    user_code,
-    verification_uri,
-    verification_uri_complete: verificationUriComplete as string,
-    expires_in,
-    interval:
-      typeof data.interval === "number" && data.interval > 0
-        ? data.interval
-        : DEFAULT_DEVICE_POLL_INTERVAL_SEC,
-  };
 }
 
 /** `/api/v1/<segments>`, each segment percent-encoded. */
@@ -256,17 +229,6 @@ async function cachedLookup<T>(
   const value = deepFreeze(await load());
   setBounded(cache, key, { value, expiresAt: Date.now() + ttlMs });
   return value;
-}
-
-/** Turns a failed Bouncer response's OAuth-style error body into a `BouncerError`. */
-async function errorFromResponse(res: Response, fallbackCode: string, what: string): Promise<BouncerError> {
-  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-  return new BouncerError(
-    typeof data.error === "string" ? data.error : fallbackCode,
-    typeof data.error_description === "string" ? data.error_description : `${what} failed (${res.status})`,
-    res.status,
-    data,
-  );
 }
 
 /**
@@ -722,23 +684,29 @@ export class BouncerClient {
     if (params.organizationId) body.set("organization_id", params.organizationId);
     return this.verifyAndBuildAuthResult(await this.postAuthenticatedToken(body), {
       clockSkewSec: params.clockSkewSec,
+      deviceKeys: params.deviceKeys,
     });
   }
 
-  /** Starts the RFC 8628 Device Authorization Flow (native clients: CLIs and headless devices). */
+  /**
+   * Starts the RFC 8628 Device Authorization Flow (native clients: CLIs and headless devices).
+   * With `deviceKeys` and `signDeviceProof`, Bouncer certifies the device's keys once the user
+   * approves (docs/app-protocol.md, "Device certificates"): show `device_fingerprint` too.
+   */
   async startDeviceLogin(
     options: StartDeviceLoginOptions = {},
   ): Promise<DeviceAuthorizationResponse> {
-    const useOffline = options.offlineAccess ?? true;
     const [clientId] = await Promise.all([this.getClientId(), this.ensureRegistered()]);
-    const body = new URLSearchParams({
-      client_id: clientId,
-      scope: useOffline ? "openid offline_access" : "openid",
+    // The proof is signed once: a retry after re-registering sends the same, unused one.
+    const { body, expectedFingerprint } = await deviceAuthorizationForm({
+      issuer: this.issuer,
+      clientId,
+      options,
     });
     const data = await this.retryUnregistered(() =>
       this.postForm("/oauth/device_authorization", body, "device_authorization_failed"),
     );
-    return parseDeviceAuthorizationResponse(data);
+    return parseDeviceAuthorizationResponse(data, expectedFingerprint);
   }
 
   /**
@@ -752,31 +720,27 @@ export class BouncerClient {
     intervalSec?: number;
     signal?: AbortSignal;
     clockSkewSec?: number;
+    /** A keyed login: the keys it submitted, which the certificate must certify. */
+    deviceKeys?: DeviceKeys;
   }): Promise<DeviceLoginPollResult> {
     const intervalSec = params.intervalSec ?? DEFAULT_DEVICE_POLL_INTERVAL_SEC;
     const body = new URLSearchParams({
-      grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+      grant_type: DEVICE_CODE_GRANT,
       device_code: params.deviceCode,
       client_id: await this.getClientId(),
     });
 
-    let tokenRes: TokenResponse;
-    try {
-      // A keyed poll (the web layer's device proxy) recovers a lost registration like a start.
-      tokenRes = await this.retryUnregistered(() => this.postTokenEndpoint(body, { signal: params.signal }));
-    } catch (err) {
-      if (err instanceof BouncerError && err.code === "authorization_pending") {
-        return { status: "pending", intervalSec, slowDown: false };
-      }
-      if (err instanceof BouncerError && err.code === "slow_down") {
-        return { status: "pending", intervalSec: intervalSec + 5, slowDown: true };
-      }
-      throw err;
-    }
-    const result = await this.verifyAndBuildAuthResult(tokenRes, {
-      clockSkewSec: params.clockSkewSec,
-    });
-    return { status: "approved", result };
+    // A keyed poll (the web layer's device proxy) recovers a lost registration like a start.
+    const poll = await pollDeviceCodeOnce(
+      () => this.retryUnregistered(() => this.postTokenEndpoint(body, { signal: params.signal })),
+      intervalSec,
+    );
+    return toDeviceLoginPollResult(poll, (tokenRes) =>
+      this.verifyAndBuildAuthResult(tokenRes, {
+        clockSkewSec: params.clockSkewSec,
+        deviceKeys: params.deviceKeys,
+      }),
+    );
   }
 
   /**
@@ -794,6 +758,7 @@ export class BouncerClient {
         intervalSec,
         signal: params.signal,
         clockSkewSec: params.clockSkewSec,
+        deviceKeys: params.deviceKeys,
       });
       if (poll.status === "approved") return poll.result;
       intervalSec = poll.intervalSec;
@@ -872,6 +837,22 @@ export class BouncerClient {
           clockSkewSec: options.clockSkewSec,
           nowSec: options.nowSec,
         }),
+    );
+  }
+
+  /**
+   * Checks another device's certificate (docs/app-protocol.md, "Device certificates"): issued by
+   * Bouncer for this app, to `expectedSub` (your own `sub`, from your own verified sign-in), and
+   * unexpired. Use it on every certificate a peer presents.
+   */
+  async verifyDeviceCert(
+    cert: string,
+    options: { expectedSub: string; maxAgeSec?: number; clockSkewSec?: number; nowSec?: number },
+  ): Promise<VerifiedDeviceCert> {
+    const clientId = await this.getClientId();
+    return verifyWithJwksRefresh(
+      (forceRefresh) => this.getJwks(forceRefresh),
+      (jwks) => verifyDeviceCertWithJwks(cert, jwks, { ...options, issuer: this.issuer, clientId }),
     );
   }
 
@@ -960,6 +941,7 @@ export class BouncerClient {
   async revokeToken(token: string): Promise<void> {
     const res = await this.fetchImpl(`${this.issuer}/oauth/revoke`, {
       method: "POST",
+      credentials: "omit",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({ token }).toString(),
     });
@@ -1372,47 +1354,31 @@ export class BouncerClient {
   }
 
   /** POSTs a form to a Bouncer endpoint; throws `BouncerError` with the OAuth error on failure. */
-  private async postForm(
+  private postForm(
     path: string,
     body: URLSearchParams,
     fallbackError: string,
     options: { headers?: Record<string, string>; signal?: AbortSignal } = {},
   ): Promise<Record<string, unknown>> {
-    const res = await this.fetchImpl(`${this.issuer}${path}`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-        Accept: "application/json",
-        ...options.headers,
-      },
-      body: body.toString(),
-      ...(options.signal ? { signal: options.signal } : {}),
-    });
-    if (!res.ok) {
-      throw await errorFromResponse(res, fallbackError, path);
-    }
-    return (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    return postBouncerForm(
+      (input, init) => this.fetchImpl(input, init),
+      `${this.issuer}${path}`,
+      body,
+      fallbackError,
+      options,
+    );
   }
 
-  private async verifyAndBuildAuthResult(
+  private verifyAndBuildAuthResult(
     tokenRes: TokenResponse,
-    opts: { maxAge?: number; clockSkewSec?: number },
+    opts: { maxAge?: number; clockSkewSec?: number; deviceKeys?: DeviceKeys },
   ): Promise<BouncerAuthResult> {
-    if (typeof tokenRes.id_token !== "string" || !tokenRes.id_token) {
-      throw new BouncerError("invalid_token_response", "Token response has no id_token", undefined, tokenRes);
-    }
-    if (typeof tokenRes.access_token !== "string" || !tokenRes.access_token) {
-      throw new BouncerError("invalid_token_response", "Token response has no access_token", undefined, tokenRes);
-    }
-    const claims = await this.verifyIdToken(tokenRes.id_token, opts);
-    return {
-      user: claimsToUser(claims),
-      claims,
-      idToken: tokenRes.id_token,
-      accessToken: tokenRes.access_token,
-      ...(tokenRes.refresh_token ? { refreshToken: tokenRes.refresh_token } : {}),
-      expiresIn: tokenRes.expires_in,
-      scope: tokenRes.scope,
-    };
+    return buildAuthResult({
+      tokenRes,
+      deviceKeys: opts.deviceKeys,
+      verifyIdToken: (idToken) => this.verifyIdToken(idToken, opts),
+      verifyDeviceCert: (cert, expectedSub) =>
+        this.verifyDeviceCert(cert, { expectedSub, clockSkewSec: opts.clockSkewSec }),
+    });
   }
 }

@@ -1,4 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { readBodyWithLimit } from "@/lib/app-manifest-core";
 import {
   CORS_HEADERS,
   OAuthError,
@@ -13,19 +14,33 @@ import {
   rateLimitJsonResponse,
 } from "@/lib/rate-limit";
 
+/** Room for device keys (12 KiB canonical), their proof and the rest of the request. */
+const MAX_BODY_BYTES = 32 * 1024;
+
+/** The form or JSON body's string parameters. `device_keys` is JSON text in both. */
 async function parseBody(request: Request): Promise<Record<string, string>> {
+  const bytes = await readBodyWithLimit(request, MAX_BODY_BYTES);
+  if (!bytes) {
+    throw new OAuthError("invalid_request", `Request body is larger than ${MAX_BODY_BYTES} bytes`, 413);
+  }
+  const text = new TextDecoder().decode(bytes);
   const ct = request.headers.get("content-type") || "";
   if (ct.includes("application/json")) {
-    const json = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+    let json: unknown;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = {};
+    }
     const out: Record<string, string> = {};
-    for (const [k, v] of Object.entries(json)) {
+    for (const [k, v] of Object.entries(json && typeof json === "object" ? json : {})) {
       if (typeof v === "string") out[k] = v;
+      else if (k === "device_keys") throw new OAuthError("invalid_request", "device_keys must be JSON text");
     }
     return out;
   }
-  const params = new URLSearchParams(await request.text());
   const out: Record<string, string> = {};
-  for (const [k, v] of params.entries()) out[k] = v;
+  for (const [k, v] of new URLSearchParams(text).entries()) out[k] = v;
   return out;
 }
 
@@ -47,6 +62,9 @@ export const Route = createFileRoute("/oauth/device_authorization")({
             scope: body.scope ?? "openid offline_access",
             resource: body.resource ?? null,
             organizationId: body.organization_id ?? null,
+            deviceName: body.device_name ?? null,
+            deviceKeys: body.device_keys ?? null,
+            deviceProof: body.device_proof ?? null,
           });
           return jsonResponse(result, { headers: CORS_HEADERS });
         } catch (err) {

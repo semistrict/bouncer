@@ -29,6 +29,7 @@ function refreshRecord(tokenHash: string): Omit<RefreshTokenRecord, "rotatedAt">
     scope: "openid offline_access",
     expiresAt: NOW + 3_600_000,
     createdAt: NOW,
+    device: null,
   };
 }
 

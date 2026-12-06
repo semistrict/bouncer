@@ -36,6 +36,8 @@ export const RATE_LIMITS = {
   // Private apps can be minted at will: their registrations, and the emails they make Bouncer send
   privateAppIp: "RL_PRIVATE_APP_IP",
   privateAppEmailIp: "RL_PRIVATE_APP_EMAIL_IP",
+  // The /device page: looking up a user code and deciding on it (guessing live codes)
+  deviceCodeIp: "RL_DEVICE_CODE_IP",
 
   // Per email address
   magicSendEmail: "RL_MAGIC_SEND_EMAIL",
