@@ -1,9 +1,10 @@
 import { type APIRequestContext, type Page, expect } from "@playwright/test";
 import jsQR from "jsqr";
 import { PNG } from "pngjs";
+import { BASE } from "../base-url";
 
 /** The Bouncer dev server under test (playwright.config.ts starts it in DEV_MODE). */
-export const BASE = "http://localhost:3000";
+export { BASE };
 export const SUPERADMIN = "ramon@echophase.com";
 
 export interface DevEmail {

@@ -47,13 +47,14 @@ function DocsRustPage() {
           and the policy fields <C>name</C>, <C>waitlist</C>, <C>waitlist_mode</C>,{" "}
           <C>admins</C>, <C>allowed_domains</C>, <C>orgs</C>, <C>default_role</C>,{" "}
           <C>multiple_roles</C>, <C>roles</C>, <C>request_name</C>, <C>request_username</C>,{" "}
-          <C>min_age</C>, <C>native_clients</C>.
+          <C>min_age</C>, <C>native_clients</C>, <C>access_token_format</C>.
         </p>
         <p>
           <strong className="text-foreground">Sign-in:</strong> <C>authorization_url</C>,{" "}
           <C>exchange_code</C>, <C>refresh</C>, <C>refresh_in_org</C>, <C>login_cli</C>,{" "}
           <C>login_device</C>, <C>start_device_login</C>, <C>poll_device_login</C>,{" "}
-          <C>verify_id_token</C>, <C>verify_access_token</C>, <C>user_info</C>, <C>revoke</C>,{" "}
+          <C>verify_id_token</C>, <C>verify_access_token</C> (opaque tokens via{" "}
+          <C>introspect</C>, at+jwt offline), <C>user_info</C>, <C>revoke</C>,{" "}
           <C>logout_url</C>, <C>logout</C>.
         </p>
         <p>

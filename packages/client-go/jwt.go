@@ -78,7 +78,8 @@ type VerifyIDTokenOptions struct {
 	MaxAge *int
 }
 
-// AccessTokenClaims holds verified claims from an ML-DSA-65 `at+jwt` access token.
+// AccessTokenClaims holds verified claims of a Bouncer access token: the payload of an
+// ML-DSA-65 `at+jwt`, or the introspection result of an opaque `bat_...` token.
 type AccessTokenClaims struct {
 	Iss               string   `json:"iss"`
 	Sub               string   `json:"sub"`
@@ -105,24 +106,11 @@ type AccessTokenClaims struct {
 	AgentKind         string   `json:"agent_kind,omitempty"`
 }
 
-type VerifyAccessTokenOptions struct {
-	Audience       []string
-	Resource       string
-	RequiredScopes []string
-}
-
 // VerifyIDToken verifies an ML-DSA-65 ID token against the cached JWKS (typ, iss, aud, sub,
 // exp, iat, and auth_time when opts.MaxAge is set).
 func (c *Client) VerifyIDToken(ctx context.Context, idToken string, opts VerifyIDTokenOptions) (*IDTokenClaims, error) {
 	return withJWKSRefresh(ctx, c, func(doc *jwksDoc) (*IDTokenClaims, error) {
 		return verifyIDToken(idToken, doc, c.Issuer, c.Origin, opts, c.now())
-	})
-}
-
-// VerifyAccessToken verifies an ML-DSA-65 `at+jwt` access token against the cached JWKS.
-func (c *Client) VerifyAccessToken(ctx context.Context, accessToken string, opts VerifyAccessTokenOptions) (*AccessTokenClaims, error) {
-	return withJWKSRefresh(ctx, c, func(doc *jwksDoc) (*AccessTokenClaims, error) {
-		return verifyAccessToken(accessToken, doc, c.Issuer, opts, c.now())
 	})
 }
 
@@ -280,7 +268,8 @@ func verifyIDToken(token string, doc *jwksDoc, issuer, audience string, opts Ver
 	return &claims, nil
 }
 
-func verifyAccessToken(token string, doc *jwksDoc, issuer string, opts VerifyAccessTokenOptions, now time.Time) (*AccessTokenClaims, error) {
+// verifyJWTAccessToken verifies an ML-DSA-65 `at+jwt` access token against doc.
+func verifyJWTAccessToken(token string, doc *jwksDoc, issuer string, opts VerifyAccessTokenOptions, now time.Time) (*AccessTokenClaims, error) {
 	header, payloadBytes, err := verifyJWS(token, doc)
 	if err != nil {
 		return nil, err
@@ -293,48 +282,8 @@ func verifyAccessToken(token string, doc *jwksDoc, issuer string, opts VerifyAcc
 	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
 		return nil, &Error{Code: "invalid_token", Description: "Invalid access token payload JSON"}
 	}
-	if claims.Iss != strings.TrimRight(issuer, "/") {
-		return nil, &Error{Code: "invalid_issuer", Description: "Access token issuer mismatch"}
-	}
-
-	expectedAuds := append([]string(nil), opts.Audience...)
-	if opts.Resource != "" {
-		expectedAuds = append(expectedAuds, opts.Resource)
-	}
-	if len(expectedAuds) == 0 {
-		return nil, &Error{Code: "invalid_config", Description: "VerifyAccessToken requires Audience or Resource"}
-	}
-	audOK := false
-	for _, want := range expectedAuds {
-		if audienceMatches(claims.Aud, want) {
-			audOK = true
-			break
-		}
-	}
-	if !audOK {
-		return nil, &Error{Code: "invalid_audience", Description: "Access token audience mismatch"}
-	}
-	if claims.Sub == "" || claims.ClientID == "" {
-		return nil, &Error{Code: "invalid_token", Description: "Access token missing sub or client_id"}
-	}
-	if err := checkTimes(claims.Exp, claims.Iat, now, "Access token"); err != nil {
+	if err := checkAccessTokenClaims(&claims, issuer, opts, now); err != nil {
 		return nil, err
-	}
-
-	if len(opts.RequiredScopes) > 0 {
-		granted := make(map[string]struct{})
-		for _, s := range strings.Fields(claims.Scope) {
-			granted[s] = struct{}{}
-		}
-		for _, reqScope := range opts.RequiredScopes {
-			if _, ok := granted[reqScope]; !ok {
-				return nil, &Error{
-					Code:        "insufficient_scope",
-					Description: "Access token is missing required scope: " + reqScope,
-					StatusCode:  http.StatusForbidden,
-				}
-			}
-		}
 	}
 	return &claims, nil
 }

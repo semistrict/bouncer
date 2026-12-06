@@ -201,6 +201,47 @@ export interface AuthCodeRecord {
   consumedAt: number | null;
 }
 
+/**
+ * Wire format of the access tokens minted for an app's resources (RFC 8707 and agent tokens),
+ * chosen by the app in its policy (`access_token_format`). Opaque is the default.
+ */
+export type AccessTokenFormat = "opaque" | "jwt";
+
+/**
+ * Claims of an access token, fixed when it is minted. A JWT access token carries them in its
+ * payload; an opaque one resolves to them through `/oauth/introspect`.
+ */
+export interface AccessTokenClaims {
+  iss: string;
+  /** Pairwise user ID (`usr_...`) or agent ID (`agt_...`). */
+  sub: string;
+  /** RFC 8707 resource, or the client_id for tokens issued without one. */
+  aud: string;
+  client_id: string;
+  /** `"none"`: issued to a public native client of an origin app. */
+  client_auth?: "none";
+  scope: string;
+  iat: number;
+  exp: number;
+  jti: string;
+  actor_type: "user" | "agent";
+  /** The role in the app itself, independent of `org_id`. */
+  app_role: "admin" | "member";
+  role: string;
+  roles: string[];
+  permissions: string[];
+  waitlisted?: boolean;
+  org_id?: string;
+  org_name?: string;
+  /** Only with the name consent the grant carried. */
+  name?: string;
+  given_name?: string;
+  family_name?: string;
+  preferred_username?: string;
+  agent_name?: string;
+  agent_kind?: string;
+}
+
 export interface AccessTokenRecord {
   tokenHash: string;
   clientId: string;
@@ -210,8 +251,11 @@ export interface AccessTokenRecord {
   grantType?: string | null;
   /** The grant this token came from included consent to share the user's name. */
   shareName: boolean;
+  /** User ID, or the agent `sub` for `client_credentials` tokens. */
   userId: string;
   scope: string;
+  /** Null for tokens minted before claims were recorded; those never introspect as active. */
+  claims: AccessTokenClaims | null;
   expiresAt: number;
   revokedAt: number | null;
   createdAt: number;

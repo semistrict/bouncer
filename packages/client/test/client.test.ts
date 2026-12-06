@@ -293,12 +293,12 @@ describe("app token", () => {
   it("requests a client_credentials token with an assertion and shares one request between concurrent callers", async () => {
     const pair = await generateOriginKeyPair({ seed: SEED });
     const { fetchImpl, requests } = appTokenBouncer((_req, call) =>
-      json({ access_token: `bat_${call}`, token_type: "Bearer", expires_in: 600 }),
+      json({ access_token: `bapp_${call}`, token_type: "Bearer", expires_in: 600 }),
     );
     const client = isolatedClient({ issuer: ISSUER, origin: ORIGIN, originKey: { seed: SEED }, fetch: fetchImpl });
 
-    expect(await Promise.all([client.getAppToken(), client.getAppToken()])).toEqual(["bat_1", "bat_1"]);
-    expect(await client.getAppToken()).toBe("bat_1");
+    expect(await Promise.all([client.getAppToken(), client.getAppToken()])).toEqual(["bapp_1", "bapp_1"]);
+    expect(await client.getAppToken()).toBe("bapp_1");
 
     const forms = tokenRequests(requests);
     expect(forms).toEqual([
@@ -315,22 +315,22 @@ describe("app token", () => {
   it("reuses the token until a minute before it expires", async () => {
     vi.useFakeTimers({ now: new Date("2026-12-05T12:00:00Z"), toFake: ["Date"] });
     const { fetchImpl } = appTokenBouncer((_req, call) =>
-      json({ access_token: `bat_${call}`, token_type: "Bearer", expires_in: 600 }),
+      json({ access_token: `bapp_${call}`, token_type: "Bearer", expires_in: 600 }),
     );
     const client = isolatedClient({ issuer: ISSUER, origin: ORIGIN, originKey: { seed: SEED }, fetch: fetchImpl });
 
-    expect(await client.getAppToken()).toBe("bat_1");
+    expect(await client.getAppToken()).toBe("bapp_1");
     vi.setSystemTime(new Date("2026-12-05T12:08:59Z"));
-    expect(await client.getAppToken()).toBe("bat_1");
+    expect(await client.getAppToken()).toBe("bapp_1");
     vi.setSystemTime(new Date("2026-12-05T12:09:00Z"));
-    expect(await client.getAppToken()).toBe("bat_2");
+    expect(await client.getAppToken()).toBe("bapp_2");
   });
 
   it("does not cache a failed token request", async () => {
     const { fetchImpl } = appTokenBouncer((_req, call) =>
       call === 1
         ? json({ error: "invalid_client", error_description: "kid not published" }, 401)
-        : json({ access_token: "bat_ok", token_type: "Bearer", expires_in: 600 }),
+        : json({ access_token: "bapp_ok", token_type: "Bearer", expires_in: 600 }),
     );
     const client = isolatedClient({ issuer: ISSUER, origin: ORIGIN, originKey: { seed: SEED }, fetch: fetchImpl });
 
@@ -338,7 +338,7 @@ describe("app token", () => {
       code: "invalid_client",
       message: "kid not published",
     });
-    expect(await client.getAppToken()).toBe("bat_ok");
+    expect(await client.getAppToken()).toBe("bapp_ok");
   });
 
   it("is only available to the web app", async () => {
@@ -371,7 +371,7 @@ describe("management API", () => {
   function managedBouncer(routes: Record<string, FakeRoute>) {
     return fakeBouncer(ISSUER, {
       "POST /oauth/token": (_req, call) =>
-        json({ access_token: `bat_${call}`, token_type: "Bearer", expires_in: 600 }),
+        json({ access_token: `bapp_${call}`, token_type: "Bearer", expires_in: 600 }),
       ...routes,
     });
   }
@@ -408,19 +408,19 @@ describe("management API", () => {
     expect(apiCalls(requests)).toEqual([
       {
         call: "POST /api/v1/orgs",
-        authorization: "Bearer bat_1",
+        authorization: "Bearer bapp_1",
         actSub: null,
         body: '{"name":"Beta Corp","domains":["beta.test"]}',
       },
-      { call: "GET /api/v1/orgs/org%202/members", authorization: "Bearer bat_1", actSub: "usr_alice", body: "" },
+      { call: "GET /api/v1/orgs/org%202/members", authorization: "Bearer bapp_1", actSub: "usr_alice", body: "" },
       {
         call: "POST /api/v1/orgs/org_2/roles",
-        authorization: "Bearer bat_1",
+        authorization: "Bearer bapp_1",
         actSub: "usr_alice",
         body: '{"slug":"org-billing","permissions":["billing:read"]}',
       },
-      { call: "GET /api/v1/orgs/org_2/clients", authorization: "Bearer bat_1", actSub: null, body: "" },
-      { call: "DELETE /api/v1/clients/cli_1", authorization: "Bearer bat_1", actSub: null, body: "" },
+      { call: "GET /api/v1/orgs/org_2/clients", authorization: "Bearer bapp_1", actSub: null, body: "" },
+      { call: "DELETE /api/v1/clients/cli_1", authorization: "Bearer bapp_1", actSub: null, body: "" },
     ]);
     expect(tokenRequests(requests)).toHaveLength(1);
   });
@@ -441,17 +441,17 @@ describe("management API", () => {
   it("retries once with a fresh app token after a 401", async () => {
     const { fetchImpl, requests } = managedBouncer({
       "GET /api/v1/orgs": (req) =>
-        req.headers.get("Authorization") === "Bearer bat_1"
+        req.headers.get("Authorization") === "Bearer bapp_1"
           ? json({ error: "invalid_token" }, 401)
           : json({ data: [] }),
     });
     const client = isolatedClient({ issuer: ISSUER, origin: ORIGIN, originKey: { seed: SEED }, fetch: fetchImpl });
 
     expect(await client.listOrgs({ actSub: "usr_alice" })).toEqual([]);
-    expect(await client.getAppToken()).toBe("bat_2");
+    expect(await client.getAppToken()).toBe("bapp_2");
     expect(apiCalls(requests)).toEqual([
-      { call: "GET /api/v1/orgs", authorization: "Bearer bat_1", actSub: "usr_alice", body: "" },
-      { call: "GET /api/v1/orgs", authorization: "Bearer bat_2", actSub: "usr_alice", body: "" },
+      { call: "GET /api/v1/orgs", authorization: "Bearer bapp_1", actSub: "usr_alice", body: "" },
+      { call: "GET /api/v1/orgs", authorization: "Bearer bapp_2", actSub: "usr_alice", body: "" },
     ]);
   });
 
@@ -462,7 +462,7 @@ describe("management API", () => {
     const client = isolatedClient({ issuer: ISSUER, origin: ORIGIN, originKey: { seed: SEED }, fetch: fetchImpl });
 
     expect(await rejection(client.getOrg("org_1"))).toEqual({ code: "invalid_token", message: "kid revoked" });
-    expect(apiCalls(requests).map((c) => c.authorization)).toEqual(["Bearer bat_1", "Bearer bat_2"]);
+    expect(apiCalls(requests).map((c) => c.authorization)).toEqual(["Bearer bapp_1", "Bearer bapp_2"]);
   });
 
   it("reports a failed call with the API's error", async () => {
@@ -486,7 +486,7 @@ describe("isolate-wide cache", () => {
       "GET /.well-known/jwks.json": () => json({ keys: [publicJwk] }),
       "GET /.well-known/openid-configuration": () => json({ issuer }),
       "POST /oauth/token": (_req, call) =>
-        json({ access_token: `bat_${call}`, token_type: "Bearer", expires_in: 600 }),
+        json({ access_token: `bapp_${call}`, token_type: "Bearer", expires_in: 600 }),
     });
     const config = { issuer, origin: ORIGIN, originKey: { seed: SEED }, fetch: fetchImpl };
     const now = Math.floor(Date.now() / 1000);
@@ -500,7 +500,7 @@ describe("isolate-wide cache", () => {
       const client = new BouncerClient(config);
       expect((await client.verifyIdToken(idToken)).sub).toBe("usr_1");
       expect(await client.getDiscovery()).toEqual({ issuer });
-      expect(await client.getAppToken()).toBe("bat_1");
+      expect(await client.getAppToken()).toBe("bapp_1");
     }
     expect(requests.map((r) => `${r.method} ${r.url}`)).toEqual([
       `GET ${issuer}/.well-known/jwks.json`,
@@ -511,9 +511,9 @@ describe("isolate-wide cache", () => {
     // Another origin key gets its own app token; a client with its own cache shares nothing.
     requests.length = 0;
     expect(await new BouncerClient({ ...config, originKey: { seed: new Uint8Array(32).fill(8) } }).getAppToken()).toBe(
-      "bat_2",
+      "bapp_2",
     );
-    expect(await new BouncerClient({ ...config, cache: createBouncerClientCache() }).getAppToken()).toBe("bat_3");
+    expect(await new BouncerClient({ ...config, cache: createBouncerClientCache() }).getAppToken()).toBe("bapp_3");
     expect(requests.map((r) => `${r.method} ${r.url}`)).toEqual([
       `POST ${issuer}/oauth/token`,
       `POST ${issuer}/oauth/token`,

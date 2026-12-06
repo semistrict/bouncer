@@ -13,6 +13,7 @@
 //!   an https origin whose policy sets `native_clients`. It signs in with
 //!   [`BouncerClient::login_cli`] (loopback) or [`BouncerClient::login_device`] using PKCE only.
 
+mod access_token;
 mod client;
 mod encoding;
 mod error;
@@ -38,8 +39,8 @@ pub use origin_key::{
     OriginKeyConfig, WellKnownKey, sign_client_assertion,
 };
 pub use policy::{
-    AppPolicy, ML_KEM_768, POLICY_SEAL_ALG, PolicyEncryptionKey, SealedPolicy, WaitlistMode,
-    seal_policy,
+    AccessTokenFormat, AppPolicy, ML_KEM_768, POLICY_SEAL_ALG, PolicyEncryptionKey, SealedPolicy,
+    WaitlistMode, seal_policy,
 };
 pub use types::{
     AuthResult, AuthUrlOptions, AuthorizationUrlResult, BouncerUser, DeviceAuth,

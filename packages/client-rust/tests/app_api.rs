@@ -28,12 +28,12 @@ fn web_client(server: &MockServer) -> BouncerClient {
     .unwrap()
 }
 
-/// Token endpoint issuing `bat_1`, `bat_2`, … valid for `expires_in` seconds.
+/// Token endpoint issuing `bapp_1`, `bapp_2`, … valid for `expires_in` seconds.
 fn issue_app_token(counter: &AtomicUsize, expires_in: u64) -> Response {
     let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
     Response::json(
         200,
-        serde_json::json!({ "access_token": format!("bat_{n}"), "token_type": "Bearer", "expires_in": expires_in }),
+        serde_json::json!({ "access_token": format!("bapp_{n}"), "token_type": "Bearer", "expires_in": expires_in }),
     )
 }
 
@@ -56,9 +56,9 @@ async fn app_token_is_requested_with_an_assertion_and_cached() {
     let (a, b, c) = tokio::join!(client.app_token(), client.app_token(), client.app_token());
     assert_eq!(
         [a.unwrap(), b.unwrap(), c.unwrap()],
-        ["bat_1", "bat_1", "bat_1"]
+        ["bapp_1", "bapp_1", "bapp_1"]
     );
-    assert_eq!(client.app_token().await.unwrap(), "bat_1");
+    assert_eq!(client.app_token().await.unwrap(), "bapp_1");
     assert_eq!(issued.load(Ordering::SeqCst), 1);
 
     let requests = server.requests_to("/oauth/token");
@@ -87,8 +87,8 @@ async fn expired_app_token_is_replaced() {
     let counter = issued.clone();
     let server = MockServer::start(move |_| issue_app_token(&counter, 0)).await;
     let client = web_client(&server);
-    assert_eq!(client.app_token().await.unwrap(), "bat_1");
-    assert_eq!(client.app_token().await.unwrap(), "bat_2");
+    assert_eq!(client.app_token().await.unwrap(), "bapp_1");
+    assert_eq!(client.app_token().await.unwrap(), "bapp_2");
 }
 
 #[tokio::test]
@@ -112,7 +112,7 @@ async fn failed_app_token_request_is_not_cached() {
     let err = client.app_token().await.unwrap_err();
     assert_eq!(err.code(), Some("temporarily_unavailable"));
     assert_eq!(err.status(), Some(503));
-    assert_eq!(client.app_token().await.unwrap(), "bat_1");
+    assert_eq!(client.app_token().await.unwrap(), "bapp_1");
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
 }
 
@@ -122,7 +122,7 @@ async fn management_call_retries_once_with_a_fresh_token_on_401() {
     let counter = issued.clone();
     let server = MockServer::start(move |req| match req.path.as_str() {
         "/oauth/token" => issue_app_token(&counter, 600),
-        "/api/v1/orgs" if req.header("authorization") == Some("Bearer bat_1") => Response::json(
+        "/api/v1/orgs" if req.header("authorization") == Some("Bearer bapp_1") => Response::json(
             401,
             serde_json::json!({ "error": "invalid_token", "error_description": "kid no longer published" }),
         ),
@@ -154,7 +154,7 @@ async fn management_call_retries_once_with_a_fresh_token_on_401() {
         .iter()
         .map(|r| r.header("authorization").unwrap().to_string())
         .collect();
-    assert_eq!(auth, ["Bearer bat_1", "Bearer bat_2", "Bearer bat_2"]);
+    assert_eq!(auth, ["Bearer bapp_1", "Bearer bapp_2", "Bearer bapp_2"]);
     assert_eq!(issued.load(Ordering::SeqCst), 2);
 }
 
@@ -230,7 +230,7 @@ async fn management_calls_escape_ids_and_send_the_acting_user() {
         .collect();
     assert_eq!(api.len(), 3);
     assert_eq!(api[0].header("bouncer-act-sub"), Some("usr_pairwise_9"));
-    assert_eq!(api[0].header("authorization"), Some("Bearer bat_1"));
+    assert_eq!(api[0].header("authorization"), Some("Bearer bapp_1"));
     assert_eq!(api[1].header("bouncer-act-sub"), None);
     assert_eq!(api[1].header("content-type"), Some("application/json"));
     assert_eq!(

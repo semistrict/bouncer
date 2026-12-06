@@ -88,8 +88,9 @@ export interface BouncerIdTokenClaims {
 }
 
 /**
- * Verified claims from a Post-Quantum ML-DSA-65 JWT access token (`typ: "at+jwt"`) issued by Bouncer
- * for an RFC 8707 `resource` or `client_credentials` grant.
+ * Verified claims of a Bouncer access token issued for an RFC 8707 `resource` or a
+ * `client_credentials` grant: the payload of an ML-DSA-65 `at+jwt`, or the introspection result
+ * of an opaque `bat_...` token.
  */
 export interface BouncerAccessTokenClaims {
   iss: string;
@@ -138,6 +139,32 @@ export interface BouncerAccessTokenClaims {
   [key: string]: unknown;
 }
 
+/** Wire format of access tokens Bouncer mints for your resources and agents (policy `access_token_format`). */
+export type AccessTokenFormat = "opaque" | "jwt";
+
+/** RFC 7662 response from `POST /oauth/introspect`. Inactive tokens reveal nothing else. */
+export type BouncerIntrospectionResponse =
+  | ({ active: true; token_type: "Bearer" } & BouncerAccessTokenClaims)
+  | { active: false };
+
+export interface IntrospectTokenOptions {
+  /** Bouncer issuer URL (defaults to `https://bouncer.semistrict.com`). */
+  issuer?: string;
+  /**
+   * The audience the token must be issued for: your RFC 8707 resource URI (e.g.
+   * `"https://myapp.com/mcp"`), or your origin for tokens issued to you without a resource.
+   * It must be on the origin of the app token.
+   */
+  resource: string;
+  /**
+   * Your app token (`bapp_...`, `BouncerClient.getAppToken()`), which authenticates the
+   * introspection call as your origin.
+   */
+  appToken: string;
+  /** Custom `fetch` (default: the global `fetch`, resolved at call time). */
+  fetch?: typeof fetch;
+}
+
 export interface VerifyAccessTokenOptions {
   /** Expected audience (`aud`) or list of accepted audiences. */
   audience?: string | string[];
@@ -156,8 +183,14 @@ export interface StandaloneVerifyAccessTokenOptions extends VerifyAccessTokenOpt
   issuer?: string;
   /** Optional pre-fetched JWKS document (skips network fetch if provided). */
   jwks?: JwksDocument;
-  /** Custom `fetch` (default: the global `fetch`, resolved at call time). */
+  /** Custom `fetch` for JWKS and introspection (default: the global `fetch`, resolved at call time). */
   fetch?: typeof fetch;
+  /**
+   * Your app token (`bapp_...`), or a function returning a current one, to introspect opaque
+   * access tokens with. Without it only JWT access tokens verify. `BouncerClient.verifyAccessToken`
+   * supplies its own.
+   */
+  appToken?: string | (() => Promise<string>);
   /** In-memory JWKS cache TTL in milliseconds (default 300000 = 5 minutes). */
   jwksCacheTtlMs?: number;
   /** JWKS URI (default: `<issuer>/.well-known/jwks.json`). */
@@ -227,6 +260,7 @@ export interface BouncerPolicy {
   request_username?: boolean;
   min_age?: number;
   native_clients?: boolean;
+  access_token_format?: AccessTokenFormat;
 }
 
 export type WaitlistMode = "bouncer" | "app";
@@ -409,7 +443,7 @@ export interface BouncerClientCache {
   readonly discovery: Map<string, BouncerCacheEntry<OidcDiscoveryDocument>>;
   /** JWKS document per JWKS URI. */
   readonly jwks: Map<string, JwksCacheEntry>;
-  /** App token (`bat_...`) per issuer, origin, and signing key, until shortly before it expires. */
+  /** App token (`bapp_...`) per issuer, origin, and signing key, until shortly before it expires. */
   readonly appTokens: Map<string, BouncerCacheEntry<string>>;
   /**
    * Origin keys derived from their seeds (an ML-DSA-65 keygen each), keyed by a hash of the seed
@@ -645,7 +679,13 @@ export interface BouncerClientConfig {
   minAge?: number;
   /** Allow native (public) clients of this origin: loopback redirects and device login (default `false`). */
   nativeClients?: boolean;
-
+  /**
+   * Format of the access tokens Bouncer mints for this origin's RFC 8707 resources (e.g. an MCP
+   * server) and its agents (`client_credentials`). Default `"opaque"`: short `bat_...` strings
+   * that `verifyAccessToken` introspects with this app's app token. `"jwt"` opts out to
+   * ML-DSA-65 `at+jwt` tokens (~4.6KB) verified offline.
+   */
+  accessTokenFormat?: AccessTokenFormat;
   /** Request rotating 30-day refresh tokens (`offline_access` scope) by default. */
   offlineAccess?: boolean;
   /** @internal Override issuer URL (defaults to `https://bouncer.semistrict.com`). */

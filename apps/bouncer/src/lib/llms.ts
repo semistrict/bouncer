@@ -63,7 +63,7 @@ export function buildLlmsTxt(issuer: string): string {
 - The app serves \`GET https://<origin>/.well-known/bouncer.json\` = \`{ origin, keys: [ML-DSA-65 public keys], policy: <policy sealed to Bouncer's ML-KEM-768 key> }\`. The SDKs build and serve it. Only Bouncer can read the policy, so admin emails stay private.
 - Each token request from the web app carries an RFC 7523 \`client_assertion\` signed with the origin key (the SDKs sign it).
 - CLIs and desktop apps hold no key: they are public native clients of the web app (same origin as \`client_id\`, loopback redirect or device flow, PKCE), allowed by the policy field \`native_clients: true\`.
-- The management API (\`/api/v1\`) takes only an app token (\`bat_...\`) from \`grant_type=client_credentials\` + client assertion; \`Bouncer-Act-Sub: <sub>\` acts for one user.
+- The management API (\`/api/v1\`) takes only an app token (\`bapp_...\`) from \`grant_type=client_credentials\` + client assertion; \`Bouncer-Act-Sub: <sub>\` acts for one user.
 
 ## Setup Steps
 
@@ -75,7 +75,7 @@ export function buildLlmsTxt(issuer: string): string {
    - Open access: nothing to set. Invite-only: \`waitlist: true\`, \`admins: ["owner@example.com"]\`, optional \`allowedDomains\`, \`waitlistMode: "bouncer" | "app"\` (\`"app"\` returns queued users with \`user.waitlisted === true\`).
    - Organizations and RBAC: \`orgs: true\`, \`roles: { editor: ["posts:write"] }\`, \`defaultRole\`, \`multipleRoles\`.
    - Profile: \`requestName\`, \`requestUsername\`, \`minAge\` (1-120, private date-of-birth check).
-   - CLIs: \`nativeClients: true\`. Long sessions: \`offlineAccess: true\` (rotating 30-day refresh tokens).
+   - Resource servers (MCP): \`accessTokenFormat: "jwt"\` opts out of opaque access tokens. CLIs: \`nativeClients: true\`. Long sessions: \`offlineAccess: true\` (rotating 30-day refresh tokens).
    - Done when: the options are in code; no dashboard step exists.
 4. **Serve \`/.well-known/bouncer.json\`**: TypeScript \`const res = await bouncer.handleWellKnownRequest(request); if (res) return res;\`, Go \`mux.Handle(bouncer.WellKnownPath, client.WellKnownHandler())\`, Rust \`well_known_bouncer_json()\` served at \`WELL_KNOWN_PATH\` with \`WELL_KNOWN_RESPONSE_HEADERS\`.
    - Done when: \`curl https://<origin>/.well-known/bouncer.json\` returns 200 JSON with \`origin\`, \`keys\`, \`policy\`.
@@ -109,9 +109,10 @@ export function buildLlmsTxt(issuer: string): string {
 - Device Authorization: \`POST ${base}/oauth/device_authorization\`
 - Device Verification UI: \`${base}/device\`
 - UserInfo: \`GET ${base}/oauth/userinfo\`
+- Token Introspection (RFC 7662, for resource servers): \`POST ${base}/oauth/introspect\`
 - Revocation: \`POST ${base}/oauth/revoke\`
 - End Session / Logout: \`GET / POST ${base}/oauth/logout\`
-- Management API (\`Authorization: Bearer bat_...\`): \`${base}/api/v1/orgs\` (\`/:orgId\`, \`/members\`, \`/roles\`, \`/invitations\`, \`/clients\`), \`${base}/api/v1/clients\`
+- Management API (\`Authorization: Bearer bapp_...\`): \`${base}/api/v1/orgs\` (\`/:orgId\`, \`/members\`, \`/roles\`, \`/invitations\`, \`/clients\`), \`${base}/api/v1/clients\`
 - Invitation Accept UI: \`${base}/invite?token=...\`
 - Each app: \`GET https://<origin>/.well-known/bouncer.json\` (served by the app, fetched and cached by Bouncer)
 
@@ -124,6 +125,7 @@ export function buildLlmsTxt(issuer: string): string {
 - Native clients need \`native_clients: true\`, use the app's origin as \`client_id\`, hold no secret, and receive tokens with \`"client_auth": "none"\`.
 - Bouncer never sends user emails to apps: \`sub\` is pairwise per origin (\`usr_...\`), member listings return pairwise \`user_sub\`, invitation listings return a masked \`invited_hint\`.
 - SDK sign-in methods (\`exchangeCode\`, \`refresh\`, \`pollDeviceLogin\`) verify the ML-DSA-65 \`id_token\` (signature, \`iss\`, \`aud\`, \`exp\`) before returning.
+- Access tokens are opaque by default (~47-character \`bat_...\` strings, not ~4.6KB ML-DSA JWTs). Resource servers check them with the SDKs' \`verifyAccessToken\` (TypeScript, Go and Rust), which introspects opaque tokens with the app's own app token, verifies JWTs offline, and enforces the audience and scopes; don't hand-roll this. An app opts out to \`at+jwt\` for its resources with the policy field \`access_token_format: "jwt"\` (\`accessTokenFormat: "jwt"\` in the SDKs). ID tokens are always ML-DSA-65 JWTs: verify once at sign-in, never store them in cookies.
 - Refresh tokens are single use and rotate on every refresh; \`organization_id\` switches the active org; denying, revoking or deactivating a user fails later refreshes with \`access_denied\`.
 `;
 }
@@ -219,7 +221,7 @@ Lower-level calls, for flows the web layer does not cover: \`createAuthorization
 
 ## Management API, Organizations, Roles & Permissions
 
-The management API (\`${base}/api/v1\`) accepts only an app token: \`POST /oauth/token\` with \`grant_type=client_credentials\` and the app's client assertion returns \`{ "access_token": "bat_...", "token_type": "Bearer", "expires_in": 600 }\`. User access tokens are not accepted. The SDKs fetch it, cache it until a minute before expiry, and retry once on 401.
+The management API (\`${base}/api/v1\`) accepts only an app token: \`POST /oauth/token\` with \`grant_type=client_credentials\` and the app's client assertion returns \`{ "access_token": "bapp_...", "token_type": "Bearer", "expires_in": 600 }\`. User access tokens are not accepted. The SDKs fetch it, cache it until a minute before expiry, and retry once on 401.
 
 A call runs as the app (full control of its organizations) unless it sends \`Bouncer-Act-Sub: <the user's sub>\`; then it runs with that user's permissions (their organizations, their org roles, and an org they create makes them its admin). Users in the policy's \`admins\` act with app-level rights.
 
@@ -376,10 +378,30 @@ ${nativeClientRequests(base)}
 
 Nothing else needs checking: the policy reaches Bouncer only from the app's own origin.
 
-### 9. UserInfo, Revocation & RP-Initiated Logout
+### 9. Access tokens for resource servers (MCP) & introspection
 
-- \`GET ${base}/oauth/userinfo\` with \`Authorization: Bearer <access_token>\` -> \`{ "sub", "app_role", "role", "roles", "permissions", "waitlisted", "org_id"?, "org_name"?, ... }\`
-- \`POST ${base}/oauth/revoke\` with \`token=<access_token or refresh_token>\` -> \`200 OK\`
+Access tokens are opaque (\`bat_\` + 43 base64url characters) unless the app that owns the resource sets \`access_token_format: "jwt"\` in its policy. Check them with the SDK's \`verifyAccessToken\` (\`BouncerClient.verifyAccessToken\` in TypeScript, \`Client.VerifyAccessToken\` in Go, \`verify_access_token\` in Rust): it applies every check below. The wire protocol, for languages without an SDK:
+
+\`\`\`
+POST ${base}/oauth/introspect
+Authorization: Bearer <your app token>
+Content-Type: application/x-www-form-urlencoded
+
+token=<access_token>&resource=<your RFC 8707 resource URI, or your origin for tokens issued to you without a resource>
+\`\`\`
+
+- The caller is the resource's own app, authenticated by its app token (\`client_credentials\` with its client assertion, cached for 10 minutes), so one signature covers many introspections. Missing or rejected app token: \`401 invalid_client\`.
+- Active: \`200 { "active": true, "token_type": "Bearer", "iss", "sub", "aud", "client_id", "client_auth"?, "scope", "exp", "iat", "jti", "actor_type": "user" | "agent", "app_role", "role", "roles", "permissions", "org_id"?, "org_name"?, "waitlisted"?, "given_name"?, "family_name"?, "name"?, "preferred_username"?, "agent_name"?, "agent_kind"? }\`
+- Anything else (unknown, expired, revoked, minted for a different \`resource\`, or a \`resource\` that is not on the caller's own origin): \`200 { "active": false }\`. Missing \`token\` or \`resource\`: \`400 invalid_request\`.
+- A token is active only for the exact audience it was minted for (string equality, as for a JWT \`aud\`), and only while the app its grant is bound to is still its origin's app and its \`bouncer.json\` still resolves.
+- Claims are fixed at mint time (like a JWT): role and org changes apply on the next refresh; names appear only with the consent the grant carried. Decide app-wide admin rights from \`app_role\`.
+- Results are served from a globally replicated edge cache. Revocation (\`POST /oauth/revoke\`) takes effect for introspection within about a minute.
+- JWT access tokens can also be introspected, but offline JWT verification cannot see revocation.
+
+### 10. UserInfo, Revocation & RP-Initiated Logout
+
+- \`GET ${base}/oauth/userinfo\` with \`Authorization: Bearer <access_token>\` -> \`{ "sub", "app_role", "role", "roles", "permissions", "waitlisted", "org_id"?, "org_name"?, ... }\` (user tokens only; agent tokens are refused)
+- \`POST ${base}/oauth/revoke\` with \`token=<access_token or refresh_token>\` -> \`200 OK\`. A revoked access token stops introspecting as active within about a minute.
 - \`GET\` or \`POST ${base}/oauth/logout\` (\`end_session_endpoint\`):
   - Revokes Bouncer's browser session and clears its cookie; optionally revokes a \`refresh_token\` / \`access_token\` / \`token\` passed in a \`POST\` body.
   - \`post_logout_redirect_uri\` must match the origin of \`client_id\` and/or the verified \`aud\` of \`id_token_hint\` (expired hints accepted; if both are given they must agree); otherwise \`400 invalid_request\`.

@@ -1,8 +1,8 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "e9477af8-96a1-4fb5-8527-ce0f67ca7624",
-  "prevId": "567594c5-0bfd-49be-8775-b40e5eb20abb",
+  "id": "567594c5-0bfd-49be-8775-b40e5eb20abb",
+  "prevId": "0fa216ac-4251-42e0-9933-f67eb7604f82",
   "tables": {
     "access_tokens": {
       "name": "access_tokens",
@@ -49,14 +49,6 @@
           "notNull": false,
           "autoincrement": false
         },
-        "share_name": {
-          "name": "share_name",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "autoincrement": false,
-          "default": 0
-        },
         "user_id": {
           "name": "user_id",
           "type": "text",
@@ -69,6 +61,13 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true,
+          "autoincrement": false
+        },
+        "claims_json": {
+          "name": "claims_json",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
           "autoincrement": false
         },
         "expires_at": {
@@ -94,6 +93,13 @@
         }
       },
       "indexes": {
+        "idx_access_tokens_expires": {
+          "name": "idx_access_tokens_expires",
+          "columns": [
+            "expires_at"
+          ],
+          "isUnique": false
+        },
         "idx_access_tokens_user": {
           "name": "idx_access_tokens_user",
           "columns": [
@@ -270,14 +276,6 @@
           "primaryKey": false,
           "notNull": true,
           "autoincrement": false
-        },
-        "share_name": {
-          "name": "share_name",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "autoincrement": false,
-          "default": 0
         },
         "remember_me": {
           "name": "remember_me",
@@ -464,14 +462,6 @@
           "primaryKey": false,
           "notNull": false,
           "autoincrement": false
-        },
-        "share_name": {
-          "name": "share_name",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "autoincrement": false,
-          "default": 0
         },
         "expires_at": {
           "name": "expires_at",

@@ -1,8 +1,11 @@
-import type { AppRecord, OAuthClientRecord, UserProfileRecord } from "@/do";
+import type { AccessTokenClaims, AppRecord, OAuthClientRecord, UserProfileRecord } from "@/do";
+import { accessTokenFormatFor } from "./access-token-core";
+import { issueAccessToken, revokeAccessToken } from "./access-tokens";
 import { meetsMinAge } from "./age";
 import { AppManifestError, loadAppManifest, loadOptionalAppManifest } from "./app-manifest";
 import { type AppPolicy, DEFAULT_APP_POLICY } from "./app-policy";
 import { issueAppToken } from "./app-token";
+import { isAppTokenShaped } from "./app-token-core";
 import {
   type ManifestRequirement,
   UNBOUND_CLIENTS_ORIGIN,
@@ -780,39 +783,29 @@ async function mintTokens(params: {
     idToken = await signJwt(claims, signingKey.privateJwk, "JWT");
   }
 
-  let rawAccessToken: string;
-  if (normalizedResource) {
-    const claims: Record<string, unknown> = {
-      iss: issuer,
-      sub,
-      aud: normalizedResource,
-      client_id: params.clientId,
-      scope: params.scope,
-      iat,
-      exp: iat + ACCESS_TOKEN_TTL_SEC,
-      jti: randomId("at_", 12),
-      actor_type: "user",
-      app_role: appRole,
-      role,
-      roles,
-      permissions,
-    };
-    if (params.publicClient) claims.client_auth = "none";
-    if (isWaitlisted) claims.waitlisted = true;
-    if (orgId) {
-      claims.org_id = orgId;
-      claims.org_name = orgName;
-    }
-    if (sharedName && user.firstName && user.lastName) {
-      claims.given_name = user.firstName;
-      claims.family_name = user.lastName;
-      claims.name = sharedName;
-    }
-    if (username) claims.preferred_username = username;
-    rawAccessToken = await signJwt(claims, signingKey.privateJwk, "at+jwt");
-  } else {
-    rawAccessToken = randomToken(32);
-  }
+  // Fixed at mint time, like a JWT: names only with the consent this grant carried.
+  const accessClaims: AccessTokenClaims = {
+    iss: issuer,
+    sub,
+    aud: normalizedResource ?? params.clientId,
+    client_id: params.clientId,
+    ...(params.publicClient ? { client_auth: "none" as const } : {}),
+    scope: params.scope,
+    iat,
+    exp: iat + ACCESS_TOKEN_TTL_SEC,
+    jti: randomId("at_", 12),
+    actor_type: "user",
+    app_role: appRole,
+    role,
+    roles,
+    permissions,
+    ...(isWaitlisted ? { waitlisted: true } : {}),
+    ...(orgId && orgName !== null ? { org_id: orgId, org_name: orgName } : {}),
+    ...(sharedName && user.firstName && user.lastName
+      ? { given_name: user.firstName, family_name: user.lastName, name: sharedName }
+      : {}),
+    ...(username ? { preferred_username: username } : {}),
+  };
 
   const registry = getRegistryStub();
   const shouldIssueRefresh =
@@ -843,21 +836,23 @@ async function mintTokens(params: {
     }
   }
 
-  const writes: Promise<unknown>[] = [
-    registry.createAccessToken({
-      tokenHash: await sha256Base64Url(rawAccessToken),
+  const accessToken = issueAccessToken({
+    claims: accessClaims,
+    format: accessTokenFormatFor(policy, normalizedResource),
+    app,
+    signingJwk: signingKey.privateJwk,
+    grant: {
       clientId: params.clientId,
-      appId: app.id,
       orgId,
       resource: normalizedResource,
       grantType: params.grantType,
       shareName: Boolean(sharedName),
       userId: user.id,
       scope: params.scope,
-      expiresAt: now + ACCESS_TOKEN_TTL_SEC * 1000,
-      revokedAt: null,
-      createdAt: now,
-    }),
+    },
+  });
+  const writes: Promise<unknown>[] = [
+    accessToken,
     // Lets the management API resolve this sub for `Bouncer-Act-Sub`.
     getAppStub(app.id).recordSubjects([{ sub, userId: user.id }]),
   ];
@@ -876,7 +871,7 @@ async function mintTokens(params: {
   await Promise.all(writes);
 
   return {
-    access_token: rawAccessToken,
+    access_token: await accessToken,
     token_type: "Bearer",
     expires_in: ACCESS_TOKEN_TTL_SEC,
     scope: params.scope,
@@ -1193,7 +1188,7 @@ function slugifyAgentHandle(name: string): string {
 /**
  * `client_credentials`: an origin app authenticating with its client assertion gets an app
  * token for the management API; a static agent client authenticating with its secret gets an
- * `at+jwt` agent access token.
+ * agent access token (opaque, or `at+jwt` when the app's policy asks for JWTs).
  */
 export async function exchangeClientCredentials(params: {
   request: Request;
@@ -1336,7 +1331,7 @@ export async function exchangeClientCredentials(params: {
         ? slugifyAgentHandle(client.agentName)
         : client.clientId;
 
-  const claims: Record<string, unknown> = {
+  const accessClaims: AccessTokenClaims = {
     iss: issuer,
     sub: agentSub,
     aud: audience,
@@ -1353,16 +1348,31 @@ export async function exchangeClientCredentials(params: {
     permissions: effectivePermissions,
     name: client.agentName || client.clientName,
     preferred_username: preferredUsername,
+    ...(resolvedOrgId && resolvedOrgName !== null
+      ? { org_id: resolvedOrgId, org_name: resolvedOrgName }
+      : {}),
+    ...(client.agentName ? { agent_name: client.agentName } : {}),
+    ...(client.agentKind ? { agent_kind: client.agentKind } : {}),
   };
-  if (resolvedOrgId) {
-    claims.org_id = resolvedOrgId;
-    claims.org_name = resolvedOrgName;
-  }
-  if (client.agentName) claims.agent_name = client.agentName;
-  if (client.agentKind) claims.agent_kind = client.agentKind;
+
+  const accessToken = await issueAccessToken({
+    claims: accessClaims,
+    format: accessTokenFormatFor(policy, audience),
+    app,
+    signingJwk: signingKey.privateJwk,
+    grant: {
+      clientId: client.clientId,
+      orgId: resolvedOrgId,
+      resource: audience,
+      grantType: "client_credentials",
+      shareName: false,
+      userId: agentSub,
+      scope: grantedScopeString,
+    },
+  });
 
   return {
-    access_token: await signJwt(claims, signingKey.privateJwk, "at+jwt"),
+    access_token: accessToken,
     token_type: "Bearer",
     expires_in: ACCESS_TOKEN_TTL_SEC,
     scope: grantedScopeString,
@@ -1588,8 +1598,11 @@ export interface UserInfoClaims {
 export async function resolveUserInfoFromAccessToken(
   rawAccessToken: string,
 ): Promise<UserInfoClaims | null> {
+  // An app token authenticates the app, not a user.
+  if (isAppTokenShaped(rawAccessToken)) return null;
   const row = await getRegistryStub().getValidAccessToken(await sha256Base64Url(rawAccessToken));
-  if (!row) return null;
+  // Agent (client_credentials) tokens have no user; their claims come from introspection.
+  if (!row || row.grantType === "client_credentials") return null;
 
   const [user, app, signingKey] = await Promise.all([
     getUserStub(row.userId).getProfile(),
@@ -1678,7 +1691,7 @@ export async function revokeToken(rawToken: string): Promise<void> {
   const refreshOwner = await registry.lookupRefreshTokenUser(tokenHash);
 
   const ops: Promise<unknown>[] = [
-    registry.revokeAccessToken(tokenHash),
+    revokeAccessToken(tokenHash),
     registry.markRefreshTokenRevoked(tokenHash),
   ];
   if (refreshOwner) {
@@ -1697,6 +1710,9 @@ export function buildDiscoveryDocument(issuer: string): Record<string, unknown> 
     userinfo_endpoint: `${issuer}/oauth/userinfo`,
     jwks_uri: `${issuer}/.well-known/jwks.json`,
     revocation_endpoint: `${issuer}/oauth/revoke`,
+    introspection_endpoint: `${issuer}/oauth/introspect`,
+    // RFC 8414 allows access token types here: the caller presents its app token.
+    introspection_endpoint_auth_methods_supported: ["Bearer"],
     end_session_endpoint: `${issuer}/oauth/logout`,
     response_types_supported: ["code"],
     grant_types_supported: [

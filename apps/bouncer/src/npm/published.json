@@ -294,9 +294,9 @@
       }
     },
     "0.5.0": {
-      "time": "2026-12-05T22:51:25.345Z",
-      "integrity": "sha512-zpNq+AlZUns/nCBDbX7ekgHJb2axeqWxYUixu8dQc1P2PzLDKT0K+H7EzRb+H3OtmFhzGr3oNiboseX9kC/xrA==",
-      "shasum": "97847c7670332e1f7af9cfc43f92c6646465a252",
+      "time": "2026-12-05T22:59:39.485Z",
+      "integrity": "sha512-E9bTdkt2wHwf4btnhBnrNoL6qI1LfyhHAifn5oNZeZ1CBO99NfmjW4PPeMMlMPjFxptCivkHu1g+6/vVfrHAxg==",
+      "shasum": "7a7dfe4a4d7674b44a192392df02c13d4fc30dac",
       "manifest": {
         "name": "@bouncer/client",
         "version": "0.5.0",

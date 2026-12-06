@@ -167,8 +167,8 @@ function DocsOrgsPage() {
       <ProseCard title="App token">
         <p>
           <C>POST /oauth/token</C> with <C>grant_type=client_credentials</C> and your client
-          assertion returns <C>{`{ "access_token": "bat_...", "token_type": "Bearer", "expires_in": 600 }`}</C>.
-          Send it as <C>Authorization: Bearer bat_...</C>. It lasts 10 minutes and only while the
+          assertion returns <C>{`{ "access_token": "bapp_...", "token_type": "Bearer", "expires_in": 600 }`}</C>.
+          Send it as <C>Authorization: Bearer bapp_...</C>. It lasts 10 minutes and only while the
           key that signed the assertion is still in your <C>bouncer.json</C>.
         </p>
         <p>

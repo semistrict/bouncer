@@ -1,0 +1,135 @@
+import type { AccessTokenClaims, AccessTokenFormat } from "@/do";
+import type { AppPolicy } from "./app-policy";
+
+/** Prefix of opaque access tokens, so secret scanners and humans can recognize them. */
+export const OPAQUE_ACCESS_TOKEN_PREFIX = "bat_";
+export const OPAQUE_ACCESS_TOKEN_BYTES = 32;
+
+/**
+ * KV key prefix of access token cache entries. `v2` entries carry the grant's app binding and
+ * claims of the well-known app protocol (`app_role`, no `config_id`); `v1` entries, written
+ * under the old protocol, are never read.
+ */
+export const ACCESS_TOKEN_KV_PREFIX = "at:v2:";
+
+/**
+ * Edge cache TTL of introspection KV reads (Cloudflare KV's minimum). A location that has
+ * already read a token keeps serving that read for this long, so a revocation reaches it after
+ * this TTL plus KV's global propagation (Cloudflare documents up to about 60 seconds). That makes
+ * revocation eventually consistent within roughly a minute, not a hard deadline.
+ */
+export const INTROSPECTION_CACHE_TTL_SEC = 30;
+
+/** Cloudflare KV rejects `expirationTtl` below 60 seconds. */
+const KV_MIN_EXPIRATION_TTL_SEC = 60;
+
+/**
+ * The app a token's grant is bound to. Introspection re-checks it on every call: the app must
+ * still be its origin's canonical app, and its bouncer.json must still resolve.
+ */
+export interface AccessTokenBinding {
+  appId: string;
+  appOrigin: string;
+  /** The grant's RFC 8707 resource, or null. */
+  resource: string | null;
+}
+
+/** What KV holds for a token hash: its claims and binding, or a tombstone once it is revoked. */
+export type AccessTokenCacheEntry =
+  | { active: true; claims: AccessTokenClaims; binding: AccessTokenBinding }
+  | { active: false };
+
+/** RFC 7662 introspection response. Inactive tokens reveal nothing else. */
+export type IntrospectionResponse =
+  | ({ active: true; token_type: "Bearer" } & AccessTokenClaims)
+  | { active: false };
+
+/**
+ * Format of an access token minted for `resource` (or an agent's audience) under the policy of
+ * the app that owns it. Tokens for Bouncer's own APIs (no resource) are always opaque.
+ */
+export function accessTokenFormatFor(
+  policy: Pick<AppPolicy, "accessTokenFormat">,
+  resource: string | null,
+): AccessTokenFormat {
+  return resource ? policy.accessTokenFormat : "opaque";
+}
+
+export function accessTokenKvKey(tokenHash: string): string {
+  return `${ACCESS_TOKEN_KV_PREFIX}${tokenHash}`;
+}
+
+/** KV expiration for an entry that only matters until the token's own `exp`. */
+export function accessTokenKvExpirationTtl(expSec: number, nowSec: number): number {
+  return Math.max(KV_MIN_EXPIRATION_TTL_SEC, expSec - nowSec);
+}
+
+/**
+ * Stored claims of a token minted under the well-known app protocol, or null. Tokens minted
+ * before it carry no `app_role` (and requester-chosen `config_id` roles), so they never
+ * introspect as active.
+ */
+export function currentProtocolClaims(raw: unknown): AccessTokenClaims | null {
+  if (!raw || typeof raw !== "object") return null;
+  const claims = raw as Partial<AccessTokenClaims>;
+  return claims.app_role === "admin" || claims.app_role === "member"
+    ? (claims as AccessTokenClaims)
+    : null;
+}
+
+function parseBinding(raw: unknown): AccessTokenBinding | null {
+  if (!raw || typeof raw !== "object") return null;
+  const b = raw as Partial<AccessTokenBinding>;
+  if (typeof b.appId !== "string" || typeof b.appOrigin !== "string") return null;
+  if (b.resource !== null && typeof b.resource !== "string") return null;
+  return { appId: b.appId, appOrigin: b.appOrigin, resource: b.resource };
+}
+
+export function parseAccessTokenCacheEntry(raw: unknown): AccessTokenCacheEntry | null {
+  if (!raw || typeof raw !== "object") return null;
+  const entry = raw as { active?: unknown; claims?: unknown; binding?: unknown };
+  if (entry.active === false) return { active: false };
+  if (entry.active !== true) return null;
+  const claims = currentProtocolClaims(entry.claims);
+  const binding = parseBinding(entry.binding);
+  return claims && binding ? { active: true, claims, binding } : null;
+}
+
+/**
+ * Whether a token minted for `aud` may be accepted by the resource server identifying itself as
+ * `resource`: exact string equality, the same comparison a JWT `aud` check makes.
+ */
+export function audienceMatches(aud: string, resource: string): boolean {
+  const expected = resource.trim();
+  return expected !== "" && aud === expected;
+}
+
+/** Whether `resource` is on `origin`: the only audiences an app may introspect tokens for. */
+export function isResourceOnOrigin(resource: string, origin: string): boolean {
+  try {
+    return new URL(resource.trim()).origin === origin;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The introspection answer from a token's claims alone: active only while unexpired, for exactly
+ * the audience the caller names, and only when that audience is on the caller's own origin.
+ * The grant's binding is checked separately (it needs the app directory and manifest).
+ */
+export function buildIntrospectionResponse(
+  claims: AccessTokenClaims | null,
+  params: { resource: string; callerOrigin: string },
+  nowSec: number,
+): IntrospectionResponse {
+  if (
+    !claims ||
+    claims.exp <= nowSec ||
+    !isResourceOnOrigin(params.resource, params.callerOrigin) ||
+    !audienceMatches(claims.aud, params.resource)
+  ) {
+    return { active: false };
+  }
+  return { active: true, token_type: "Bearer", ...claims };
+}

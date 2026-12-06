@@ -9,7 +9,6 @@ import {
   type JwksCacheEntry,
   type JwksDocument,
   type PublicJwk,
-  type StandaloneVerifyAccessTokenOptions,
   type VerifyAccessTokenOptions,
 } from "./types.js";
 
@@ -85,7 +84,7 @@ function verifyMlDsa65Jws(
 }
 
 /** Strips trailing slashes so `https://idp.example/` and `https://idp.example` compare equal. */
-function normalizeIssuer(issuer: string): string {
+export function normalizeIssuer(issuer: string): string {
   return issuer.replace(/\/+$/, "");
 }
 
@@ -110,7 +109,7 @@ function assertAudience(aud: unknown, expected: string[], label: string): void {
   }
 }
 
-function toAudienceList(raw: string | string[] | undefined): string[] {
+export function toAudienceList(raw: string | string[] | undefined): string[] {
   if (!raw) return [];
   return (Array.isArray(raw) ? raw : [raw]).map((s) => s.trim()).filter(Boolean);
 }
@@ -225,9 +224,19 @@ export async function verifyAccessTokenWithJwks(
   }
 
   verifyMlDsa65Jws(headerB64, payloadB64, sigB64, header, jwks, "Access token");
+  return assertAccessTokenClaims(payload, options);
+}
 
+/**
+ * The checks every Bouncer access token's claims must pass, whether they came from a verified
+ * JWT payload or an introspection response: `iss`, `aud` / `resource`, `sub`, `client_id`,
+ * `exp`, `iat`, and any `requiredScopes`.
+ */
+export function assertAccessTokenClaims(
+  payload: BouncerAccessTokenClaims,
+  options: VerifyAccessTokenWithJwksOptions,
+): BouncerAccessTokenClaims {
   assertIssuer(payload.iss, options.issuer, "Access token");
-
   const expectedAudiences = toAudienceList(options.audience ?? options.resource);
   if (expectedAudiences.length === 0) {
     throw new BouncerError(
@@ -254,21 +263,22 @@ export async function verifyAccessTokenWithJwks(
     throw new BouncerError("invalid_token", "Access token issued in the future");
   }
 
-  if (options.requiredScopes && options.requiredScopes.length > 0) {
-    const granted = new Set(
-      typeof payload.scope === "string" ? payload.scope.split(/\s+/).filter(Boolean) : [],
-    );
-    const missing = options.requiredScopes.filter((s) => !granted.has(s));
-    if (missing.length > 0) {
-      throw new BouncerError(
-        "insufficient_scope",
-        `Access token is missing required scope(s): ${missing.join(", ")}`,
-        403,
-      );
-    }
-  }
-
+  assertRequiredScopes(payload.scope, options.requiredScopes);
   return payload;
+}
+
+/** Throws `insufficient_scope` (403) unless the space-separated `scope` grants every required scope. */
+export function assertRequiredScopes(scope: unknown, requiredScopes: string[] | undefined): void {
+  if (!requiredScopes || requiredScopes.length === 0) return;
+  const granted = new Set(typeof scope === "string" ? scope.split(/\s+/).filter(Boolean) : []);
+  const missing = requiredScopes.filter((s) => !granted.has(s));
+  if (missing.length > 0) {
+    throw new BouncerError(
+      "insufficient_scope",
+      `Access token is missing required scope(s): ${missing.join(", ")}`,
+      403,
+    );
+  }
 }
 
 export interface FetchJwksOptions {
@@ -335,7 +345,7 @@ export async function verifyWithJwksRefresh<T>(
   }
 }
 
-interface StandaloneJwksOptions {
+export interface StandaloneJwksOptions {
   /** Pre-fetched JWKS document (skips the network). */
   jwks?: JwksDocument;
   /** JWKS URI (default: `<issuer>/.well-known/jwks.json`). */
@@ -346,7 +356,7 @@ interface StandaloneJwksOptions {
   jwksCacheTtlMs?: number;
 }
 
-function standaloneJwksLoader(
+export function standaloneJwksLoader(
   issuer: string,
   options: StandaloneJwksOptions,
 ): (forceRefresh: boolean) => Promise<JwksDocument> {
@@ -377,19 +387,5 @@ export async function verifyIdToken(
   const issuer = normalizeIssuer(options.issuer ?? DEFAULT_BOUNCER_ISSUER);
   return verifyWithJwksRefresh(standaloneJwksLoader(issuer, options), (jwks) =>
     verifyIdTokenWithJwks(idToken, jwks, { ...options, issuer }),
-  );
-}
-
-/**
- * Standalone helper for RFC 9728 Protected Resources (e.g. MCP servers) to verify Bouncer
- * Post-Quantum ML-DSA-65 JWT access tokens (`typ: "at+jwt"`) against Bouncer's JWKS with caching.
- */
-export async function verifyAccessToken(
-  accessToken: string,
-  options: StandaloneVerifyAccessTokenOptions,
-): Promise<BouncerAccessTokenClaims> {
-  const issuer = normalizeIssuer(options.issuer ?? DEFAULT_BOUNCER_ISSUER);
-  return verifyWithJwksRefresh(standaloneJwksLoader(issuer, options), (jwks) =>
-    verifyAccessTokenWithJwks(accessToken, jwks, { ...options, issuer }),
   );
 }

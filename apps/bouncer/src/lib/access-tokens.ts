@@ -1,0 +1,213 @@
+import type { AccessTokenClaims, AccessTokenFormat, AccessTokenRecord } from "@/do";
+import {
+  type AccessTokenBinding,
+  type AccessTokenCacheEntry,
+  INTROSPECTION_CACHE_TTL_SEC,
+  type IntrospectionResponse,
+  OPAQUE_ACCESS_TOKEN_BYTES,
+  OPAQUE_ACCESS_TOKEN_PREFIX,
+  accessTokenKvExpirationTtl,
+  accessTokenKvKey,
+  buildIntrospectionResponse,
+  currentProtocolClaims,
+  parseAccessTokenCacheEntry,
+} from "./access-token-core";
+import { AppManifestError } from "./app-manifest";
+import { isAppTokenShaped } from "./app-token-core";
+import { type AppRef, getAppPolicy, isCanonicalApp } from "./apps";
+import { type PrivateJwk, randomToken, sha256Base64Url, signJwt } from "./crypto";
+import { getAppStub, getEnv, getRegistryStub } from "./db";
+import { grantManifestRequirement } from "./grant-rules";
+import { RATE_LIMITS, enforceIpRateLimit } from "./rate-limit";
+
+export type { IntrospectionResponse };
+
+function getKv(): KVNamespace | null {
+  return getEnv().CONFIG_KV ?? null;
+}
+
+function nowSec(): number {
+  return Math.floor(Date.now() / 1000);
+}
+
+async function putCacheEntry(
+  kv: KVNamespace,
+  tokenHash: string,
+  entry: AccessTokenCacheEntry,
+  expSec: number,
+): Promise<void> {
+  await kv.put(accessTokenKvKey(tokenHash), JSON.stringify(entry), {
+    expirationTtl: accessTokenKvExpirationTtl(expSec, nowSec()),
+  });
+}
+
+/** The record fields of a grant, besides those `issueAccessToken` fills in. */
+export type AccessTokenGrant = Omit<
+  AccessTokenRecord,
+  "tokenHash" | "appId" | "claims" | "expiresAt" | "revokedAt" | "createdAt"
+>;
+
+/**
+ * Mints an access token carrying `claims`: an ML-DSA-65 `at+jwt` or an opaque `bat_` string.
+ * Both are recorded in RegistryDO, so either can be introspected and revoked.
+ *
+ * The KV entry is written before the token is returned, so no revocation (which writes the
+ * tombstone after it) can be overtaken by it.
+ */
+export async function issueAccessToken(params: {
+  claims: AccessTokenClaims;
+  format: AccessTokenFormat;
+  /** The app the grant is bound to. */
+  app: AppRef;
+  grant: AccessTokenGrant;
+  signingJwk: PrivateJwk;
+}): Promise<string> {
+  const { claims, app, grant } = params;
+  const rawToken =
+    params.format === "jwt"
+      ? await signJwt({ ...claims }, params.signingJwk, "at+jwt")
+      : `${OPAQUE_ACCESS_TOKEN_PREFIX}${randomToken(OPAQUE_ACCESS_TOKEN_BYTES)}`;
+  const tokenHash = await sha256Base64Url(rawToken);
+
+  await getRegistryStub().createAccessToken({
+    ...grant,
+    appId: app.id,
+    tokenHash,
+    claims,
+    expiresAt: claims.exp * 1000,
+    revokedAt: null,
+    createdAt: Date.now(),
+  });
+
+  const kv = getKv();
+  if (kv) {
+    const binding: AccessTokenBinding = {
+      appId: app.id,
+      appOrigin: app.origin,
+      resource: grant.resource ?? null,
+    };
+    try {
+      await putCacheEntry(kv, tokenHash, { active: true, claims, binding }, claims.exp);
+    } catch (err) {
+      // Introspection falls back to RegistryDO on a KV miss, so a failed write only costs speed.
+      console.error("access token KV cache write failed", err);
+    }
+  }
+  return rawToken;
+}
+
+/** A token's claims and binding from RegistryDO (a KV miss), or null when it is not live. */
+async function loadFromRegistry(
+  tokenHash: string,
+): Promise<{ claims: AccessTokenClaims; binding: AccessTokenBinding } | null> {
+  const row = await getRegistryStub().getValidAccessToken(tokenHash);
+  const claims = currentProtocolClaims(row?.claims);
+  if (!row || !claims) return null;
+  const app = await getAppStub(row.appId).getConfig();
+  if (!app) return null;
+  return {
+    claims,
+    binding: { appId: app.id, appOrigin: app.origin, resource: row.resource ?? null },
+  };
+}
+
+/**
+ * Whether the app a grant is bound to still stands behind it, as at redemption and refresh:
+ * still its origin's canonical app, with a bouncer.json that still resolves (cached).
+ */
+async function bindingHolds(claims: AccessTokenClaims, binding: AccessTokenBinding): Promise<boolean> {
+  const app = { id: binding.appId, origin: binding.appOrigin };
+  if (!(await isCanonicalApp(app))) return false;
+  try {
+    await getAppPolicy(
+      app,
+      grantManifestRequirement(claims.client_id, binding.appOrigin, binding.resource),
+    );
+    return true;
+  } catch (err) {
+    if (err instanceof AppManifestError) return false;
+    throw err;
+  }
+}
+
+/**
+ * RFC 7662 introspection for the app at `callerOrigin` (authenticated by its app token), asking
+ * about a token for `resource`, one of its own audiences. Reads KV first; only a miss reaches
+ * RegistryDO, and misses are rate limited per IP so random tokens cannot load the registry.
+ */
+export async function introspectAccessToken(params: {
+  request: Request;
+  token: string;
+  resource: string;
+  callerOrigin: string;
+}): Promise<IntrospectionResponse> {
+  // An app token authenticates apps; it is never an access token.
+  if (isAppTokenShaped(params.token)) return { active: false };
+  const tokenHash = await sha256Base64Url(params.token);
+  const kv = getKv();
+  const cached = kv
+    ? parseAccessTokenCacheEntry(
+        await kv.get(accessTokenKvKey(tokenHash), {
+          type: "json",
+          cacheTtl: INTROSPECTION_CACHE_TTL_SEC,
+        }),
+      )
+    : null;
+
+  let found: { claims: AccessTokenClaims; binding: AccessTokenBinding } | null;
+  if (cached) {
+    found = cached.active ? cached : null;
+  } else {
+    await enforceIpRateLimit(params.request, "oauth-introspect-miss", RATE_LIMITS.oauthIntrospectMissIp);
+    found = await loadFromRegistry(tokenHash);
+  }
+
+  const response = buildIntrospectionResponse(found?.claims ?? null, params, nowSec());
+  if (!response.active || !found) return response;
+  return (await bindingHolds(found.claims, found.binding)) ? response : { active: false };
+}
+
+/** KV allows one write per second to a key, and a token's mint may have just written it. */
+const TOMBSTONE_WRITE_ATTEMPTS = 3;
+const TOMBSTONE_RETRY_DELAY_MS = 1_100;
+
+/**
+ * Revokes an access token in RegistryDO and replaces its KV entry with a tombstone. Returns
+ * false when the hash is not an access token.
+ *
+ * Revoking again is safe and cheap: a tombstone already in KV is left alone, and one that is
+ * missing (an earlier attempt failed) is written, so a retry always closes the cache.
+ */
+export async function revokeAccessToken(tokenHash: string): Promise<boolean> {
+  const revoked = await getRegistryStub().revokeAccessToken(tokenHash);
+  if (!revoked) return false;
+  const kv = getKv();
+  if (!kv) return true;
+
+  const expSec = Math.ceil(revoked.expiresAt / 1000);
+  for (let attempt = 1; ; attempt++) {
+    // Another revocation of the same token may already have published the tombstone.
+    if (await hasTombstone(kv, tokenHash)) return true;
+    try {
+      await putCacheEntry(kv, tokenHash, { active: false }, expSec);
+      return true;
+    } catch (err) {
+      if (attempt >= TOMBSTONE_WRITE_ATTEMPTS) {
+        if (await hasTombstone(kv, tokenHash)) return true;
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, TOMBSTONE_RETRY_DELAY_MS));
+    }
+  }
+}
+
+/** Whether KV already holds a tombstone. A failed read counts as "unknown", so the caller writes. */
+async function hasTombstone(kv: KVNamespace, tokenHash: string): Promise<boolean> {
+  try {
+    const entry = parseAccessTokenCacheEntry(await kv.get(accessTokenKvKey(tokenHash), { type: "json" }));
+    return entry?.active === false;
+  } catch (err) {
+    console.error("access token KV read failed during revocation", err);
+    return false;
+  }
+}

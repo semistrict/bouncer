@@ -118,6 +118,14 @@ export const POLICY_FIELDS: PolicyField[] = [
     description:
       "Allow public native clients of this origin (CLIs, desktop apps): loopback redirects and device login, with no client secret.",
   },
+  {
+    field: "access_token_format",
+    option: "accessTokenFormat",
+    type: '"opaque" | "jwt"',
+    defaultValue: '"opaque"',
+    description:
+      'Format of access tokens minted for this origin\'s resources (RFC 8707, e.g. an MCP server) and its agents. "opaque": ~47-character bat_ strings that verifyAccessToken introspects with your app token; "jwt": ~4.6KB ML-DSA-65 at+jwt verified offline. Tokens without a resource are always opaque.',
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -202,7 +210,7 @@ const mine = await bouncer.listOrgs({ actSub: user.sub });
 await bouncer.createOrgInvitation(org.id, { email: "bob@partner.com", role_slug: "editor" }, { actSub: user.sub });
 
 // The raw token, if you call /api/v1 yourself
-const appToken = await bouncer.getAppToken(); // "bat_...", valid 10 minutes`;
+const appToken = await bouncer.getAppToken(); // "bapp_...", valid 10 minutes`;
 
 export const TS_NATIVE_CLIENT = `import { createServer } from "node:http";
 import { BouncerClient } from "@bouncer/client";
@@ -305,7 +313,7 @@ if err != nil {
 	log.Fatal(err)
 }
 members, err := client.ListOrgMembers(ctx, org.ID) // as the app itself
-token, err := client.AppToken(ctx)                   // "bat_...", if you call /api/v1 yourself`;
+token, err := client.AppToken(ctx)                   // "bapp_...", if you call /api/v1 yourself`;
 
 export const GO_NATIVE_CLI = `package main
 
@@ -453,7 +461,8 @@ export const POLICY_PLAINTEXT_EXAMPLE = `{
   "request_name": false,
   "request_username": false,
   "min_age": 18,
-  "native_clients": true
+  "native_clients": true,
+  "access_token_format": "opaque"
 }`;
 
 export function sealSteps(issuer: string): string {
@@ -516,7 +525,7 @@ grant_type=refresh_token&refresh_token=...[&organization_id=org_...]
 # 4. App token for the management API
 POST ${base}/oauth/token
 grant_type=client_credentials&client_id=...&client_assertion_type=...&client_assertion=...
--> { "access_token": "bat_...", "token_type": "Bearer", "expires_in": 600 }`;
+-> { "access_token": "bapp_...", "token_type": "Bearer", "expires_in": 600 }`;
 }
 
 export function nativeClientRequests(issuer: string): string {
@@ -546,11 +555,11 @@ export function managementRequests(issuer: string): string {
   const base = issuer.replace(/\/+$/, "");
   return `# As the app (full control of its organizations)
 GET ${base}/api/v1/orgs
-Authorization: Bearer bat_...
+Authorization: Bearer bapp_...
 
 # Acting for one user: their org roles and permissions apply
 POST ${base}/api/v1/orgs
-Authorization: Bearer bat_...
+Authorization: Bearer bapp_...
 Bouncer-Act-Sub: usr_...            # the user's sub as issued to your app
 Content-Type: application/json
 

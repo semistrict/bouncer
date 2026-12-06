@@ -121,6 +121,7 @@ type fakeBouncer struct {
 	devicePending int
 	authTime      int64 // auth_time claim; 0 omits it
 	api           http.HandlerFunc
+	introspect    http.HandlerFunc
 }
 
 func newFakeBouncer(t *testing.T, origin string) *fakeBouncer {
@@ -199,6 +200,12 @@ func (f *fakeBouncer) serve(w http.ResponseWriter, r *http.Request) {
 		f.writeJSON(w, http.StatusOK, DeviceAuth{DeviceCode: "dev_1", UserCode: "ABCD-2345", VerificationURI: f.srv.URL + "/device", ExpiresIn: 600, Interval: 1})
 	case "/oauth/token":
 		f.serveToken(w, r)
+	case "/oauth/introspect":
+		if f.introspect == nil {
+			http.NotFound(w, r)
+			return
+		}
+		f.introspect(w, r)
 	default:
 		if strings.HasPrefix(r.URL.Path, "/api/v1/") && f.api != nil {
 			f.api(w, r)
@@ -225,7 +232,7 @@ func (f *fakeBouncer) serveToken(w http.ResponseWriter, r *http.Request) {
 		f.appTokens++
 		n := f.appTokens
 		f.mu.Unlock()
-		f.writeJSON(w, http.StatusOK, map[string]any{"access_token": "bat_" + strconv.Itoa(n), "token_type": "Bearer", "expires_in": 600})
+		f.writeJSON(w, http.StatusOK, map[string]any{"access_token": "bapp_" + strconv.Itoa(n), "token_type": "Bearer", "expires_in": 600})
 		return
 	}
 	if grant == "urn:ietf:params:oauth:grant-type:device_code" && f.devicePending > 0 {
@@ -846,7 +853,7 @@ func TestAppTokenIsCachedSharedAndRenewed(t *testing.T) {
 	}
 	wg.Wait()
 	for i := range callers {
-		if errs[i] != nil || tokens[i] != "bat_1" {
+		if errs[i] != nil || tokens[i] != "bapp_1" {
 			t.Fatalf("caller %d: token=%q err=%v", i, tokens[i], errs[i])
 		}
 	}
@@ -864,11 +871,11 @@ func TestAppTokenIsCachedSharedAndRenewed(t *testing.T) {
 
 	// Cached until 60 s before its 600 s expiry.
 	f.clock.Advance(539 * time.Second)
-	if tok, err := c.AppToken(ctx); err != nil || tok != "bat_1" {
+	if tok, err := c.AppToken(ctx); err != nil || tok != "bapp_1" {
 		t.Fatalf("at 539 s: token=%q err=%v", tok, err)
 	}
 	f.clock.Advance(time.Second)
-	if tok, err := c.AppToken(ctx); err != nil || tok != "bat_2" {
+	if tok, err := c.AppToken(ctx); err != nil || tok != "bapp_2" {
 		t.Fatalf("at 540 s: token=%q err=%v", tok, err)
 	}
 	if n := len(f.forms()); n != 3 {
@@ -884,7 +891,7 @@ func TestManagementAPIUsesAppTokenAndRetriesOn401(t *testing.T) {
 
 	var mu sync.Mutex
 	var seen []string
-	rejected := map[string]bool{"bat_1": true}
+	rejected := map[string]bool{"bapp_1": true}
 	f.api = func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Get("Authorization")
 		mu.Lock()
@@ -913,8 +920,8 @@ func TestManagementAPIUsesAppTokenAndRetriesOn401(t *testing.T) {
 		t.Fatalf("created org: %+v", org)
 	}
 	wantSeen := []string{
-		"POST /api/v1/orgs Bearer bat_1",
-		"POST /api/v1/orgs Bearer bat_2",
+		"POST /api/v1/orgs Bearer bapp_1",
+		"POST /api/v1/orgs Bearer bapp_2",
 	}
 	if !slices.Equal(seen, wantSeen) {
 		t.Fatalf("API requests:\n got %v\nwant %v", seen, wantSeen)
@@ -924,27 +931,27 @@ func TestManagementAPIUsesAppTokenAndRetriesOn401(t *testing.T) {
 	if _, err := c.CreateOrg(t.Context(), CreateOrgParams{Name: "Beta", AdminEmail: "owner@example.com"}); err != nil {
 		t.Fatal(err)
 	}
-	if got := seen[len(seen)-1]; got != "POST /api/v1/orgs Bearer bat_2" {
+	if got := seen[len(seen)-1]; got != "POST /api/v1/orgs Bearer bapp_2" {
 		t.Fatalf("second call: %s", got)
 	}
 
 	// Acting for a user adds Bouncer-Act-Sub, on the retry too.
 	mu.Lock()
-	rejected["bat_2"] = true
+	rejected["bapp_2"] = true
 	mu.Unlock()
 	if _, err := c.CreateOrg(t.Context(), CreateOrgParams{Name: "Beta", AdminEmail: "owner@example.com"}, ActingUser("usr_pairwise_1")); err != nil {
 		t.Fatal(err)
 	}
 	if got := seen[len(seen)-2:]; !slices.Equal(got, []string{
-		"POST /api/v1/orgs Bearer bat_2 usr_pairwise_1",
-		"POST /api/v1/orgs Bearer bat_3 usr_pairwise_1",
+		"POST /api/v1/orgs Bearer bapp_2 usr_pairwise_1",
+		"POST /api/v1/orgs Bearer bapp_3 usr_pairwise_1",
 	}) {
 		t.Fatalf("acting-user calls: %v", got)
 	}
 
 	// Retries exactly once: a second 401 is returned.
 	mu.Lock()
-	rejected["bat_3"], rejected["bat_4"] = true, true
+	rejected["bapp_3"], rejected["bapp_4"] = true, true
 	seen = nil
 	mu.Unlock()
 	_, err = c.CreateOrg(t.Context(), CreateOrgParams{Name: "Beta", AdminEmail: "owner@example.com"})
@@ -954,8 +961,8 @@ func TestManagementAPIUsesAppTokenAndRetriesOn401(t *testing.T) {
 		t.Fatalf("status: %d", bErr.StatusCode)
 	}
 	wantSeen = []string{
-		"POST /api/v1/orgs Bearer bat_3",
-		"POST /api/v1/orgs Bearer bat_4",
+		"POST /api/v1/orgs Bearer bapp_3",
+		"POST /api/v1/orgs Bearer bapp_4",
 	}
 	if !slices.Equal(seen, wantSeen) {
 		t.Fatalf("API requests after rejection:\n got %v\nwant %v", seen, wantSeen)
@@ -1199,4 +1206,166 @@ func TestPolicyKeepsRolesWithoutPermissionsAsEmptyLists(t *testing.T) {
 	if want := `{"v":1,"roles":{"editor":[],"viewer":[]}}`; string(raw) != want {
 		t.Fatalf("policy JSON = %s, want %s", raw, want)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Access token verification (opaque tokens by introspection)
+// ---------------------------------------------------------------------------
+
+const testOpaqueToken = "bat_q2VQ8vY0m6dJrFj3s9zN1xKpLwT4uHcB7eGiOaRyS5k"
+
+// introspectionCall is one POST /oauth/introspect the fake saw.
+type introspectionCall struct{ auth, resource string }
+
+// serveIntrospection answers introspection with body for activeFor (and testOpaqueToken), and
+// {"active": false} otherwise, recording each call. rejectFirst answers the first call 401.
+func (f *fakeBouncer) serveIntrospection(activeFor string, body map[string]any, rejectFirst bool) *[]introspectionCall {
+	var calls []introspectionCall
+	f.introspect = func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			f.t.Errorf("parsing introspection form: %v", err)
+		}
+		f.mu.Lock()
+		calls = append(calls, introspectionCall{r.Header.Get("Authorization"), r.PostForm.Get("resource")})
+		first := len(calls) == 1
+		f.mu.Unlock()
+		if rejectFirst && first {
+			f.writeJSON(w, http.StatusUnauthorized, oauthErrorResponse{Error: "invalid_client", ErrorDescription: "app token rejected"})
+			return
+		}
+		if r.PostForm.Get("token") != testOpaqueToken || r.PostForm.Get("resource") != activeFor {
+			f.writeJSON(w, http.StatusOK, map[string]any{"active": false})
+			return
+		}
+		f.writeJSON(w, http.StatusOK, body)
+	}
+	return &calls
+}
+
+func (f *fakeBouncer) introspectionBody(overrides map[string]any) map[string]any {
+	now := f.clock.Now().Unix()
+	body := map[string]any{
+		"active": true, "token_type": "Bearer", "iss": f.srv.URL, "sub": "usr_1",
+		"aud": f.origin + "/mcp", "client_id": "dcr_1", "scope": "openid mcp:read",
+		"iat": now, "exp": now + 3600, "actor_type": "user", "app_role": "member", "role": "admin",
+		"roles": []string{"admin"}, "permissions": []string{"mcp:read"}, "org_id": "org_12345678",
+	}
+	for k, v := range overrides {
+		body[k] = v
+	}
+	return body
+}
+
+func TestVerifyAccessTokenIntrospectsOpaqueTokensWithTheAppToken(t *testing.T) {
+	const origin = "https://app.example"
+	f := newFakeBouncer(t, origin)
+	key := testOriginKey(t)
+	c := f.newClient(Options{OriginKey: &key})
+	calls := f.serveIntrospection(origin+"/mcp", f.introspectionBody(nil), false)
+
+	claims, err := c.VerifyAccessToken(t.Context(), testOpaqueToken, VerifyAccessTokenOptions{
+		Audience:       []string{origin},
+		Resource:       origin + "/mcp",
+		RequiredScopes: []string{"mcp:read"},
+	})
+	if err != nil {
+		t.Fatalf("VerifyAccessToken(opaque) failed: %v", err)
+	}
+	if claims.Sub != "usr_1" || claims.OrgID != "org_12345678" || claims.ActorType != "user" || claims.AppRole != "member" {
+		t.Fatalf("unexpected claims: %+v", claims)
+	}
+	want := []introspectionCall{{"Bearer bapp_1", origin}, {"Bearer bapp_1", origin + "/mcp"}}
+	if !slices.Equal(*calls, want) {
+		t.Fatalf("introspection calls = %v, want one per audience until active: %v", *calls, want)
+	}
+
+	_, err = c.VerifyAccessToken(t.Context(), testOpaqueToken, VerifyAccessTokenOptions{
+		Resource:       origin + "/mcp",
+		RequiredScopes: []string{"mcp:write"},
+	})
+	mustErrCode(t, err, "insufficient_scope")
+
+	_, err = c.VerifyAccessToken(t.Context(), testOpaqueToken, VerifyAccessTokenOptions{Resource: origin + "/other"})
+	var inactive *Error
+	if !errors.As(err, &inactive) || inactive.Code != "invalid_token" || inactive.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected invalid_token (401) for another resource, got %v", err)
+	}
+
+	res, err := c.Introspect(t.Context(), "bat_unknown", origin+"/mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Active || res.Sub != "" {
+		t.Fatalf("expected an empty inactive result, got %+v", res)
+	}
+}
+
+func TestIntrospectRetriesOnceWithAFreshAppToken(t *testing.T) {
+	const origin = "https://app.example"
+	f := newFakeBouncer(t, origin)
+	key := testOriginKey(t)
+	c := f.newClient(Options{OriginKey: &key})
+	calls := f.serveIntrospection(origin+"/mcp", f.introspectionBody(nil), true)
+
+	if _, err := c.VerifyAccessToken(t.Context(), testOpaqueToken, VerifyAccessTokenOptions{Resource: origin + "/mcp"}); err != nil {
+		t.Fatalf("VerifyAccessToken failed: %v", err)
+	}
+	want := []introspectionCall{{"Bearer bapp_1", origin + "/mcp"}, {"Bearer bapp_2", origin + "/mcp"}}
+	if !slices.Equal(*calls, want) {
+		t.Fatalf("introspection calls = %v, want %v", *calls, want)
+	}
+}
+
+func TestIntrospectedClaimsPassTheJWTClaimChecks(t *testing.T) {
+	const origin = "https://app.example"
+	f := newFakeBouncer(t, origin)
+	key := testOriginKey(t)
+	c := f.newClient(Options{OriginKey: &key})
+	now := f.clock.Now().Unix()
+	for _, tc := range []struct {
+		name      string
+		overrides map[string]any
+		code      string
+	}{
+		{"wrong issuer", map[string]any{"iss": "https://evil.test"}, "invalid_issuer"},
+		{"wrong audience", map[string]any{"aud": "https://other.example/mcp"}, "invalid_audience"},
+		{"expired", map[string]any{"exp": now - 600}, "token_expired"},
+		{"no sub", map[string]any{"sub": ""}, "invalid_token"},
+	} {
+		f.serveIntrospection(origin+"/mcp", f.introspectionBody(tc.overrides), false)
+		_, err := c.VerifyAccessToken(t.Context(), testOpaqueToken, VerifyAccessTokenOptions{Resource: origin + "/mcp"})
+		var bErr *Error
+		if !errors.As(err, &bErr) || bErr.Code != tc.code {
+			t.Errorf("%s: expected %s, got %v", tc.name, tc.code, err)
+		}
+	}
+}
+
+func TestVerifyOpaqueAccessTokenNeedsTheOriginKey(t *testing.T) {
+	f := newFakeBouncer(t, "https://app.example")
+	c := f.newClient(Options{})
+	_, err := c.VerifyAccessToken(t.Context(), testOpaqueToken, VerifyAccessTokenOptions{Resource: "https://app.example/mcp"})
+	mustErrCode(t, err, "invalid_config")
+}
+
+func TestPolicyCarriesAccessTokenFormatOnlyWhenItOptsOut(t *testing.T) {
+	for format, want := range map[string]string{
+		"":       `{"v":1}`,
+		"opaque": `{"v":1}`,
+		"jwt":    `{"v":1,"access_token_format":"jwt"}`,
+	} {
+		policy, err := policyFromOptions(Options{Origin: "https://app.example.com", AccessTokenFormat: format})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(raw) != want {
+			t.Errorf("AccessTokenFormat %q: policy JSON = %s, want %s", format, raw, want)
+		}
+	}
+	_, err := policyFromOptions(Options{Origin: "https://app.example.com", AccessTokenFormat: "paseto"})
+	mustErrCode(t, err, "invalid_config")
 }

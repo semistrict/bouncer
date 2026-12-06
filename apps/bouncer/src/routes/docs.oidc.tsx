@@ -41,7 +41,7 @@ const GRANTS: OptionRow[] = [
   {
     name: "client_credentials",
     type: "client assertion",
-    description: "Returns an app token (bat_..., 10 minutes) for the management API.",
+    description: "Returns an app token (bapp_..., 10 minutes) for the management API.",
   },
   {
     name: "urn:ietf:params:oauth:grant-type:device_code",
@@ -65,6 +65,7 @@ function DocsOidcPage() {
     ["Device Authorization", `${base}/oauth/device_authorization`],
     ["Device Verification UI", `${base}/device`],
     ["UserInfo", `${base}/oauth/userinfo`],
+    ["Introspect (RFC 7662, app token)", `${base}/oauth/introspect`],
     ["Revoke", `${base}/oauth/revoke`],
     ["End Session (Logout)", `${base}/oauth/logout`],
     ["Management API (app token)", `${base}/api/v1`],
@@ -188,7 +189,67 @@ function DocsOidcPage() {
       </ProseCard>
 
       <ProseCard
-        title="9. RP-Initiated Logout"
+        title="9. Access tokens & introspection (resource servers)"
+        description={
+          <>
+            Access tokens are opaque by default: ~47-character <C>bat_...</C> strings instead of
+            ~4.6KB ML-DSA-65 JWTs. Check them with the SDK&apos;s <C>verifyAccessToken</C>{" "}
+            (TypeScript, Go, Rust), which does everything below; the wire protocol is for languages
+            without one.
+          </>
+        }
+      >
+        <CodeBlock
+          code={`// A resource server (e.g. an MCP server on https://myapp.com) checks an incoming token,
+// authenticated with its own app token (client_credentials + client assertion, cached 10 min):
+POST ${base}/oauth/introspect
+Authorization: Bearer <app token>
+Content-Type: application/x-www-form-urlencoded
+
+token=bat_...&resource=https%3A%2F%2Fmyapp.com%2Fmcp
+
+// -> 200 { "active": true, "token_type": "Bearer", "iss": "${base}",
+//          "sub": "usr_...", "aud": "https://myapp.com/mcp", "client_id": "...",
+//          "client_auth"?: "none", "scope": "mcp:read", "exp": 1767225600,
+//          "iat": 1767222000, "jti": "at_...", "actor_type": "user", "app_role": "member",
+//          "role": "admin", "roles": ["admin"], "permissions": ["mcp:read"],
+//          "org_id"?: "org_...", "org_name"?: "...", "name"?: "..." }
+// -> 200 { "active": false }   unknown, expired, revoked, issued for another resource,
+//                              or a resource that is not on your own origin
+// -> 401 invalid_client         missing or rejected app token`}
+        />
+        <ul className="list-disc pl-5 space-y-1.5">
+          <li>
+            <C>resource</C> is your own audience: your RFC 8707 resource URI, or your origin for
+            tokens issued to you without a resource. It must be on the origin of the app token, and
+            a token is active only for exactly the audience it was minted for.
+          </li>
+          <li>
+            A token stays active only while the app its grant is bound to is still its
+            origin&apos;s app and its <C>bouncer.json</C> still resolves.
+          </li>
+          <li>
+            Claims are fixed when the token is minted, like a JWT: role and org changes apply at
+            the next refresh, and names appear only with the consent the grant carried. Decide
+            app-wide admin rights from <C>app_role</C>.
+          </li>
+          <li>
+            Results are served from a globally replicated edge cache. After{" "}
+            <C>POST /oauth/revoke</C>, a token stops introspecting as active within about a minute
+            (immediately for <C>/oauth/userinfo</C>). JWT access tokens introspect too, but
+            offline JWT verification cannot see revocation.
+          </li>
+          <li>
+            Your policy picks the format of tokens minted for your resources and agents with{" "}
+            <C>access_token_format</C> (<C>&quot;jwt&quot;</C> opts out of opaque tokens). Tokens
+            without a resource are always opaque. ID tokens are always ML-DSA-65 JWTs: verify them
+            once at sign-in and don&apos;t store them in cookies.
+          </li>
+        </ul>
+      </ProseCard>
+
+      <ProseCard
+        title="10. RP-Initiated Logout"
         description={
           <>
             Advertised as <C>end_session_endpoint</C> in the discovery document.

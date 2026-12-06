@@ -130,6 +130,8 @@ pub struct IdTokenClaims {
     pub client_auth: Option<String>,
 }
 
+/// Verified claims of a Bouncer access token: the payload of an ML-DSA-65 `at+jwt`, or the
+/// introspection result of an opaque `bat_...` token.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccessTokenClaims {
     pub iss: String,
@@ -313,33 +315,33 @@ pub(crate) fn verify_id_token_with_jwks(
     Ok(claims)
 }
 
-pub(crate) fn verify_access_token_with_jwks(
-    token: &str,
-    jwks: &Jwks,
-    issuer: &str,
+/// The audiences a resource server accepts: `audience` plus `resource`; at least one.
+pub(crate) fn expected_audiences(
     options: &VerifyAccessTokenOptions,
-) -> Result<AccessTokenClaims, BouncerError> {
-    let mut audiences: Vec<&str> = options.audience.iter().map(String::as_str).collect();
+) -> Result<Vec<String>, BouncerError> {
+    let mut audiences = options.audience.clone();
     if let Some(resource) = options.resource.as_deref().map(str::trim)
         && !resource.is_empty()
     {
-        audiences.push(resource);
+        audiences.push(resource.to_string());
     }
     if audiences.is_empty() {
         return Err(BouncerError::invalid_config(
             "verify_access_token requires audience or resource",
         ));
     }
+    Ok(audiences)
+}
 
-    let (header, payload) = verify_jws(token, jwks)?;
-    if !is_access_token_typ(header.typ.as_deref()) {
-        return Err(invalid(format!(
-            "Invalid access token typ {:?} (expected \"at+jwt\")",
-            header.typ.unwrap_or_default()
-        )));
-    }
-    let claims: AccessTokenClaims = serde_json::from_slice(&payload)
-        .map_err(|e| invalid(format!("Access token claims: {e}")))?;
+/// The checks every access token's claims must pass, whether they came from a verified JWT
+/// payload or an introspection response: `iss`, `aud`, `sub`, `client_id`, `exp`, `iat` and the
+/// required scopes.
+pub(crate) fn check_access_token_claims(
+    claims: &AccessTokenClaims,
+    issuer: &str,
+    options: &VerifyAccessTokenOptions,
+) -> Result<(), BouncerError> {
+    let audiences = expected_audiences(options)?;
     if claims.iss != issuer {
         return Err(BouncerError::api(
             "invalid_issuer",
@@ -369,6 +371,27 @@ pub(crate) fn verify_access_token_with_jwks(
             status: Some(403),
         });
     }
+    Ok(())
+}
+
+/// Verifies an ML-DSA-65 `at+jwt` access token against `jwks`.
+pub(crate) fn verify_access_token_with_jwks(
+    token: &str,
+    jwks: &Jwks,
+    issuer: &str,
+    options: &VerifyAccessTokenOptions,
+) -> Result<AccessTokenClaims, BouncerError> {
+    expected_audiences(options)?;
+    let (header, payload) = verify_jws(token, jwks)?;
+    if !is_access_token_typ(header.typ.as_deref()) {
+        return Err(invalid(format!(
+            "Invalid access token typ {:?} (expected \"at+jwt\")",
+            header.typ.unwrap_or_default()
+        )));
+    }
+    let claims: AccessTokenClaims = serde_json::from_slice(&payload)
+        .map_err(|e| invalid(format!("Access token claims: {e}")))?;
+    check_access_token_claims(&claims, issuer, options)?;
     Ok(claims)
 }
 

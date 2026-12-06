@@ -1,4 +1,5 @@
 import { defineConfig } from "@playwright/test";
+import { BASE, E2E_PORT } from "./e2e/base-url";
 
 export default defineConfig({
   testDir: "./e2e",
@@ -10,12 +11,12 @@ export default defineConfig({
     timeout: 10_000,
   },
   use: {
-    baseURL: "http://localhost:3000",
+    baseURL: BASE,
     trace: "on-first-retry",
   },
   webServer: {
-    command: "pnpm --filter @bouncer/web dev",
-    url: "http://localhost:3000/.well-known/openid-configuration",
+    command: `pnpm --filter @bouncer/web exec vite dev --port ${E2E_PORT} --strictPort`,
+    url: `${BASE}/.well-known/openid-configuration`,
     reuseExistingServer: !process.env.CI,
     timeout: 60_000,
   },

@@ -2,17 +2,15 @@
 
 use crate::encoding::{random_b64url, sha256_b64url};
 use crate::error::BouncerError;
-use crate::jwt::{
-    AccessTokenClaims, IdTokenClaims, Jwks, VerifyAccessTokenOptions, VerifyIdTokenOptions,
-    verify_access_token_with_jwks, verify_id_token_with_jwks,
-};
+use crate::jwt::{IdTokenClaims, Jwks, VerifyIdTokenOptions, verify_id_token_with_jwks};
 use crate::origin_key::{CLIENT_ASSERTION_TYPE, OriginKey, OriginKeyConfig, sign_client_assertion};
-use crate::policy::{AppPolicy, SealedPolicy, WaitlistMode, seal_policy};
+use crate::policy::{AccessTokenFormat, AppPolicy, SealedPolicy, WaitlistMode, seal_policy};
 use crate::types::{
     AuthResult, AuthUrlOptions, AuthorizationUrlResult, BouncerUser, DeviceAuth,
     ExchangeCodeOptions, LogoutOptions, LogoutUrlOptions, UserInfo,
 };
 use crate::well_known::WellKnownBouncerJson;
+use reqwest::StatusCode;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
@@ -55,6 +53,10 @@ pub struct BouncerOptions {
     pub min_age: Option<u8>,
     /// Allow native public clients (CLIs, desktop apps, device login) for this origin.
     pub native_clients: bool,
+    /// Format of access tokens minted for this origin's RFC 8707 resources and agents (opaque by
+    /// default; opaque tokens are introspected with the app token, so verifying them needs
+    /// `origin_key`).
+    pub access_token_format: AccessTokenFormat,
 
     pub offline_access: bool,
     /// Defaults to `https://bouncer.semistrict.com`.
@@ -81,6 +83,7 @@ impl Default for BouncerOptions {
             request_username: false,
             min_age: None,
             native_clients: false,
+            access_token_format: AccessTokenFormat::default(),
             offline_access: false,
             issuer: None,
             jwks_cache_ttl: Duration::from_secs(300),
@@ -110,6 +113,7 @@ impl BouncerOptions {
             request_username: self.request_username,
             min_age: self.min_age,
             native_clients: self.native_clients,
+            access_token_format: self.access_token_format,
         }
     }
 }
@@ -514,18 +518,6 @@ impl BouncerClient {
         .await
     }
 
-    /// Verifies an `at+jwt` access token presented to a resource server.
-    pub async fn verify_access_token(
-        &self,
-        access_token: &str,
-        options: &VerifyAccessTokenOptions,
-    ) -> Result<AccessTokenClaims, BouncerError> {
-        self.with_jwks(|jwks| {
-            verify_access_token_with_jwks(access_token, jwks, &self.issuer, options)
-        })
-        .await
-    }
-
     async fn verify_and_build(
         &self,
         tokens: TokenResponse,
@@ -544,7 +536,7 @@ impl BouncerClient {
     }
 
     /// Runs `verify` against the cached JWKS, refetching it once for an unknown `kid`.
-    async fn with_jwks<T>(
+    pub(crate) async fn with_jwks<T>(
         &self,
         verify: impl Fn(&Jwks) -> Result<T, BouncerError>,
     ) -> Result<T, BouncerError> {
@@ -651,6 +643,25 @@ impl BouncerClient {
             refresh_at: fetched_at + lifetime - APP_TOKEN_REFRESH_MARGIN.min(lifetime / 2),
         });
         Ok(res.access_token)
+    }
+
+    /// Sends a request built by `send` with the app token, and once more with a fresh one if
+    /// Bouncer rejects it with 401 (revoked, or its signing key was unpublished).
+    pub(crate) async fn send_with_app_token<F, Fut>(
+        &self,
+        send: F,
+    ) -> Result<reqwest::Response, BouncerError>
+    where
+        F: Fn(String) -> Fut,
+        Fut: Future<Output = Result<reqwest::Response, BouncerError>>,
+    {
+        let token = self.app_token().await?;
+        let res = send(token.clone()).await?;
+        if res.status() != StatusCode::UNAUTHORIZED {
+            return Ok(res);
+        }
+        let fresh = self.app_token_replacing(Some(&token)).await?;
+        send(fresh).await
     }
 }
 

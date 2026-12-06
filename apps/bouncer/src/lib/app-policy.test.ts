@@ -28,6 +28,7 @@ describe("app policy (v1)", () => {
         request_username: true,
         min_age: 18,
         native_clients: true,
+        access_token_format: "jwt",
       }),
     ).toEqual({
       name: "Flamingo",
@@ -43,6 +44,7 @@ describe("app policy (v1)", () => {
       requestUsername: true,
       minAge: 18,
       nativeClients: true,
+      accessTokenFormat: "jwt",
     });
   });
 
@@ -63,6 +65,9 @@ describe("app policy (v1)", () => {
     );
     expect(() => parseAppPolicy({ v: 1, waitlist_mode: "maybe" })).toThrow(
       '"waitlist_mode" must be "bouncer" or "app"',
+    );
+    expect(() => parseAppPolicy({ v: 1, access_token_format: "JWT" })).toThrow(
+      '"access_token_format" must be "opaque" or "jwt"',
     );
   });
 

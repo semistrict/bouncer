@@ -51,6 +51,9 @@ type Policy struct {
 	RequestUsername bool                `json:"request_username,omitempty"`
 	MinAge          int                 `json:"min_age,omitempty"`
 	NativeClients   bool                `json:"native_clients,omitempty"`
+	// AccessTokenFormat is "jwt" to opt this origin's resources and agents out of opaque access
+	// tokens; empty (or "opaque") keeps the default.
+	AccessTokenFormat string `json:"access_token_format,omitempty"`
 }
 
 func (p Policy) MarshalJSON() ([]byte, error) {

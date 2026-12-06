@@ -1,3 +1,8 @@
+export {
+  introspectToken,
+  isJwtAccessToken,
+  verifyAccessToken,
+} from "./access-token.js";
 export { BouncerClient, WELL_KNOWN_BOUNCER_PATH, createBouncerClientCache } from "./server.js";
 export { claimsToUser } from "./user.js";
 export {
@@ -10,7 +15,6 @@ export {
 export {
   bouncerJwksUri,
   fetchJwks,
-  verifyAccessToken,
   verifyAccessTokenWithJwks,
   verifyIdToken,
   verifyIdTokenWithJwks,
@@ -37,6 +41,7 @@ export { findPolicyEncryptionKey, sealPolicy, type PolicyEncryptionKey } from ".
 export {
   BouncerError,
   DEFAULT_BOUNCER_ISSUER,
+  type AccessTokenFormat,
   type AddOrgMemberParams,
   type AuthorizationUrlResult,
   type BearerRequestResult,
@@ -46,6 +51,7 @@ export {
   type BouncerClientCache,
   type BouncerClientConfig,
   type BouncerIdTokenClaims,
+  type BouncerIntrospectionResponse,
   type BouncerMetadata,
   type BouncerOAuthClient,
   type BouncerOrgInvitation,
@@ -76,6 +82,7 @@ export {
   type DeviceLoginPollResult,
   type ExchangeCodeParams,
   type GetSessionOptions,
+  type IntrospectTokenOptions,
   type JwksCacheEntry,
   type JwksDocument,
   type LogoutOptions,

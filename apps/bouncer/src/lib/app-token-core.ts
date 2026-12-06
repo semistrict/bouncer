@@ -1,13 +1,13 @@
 import { base64UrlDecode, base64UrlEncode } from "./crypto";
 
 /**
- * App tokens (`bat_…`): short-lived bearer tokens for the management API, issued once an app
+ * App tokens (`bapp_…`): short-lived bearer tokens for the management API, issued once an app
  * authenticates with a client assertion (`grant_type=client_credentials`). Only Bouncer
  * verifies them, so they are HMAC-SHA256 tokens rather than signed JWTs: verification costs
  * microseconds and needs no storage.
  */
 
-export const APP_TOKEN_PREFIX = "bat_";
+export const APP_TOKEN_PREFIX = "bapp_";
 export const APP_TOKEN_TTL_SEC = 600;
 
 export interface AppTokenClaims {
@@ -19,6 +19,15 @@ export interface AppTokenClaims {
   kid: string;
   iat: number;
   exp: number;
+}
+
+/**
+ * Whether `token` is shaped as an app token (by its `bapp_` prefix, distinct from opaque access
+ * tokens' `bat_`). App tokens are only ever accepted by the management API and as the caller
+ * credential of introspection; never as an access token.
+ */
+export function isAppTokenShaped(token: string): boolean {
+  return token.startsWith(APP_TOKEN_PREFIX);
 }
 
 export class AppTokenError extends Error {
@@ -62,7 +71,7 @@ export async function verifyAppToken(
   key: CryptoKey,
   nowSec: number,
 ): Promise<AppTokenClaims> {
-  if (!token.startsWith(APP_TOKEN_PREFIX)) {
+  if (!isAppTokenShaped(token)) {
     throw new AppTokenError("Not an app token");
   }
   const body = token.slice(APP_TOKEN_PREFIX.length);

@@ -22,7 +22,7 @@ type appTokenCall struct {
 	err   error
 }
 
-// AppToken returns an app token (`bat_…`) for the management API, obtained with the
+// AppToken returns an app token (`bapp_…`) for the management API, obtained with the
 // client_credentials grant and a client assertion. It is cached until shortly before it expires;
 // concurrent callers share one request, and failures are not cached.
 func (c *Client) AppToken(ctx context.Context) (string, error) {
@@ -133,11 +133,7 @@ func (c *Client) apiJSON(ctx context.Context, method, path string, reqBody any, 
 		}
 		body = b
 	}
-	for attempt := 0; ; attempt++ {
-		tok, err := c.AppToken(ctx)
-		if err != nil {
-			return err
-		}
+	return c.withAppToken(ctx, func(tok string) error {
 		var bodyReader io.Reader
 		if body != nil {
 			bodyReader = bytes.NewReader(body)
@@ -154,10 +150,21 @@ func (c *Client) apiJSON(ctx context.Context, method, path string, reqBody any, 
 		if body != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
-		err = c.doJSON(req, "api_error", out)
+		return c.doJSON(req, "api_error", out)
+	})
+}
+
+// withAppToken runs call with the cached app token, and once more with a fresh one if Bouncer
+// rejects it with 401 (revoked, or its signing kid was unpublished).
+func (c *Client) withAppToken(ctx context.Context, call func(appToken string) error) error {
+	for attempt := 0; ; attempt++ {
+		tok, err := c.AppToken(ctx)
+		if err != nil {
+			return err
+		}
+		err = call(tok)
 		var bErr *Error
 		if attempt == 0 && errors.As(err, &bErr) && bErr.StatusCode == http.StatusUnauthorized {
-			// Revoked or the signing kid was unpublished: get a new token and try once more.
 			c.invalidateAppToken(tok)
 			continue
 		}

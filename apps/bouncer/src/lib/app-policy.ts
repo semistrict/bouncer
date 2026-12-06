@@ -1,3 +1,4 @@
+import type { AccessTokenFormat } from "@/do";
 import { validateMinAge } from "./age";
 import { emailDomain, isValidEmail, normalizeEmail } from "./email-address";
 import { isBarePublicSuffix } from "./host-display";
@@ -25,6 +26,8 @@ export interface AppPolicy {
   minAge: number | null;
   /** Public native clients (loopback redirects, device flow) may use this origin as client_id. */
   nativeClients: boolean;
+  /** Format of access tokens minted for this app's resources and agents. */
+  accessTokenFormat: AccessTokenFormat;
 }
 
 export const DEFAULT_APP_POLICY: AppPolicy = Object.freeze({
@@ -41,6 +44,7 @@ export const DEFAULT_APP_POLICY: AppPolicy = Object.freeze({
   requestUsername: false,
   minAge: null,
   nativeClients: false,
+  accessTokenFormat: "opaque",
 }) as AppPolicy;
 
 const MAX_ADMINS = 50;
@@ -167,6 +171,14 @@ export function parseAppPolicy(raw: unknown): AppPolicy {
     }
   }
 
+  let accessTokenFormat: AccessTokenFormat = "opaque";
+  if (obj.access_token_format !== undefined && obj.access_token_format !== null) {
+    if (obj.access_token_format !== "opaque" && obj.access_token_format !== "jwt") {
+      throw new AppPolicyError('"access_token_format" must be "opaque" or "jwt"');
+    }
+    accessTokenFormat = obj.access_token_format;
+  }
+
   let minAge: number | null;
   try {
     minAge = validateMinAge(obj.min_age);
@@ -188,6 +200,7 @@ export function parseAppPolicy(raw: unknown): AppPolicy {
     requestUsername: optionalBoolean(obj, "request_username"),
     minAge,
     nativeClients: optionalBoolean(obj, "native_clients"),
+    accessTokenFormat,
   };
 }
 

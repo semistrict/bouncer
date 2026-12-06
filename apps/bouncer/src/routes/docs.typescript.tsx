@@ -255,7 +255,7 @@ const METHODS: OptionRow[] = [
     name: "getAppToken()",
     type: "Promise<string>",
     description:
-      "The management API's app token (bat_..., client_credentials + client assertion). Cached until a minute before it expires; the management methods call it for you.",
+      "The management API's app token (bapp_..., client_credentials + client assertion). Cached until a minute before it expires; the management methods and verifyAccessToken (introspection) call it for you.",
   },
   {
     name: "listOrgs / createOrg / getOrg / updateOrg / deleteOrg",
@@ -292,7 +292,13 @@ const METHODS: OptionRow[] = [
     name: "verifyAccessToken(token, { resource?, audience?, requiredScopes? })",
     type: "Promise<BouncerAccessTokenClaims>",
     description:
-      "Verifies an ML-DSA-65 at+jwt access token (e.g. in an MCP server). Pair with claimsToUser(claims).",
+      "Verifies an access token in a resource server (e.g. an MCP server): opaque bat_ tokens by introspection (authenticated with this app's app token, so it needs originKey), at+jwt offline via cached JWKS. The token must be issued for resource/audience (default: this origin). Pair with claimsToUser(claims); decide app-wide admin rights from app_role.",
+  },
+  {
+    name: "introspectToken(token, { resource? })",
+    type: "Promise<BouncerIntrospectionResponse>",
+    description:
+      "RFC 7662 POST /oauth/introspect, authenticated with this app's app token, for resource (default: this origin; must be on it): { active: true, ...claims } or { active: false }. Answered from Bouncer's KV cache; a revoked token stops being active within about a minute. Prefer verifyAccessToken, which also checks the claims.",
   },
   {
     name: "getProtectedResourceMetadata({ resource, scopesSupported?, resourceName? })",

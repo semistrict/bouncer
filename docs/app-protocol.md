@@ -86,11 +86,13 @@ rotation; SDKs should re-seal when the JWKS `enc` key changes.
   "request_name": false,
   "request_username": false,
   "min_age": 18,
-  "native_clients": false
+  "native_clients": false,
+  "access_token_format": "opaque"
 }
 ```
 
-Every field except `v` is optional and defaults to off / empty / `"member"` / `"bouncer"`.
+Every field except `v` is optional and defaults to off / empty / `"member"` / `"bouncer"` /
+`"opaque"`.
 
 | Field | Meaning |
 |---|---|
@@ -102,6 +104,7 @@ Every field except `v` is optional and defaults to off / empty / `"member"` / `"
 | `request_name`, `request_username` | Ask the user to share a name / pick a username. |
 | `min_age` | Minimum age (1–120); Bouncer asks for date of birth privately. |
 | `native_clients` | Allow public native clients (see below) for this origin. |
+| `access_token_format` | `"opaque"` (default) or `"jwt"`: the format of access tokens minted for this origin's RFC 8707 resources and its agents (see below). |
 
 ## Authenticating as the app
 
@@ -136,10 +139,10 @@ on `POST <issuer>/oauth/token`. One signature per token request; never per API c
 `grant_type=client_credentials` with a valid client assertion returns
 
 ```json
-{ "access_token": "bat_…", "token_type": "Bearer", "expires_in": 600 }
+{ "access_token": "bapp_…", "token_type": "Bearer", "expires_in": 600 }
 ```
 
-Use it as `Authorization: Bearer bat_…` on `/api/v1/*`. It is valid for 10 minutes and
+Use it as `Authorization: Bearer bapp_…` on `/api/v1/*`. It is valid for 10 minutes and
 only while the `kid` that signed the assertion is still published in `bouncer.json`.
 Cache it and fetch a new one shortly before it expires. The management API accepts nothing
 else: user access tokens are not accepted there.
@@ -174,6 +177,16 @@ There is no `http://127.0.0.1` client identity.
 origin), `app_role`, `role`, `roles`, `permissions`, optional `org_id`/`org_name`, `waitlisted`,
 and the profile claims the policy asked for.
 
+Access tokens are opaque (`bat_` + 43 base64url characters) unless the app that owns the token's
+audience sets `access_token_format: "jwt"`, in which case RFC 8707 resource and agent
+(`client_credentials` of a static client) tokens are ML-DSA-65 `at+jwt` JWTs. Tokens issued
+without a resource are always opaque. Either kind carries the same claims, fixed at mint time:
+`iss`, `sub`, `aud` (the resource, or the `client_id` when there is none), `client_id`,
+`client_auth` (native clients), `scope`, `iat`, `exp`, `jti`, `actor_type` (`"user"` or
+`"agent"`), `app_role`, `role`, `roles`, `permissions`, optional `org_id`/`org_name`,
+`waitlisted`, the names only with the consent the grant carried, `preferred_username`, and
+`agent_name`/`agent_kind` for agents.
+
 `app_role` is the user's role in the app itself, `"admin"` (exactly the policy's `admins`, plus
 Bouncer's superadmin) or `"member"`, and never depends on `org_id`. `role`/`roles`/`permissions` are the org
 role whenever `org_id` is present, so anyone who creates an organization is `role: "admin"` in
@@ -181,3 +194,34 @@ it. Decide app-wide admin rights from `app_role` only; the SDKs' `isAdmin` does.
 tokens and `/oauth/userinfo` carry `app_role` too. There are no `config_id`, `policy_hash` or `admin_hash`
 claims: the policy now reaches Bouncer only from the app's own origin, so there is nothing for
 the app to re-check.
+
+## Introspection (resource servers)
+
+A resource server checks an access token with RFC 7662 introspection, as its own origin app:
+
+```
+POST <issuer>/oauth/introspect
+Authorization: Bearer <app token>
+Content-Type: application/x-www-form-urlencoded
+
+token=<access token>&resource=<audience>
+```
+
+- The app token (above) authenticates the caller as origin `O`, so one client assertion covers
+  every introspection for 10 minutes. Missing or rejected: `401 invalid_client`.
+- `resource` is the audience the caller accepts: one of its RFC 8707 resource URIs, or `O` for
+  tokens issued to it without a resource. Both `token` and `resource` are required
+  (`400 invalid_request`).
+- The response is `{ "active": true, "token_type": "Bearer", ...claims }` only when the token is
+  live (not expired or revoked), its `aud` equals `resource` exactly, `resource` is on `O`, and
+  the app its grant is bound to is still its origin's app with a `bouncer.json` that still
+  resolves. Anything else is `{ "active": false }` with nothing more.
+- App tokens (`bapp_…`) and access tokens (`bat_…` or JWTs) never stand in for each other: an
+  app token introspects as `{ "active": false }` and `/oauth/userinfo` refuses it, and the
+  management API refuses access tokens (`401 unauthorized`).
+- Answers come from an edge cache: a revoked token stops introspecting as active within about a
+  minute. JWT access tokens introspect too; offline JWT verification cannot see revocation.
+
+The SDKs' `verifyAccessToken` introspects opaque tokens this way (with the app's cached app
+token) and verifies JWTs offline, then checks `iss`, `aud`, `sub`, `client_id`, `exp` and any
+required scopes.

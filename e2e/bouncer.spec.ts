@@ -448,7 +448,8 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     expect(deviceAuth.claims.aud).toBe(app.origin);
     expect(deviceAuth.claims.client_auth).toBe("none");
 
-    // 7c. Device flow for the app's own RFC 8707 resource: the at+jwt is marked public too
+    // 7c. Device flow for the app's own RFC 8707 resource: the (opaque) access token is marked
+    //     public too, as the web app sees it through introspection
     const resource = `${app.origin}/mcp`;
     const startRes = await request.post(`${BASE}/oauth/device_authorization`, {
       form: { client_id: app.origin, scope: "openid", resource },
@@ -467,6 +468,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     const at = await verifyAccessToken((tokenRes.body as unknown as TokenResponse).access_token, {
       issuer: BASE,
       resource,
+      appToken: () => app.client.getAppToken(),
     });
     expect(at.aud).toBe(resource);
     expect(at.client_id).toBe(app.origin);
@@ -1569,7 +1571,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
   }) => {
     const userEmail = `logout-${Date.now()}@example.com`;
 
-    // A real local RP on 127.0.0.1 (distinct origin from localhost:3000!) so Chromium follows real
+    // A real local RP on 127.0.0.1 (distinct origin from the localhost dev server!) so Chromium follows real
     // 302/303 redirects and sends a real Origin: null on Referrer-Policy: no-referrer POSTs.
     const rp = await local.app({ offlineAccess: true }, (url) => {
       if (url.pathname !== "/app-no-referrer") return null;
@@ -1725,7 +1727,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     expect(await sessionCookie()).toBeUndefined();
   });
 
-  test("17. OAuth 2.1 for MCP: DCR, CIMD SSRF guard, RFC 8707 resources that publish bouncer.json, JWT access tokens, Org Picker, Static Clients API/UI & client_credentials", async ({
+  test("17. OAuth 2.1 for MCP: DCR, CIMD SSRF guard, RFC 8707 resources that publish bouncer.json, opaque access tokens, Org Picker, Static Clients API/UI & client_credentials", async ({
     browser,
     page,
     request,
@@ -1862,12 +1864,15 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     // The claims belong to the resource's tenant, not the client's: no ID token addressed to the
     // client may carry them (the access token is for the resource).
     expect(mcpTokens).not.toHaveProperty("id_token");
+    // The resource's policy states no format, so the token is opaque, not a ~4.6KB JWT
+    expect(mcpTokens.access_token).toMatch(/^bat_[A-Za-z0-9_-]{43}$/);
 
-    // Verify ML-DSA-65 JWT access token (`typ: "at+jwt"`) via @bouncer/client `verifyAccessToken`!
+    // @bouncer/client `verifyAccessToken` introspects opaque tokens with the resource's app token
     const verifiedUserAt = await verifyAccessToken(mcpTokens.access_token, {
       issuer: BASE,
       resource: mcpResource,
       requiredScopes: ["mcp:read", "mcp:write"],
+      appToken: () => flamingo.client.getAppToken(),
     });
     expect(verifiedUserAt.iss).toBe(BASE);
     expect(verifiedUserAt.aud).toBe(mcpResource);
@@ -1879,10 +1884,12 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     expect(verifiedUserAt.org_name).toBe("Flamingo Beta");
     // The resource's own policy applies: its admin and its role map
     expect(verifiedUserAt.role).toBe("admin");
+    expect(verifiedUserAt.app_role).toBe("admin");
     expect(verifiedUserAt.permissions).toEqual(["mcp:admin", "mcp:read", "mcp:write", "org:manage"]);
     expect(verifiedUserAt).not.toHaveProperty("client_auth");
+    expect(verifiedUserAt).not.toHaveProperty("config_id");
 
-    // Refresh preserves the RFC 8707 resource & mints a new ML-DSA-65 JWT access token
+    // Refresh preserves the RFC 8707 resource & mints a new opaque access token
     const refreshedRes = await postToken(request, {
       grant_type: "refresh_token",
       refresh_token: mcpTokens.refresh_token!,
@@ -1992,6 +1999,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     expect(ccBasicBody.token_type).toBe("Bearer");
     expect(ccBasicBody.scope).toBe("mcp:read");
     expect(ccBasicBody).not.toHaveProperty("id_token");
+    expect(ccBasicBody.access_token).toMatch(/^bat_[A-Za-z0-9_-]{43}$/);
 
     const verifiedAgentBasic = await flamingo.client.verifyAccessToken(
       ccBasicBody.access_token as string,
@@ -2168,7 +2176,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     expect(cc).toEqual({
       status: 200,
       body: {
-        access_token: expect.stringMatching(/^bat_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/),
+        access_token: expect.stringMatching(/^bapp_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/),
         token_type: "Bearer",
         expires_in: 600,
       },
@@ -2208,7 +2216,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       status: 401,
       body: { error: "unauthorized" },
     });
-    expect(await apiGet(request, "/api/v1/orgs", "bat_forged.c2lnbmF0dXJl")).toMatchObject({
+    expect(await apiGet(request, "/api/v1/orgs", "bapp_forged.c2lnbmF0dXJl")).toMatchObject({
       status: 401,
       body: { error: "unauthorized" },
     });
@@ -2524,5 +2532,176 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     const mcp = await request.get(`${app.origin}/mcp`);
     expect(mcp.status()).toBe(401);
     expect(mcp.headers()["www-authenticate"]).toBe(`Bearer resource_metadata="${metadataUrl}"`);
+  });
+
+  test("21. Opaque access tokens: default format, introspection authenticated by the resource's app token, audience and origin binding, KV-cached misses, revocation, and the policy's JWT opt-out", async ({
+    page,
+    request,
+    local,
+  }) => {
+    const uniq = Date.now();
+    const adminEmail = `opaque-admin-${uniq}@example.com`;
+    const roles = { admin: ["mcp:read", "mcp:write"], member: ["mcp:read"] };
+    const mcpApp = await local.app({ admins: [adminEmail], roles });
+    const mcpResource = `${mcpApp.origin}/mcp`;
+    const otherApp = await local.app();
+
+    const introspect = async (
+      form: Record<string, string>,
+      appToken?: string,
+      headers: Record<string, string> = {},
+    ) => {
+      const res = await request.post(`${BASE}/oauth/introspect`, {
+        headers: { ...headers, ...(appToken ? { Authorization: `Bearer ${appToken}` } : {}) },
+        form,
+      });
+      return { status: res.status(), body: (await res.json()) as Record<string, unknown> };
+    };
+    const mcpAppToken = await mcpApp.client.getAppToken();
+    const active = async (token: string, resource: string, appToken = mcpAppToken) => {
+      const res = await introspect({ token, resource }, appToken);
+      expect(res.status).toBe(200);
+      return res.body;
+    };
+
+    // 1. Discovery advertises the endpoint and its app-token (Bearer) authentication
+    const discovery = await (await request.get(`${BASE}/.well-known/openid-configuration`)).json();
+    expect(discovery.introspection_endpoint).toBe(`${BASE}/oauth/introspect`);
+    expect(discovery.introspection_endpoint_auth_methods_supported).toEqual(["Bearer"]);
+
+    // 2. Web access tokens are short opaque strings that introspect for the app's own origin
+    await signInWithMagicLink(page, request, adminEmail, true);
+    const web = await signInToApp(page, mcpApp);
+    expect(web.accessToken).toMatch(/^bat_[A-Za-z0-9_-]{43}$/);
+    const webClaims = await active(web.accessToken, mcpApp.origin);
+    expect(webClaims).toMatchObject({
+      active: true,
+      token_type: "Bearer",
+      iss: BASE,
+      sub: web.user.sub,
+      aud: mcpApp.origin,
+      client_id: mcpApp.origin,
+      actor_type: "user",
+      app_role: "admin",
+      role: "admin",
+      roles: ["admin"],
+      permissions: ["mcp:read", "mcp:write"],
+    });
+    for (const retired of ["config_id", "policy_hash", "admin_hash", "client_auth"]) {
+      expect(webClaims).not.toHaveProperty(retired);
+    }
+    expect((await mcpApp.client.verifyAccessToken(web.accessToken)).app_role).toBe("admin");
+
+    // 3. The caller must be an app, and only learns about tokens for audiences on its own origin
+    const noAuth = await introspect({ token: web.accessToken, resource: mcpApp.origin });
+    expect(noAuth.status).toBe(401);
+    expect(noAuth.body.error).toBe("invalid_client");
+    const forged = await introspect({ token: web.accessToken, resource: mcpApp.origin }, "bapp_forged.c2lnbmF0dXJl");
+    expect(forged.status).toBe(401);
+    const userTokenAsCaller = await introspect({ token: web.accessToken, resource: mcpApp.origin }, web.accessToken);
+    expect(userTokenAsCaller.status).toBe(401);
+    const otherAppToken = await otherApp.client.getAppToken();
+    expect(await active(web.accessToken, mcpApp.origin, otherAppToken)).toEqual({ active: false });
+    expect(await active(web.accessToken, otherApp.origin, otherAppToken)).toEqual({ active: false });
+    expect(await active(web.accessToken, mcpResource)).toEqual({ active: false });
+    expect(await active(`bat_${"A".repeat(43)}`, mcpApp.origin)).toEqual({ active: false });
+    const missingResource = await introspect({ token: web.accessToken }, mcpAppToken);
+    expect([missingResource.status, missingResource.body.error]).toEqual([400, "invalid_request"]);
+
+    // 3b. App tokens (bapp_) and access tokens (bat_) never stand in for each other: the
+    //     management API refuses an access token, introspection and userinfo refuse an app token
+    expect(mcpAppToken).toMatch(/^bapp_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/);
+    expect(await apiGet(request, "/api/v1/orgs", web.accessToken)).toEqual({
+      status: 401,
+      body: { error: "unauthorized", error_description: "Not an app token" },
+    });
+    expect(await active(mcpAppToken, mcpApp.origin)).toEqual({ active: false });
+    expect((await apiGet(request, "/oauth/userinfo", mcpAppToken)).status).toBe(401);
+
+    // 4. KV serves known tokens without touching RegistryDO; only cache misses are rate limited.
+    //    With a limit of 1 per IP, repeated hits all pass while a second miss is refused.
+    const limited = {
+      "cf-connecting-ip": `203.0.113.${(uniq % 200) + 10}`,
+      "x-bouncer-enforce-ratelimit": "1",
+      "x-bouncer-test-limit": "1",
+    };
+    for (let i = 0; i < 3; i++) {
+      const hit = await introspect({ token: web.accessToken, resource: mcpApp.origin }, mcpAppToken, limited);
+      expect([hit.status, hit.body.active]).toEqual([200, true]);
+    }
+    const missStatuses: number[] = [];
+    for (let i = 0; i < 2; i++) {
+      const miss = await introspect({ token: `bat_miss${uniq}${i}`, resource: mcpApp.origin }, mcpAppToken, limited);
+      missStatuses.push(miss.status);
+    }
+    expect(missStatuses).toEqual([200, 429]);
+
+    // 5. Agent tokens are opaque too, and introspect for the app's resource
+    const agent = await mcpApp.client.createClient({
+      client_name: "Opaque Agent",
+      client_type: "confidential",
+      grant_types: ["client_credentials"],
+      scopes: ["mcp:read"],
+      allowed_resources: [mcpResource],
+      agent_name: "Opaque Bot",
+    });
+    const agentToken = (app: TestApp, client: { client_id: string; client_secret?: string }) =>
+      app.client.getClientCredentialsToken({
+        clientId: client.client_id,
+        clientSecret: client.client_secret!,
+        resource: `${app.origin}/mcp`,
+      });
+    const opaqueAgent = await agentToken(mcpApp, agent);
+    expect(opaqueAgent.accessToken).toMatch(/^bat_[A-Za-z0-9_-]{43}$/);
+    expect(opaqueAgent.claims).toMatchObject({
+      sub: `agt_${agent.client_id}`,
+      aud: mcpResource,
+      client_id: agent.client_id,
+      actor_type: "agent",
+      app_role: "member",
+      scope: "mcp:read",
+      agent_name: "Opaque Bot",
+    });
+    // Agent tokens have no user: /oauth/userinfo refuses them
+    expect((await apiGet(request, "/oauth/userinfo", opaqueAgent.accessToken)).status).toBe(401);
+
+    // 6. Revocation takes effect for introspection and verifyAccessToken, and is idempotent
+    const revoke = async (token: string) =>
+      (await request.post(`${BASE}/oauth/revoke`, { form: { token } })).status();
+    expect(await revoke(opaqueAgent.accessToken)).toBe(200);
+    expect(await active(opaqueAgent.accessToken, mcpResource)).toEqual({ active: false });
+    await expect(
+      mcpApp.client.verifyAccessToken(opaqueAgent.accessToken, { resource: mcpResource }),
+    ).rejects.toMatchObject({ code: "invalid_token", status: 401 });
+    expect(await revoke(opaqueAgent.accessToken)).toBe(200);
+    expect(await revoke(web.accessToken)).toBe(200);
+    expect(await active(web.accessToken, mcpApp.origin)).toEqual({ active: false });
+
+    // 7. An app whose policy sets access_token_format: "jwt" gets ML-DSA-65 at+jwt tokens for its
+    //    resources: they still introspect, and verify offline without the origin key
+    const jwtApp = await local.app({ accessTokenFormat: "jwt", roles });
+    const jwtAgent = await jwtApp.client.createClient({
+      client_name: "JWT Agent",
+      client_type: "confidential",
+      grant_types: ["client_credentials"],
+      scopes: ["mcp:read"],
+      allowed_resources: [`${jwtApp.origin}/mcp`],
+    });
+    const jwtToken = await agentToken(jwtApp, jwtAgent);
+    const [header] = jwtToken.accessToken.split(".");
+    expect(jwtToken.accessToken.split(".")).toHaveLength(3);
+    expect(JSON.parse(Buffer.from(header, "base64url").toString("utf8"))).toMatchObject({
+      typ: "at+jwt",
+      alg: "ML-DSA-65",
+    });
+    expect(await active(jwtToken.accessToken, `${jwtApp.origin}/mcp`, await jwtApp.client.getAppToken())).toMatchObject({
+      active: true,
+      sub: `agt_${jwtAgent.client_id}`,
+      jti: jwtToken.claims?.jti,
+    });
+    const resourceServerWithoutKey = new BouncerClient({ issuer: BASE, origin: jwtApp.origin });
+    expect(
+      (await resourceServerWithoutKey.verifyAccessToken(jwtToken.accessToken, { resource: `${jwtApp.origin}/mcp` })).sub,
+    ).toBe(`agt_${jwtAgent.client_id}`);
   });
 });

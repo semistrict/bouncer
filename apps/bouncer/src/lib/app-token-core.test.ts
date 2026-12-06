@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   type AppTokenClaims,
   deriveAppTokenKey,
+  isAppTokenShaped,
   mintAppToken,
   verifyAppToken,
 } from "./app-token-core";
@@ -19,7 +20,7 @@ describe("app tokens", () => {
   it("round-trips and expires", async () => {
     const key = await deriveAppTokenKey("server-secret");
     const token = await mintAppToken(claims, key);
-    expect(token.startsWith("bat_")).toBe(true);
+    expect(token.startsWith("bapp_")).toBe(true);
     expect(await verifyAppToken(token, key, 1_800_000_100)).toEqual(claims);
     await expect(verifyAppToken(token, key, 1_800_000_600)).rejects.toThrow(
       "App token has expired",
@@ -36,14 +37,25 @@ describe("app tokens", () => {
 
     // A payload naming another app, carrying the genuine token's MAC.
     const forgedPayload = (await mintAppToken({ ...claims, app: "app_999" }, key))
-      .slice(4)
+      .slice("bapp_".length)
       .split(".")[0];
-    const mac = token.slice(4).split(".")[1];
-    await expect(verifyAppToken(`bat_${forgedPayload}.${mac}`, key, 1_800_000_100)).rejects.toThrow(
+    const mac = token.slice("bapp_".length).split(".")[1];
+    await expect(verifyAppToken(`bapp_${forgedPayload}.${mac}`, key, 1_800_000_100)).rejects.toThrow(
       "App token signature is invalid",
     );
     await expect(verifyAppToken("bearer-xyz", key, 1_800_000_100)).rejects.toThrow(
       "Not an app token",
     );
+    // An opaque access token (`bat_`) is never an app token
+    await expect(
+      verifyAppToken(`bat_${"A".repeat(43)}`, key, 1_800_000_100),
+    ).rejects.toThrow("Not an app token");
+  });
+
+  it("never confuses app tokens with opaque access tokens", async () => {
+    const token = await mintAppToken(claims, await deriveAppTokenKey("server-secret"));
+    expect(isAppTokenShaped(token)).toBe(true);
+    expect(isAppTokenShaped(`bat_${"A".repeat(43)}`)).toBe(false);
+    expect(isAppTokenShaped("aGVhZGVy.cGF5bG9hZA.c2ln")).toBe(false);
   });
 });

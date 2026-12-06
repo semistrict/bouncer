@@ -44,6 +44,12 @@ export function policyFromConfig(config: BouncerClientConfig): BouncerPolicy {
   if (config.requestUsername) policy.request_username = true;
   if (config.minAge !== undefined) policy.min_age = config.minAge;
   if (config.nativeClients) policy.native_clients = true;
+  if (config.accessTokenFormat !== undefined && config.accessTokenFormat !== "opaque") {
+    if (config.accessTokenFormat !== "jwt") {
+      throw new BouncerError("invalid_config", 'accessTokenFormat must be "opaque" or "jwt"');
+    }
+    policy.access_token_format = "jwt";
+  }
   return policy;
 }
 

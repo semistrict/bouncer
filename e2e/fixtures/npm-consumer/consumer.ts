@@ -56,7 +56,7 @@ try {
         policyAlg: wellKnown.policy.alg,
         policyKid: wellKnown.policy.kid,
       },
-      appTokenPrefix: appToken.slice(0, 4),
+      appTokenPrefix: appToken.slice(0, appToken.indexOf("_") + 1),
       orgs,
       authorize: {
         endpoint: `${authorizeUrl.origin}${authorizeUrl.pathname}`,

@@ -89,6 +89,10 @@ type Options struct {
 	MinAge int
 	// NativeClients allows public native clients (loopback and device login) for this origin.
 	NativeClients bool
+	// AccessTokenFormat is the format of access tokens minted for this origin's RFC 8707
+	// resources and its agents: "opaque" (default; VerifyAccessToken introspects them with the
+	// app token) or "jwt" (ML-DSA-65 at+jwt, verified offline).
+	AccessTokenFormat string
 }
 
 type User struct {
@@ -271,6 +275,14 @@ func policyFromOptions(opts Options) (Policy, error) {
 	if opts.MinAge < 0 || opts.MinAge > 120 {
 		return Policy{}, &Error{Code: "invalid_config", Description: "MinAge must be between 1 and 120 (0 disables it)"}
 	}
+	accessTokenFormat := opts.AccessTokenFormat
+	switch accessTokenFormat {
+	case "", "opaque":
+		accessTokenFormat = "" // the default: left out of the policy
+	case "jwt":
+	default:
+		return Policy{}, &Error{Code: "invalid_config", Description: `AccessTokenFormat must be "opaque" or "jwt"`}
+	}
 	var roles map[string][]string
 	if len(opts.Roles) > 0 {
 		roles = make(map[string][]string, len(opts.Roles))
@@ -280,19 +292,20 @@ func policyFromOptions(opts Options) (Policy, error) {
 		}
 	}
 	return Policy{
-		Name:            opts.Name,
-		Waitlist:        opts.Waitlist,
-		WaitlistMode:    opts.WaitlistMode,
-		Admins:          append([]string(nil), opts.Admins...),
-		AllowedDomains:  append([]string(nil), opts.AllowedDomains...),
-		Orgs:            opts.Orgs,
-		DefaultRole:     opts.DefaultRole,
-		MultipleRoles:   opts.MultipleRoles,
-		Roles:           roles,
-		RequestName:     opts.RequestName,
-		RequestUsername: opts.RequestUsername,
-		MinAge:          opts.MinAge,
-		NativeClients:   opts.NativeClients,
+		Name:              opts.Name,
+		Waitlist:          opts.Waitlist,
+		WaitlistMode:      opts.WaitlistMode,
+		Admins:            append([]string(nil), opts.Admins...),
+		AllowedDomains:    append([]string(nil), opts.AllowedDomains...),
+		Orgs:              opts.Orgs,
+		DefaultRole:       opts.DefaultRole,
+		MultipleRoles:     opts.MultipleRoles,
+		Roles:             roles,
+		RequestName:       opts.RequestName,
+		RequestUsername:   opts.RequestUsername,
+		MinAge:            opts.MinAge,
+		NativeClients:     opts.NativeClients,
+		AccessTokenFormat: accessTokenFormat,
 	}, nil
 }
 

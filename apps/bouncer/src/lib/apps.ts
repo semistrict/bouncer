@@ -32,6 +32,9 @@ export const SELF_APP_POLICY: AppPolicy = Object.freeze({
   waitlist: true,
 }) as AppPolicy;
 
+/** What identifies an app: its id and its origin. */
+export type AppRef = Pick<AppRecord, "id" | "origin">;
+
 /** Placeholder origin for dynamically registered clients that are not bound to a resource. */
 export const UNBOUND_CLIENTS_ORIGIN = "https://mcp.bouncer.local";
 
@@ -95,7 +98,7 @@ export async function getAppForOrigin(origin: string): Promise<AppRecord> {
  * the same origin are not: they would carry that row's roles and memberships. Never provisions
  * an app (the origin's manifest was not checked here).
  */
-export async function isCanonicalApp(app: AppRecord): Promise<boolean> {
+export async function isCanonicalApp(app: AppRef): Promise<boolean> {
   if (app.id === BOUNCER_SELF_APP_ID) return true;
   const cached = await cachedAppForOrigin(app.origin);
   if (cached) return cached.id === app.id;
@@ -108,7 +111,7 @@ export async function invalidateAppCache(app: AppRecord): Promise<void> {
   await getEnv().CONFIG_KV.delete(await appKvKey(app.origin));
 }
 
-function builtInPolicy(app: AppRecord): AppPolicy | null {
+function builtInPolicy(app: AppRef): AppPolicy | null {
   if (app.id === BOUNCER_SELF_APP_ID) return SELF_APP_POLICY;
   if (app.origin === UNBOUND_CLIENTS_ORIGIN) return DEFAULT_APP_POLICY;
   return null;
@@ -123,7 +126,7 @@ export type ManifestRequirement = "required" | "optional";
 
 /** The app's policy. Throws `AppManifestError` when its bouncer.json is unusable (or missing but required). */
 export async function getAppPolicy(
-  app: AppRecord,
+  app: AppRef,
   requirement: ManifestRequirement = "required",
 ): Promise<AppPolicy> {
   const builtIn = builtInPolicy(app);

@@ -992,6 +992,29 @@ describe("resource servers", () => {
       claims: { sub: "usr_1", scope: "mcp:read" },
     });
   });
+
+  it("verifies opaque bearer tokens by introspection with the app token, giving the same user", async () => {
+    const opaque = "bat_q2VQ8vY0m6dJrFj3s9zN1xKpLwT4uHcB7eGiOaRyS5k";
+    const iat = Math.floor(Date.now() / 1000);
+    const claims = { iss: ISSUER, sub: "usr_1", aud: resource, client_id: "https://mcp-client.example", iat, exp: iat + 600, scope: "mcp:read", ...MEMBER_CLAIMS };
+    const { client, requests } = webApp({
+      "POST /oauth/token": () => json({ access_token: "bapp_1", token_type: "Bearer", expires_in: 600 }),
+      "POST /oauth/introspect": (req) =>
+        json(
+          req.headers.get("Authorization") === "Bearer bapp_1" && formOf(req).token === opaque && formOf(req).resource === resource
+            ? { active: true, token_type: "Bearer", ...claims }
+            : { active: false },
+        ),
+    });
+    const verify = (token: string) =>
+      client.verifyBearerRequest(get("/mcp", { Authorization: `Bearer ${token}` }), { resource, requiredScopes: ["mcp:read"] });
+
+    expect(await verify(opaque)).toEqual({ ok: true, user: MEMBER_USER, claims });
+    const revoked = await verify(`bat_${"B".repeat(43)}`);
+    expect(revoked.ok).toBe(false);
+    if (!revoked.ok) expect(revoked.response.status).toBe(401);
+    expect(requests.filter((r) => r.url === `${ISSUER}/oauth/token`)).toHaveLength(1);
+  });
 });
 
 describe("configuration", () => {

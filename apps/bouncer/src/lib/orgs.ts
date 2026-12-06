@@ -7,10 +7,8 @@ import type {
   SigningKeyRecord,
   UserProfileRecord,
 } from "@/do";
-import { AppManifestError } from "./app-manifest";
 import type { AppPolicy } from "./app-policy";
-import { AppTokenKeyRevokedError, authenticateAppToken } from "./app-token";
-import { AppTokenError } from "./app-token-core";
+import { authenticateAppToken, isAppTokenRejection, readBearerToken } from "./app-token";
 import { evaluateAccess, getAppPolicy, isAppAdmin } from "./apps";
 import { meetsMinAge } from "./age";
 import { computePairwiseSub } from "./crypto";
@@ -125,8 +123,7 @@ export function maskEmailHint(email: string): string {
 export async function authenticateApiRequest(request: Request): Promise<ApiAuthContext> {
   await enforceIpRateLimit(request, "management-api", RATE_LIMITS.managementApiIp);
 
-  const auth = request.headers.get("authorization");
-  const rawToken = auth && /^Bearer\s+/i.test(auth) ? auth.replace(/^Bearer\s+/i, "").trim() : "";
+  const rawToken = readBearerToken(request);
   if (!rawToken) {
     throw new ApiError(
       "unauthorized",
@@ -139,11 +136,7 @@ export async function authenticateApiRequest(request: Request): Promise<ApiAuthC
   try {
     claims = await authenticateAppToken(rawToken);
   } catch (err) {
-    if (
-      err instanceof AppTokenError ||
-      err instanceof AppTokenKeyRevokedError ||
-      err instanceof AppManifestError
-    ) {
+    if (isAppTokenRejection(err)) {
       throw new ApiError("unauthorized", err.message, 401);
     }
     throw err;

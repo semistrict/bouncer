@@ -1,7 +1,8 @@
 import type { AppRecord } from "@/do";
-import { loadAppManifest } from "./app-manifest";
+import { AppManifestError, loadAppManifest } from "./app-manifest";
 import {
   APP_TOKEN_TTL_SEC,
+  AppTokenError,
   type AppTokenClaims,
   deriveAppTokenKey,
   mintAppToken,
@@ -58,4 +59,19 @@ export async function authenticateAppToken(token: string): Promise<AppTokenClaim
     throw new AppTokenKeyRevokedError(claims.kid);
   }
   return claims;
+}
+
+/** Whether `err` rejects the presented app token: malformed, expired, or its key unpublished. */
+export function isAppTokenRejection(err: unknown): err is Error {
+  return (
+    err instanceof AppTokenError ||
+    err instanceof AppTokenKeyRevokedError ||
+    err instanceof AppManifestError
+  );
+}
+
+/** The token of an `Authorization: Bearer <token>` header, or "" when there is none. */
+export function readBearerToken(request: Request): string {
+  const auth = request.headers.get("authorization");
+  return auth && /^Bearer\s+/i.test(auth) ? auth.replace(/^Bearer\s+/i, "").trim() : "";
 }

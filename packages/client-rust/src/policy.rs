@@ -41,6 +41,23 @@ impl WaitlistMode {
     }
 }
 
+/// The format of access tokens Bouncer mints for an app's RFC 8707 resources and its agents.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccessTokenFormat {
+    /// `bat_...` strings that [`crate::BouncerClient::verify_access_token`] introspects.
+    #[default]
+    Opaque,
+    /// ML-DSA-65 `at+jwt` tokens, verified offline.
+    Jwt,
+}
+
+impl AccessTokenFormat {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// The policy an app tells Bouncer, serialized (with `"v": 1`) as the plaintext that
 /// [`seal_policy`] encrypts. Default values are omitted from the JSON.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +97,9 @@ pub struct AppPolicy {
     /// Allow public native clients (loopback redirects, device flow) for this origin.
     #[serde(default, skip_serializing_if = "is_false")]
     pub native_clients: bool,
+    /// Format of access tokens minted for this origin's resources and agents.
+    #[serde(default, skip_serializing_if = "AccessTokenFormat::is_default")]
+    pub access_token_format: AccessTokenFormat,
 }
 
 fn is_false(b: &bool) -> bool {

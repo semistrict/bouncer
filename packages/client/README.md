@@ -159,7 +159,7 @@ signed-in user (their org roles and permissions apply); without it the call runs
 ```ts
 const org = await bouncer.createOrg({ name: "Acme", domains: ["acme.com"] });
 const members = await bouncer.listOrgMembers(org.id, { actSub: auth.user.sub });
-const token = await bouncer.getAppToken(); // bat_..., if you need it directly
+const token = await bouncer.getAppToken(); // bapp_..., if you need it directly
 ```
 
 ## Native clients (CLIs, desktop apps, device login)
@@ -191,7 +191,8 @@ const bouncer = new BouncerClient({
   web: { protectedResource: { resource: "https://myapp.com/mcp", scopesSupported: ["mcp:read"] } },
 });
 
-// handleRequest serves the protected resource metadata; on /mcp:
+// handleRequest serves the protected resource metadata; on /mcp (opaque tokens are introspected
+// at Bouncer with this app's app token, JWTs verified offline):
 const auth = await bouncer.verifyBearerRequest(request, {
   resource: "https://myapp.com/mcp",
   requiredScopes: ["mcp:read"],
@@ -207,8 +208,9 @@ const { accessToken } = await bouncer.getClientCredentialsToken({
 });
 ```
 
-A resource server without the origin key verifies tokens with `verifyAccessToken(token, { resource })`
-and `claimsToUser(claims)`.
+Access tokens for your resources are opaque (`bat_...`, ~47 characters) unless your policy opts out with `accessTokenFormat: "jwt"` (sealed into `bouncer.json` as `access_token_format`). `verifyBearerRequest` and `verifyAccessToken(token, { resource })` introspect opaque tokens with `POST /oauth/introspect`, authenticated with your app token (so they need `originKey`), which Bouncer answers from a KV cache: a revoked token stops being active within about a minute. `introspectToken(token, { resource })` returns the raw RFC 7662 response. ID tokens are always ML-DSA-65 JWTs (~4.6KB); verify them once at sign-in and don't store them in cookies.
+
+A resource server without the origin key needs `accessTokenFormat: "jwt"` and verifies tokens offline with `verifyAccessToken(token, { resource })` and `claimsToUser(claims)`; the standalone `verifyAccessToken` also takes `appToken` to introspect opaque ones.
 
 ## Lower-level helpers
 

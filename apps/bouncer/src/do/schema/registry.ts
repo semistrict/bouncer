@@ -155,11 +155,15 @@ export const accessTokens = sqliteTable(
     shareName: integer("share_name").notNull().default(0),
     userId: text("user_id").notNull(),
     scope: text("scope").notNull(),
+    claimsJson: text("claims_json"),
     expiresAt: integer("expires_at").notNull(),
     revokedAt: integer("revoked_at"),
     createdAt: integer("created_at").notNull(),
   },
-  (table) => [index("idx_access_tokens_user").on(table.userId)],
+  (table) => [
+    index("idx_access_tokens_user").on(table.userId),
+    index("idx_access_tokens_expires").on(table.expiresAt),
+  ],
 );
 
 export const deviceCodes = sqliteTable(

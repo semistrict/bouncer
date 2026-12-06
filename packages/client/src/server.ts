@@ -1,3 +1,4 @@
+import { introspectToken, isJwtAccessToken, verifyOpaqueAccessToken } from "./access-token.js";
 import {
   bouncerJwksUri,
   fetchJwks,
@@ -34,6 +35,7 @@ import {
   type BouncerClientConfig,
   BouncerError,
   type BouncerIdTokenClaims,
+  type BouncerIntrospectionResponse,
   type BouncerOAuthClient,
   type BouncerOrgInvitation,
   type BouncerOrgMember,
@@ -422,7 +424,7 @@ export class BouncerClient {
   }
 
   /**
-   * The app token (`bat_...`) for the management API: a `client_credentials` grant authenticated
+   * The app token (`bapp_...`) for the management API: a `client_credentials` grant authenticated
    * with a client assertion. Cached (in this client's `cache`) until a minute before it expires;
    * concurrent callers on this client share one request, and a failure is not cached.
    */
@@ -626,9 +628,11 @@ export class BouncerClient {
   }
 
   /**
-   * Gets an `at+jwt` access token for a static confidential client (`cli_...`) with the
-   * OAuth `client_credentials` grant, e.g. for an agent calling an MCP server. When `resource`
-   * is passed, the token is verified with it as the expected audience and `claims` is returned.
+   * Gets an access token for a static confidential client (`cli_...`) with the OAuth
+   * `client_credentials` grant, e.g. for an agent calling an MCP server. When `resource` is
+   * passed and this client can verify the token, it is verified with `resource` as the expected
+   * audience and `claims` is returned: always for `at+jwt`, and for opaque tokens when this
+   * client is the resource's own web app (`originKey`, to introspect with its app token).
    */
   async getClientCredentialsToken(
     params: ClientCredentialsTokenParams,
@@ -653,9 +657,11 @@ export class BouncerClient {
     if (typeof tokenRes.access_token !== "string" || !tokenRes.access_token) {
       throw new BouncerError("invalid_token_response", "Token response has no access_token", undefined, tokenRes);
     }
-    const claims = params.resource
-      ? await this.verifyAccessToken(tokenRes.access_token, { resource: params.resource })
-      : undefined;
+    const canVerify = isJwtAccessToken(tokenRes.access_token) || this.originKeyConfig !== undefined;
+    const claims =
+      params.resource && canVerify
+        ? await this.verifyAccessToken(tokenRes.access_token, { resource: params.resource })
+        : undefined;
     return {
       accessToken: tokenRes.access_token,
       tokenType: tokenRes.token_type,
@@ -693,25 +699,48 @@ export class BouncerClient {
   }
 
   /**
-   * Verifies an ML-DSA-65 JWT access token (`typ: "at+jwt"`) issued by Bouncer for an RFC 8707
-   * `resource` or `client_credentials` grant via cached JWKS.
-   * Defaults `audience` to this client's `origin` when neither `audience` nor `resource` is passed.
+   * Verifies a Bouncer access token issued for an RFC 8707 `resource` or a `client_credentials`
+   * grant: JWTs (`typ: "at+jwt"`) offline via cached JWKS, opaque `bat_...` tokens by
+   * introspection with this app's app token (which needs `originKey`). Defaults `audience` to
+   * this client's `origin` when neither `audience` nor `resource` is passed.
    */
   async verifyAccessToken(
     accessToken: string,
     options: VerifyAccessTokenOptions = {},
   ): Promise<BouncerAccessTokenClaims> {
-    const expectedAudience = options.audience ?? options.resource ?? this.origin;
-    return verifyWithJwksRefresh(
-      (forceRefresh) => this.getJwks(forceRefresh),
-      (jwks) =>
-        verifyAccessTokenWithJwks(accessToken, jwks, {
-          issuer: this.issuer,
-          audience: expectedAudience,
-          requiredScopes: options.requiredScopes,
-          clockSkewSec: options.clockSkewSec,
-          nowSec: options.nowSec,
-        }),
+    const verifyOptions = {
+      ...options,
+      issuer: this.issuer,
+      audience: options.audience ?? options.resource ?? this.origin,
+      resource: undefined,
+    };
+    return isJwtAccessToken(accessToken)
+      ? verifyWithJwksRefresh(
+          (forceRefresh) => this.getJwks(forceRefresh),
+          (jwks) => verifyAccessTokenWithJwks(accessToken, jwks, verifyOptions),
+        )
+      : verifyOpaqueAccessToken({
+          ...verifyOptions,
+          introspect: (resource) => this.introspectToken(accessToken, { resource }),
+        });
+  }
+
+  /**
+   * RFC 7662 introspection of an access token (opaque or JWT) for `resource`, which defaults to
+   * this client's `origin` and must be on it. Authenticated with this app's app token, so it
+   * needs `originKey`. Prefer `verifyAccessToken`, which also checks the claims.
+   */
+  async introspectToken(
+    token: string,
+    options: { resource?: string } = {},
+  ): Promise<BouncerIntrospectionResponse> {
+    return this.withAppToken((appToken) =>
+      introspectToken(token, {
+        issuer: this.issuer,
+        resource: options.resource ?? this.origin,
+        appToken,
+        fetch: (input, init) => this.fetchImpl(input, init),
+      }),
     );
   }
 
@@ -863,7 +892,8 @@ export class BouncerClient {
    * Verifies a resource server request's `Authorization: Bearer` access token (at+jwt) for
    * `resource`. Returns the caller, or the `401`/`403` response with an RFC 9728
    * `WWW-Authenticate` (pointing MCP clients at the protected resource metadata) to return as is.
-   * Waitlisted users are refused. Needs no origin key, so a separate resource server can use it.
+   * Waitlisted users are refused. Opaque tokens are introspected with this app's app token, so it
+   * needs `originKey`; with `accessTokenFormat: "jwt"` it needs none (offline verification).
    */
   async verifyBearerRequest(
     request: Request,
@@ -1081,17 +1111,28 @@ export class BouncerClient {
         ...(serializedBody !== undefined ? { body: serializedBody } : {}),
       });
 
+    return this.withAppToken(async (token) => {
+      const res = await send(token);
+      if (!res.ok) {
+        throw await errorFromResponse(res, "api_error", `Bouncer API ${method} ${path}`);
+      }
+      return (await res.json()) as T;
+    });
+  }
+
+  /**
+   * Runs `call` with the cached app token, and once more with a fresh one if Bouncer rejects it
+   * (401: expired early, or its key was rotated out of `bouncer.json`).
+   */
+  private async withAppToken<T>(call: (appToken: string) => Promise<T>): Promise<T> {
     const token = await this.getAppToken();
-    let res = await send(token);
-    if (res.status === 401) {
-      await res.body?.cancel();
+    try {
+      return await call(token);
+    } catch (err) {
+      if (!(err instanceof BouncerError) || err.status !== 401) throw err;
       await this.discardAppToken(token);
-      res = await send(await this.getAppToken());
+      return call(await this.getAppToken());
     }
-    if (!res.ok) {
-      throw await errorFromResponse(res, "api_error", `Bouncer API ${method} ${path}`);
-    }
-    return (await res.json()) as T;
   }
 
   private async postTokenEndpoint(

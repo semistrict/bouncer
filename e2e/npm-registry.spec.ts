@@ -8,8 +8,8 @@ import {
   findPolicyEncryptionKey,
   generateOriginKeyPair,
 } from "../packages/client/src";
+import { BASE } from "./base-url";
 
-const BASE = "http://localhost:3000";
 const REGISTRY = `${BASE}/npm/`;
 const FIXTURE = resolve(import.meta.dirname, "fixtures/npm-consumer");
 const readJson = (path: string) => JSON.parse(readFileSync(resolve(import.meta.dirname, path), "utf8"));
@@ -89,7 +89,7 @@ test.describe("npm registry (/npm/)", () => {
           policyAlg: "ML-KEM-768+A256GCM",
           policyKid: findPolicyEncryptionKey(jwks)!.kid,
         },
-        appTokenPrefix: "bat_",
+        appTokenPrefix: "bapp_",
         orgs: [],
         authorize: {
           endpoint: `${BASE}/oauth/authorize`,

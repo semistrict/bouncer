@@ -4,7 +4,7 @@
 use crate::client::{BouncerClient, read_text};
 use crate::error::BouncerError;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
-use reqwest::{Method, StatusCode};
+use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -294,12 +294,13 @@ impl Management<'_> {
             ));
         }
         let body = body.map(serde_json::to_vec).transpose()?;
-        let token = self.client.app_token().await?;
-        let mut res = self.send(&method, path, body.as_deref(), &token).await?;
-        if res.status() == StatusCode::UNAUTHORIZED {
-            let fresh = self.client.app_token_replacing(Some(&token)).await?;
-            res = self.send(&method, path, body.as_deref(), &fresh).await?;
-        }
+        let res = self
+            .client
+            .send_with_app_token(|token| {
+                let (method, body) = (&method, body.as_deref());
+                async move { self.send(method, path, body, &token).await }
+            })
+            .await?;
         read_text(res, "api_error").await
     }
 

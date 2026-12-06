@@ -42,13 +42,14 @@ function DocsGoPage() {
           the policy fields <C>Name</C>, <C>Waitlist</C>, <C>WaitlistMode</C>, <C>Admins</C>,{" "}
           <C>AllowedDomains</C>, <C>Orgs</C>, <C>DefaultRole</C>, <C>MultipleRoles</C>,{" "}
           <C>Roles</C>, <C>RequestName</C>, <C>RequestUsername</C>, <C>MinAge</C>,{" "}
-          <C>NativeClients</C>.
+          <C>NativeClients</C>, <C>AccessTokenFormat</C>.
         </p>
         <p>
           <strong className="text-foreground">Sign-in:</strong> <C>AuthorizationURL</C>,{" "}
           <C>ExchangeCode</C>, <C>Refresh</C>, <C>RefreshWithOrg</C>, <C>LoginCLI</C>,{" "}
           <C>LoginDevice</C>, <C>StartDeviceLogin</C>, <C>PollDeviceLogin</C>,{" "}
-          <C>VerifyIDToken</C>, <C>VerifyAccessToken</C>, <C>UserInfo</C>, <C>Revoke</C>,{" "}
+          <C>VerifyIDToken</C>, <C>VerifyAccessToken</C> (opaque tokens via <C>Introspect</C>,
+          at+jwt offline), <C>UserInfo</C>, <C>Revoke</C>,{" "}
           <C>LogoutURL</C>, <C>Logout</C>.
         </p>
         <p>
