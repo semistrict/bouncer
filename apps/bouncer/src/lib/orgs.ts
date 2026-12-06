@@ -244,20 +244,42 @@ export async function provisionUserOrgs(
   const autoDomain = eligibleAutoDomain(policy, user.email);
   const domainOrgId = autoDomain ? await ensureDomainOrg(app, autoDomain, user) : null;
 
+  // The app's index only finds candidates: each org's own config decides (an update that reached
+  // the org but not the index, say auto-join turned off, must not let anyone in).
   const matchingOrgs = await getAppStub(app.id).findAutoJoinOrgs(domain, autoDomain !== null);
   await Promise.all(
-    matchingOrgs.map((orgRef) =>
-      getOrgMembershipStub(app.id, orgRef.orgId, user.email).ensureOrgMembership({
+    matchingOrgs.map(async (orgRef) => {
+      const org = await getOrgStub(orgRef.orgId).getConfig();
+      if (!joinsAutomatically(org, app, domain, autoDomain)) return;
+      await getOrgMembershipStub(app.id, orgRef.orgId, user.email).ensureOrgMembership({
         appId: app.id,
         orgId: orgRef.orgId,
         email: user.email,
         userId: user.id,
         status: "active",
         roles: [policy.defaultRole],
-      }),
-    ),
+      });
+    }),
   );
   return { domainOrgId };
+}
+
+/**
+ * Whether `org`, as it stands (not the app's index of it), takes users of `domain` in automatically:
+ * auto-join on, and `domain` in its `domains`, or its own auto domain while that is eligible.
+ */
+function joinsAutomatically(
+  org: OrgRecord | null,
+  app: AppRecord,
+  domain: string,
+  autoDomain: string | null,
+): org is OrgRecord {
+  return Boolean(
+    org &&
+      org.appId === app.id &&
+      org.autoJoinDomains &&
+      (org.domains.includes(domain) || (autoDomain !== null && org.autoDomain === autoDomain)),
+  );
 }
 
 /**
@@ -334,8 +356,7 @@ export async function previewUserOrgs(
   // The orgs approving would join (or create): each candidate's membership is read where it lives,
   // not from the user's pointers, which an interrupted write may have left out.
   const listed = new Set(entries.map((e) => e.id));
-  const joinable = new Set(matchingOrgs.map((ref) => ref.orgId));
-  const candidates = new Set(joinable);
+  const candidates = new Set(matchingOrgs.map((ref) => ref.orgId));
   if (claim) candidates.add(claim.orgId);
   const found = await Promise.all(
     [...candidates]
@@ -379,7 +400,7 @@ export async function previewUserOrgs(
       if (membership.status === "active") {
         entries.push({ id: orgId, name: org.name, roles: [...membership.roles], ownDomain: ownDomainOf(org), kind: "member" });
       }
-    } else if (owedFounder || joinable.has(orgId)) {
+    } else if (owedFounder || (domain && joinsAutomatically(org, app, domain, autoDomain))) {
       entries.push({
         id: orgId,
         name: org.name,

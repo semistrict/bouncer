@@ -423,6 +423,15 @@ describe("auto domain orgs: preview and selection", () => {
     expect(await membership(domainOrgId!, alice.email)).toMatchObject({ roles: ["admin"] });
   });
 
+  it("follows the org's own config, not the app's index, when an update reached only the org", async () => {
+    const configured = await appOrg({ domains: ["langchain.dev"], autoJoinDomains: true });
+    // Auto-join turned off in the org; the app's index of it was never updated.
+    t.ORG_DO.sql(configured.id, "UPDATE org_config SET auto_join_domains = 0");
+    expect(await previewUserOrgs(APP, POLICY, alice)).toEqual([]);
+    await provisionUserOrgs(APP, POLICY, alice);
+    expect(await membership(configured.id, alice.email)).toBeNull();
+  });
+
   it("previews an inactive membership as nothing to join, even when the user's pointer to it is lost", async () => {
     const { domainOrgId } = await provisionUserOrgs(APP, POLICY, alice);
     await provisionUserOrgs(APP, POLICY, bob);
