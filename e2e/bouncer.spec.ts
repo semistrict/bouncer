@@ -2128,10 +2128,11 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       await signInWithMagicLink(outsiderPage, request, `mcp-outsider-${uniq}@example.com`);
       const outsiderDevice = await startPinnedDevice();
       await outsiderPage.goto(outsiderDevice.verification_uri_complete);
-      await outsiderPage.getByTestId("device-approve-button").click();
-      await expect(outsiderPage.getByTestId("device-error")).toHaveText(
+      // The page says so before anything is approved, and offers no Approve button.
+      await expect(outsiderPage.getByTestId("device-org-blocked")).toHaveText(
         "You are not an active member of the organization this device signs in to.",
       );
+      await expect(outsiderPage.getByTestId("device-approve-button")).toHaveCount(0);
       const stillPending = await postToken(request, {
         grant_type: DEVICE_GRANT,
         device_code: outsiderDevice.device_code,
