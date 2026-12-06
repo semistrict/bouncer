@@ -2,7 +2,12 @@ import type { AccessTokenClaims, AppRecord, OAuthClientRecord, UserProfileRecord
 import { accessTokenFormatFor } from "./access-token-core";
 import { issueAccessToken, revokeAccessToken } from "./access-tokens";
 import { meetsMinAge } from "./age";
-import { AppManifestError, loadAppManifest, loadOptionalAppManifest } from "./app-manifest";
+import {
+  AppManifestError,
+  loadAppManifest,
+  loadOptionalAppManifest,
+  manifestOAuthError,
+} from "./app-manifest";
 import { type AppPolicy, DEFAULT_APP_POLICY } from "./app-policy";
 import { issueAppToken } from "./app-token";
 import { isAppTokenShaped } from "./app-token-core";
@@ -11,11 +16,13 @@ import {
   UNBOUND_CLIENTS_ORIGIN,
   appDisplayName,
   evaluateAccess,
+  getAppForClient,
   getAppForOrigin,
   getAppPolicy,
   isCanonicalApp,
+  isPrivateApp,
 } from "./apps";
-import { authenticateOriginClient } from "./client-assertion";
+import { authenticateAppClient } from "./client-assertion";
 import {
   BOUNCER_SIGNING_ALG,
   computePairwiseSub,
@@ -52,6 +59,7 @@ import { grantManifestRequirement, mayIssueIdToken, resolveRequestedOrg } from "
 import { OAuthError } from "./oauth-error";
 import { resolveOrgClaimsForToken } from "./orgs";
 import { resolvePermissionsForRoles } from "./policy";
+import { isPrivateClientId } from "./private-app-core";
 import { isRoutedToken, mintUserToken, userOfToken } from "./routed-token";
 
 export { OAuthError, resolveRequestedOrg };
@@ -76,7 +84,11 @@ function parseOrganizationIdParam(raw: string | null | undefined): string | null
   return orgId;
 }
 
-export type OAuthClientKind = "origin" | "cimd" | "dynamic" | "static";
+/**
+ * `origin`: a public app (its `client_id` is its verified origin); `private`: a private app (its
+ * `client_id` is the URN derived from its origin and key; unverified).
+ */
+export type OAuthClientKind = "origin" | "private" | "cimd" | "dynamic" | "static";
 
 /** A client resolved for an authorization request, bound to the app (and policy) it signs into. */
 export interface ResolvedClient {
@@ -84,8 +96,13 @@ export interface ResolvedClient {
   clientKind: OAuthClientKind;
   /** The origin shown on the consent screen (the client's own origin, or its app's). */
   origin: string;
+  /** Bouncer could not verify that the client runs at `origin` (a private app). */
+  unverified: boolean;
   hostname: string;
+  /** The name to show: a private app's carries "(unverified app at <origin>)". */
   displayName: string;
+  /** The name the client gives itself, unlabelled. */
+  claimedName: string;
   /** The app the user signs into: the resource's app for RFC 8707 flows, else the client's. */
   app: AppRecord;
   policy: AppPolicy;
@@ -129,7 +146,7 @@ export function isLocalhostOrigin(hostname: string): boolean {
 }
 
 /**
- * Parses an origin `client_id`: an exact `https://` origin, or (development only) an exact
+ * Parses a public app's `client_id`: an exact `https://` origin, or (development only) an exact
  * loopback `http://` origin with a port.
  */
 export function parseOriginClientId(clientId: string): { origin: string; hostname: string } | null {
@@ -147,6 +164,25 @@ export function parseOriginClientId(clientId: string): { origin: string; hostnam
   }
 }
 
+/**
+ * Whether `clientId` names an app that authenticates with its own key: a public app (its origin)
+ * or a private app (its URN). Both sign client assertions, and both may have native clients.
+ */
+export function isAppClientId(clientId: string): boolean {
+  return parseOriginClientId(clientId) !== null || isPrivateClientId(clientId);
+}
+
+/** Where the app `clientId` runs: a public app's own origin, or a private app's registered one. */
+async function appClientOrigin(clientId: string): Promise<string> {
+  const originInfo = parseOriginClientId(clientId);
+  if (originInfo) return originInfo.origin;
+  try {
+    return (await loadAppManifest(clientId)).origin;
+  } catch (err) {
+    manifestOAuthError(err, "invalid_client");
+  }
+}
+
 export function isValidRedirectUri(uri: string): boolean {
   try {
     const url = new URL(uri);
@@ -154,6 +190,20 @@ export function isValidRedirectUri(uri: string): boolean {
     if (url.protocol === "https:") return true;
     if (url.protocol === "http:" && isLocalhostOrigin(url.hostname)) return true;
     return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A redirect URI an app client may use: an https or loopback http URI (RFC 8252), or any URI on
+ * the app's own origin, which for a private app may be plain http on its network.
+ */
+function isValidAppRedirectUri(uri: string, appOrigin: string): boolean {
+  if (isValidRedirectUri(uri)) return true;
+  try {
+    const url = new URL(uri);
+    return !url.hash && !url.username && !url.password && url.origin === appOrigin;
   } catch {
     return false;
   }
@@ -231,32 +281,37 @@ function toOAuthClientError(err: unknown): never {
   throw err;
 }
 
-function manifestOAuthError(err: unknown, errorCode: "invalid_client" | "invalid_target"): never {
-  if (err instanceof AppManifestError) {
-    throw new OAuthError(errorCode, err.message, errorCode === "invalid_client" ? 401 : 400);
-  }
-  throw err;
-}
-
 /**
- * The app and policy for an origin whose bouncer.json is required (an origin client or an
- * RFC 8707 resource). The app is provisioned only after the manifest proved usable, so requests
- * naming arbitrary origins never create apps.
+ * The app and policy of the app `clientId` (a public origin or a private URN), whose document is
+ * required. The app is provisioned only after its document proved usable, so requests naming
+ * arbitrary origins never create apps.
  */
-async function loadOriginApp(
-  origin: string,
+async function loadClientApp(
+  clientId: string,
   errorCode: "invalid_client" | "invalid_target",
 ): Promise<{ app: AppRecord; policy: AppPolicy }> {
-  let policy: AppPolicy;
+  let manifest: Awaited<ReturnType<typeof loadAppManifest>>;
   try {
-    policy = (await loadAppManifest(origin)).policy;
+    manifest = await loadAppManifest(clientId);
   } catch (err) {
     manifestOAuthError(err, errorCode);
   }
-  return { app: await getAppForOrigin(origin), policy };
+  return { app: await getAppForClient(manifest), policy: manifest.policy };
 }
 
-/** The client's own origin: an origin client_id, or a CIMD client's URL origin; else null. */
+/**
+ * The app of an RFC 8707 resource origin: always a *public* app, whose bouncer.json Bouncer
+ * fetched from that origin. A private app is never the target of a URL resource, so a URL audience
+ * is only ever minted for the verified tenant of its origin.
+ */
+function loadResourceApp(resourceOrigin: string): Promise<{ app: AppRecord; policy: AppPolicy }> {
+  return loadClientApp(resourceOrigin, "invalid_target");
+}
+
+/**
+ * The client's own *verified* origin: a public app's client_id, or a CIMD client's URL origin;
+ * else null (a private app owns no URL anyone could check).
+ */
 function clientOwnOrigin(clientId: string): string | null {
   const originInfo = parseOriginClientId(clientId);
   if (originInfo) return originInfo.origin;
@@ -300,6 +355,32 @@ function requireGrantApp(appId: string): Promise<AppRecord> {
   });
 }
 
+/** Whether `registered` is a static client of `app` (so its resource-less tokens are for `app`). */
+function isStaticClientOf(registered: OAuthClientRecord | null, app: AppRecord): boolean {
+  return registered?.registrationType === "static" && registered.appId === app.id;
+}
+
+/**
+ * The app a registered client belongs to, with its policy, or null for a dynamic client. It
+ * stands behind every grant the client asks for, so it must still be usable (a disabled private
+ * app's clients stop with it); and a private app owns no URL, so its clients take no `resource`.
+ */
+async function loadRegisteredParent(
+  registered: OAuthClientRecord,
+  resource: string | null,
+): Promise<{ app: AppRecord; policy: AppPolicy } | null> {
+  if (!registered.appId) return null;
+  const app = await requireClientApp(registered.appId);
+  const policy = await requireAppPolicy(app);
+  if (resource && isPrivateApp(app)) {
+    throw new OAuthError(
+      "invalid_target",
+      `Clients of a private app take no resource: their tokens' only audience is ${app.clientId}`,
+    );
+  }
+  return { app, policy };
+}
+
 /** The app a registered (static) client is bound to. */
 function requireClientApp(appId: string): Promise<AppRecord> {
   return requireCanonicalApp(appId, {
@@ -313,21 +394,21 @@ function requireClientApp(appId: string): Promise<AppRecord> {
 }
 
 /**
- * Public native clients (loopback redirects, device login) act for the origin named by their
- * client_id, so that origin's own policy must enable them, at every redemption and refresh,
+ * Public native clients (loopback redirects, device login) act for the app named by their
+ * client_id, so that app's own policy must enable them, at every redemption and refresh,
  * regardless of which resource the token is for.
  */
-async function requireNativeClientsEnabled(clientOrigin: string): Promise<void> {
+async function requireNativeClientsEnabled(clientId: string): Promise<void> {
   let enabled: boolean;
   try {
-    enabled = (await loadAppManifest(clientOrigin)).policy.nativeClients;
+    enabled = (await loadAppManifest(clientId)).policy.nativeClients;
   } catch (err) {
     manifestOAuthError(err, "invalid_client");
   }
   if (!enabled) {
     throw new OAuthError(
       "unauthorized_client",
-      `Native clients are not enabled for ${clientOrigin} (set native_clients: true in its policy)`,
+      `Native clients are not enabled for ${clientId} (set native_clients: true in its policy)`,
     );
   }
 }
@@ -358,38 +439,45 @@ export async function resolveOidcClient(
   const trimmedClientId = clientId.trim();
   const { resource, resourceOrigin } = parseResourceParam(rawResource);
 
-  // 1. Origin client: the app publishes /.well-known/bouncer.json.
-  const originInfo = parseOriginClientId(trimmedClientId);
-  if (originInfo) {
-    if (!redirectUri || !isValidRedirectUri(redirectUri)) {
+  // 1. An app client: a public app (its origin publishes /.well-known/bouncer.json) or a private
+  //    app (its registered document).
+  if (isAppClientId(trimmedClientId)) {
+    const own = await loadClientApp(trimmedClientId, "invalid_client");
+    const origin = own.app.origin;
+    const unverified = isPrivateApp(own.app);
+    if (!redirectUri || !isValidAppRedirectUri(redirectUri, origin)) {
       throw new OAuthError("invalid_request", "Invalid or missing redirect_uri");
     }
-    const own = await loadOriginApp(originInfo.origin, "invalid_client");
-    const publicClient = isNativeRedirect(originInfo.origin, redirectUri);
+    const publicClient = isNativeRedirect(origin, redirectUri);
     if (publicClient) {
       if (!own.policy.nativeClients) {
         throw new OAuthError(
           "invalid_request",
-          `Loopback redirect_uris are not enabled for ${originInfo.origin} (set native_clients: true in its policy)`,
+          `Loopback redirect_uris are not enabled for ${trimmedClientId} (set native_clients: true in its policy)`,
         );
       }
-    } else if (new URL(redirectUri).origin !== originInfo.origin) {
+    } else if (new URL(redirectUri).origin !== origin) {
       throw new OAuthError(
         "invalid_request",
-        "redirect_uri must have the exact same origin as client_id.",
+        unverified
+          ? `redirect_uri must be on the app's registered origin (${origin}).`
+          : "redirect_uri must have the exact same origin as client_id.",
       );
     }
 
+    // A private app owns no URL, so any resource is a public app's, even on its claimed origin.
     const target =
-      resourceOrigin && resourceOrigin !== originInfo.origin
-        ? await loadOriginApp(resourceOrigin, "invalid_target")
+      resourceOrigin && (unverified || resourceOrigin !== origin)
+        ? await loadResourceApp(resourceOrigin)
         : own;
     return {
-      clientId: originInfo.origin,
-      clientKind: "origin",
-      origin: originInfo.origin,
-      hostname: originInfo.hostname,
+      clientId: trimmedClientId,
+      clientKind: unverified ? "private" : "origin",
+      origin,
+      unverified,
+      hostname: new URL(origin).hostname,
       displayName: appDisplayName(own.app, own.policy),
+      claimedName: own.policy.name ?? own.app.name,
       app: target.app,
       policy: target.policy,
       publicClient,
@@ -437,7 +525,7 @@ export async function resolveOidcClient(
     const cimdOrigin = new URL(trimmedClientId).origin;
     let target: { app: AppRecord; policy: AppPolicy };
     if (resourceOrigin) {
-      target = await loadOriginApp(resourceOrigin, "invalid_target");
+      target = await loadResourceApp(resourceOrigin);
     } else {
       let manifest;
       try {
@@ -456,8 +544,10 @@ export async function resolveOidcClient(
       clientId: trimmedClientId,
       clientKind: "cimd",
       origin: cimdOrigin,
+      unverified: false,
       hostname: new URL(trimmedClientId).hostname,
       displayName: cimd.clientName,
+      claimedName: cimd.clientName,
       app: target.app,
       policy: target.policy,
       publicClient: false,
@@ -498,18 +588,20 @@ export async function resolveOidcClient(
       "Requested resource is not permitted for this OAuth client",
     );
   }
+  const parent = await loadRegisteredParent(registered, resource);
 
   let target: { app: AppRecord; policy: AppPolicy };
   if (resourceOrigin) {
-    target = await loadOriginApp(resourceOrigin, "invalid_target");
-  } else if (registered.appId) {
-    const app = await requireClientApp(registered.appId);
-    target = { app, policy: await requireAppPolicy(app) };
+    target = await loadResourceApp(resourceOrigin);
+  } else if (parent) {
+    target = parent;
   } else {
     // Dynamic client without an RFC 8707 resource: a neutral, open placeholder app.
     const app = await getAppForOrigin(UNBOUND_CLIENTS_ORIGIN);
     target = { app, policy: DEFAULT_APP_POLICY };
   }
+  // A static client of a private app speaks for that unverified app, and is named as its client.
+  const unverified = parent !== null && isPrivateApp(parent.app);
 
   const parsedRedir = new URL(redirectUri);
   const displayHost =
@@ -520,9 +612,14 @@ export async function resolveOidcClient(
   return {
     clientId: registered.clientId,
     clientKind: registered.registrationType === "static" ? "static" : "dynamic",
-    origin: target.app.origin,
+    origin: unverified && parent ? parent.app.origin : target.app.origin,
+    unverified,
     hostname: displayHost,
-    displayName: registered.clientName,
+    displayName:
+      unverified && parent
+        ? `${registered.clientName} (client of ${appDisplayName(parent.app, parent.policy)})`
+        : registered.clientName,
+    claimedName: registered.clientName,
     app: target.app,
     policy: target.policy,
     publicClient: false,
@@ -633,6 +730,11 @@ async function mintTokens(params: {
   /** Issued to a public native client of an origin app (`client_auth: "none"`). */
   publicClient: boolean;
   /**
+   * The client is a static client of the grant's app: without a resource, its access tokens are
+   * for that app (its `client_id`), which can then introspect them.
+   */
+  staticClientOfApp?: boolean;
+  /**
    * The user agreed, when this grant was authorized, to share their name with the app. Names are
    * disclosed only with that consent and only while the policy still requests them.
    */
@@ -674,7 +776,6 @@ async function mintTokens(params: {
   }
 
   const normalizedResource = params.resource ? normalizeResourceUri(params.resource) : null;
-  const resourceOrigin = normalizedResource ? new URL(normalizedResource).origin : null;
 
   let username: string | null = null;
   if (policy.requestUsername || normalizedResource) {
@@ -701,14 +802,11 @@ async function mintTokens(params: {
   // admins of an org a user created (whose `role` is the org role).
   const appRole: AppRole = isWaitlisted ? "member" : access.role;
 
-  // Pairwise subject: scoped to the RFC 8707 resource origin when present (so MCP tokens and
-  // web logins for the same resource server share the same `usr_...` sub), else the app origin.
+  // Pairwise subject, scoped to the app the grant is bound to (its `client_id`). With an RFC 8707
+  // resource that app is the resource's, so MCP tokens and web logins for the same resource
+  // server share the same `usr_...` sub.
   const signingKey = await getSigningKey();
-  const sub = await computePairwiseSub(
-    signingKey.pairwiseSecret,
-    resourceOrigin ?? app.origin,
-    user.id,
-  );
+  const sub = await computePairwiseSub(signingKey.pairwiseSecret, app.clientId, user.id);
 
   let role: string;
   let roles: string[];
@@ -781,7 +879,7 @@ async function mintTokens(params: {
   const accessClaims: AccessTokenClaims = {
     iss: issuer,
     sub,
-    aud: normalizedResource ?? params.clientId,
+    aud: normalizedResource ?? (params.staticClientOfApp ? app.clientId : params.clientId),
     client_id: params.clientId,
     ...(params.publicClient ? { client_auth: "none" as const } : {}),
     scope: params.scope,
@@ -862,9 +960,9 @@ async function mintTokens(params: {
 
 /**
  * Authenticates the client presenting a grant issued to `grantClientId`:
- * registered clients by secret, origin apps by client assertion (unless the grant went to a
- * public native client that sent none), CIMD clients by re-validating their metadata document.
- * Returns whether the origin app proved itself with a client assertion.
+ * registered clients by secret, apps (public or private) by client assertion (unless the grant went
+ * to a public native client that sent none), CIMD clients by re-validating their metadata document.
+ * Returns whether the app proved itself with a client assertion.
  */
 async function authenticateGrantClient(params: {
   request: Request;
@@ -885,20 +983,19 @@ async function authenticateGrantClient(params: {
     }
     return { assertedOrigin: false };
   }
-  const originInfo = parseOriginClientId(params.grantClientId);
-  if (originInfo) {
+  if (isAppClientId(params.grantClientId)) {
     if (params.publicClient && params.clientAuth.authMethod === "none") {
       return { assertedOrigin: false };
     }
     if (params.clientAuth.authMethod !== "private_key_jwt" && params.clientAuth.authMethod !== "none") {
       throw new OAuthError(
         "invalid_client",
-        "Origin clients authenticate with private_key_jwt, not a client secret",
+        "Apps authenticate with private_key_jwt, not a client secret",
         401,
       );
     }
-    await authenticateOriginClient({
-      origin: originInfo.origin,
+    await authenticateAppClient({
+      clientId: params.grantClientId,
       clientAssertion: params.clientAuth.clientAssertion,
       issuer: getIssuer(params.request),
     });
@@ -919,10 +1016,15 @@ async function authenticateGrantClient(params: {
   throw new OAuthError("invalid_client", "Unknown client", 401);
 }
 
+/**
+ * The resource a token request may mint: the one granted, or (for a grant without one) a resource
+ * on the grant's own app, which must then be a public app whose verified origin it is. A private
+ * app owns no URL, so its grants never gain a URL audience after authorization.
+ */
 function resolveRequestedResource(params: {
   requested: string | null | undefined;
   granted: string | null;
-  appOrigin: string;
+  app: AppRecord;
 }): string | null {
   if (!params.requested || !params.requested.trim()) return params.granted;
   const normalized = normalizeResourceUri(params.requested);
@@ -938,7 +1040,7 @@ function resolveRequestedResource(params: {
     }
     return normalized;
   }
-  if (new URL(normalized).origin !== params.appOrigin) {
+  if (isPrivateApp(params.app) || new URL(normalized).origin !== params.app.clientId) {
     throw new OAuthError(
       "invalid_target",
       "resource parameter must be requested during authorization",
@@ -977,11 +1079,10 @@ export async function exchangeAuthorizationCode(params: {
     throw new OAuthError("invalid_grant", "redirect_uri does not match authorization code");
   }
 
-  const originInfo = parseOriginClientId(codeRow.clientId);
-  const nativeRedirect = Boolean(
-    originInfo && isNativeRedirect(originInfo.origin, codeRow.redirectUri),
-  );
-  const registered = originInfo ? null : await getRegistryStub().getOAuthClient(codeRow.clientId);
+  const appClient = isAppClientId(codeRow.clientId);
+  const nativeRedirect =
+    appClient && isNativeRedirect(await appClientOrigin(codeRow.clientId), codeRow.redirectUri);
+  const registered = appClient ? null : await getRegistryStub().getOAuthClient(codeRow.clientId);
   const { assertedOrigin } = await authenticateGrantClient({
     request: params.request,
     grantClientId: codeRow.clientId,
@@ -992,8 +1093,8 @@ export async function exchangeAuthorizationCode(params: {
   // Public means "the exchange did not authenticate the client": a web app that signed its
   // exchange stays confidential even with a loopback redirect.
   const publicClient = nativeRedirect && !assertedOrigin;
-  if (publicClient && originInfo) {
-    await requireNativeClientsEnabled(originInfo.origin);
+  if (publicClient) {
+    await requireNativeClientsEnabled(codeRow.clientId);
   }
 
   if (!params.codeVerifier) {
@@ -1007,12 +1108,12 @@ export async function exchangeAuthorizationCode(params: {
   const resource = resolveRequestedResource({
     requested: params.resource,
     granted: codeRow.resource ?? null,
-    appOrigin: app.origin,
+    app,
   });
   // Resolve the policy the same way authorization did, before using up the code.
   const policy = await requireAppPolicy(
     app,
-    grantManifestRequirement(codeRow.clientId, app.origin, resource),
+    grantManifestRequirement(codeRow.clientId, app.clientId, resource),
   );
 
   if (!(await userStub.consumeAuthCode(codeHash))) {
@@ -1032,6 +1133,7 @@ export async function exchangeAuthorizationCode(params: {
     orgId: codeRow.orgId,
     resource,
     grantType: "authorization_code",
+    staticClientOfApp: isStaticClientOf(registered, app),
     allowRefreshToken: registered ? registered.grantTypes.includes("refresh_token") : true,
     issueRefreshForResource: registered
       ? registered.grantTypes.includes("refresh_token")
@@ -1067,12 +1169,12 @@ export async function exchangeRefreshToken(params: {
   if (!record) {
     throw new OAuthError("invalid_grant", "Refresh token is invalid or expired");
   }
-  const recordOrigin = parseOriginClientId(record.clientId);
+  const appClient = isAppClientId(record.clientId);
   // Issued before apps published bouncer.json: nothing records whether an origin app's token
   // went to its web backend or to a native client. Only a refresh proving the app (a client
   // assertion) may continue it; a native client, which cannot hold the key, signs in again.
   const legacy = record.authTime === null;
-  if (legacy && recordOrigin && params.clientAuth.authMethod !== "private_key_jwt") {
+  if (legacy && appClient && params.clientAuth.authMethod !== "private_key_jwt") {
     throw new OAuthError(
       "invalid_grant",
       "This sign-in predates the app's /.well-known/bouncer.json — sign in again",
@@ -1081,7 +1183,7 @@ export async function exchangeRefreshToken(params: {
   // A legacy token's original authentication time is unknown: report 0 so any max_age check
   // demands a fresh sign-in instead of treating the session as recent.
   const authTime = record.authTime ?? 0;
-  const registered = recordOrigin ? null : await getRegistryStub().getOAuthClient(record.clientId);
+  const registered = appClient ? null : await getRegistryStub().getOAuthClient(record.clientId);
   if (registered && !registered.grantTypes.includes("refresh_token")) {
     throw new OAuthError("unauthorized_client", "Client is not authorized for refresh_token grant");
   }
@@ -1093,8 +1195,8 @@ export async function exchangeRefreshToken(params: {
     registered,
   });
 
-  if (record.publicClient && recordOrigin) {
-    await requireNativeClientsEnabled(recordOrigin.origin);
+  if (record.publicClient && appClient) {
+    await requireNativeClientsEnabled(record.clientId);
   }
   // Org-bound clients stay in their org, whatever the refresh asks for.
   const requestedOrgId = resolveRequestedOrg(requestedOrg, registered?.orgId);
@@ -1106,11 +1208,11 @@ export async function exchangeRefreshToken(params: {
   const resource = resolveRequestedResource({
     requested: params.resource,
     granted: record.resource ?? null,
-    appOrigin: app.origin,
+    app,
   });
   const policy = await requireAppPolicy(
     app,
-    grantManifestRequirement(record.clientId, app.origin, resource),
+    grantManifestRequirement(record.clientId, app.clientId, resource),
   );
   // A failed org switch must not consume the token: otherwise the client's next refresh, past
   // the rotation overlap, would look like reuse and revoke the whole session.
@@ -1141,6 +1243,7 @@ export async function exchangeRefreshToken(params: {
     orgId: requestedOrgId ?? record.orgId,
     resource,
     grantType: "refresh_token",
+    staticClientOfApp: isStaticClientOf(registered, app),
     allowRefreshToken: true,
     issueRefreshForResource: registered
       ? registered.grantTypes.includes("refresh_token")
@@ -1167,9 +1270,9 @@ function slugifyAgentHandle(name: string): string {
 }
 
 /**
- * `client_credentials`: an origin app authenticating with its client assertion gets an app
- * token for the management API; a static agent client authenticating with its secret gets an
- * agent access token (opaque, or `at+jwt` when the app's policy asks for JWTs).
+ * `client_credentials`: an app (public or private) authenticating with its client assertion gets
+ * an app token for the management API; a static agent client authenticating with its secret gets
+ * an agent access token (opaque, or `at+jwt` when the app's policy asks for JWTs).
  */
 export async function exchangeClientCredentials(params: {
   request: Request;
@@ -1181,16 +1284,15 @@ export async function exchangeClientCredentials(params: {
     throw new OAuthError("invalid_client", "Missing client_id for client_credentials grant", 401);
   }
 
-  const originInfo = parseOriginClientId(params.clientAuth.clientId);
-  if (originInfo) {
+  if (isAppClientId(params.clientAuth.clientId)) {
     if (params.resource && params.resource.trim()) {
       throw new OAuthError(
         "invalid_target",
         "App tokens are for Bouncer's management API and take no resource parameter",
       );
     }
-    const authenticated = await authenticateOriginClient({
-      origin: originInfo.origin,
+    const authenticated = await authenticateAppClient({
+      clientId: params.clientAuth.clientId,
       clientAssertion: params.clientAuth.clientAssertion,
       issuer: getIssuer(params.request),
     });
@@ -1224,7 +1326,16 @@ export async function exchangeClientCredentials(params: {
   const [signingKey, policy] = await Promise.all([getSigningKey(), requireAppPolicy(app)]);
 
   let audience: string;
-  if (params.resource && params.resource.trim()) {
+  if (isPrivateApp(app)) {
+    // A private app owns no URL: its agents' only audience is the app itself.
+    if (params.resource?.trim() || client.allowedResources.length > 0) {
+      throw new OAuthError(
+        "invalid_target",
+        `Agents of a private app have one audience, its client_id (${app.clientId}), and take no resource`,
+      );
+    }
+    audience = app.clientId;
+  } else if (params.resource && params.resource.trim()) {
     const normalized = normalizeResourceUri(params.resource);
     if (!normalized) {
       throw new OAuthError("invalid_target", "Invalid RFC 8707 resource URI");
@@ -1241,7 +1352,7 @@ export async function exchangeClientCredentials(params: {
   }
   // An app's agents only ever get tokens for the app's own origin: it cannot speak for another
   // service's permissions (allowed_resources registered earlier may predate this rule).
-  if (new URL(audience).origin !== app.origin) {
+  if (!isPrivateApp(app) && new URL(audience).origin !== app.clientId) {
     throw new OAuthError(
       "invalid_target",
       `Agent tokens are only issued for resources on ${app.origin}`,
@@ -1413,35 +1524,36 @@ export async function startDeviceAuthorization(params: {
   let app: AppRecord;
   let clientId: string;
   let orgId: string | null;
-  const originInfo = parseOriginClientId(params.clientId);
-  if (originInfo) {
-    // Device login is a public native client of the origin app; the app must opt in.
-    const own = await loadOriginApp(originInfo.origin, "invalid_client");
+  const requestedClientId = params.clientId.trim();
+  if (isAppClientId(requestedClientId)) {
+    // Device login is a public native client of the app; the app must opt in.
+    const own = await loadClientApp(requestedClientId, "invalid_client");
     if (!own.policy.nativeClients) {
       throw new OAuthError(
         "unauthorized_client",
-        `Device login is not enabled for ${originInfo.origin} (set native_clients: true in its policy)`,
+        `Device login is not enabled for ${requestedClientId} (set native_clients: true in its policy)`,
       );
     }
-    clientId = originInfo.origin;
+    clientId = requestedClientId;
     orgId = requestedOrgId;
+    // A private app owns no URL, so any resource is a public app's, even on its claimed origin.
     app =
-      resourceOrigin && resourceOrigin !== originInfo.origin
-        ? (await loadOriginApp(resourceOrigin, "invalid_target")).app
+      resourceOrigin && (isPrivateApp(own.app) || resourceOrigin !== own.app.origin)
+        ? (await loadResourceApp(resourceOrigin)).app
         : own.app;
   } else {
-    const registered = await requireDeviceClient(params.clientId.trim());
+    const registered = await requireDeviceClient(requestedClientId);
     if (resource && !resourceMatchesAllowed(resource, registered.allowedResources)) {
       throw new OAuthError("invalid_target", "Requested resource is not permitted for this client");
     }
     clientId = registered.clientId;
     // An org-bound client signs users in to its organization only.
     orgId = resolveRequestedOrg(requestedOrgId, registered.orgId);
+    const parent = await loadRegisteredParent(registered, resource);
     if (resourceOrigin) {
-      app = (await loadOriginApp(resourceOrigin, "invalid_target")).app;
-    } else if (registered.appId) {
-      app = await requireClientApp(registered.appId);
-      await requireAppPolicy(app);
+      app = (await loadResourceApp(resourceOrigin)).app;
+    } else if (parent) {
+      app = parent.app;
     } else {
       throw new OAuthError("invalid_client", "This client is not associated with an app");
     }
@@ -1515,10 +1627,17 @@ export async function exchangeDeviceCode(params: {
 
   // The client's registration as it stands now: it may have been revoked, lost the device
   // grant, or been bound to an organization since the code was issued.
-  const deviceOrigin = parseOriginClientId(row.clientId);
-  const orgId = deviceOrigin
-    ? row.orgId
-    : resolveRequestedOrg(row.orgId, (await requireDeviceClient(row.clientId)).orgId);
+  const appClient = isAppClientId(row.clientId);
+  const registered = appClient ? null : await requireDeviceClient(row.clientId);
+  const orgId = registered ? resolveRequestedOrg(row.orgId, registered.orgId) : row.orgId;
+
+  // Everything that can fail and be fixed (an app that must register again, a policy that must
+  // load) is checked before the approval is used up, so a retry can still redeem it.
+  if (appClient) {
+    await requireNativeClientsEnabled(row.clientId);
+  }
+  const app = await requireGrantApp(row.appId);
+  const policy = await requireAppPolicy(app);
 
   const consumed = await registry.updateDeviceCodeStatus({
     deviceCodeHash: hash,
@@ -1529,13 +1648,7 @@ export async function exchangeDeviceCode(params: {
     throw new OAuthError("invalid_grant", "Device code has already been used");
   }
 
-  if (deviceOrigin) {
-    await requireNativeClientsEnabled(deviceOrigin.origin);
-  }
-  const [user, app] = await Promise.all([
-    getUserStub(row.userId).getProfile(),
-    requireGrantApp(row.appId),
-  ]);
+  const user = await getUserStub(row.userId).getProfile();
   if (!user) {
     throw new OAuthError("invalid_grant", "Account no longer exists");
   }
@@ -1545,11 +1658,12 @@ export async function exchangeDeviceCode(params: {
     request: params.request,
     clientId: row.clientId,
     app,
-    policy: await requireAppPolicy(app),
+    policy,
     orgId,
     resource: row.resource ?? null,
     grantType: "device_code",
-    publicClient: deviceOrigin !== null,
+    publicClient: appClient,
+    staticClientOfApp: isStaticClientOf(registered, app),
     shareName: row.shareName,
     user,
     scope: row.scope,
@@ -1596,7 +1710,7 @@ export async function resolveUserInfoFromAccessToken(
     // Resolved as redemption resolved it, from the grant's client and resource.
     policy = await getAppPolicy(
       app,
-      grantManifestRequirement(row.clientId, app.origin, row.resource ?? null),
+      grantManifestRequirement(row.clientId, app.clientId, row.resource ?? null),
     );
   } catch (err) {
     if (err instanceof AppManifestError) return null;
@@ -1625,8 +1739,8 @@ export async function resolveUserInfoFromAccessToken(
     extraClaims.min_age_verified = policy.minAge;
   }
 
-  const subjectScope = row.resource ? new URL(row.resource).origin : app.origin;
-  const sub = await computePairwiseSub(signingKey.pairwiseSecret, subjectScope, row.userId);
+  // Scoped to the grant's app, as at mint time (`mintTokens`).
+  const sub = await computePairwiseSub(signingKey.pairwiseSecret, app.clientId, row.userId);
 
   if (access.passthroughWaitlisted) {
     return {

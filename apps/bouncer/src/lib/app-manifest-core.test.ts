@@ -56,6 +56,7 @@ describe("app manifest (/.well-known/bouncer.json)", () => {
     expect(result).toEqual({
       ok: true,
       doc: {
+        clientId: ORIGIN,
         origin: ORIGIN,
         keys: [{ kid: "pq_1", alg: "ML-DSA-65", public_key: publicKey }],
         sealedPolicy: null,

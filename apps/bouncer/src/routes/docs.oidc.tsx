@@ -18,6 +18,7 @@ import {
   WELL_KNOWN_EXAMPLE,
   clientAssertionSpec,
   nativeClientRequests,
+  privateAppRegistrationSpec,
   sealSteps,
   tokenRequests,
 } from "@/lib/docs-snippets";
@@ -137,7 +138,7 @@ function DocsOidcPage() {
 
       <CodeCard
         title="4. Seal the policy to Bouncer"
-        description="Binding the origin into both the key and the AAD means a sealed policy copied to another origin does not decrypt."
+        description="Binding the client_id into both the key and the AAD means a sealed policy copied to another app (another origin, or a private app on the same origin) does not decrypt."
         code={sealSteps(base)}
       />
 
@@ -149,6 +150,12 @@ function DocsOidcPage() {
 
       <CodeCard title="6. Sign users in and get tokens" code={tokenRequests(base)} />
       <OptionList title="Client authentication per grant" rows={GRANTS} />
+
+      <CodeCard
+        title="6b. Private apps (origins Bouncer cannot reach)"
+        description="An app on localhost, a LAN or VPC address or a tailnet name pushes its document instead of publishing it. Its client_id is derived from its origin and key, so two apps on http://localhost:8787 with different keys are different apps; users see it as unverified. Every step above applies with that client_id."
+        code={privateAppRegistrationSpec(base)}
+      />
 
       <CodeCard
         title="7. Native clients"
@@ -173,18 +180,19 @@ function DocsOidcPage() {
             an empty context.
           </li>
           <li>
-            <C>{`iss === "${base}"`}</C>, <C>aud</C> is your origin, <C>exp</C> is in the future
-            (allow 60 s of skew).
+            <C>{`iss === "${base}"`}</C>, <C>aud</C> is your <C>client_id</C> (your origin, or a
+            private app&apos;s URN), <C>exp</C> is in the future (allow 60 s of skew).
           </li>
           <li>
-            Read <C>sub</C> (pairwise per origin), <C>role</C>, <C>roles</C>, <C>permissions</C>,{" "}
+            Read <C>sub</C> (pairwise per app), <C>role</C>, <C>roles</C>, <C>permissions</C>,{" "}
             <C>waitlisted</C>, <C>org_id</C> / <C>org_name</C>, <C>client_auth</C> (
             <C>{`"none"`}</C> for native clients) and the profile claims your policy requested.
           </li>
         </ol>
         <p>
-          There is nothing else to check: Bouncer reads your policy only from your own origin, so
-          another site cannot start logins under a policy of its own.
+          There is nothing else to check: Bouncer reads your policy only from your app itself (its
+          origin, or its own signed registration), so another site cannot start logins under a
+          policy of its own.
         </p>
       </ProseCard>
 

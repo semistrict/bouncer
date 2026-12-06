@@ -20,6 +20,10 @@ ML-DSA-65 public key and its policy (waitlist, admins, roles, ...) sealed so onl
 it, and signs a short-lived client assertion on every token request. The full contract is
 [`docs/app-protocol.md`](../../docs/app-protocol.md).
 
+An app on an origin Bouncer cannot reach (`http://localhost:8787`, a LAN or VPC address, a tailnet
+name) is a **private app**: see [Private apps](#private-apps-localhost-lan-vpc-tailnet). It works
+with the same config.
+
 Generate the origin key once and keep the seed as a secret:
 
 ```ts
@@ -149,6 +153,36 @@ const { url: logoutUrl } = await bouncer.logout({ refreshToken: next.refreshToke
 `getWellKnownBouncerJson()` returns the `bouncer.json` document if you serve it yourself. The
 policy is sealed to the ML-KEM-768 key in Bouncer's JWKS and re-sealed when that key changes.
 
+## Private apps (localhost, LAN, VPC, tailnet)
+
+Nothing changes in the code: point `origin` at where the app runs.
+
+```ts
+const bouncer = new BouncerClient({
+  origin: "http://localhost:8787", // or "https://box.tail1234.ts.net" with privateApp: true
+  originKey: { seed: env.BOUNCER_ORIGIN_SEED },
+  name: "Flamingo",
+});
+```
+
+- Any origin other than `https` on port 443 is private by default (`privateApp`). Set
+  `privateApp: true` for an internal `https` name on 443 that Bouncer cannot reach (tailnet,
+  split DNS, `.internal`).
+- Its `client_id` is `urn:bouncer:private:…`, derived from the origin and the key
+  (`await bouncer.getClientId()`). The same seed on another origin is another app; another seed on
+  the same origin is another app too. The key is the identity: it cannot rotate.
+- The SDK registers the app's document with Bouncer (`POST /oauth/private-app`) before the first
+  sign-in, token request, device login or `/.well-known/bouncer.json` it serves, once per isolate.
+  Nothing is exposed publicly and nothing is tunnelled.
+- Users see it as an **unverified app** at its origin.
+- Plain `http` off loopback (`http://10.0.0.5:8080`) needs `insecureHttp: true`: sessions would
+  cross the network unencrypted. Prefer `https` (a tailnet certificate works).
+- Its tokens' only audience is its `client_id`: `verifyAccessToken`, `introspectToken` and
+  `verifyBearerRequest` take no resource URL, and it cannot serve RFC 9728 metadata (third-party
+  MCP clients cannot target a private app).
+- A native client (CLI) uses the same `origin` without `originKey`; it learns the `client_id` from
+  the app's own `/.well-known/bouncer.json`, or from `clientId` if you set it.
+
 ## Management API
 
 The web app manages organizations, members, roles, invitations, and static clients with an app
@@ -165,7 +199,8 @@ const token = await bouncer.getAppToken(); // bapp_..., if you need it directly
 ## Native clients (CLIs, desktop apps, device login)
 
 A binary cannot hold the app's key, so it is a public client of its parent app: same `origin`, no
-`originKey`. The web app must allow it with `nativeClients: true`. Native clients use a loopback
+`originKey` (for a private app it reads the `client_id` from the app). The web app must allow it
+with `nativeClients: true`. Native clients use a loopback
 redirect (`http://127.0.0.1:<port>/...`) or the device flow, with PKCE and no client assertion.
 
 ```ts
@@ -214,8 +249,18 @@ A resource server without the origin key needs `accessTokenFormat: "jwt"` and ve
 
 ## Lower-level helpers
 
-- `sealPolicy({ origin, policy, key })` seals a policy plaintext to a Bouncer JWKS encryption key (`findPolicyEncryptionKey(jwks)`).
-- `signClientAssertion({ origin, issuer, originKey })` signs one RFC 7523 client assertion (send it with `client_assertion_type = CLIENT_ASSERTION_TYPE`).
+- `sealPolicy({ clientId, policy, key })` seals a policy plaintext for an app (its origin, or a private app's `urn:bouncer:private:…`) to a Bouncer JWKS encryption key (`findPolicyEncryptionKey(jwks)`).
+- `signClientAssertion({ clientId, issuer, originKey })` signs one RFC 7523 client assertion (send it with `client_assertion_type = CLIENT_ASSERTION_TYPE`).
+- `derivePrivateClientId(origin, publicKey)` and `isPrivateClientId(id)` compute and recognize a private app's `client_id`.
+
+## Changes in 0.7.0
+
+- Private apps (above). An `http://localhost` / `http://127.0.0.1` origin is now a private app by
+  default; set `privateApp: false` to keep using it as a public app against a Bouncer in
+  development mode.
+- `createLogoutUrl()` is async (a private app's `client_id` may need deriving).
+- `sealPolicy` and `signClientAssertion` take `clientId` instead of `origin`.
+- New: `getClientId()`, `ensureRegistered()`, config `privateApp`, `insecureHttp`, `clientId`.
 
 ## Other OIDC providers
 

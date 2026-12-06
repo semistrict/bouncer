@@ -16,6 +16,7 @@ import { useEffect, useState } from "react";
 import { z } from "zod";
 import { BouncerLogo } from "@/components/BouncerLogo";
 import { HostUrlDisplay } from "@/components/HostUrlDisplay";
+import { UnverifiedAppNotice, UnverifiedBadge } from "@/components/UnverifiedAppNotice";
 import { MagicLoginCard } from "@/components/MagicLoginCard";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { Alert } from "@/components/ui/alert";
@@ -216,12 +217,13 @@ function DevicePage() {
             </CardContent>
           </Card>
         ) : ctx && ctx.valid ? (() => {
-          const deviceHost = parseHostDisplay(ctx.origin);
+          const deviceHost = parseHostDisplay(ctx.requester.origin ?? "");
           return (
           <Card className="brutal-card-accent" data-testid="device-approve-card">
             <CardHeader className="space-y-3">
               <div className="flex flex-wrap items-center gap-1.5">
                 <Badge variant="secondary">CLI</Badge>
+                <UnverifiedBadge party={ctx.requester} testId="device-requester-unverified" />
                 {ctx.accessMode === "waitlist" && <Badge variant="warning">Waitlist</Badge>}
                 {ctx.requestName && (
                   <Badge variant="outline" className="gap-1">
@@ -249,16 +251,29 @@ function DevicePage() {
                 )}
               </div>
               <div className="space-y-1.5 min-w-0">
-                <CardTitle className="leading-snug break-words">
-                  Authorize <span className="break-all">{ctx.appName}</span>
+                <CardTitle className="leading-snug break-words" data-testid="device-requester">
+                  Authorize <span className="break-all">{ctx.requester.name}</span>
+                  {!ctx.sameParty && (
+                    <>
+                      {" "}for <span className="break-all" data-testid="device-target">{ctx.target.name}</span>
+                    </>
+                  )}
                 </CardTitle>
                 <div className="rounded-md border border-border/70 bg-muted/60 px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2">
-                  <HostUrlDisplay url={ctx.origin} />
+                  {ctx.requester.origin ? (
+                    <HostUrlDisplay url={ctx.requester.origin} />
+                  ) : (
+                    <span />
+                  )}
                   <span className="font-mono text-[11px] text-muted-foreground shrink-0">
                     Code {ctx.userCode}
                   </span>
                 </div>
               </div>
+              <UnverifiedAppNotice party={ctx.requester} testId="device-requester-notice" />
+              {!ctx.sameParty && (
+                <UnverifiedAppNotice party={ctx.target} testId="device-target-notice" />
+              )}
               <Alert variant="info" className="text-xs">
                 <EyeOff className="size-4 shrink-0 mt-0.5 text-muted-foreground" />
                 <span>
@@ -451,7 +466,6 @@ function DevicePage() {
               ) : (
                 <MagicLoginCard
                   returnTo={`/device?code=${encodeURIComponent(ctx.userCode)}`}
-                  appName={ctx.appName}
                   allowRememberMe={ctx.allowRememberMe}
                   onAuthenticated={async () => {
                     await queryClient.invalidateQueries({ queryKey: ["me"] });

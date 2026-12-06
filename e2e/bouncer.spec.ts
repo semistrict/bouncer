@@ -26,7 +26,12 @@ import {
   waitForEmail,
 } from "./support/bouncer";
 import { expect, test } from "./support/fixtures";
-import { type TestApp, authorizeInBrowser, signInToApp } from "./support/test-app";
+import {
+  PRIVATE_TEST_HOST,
+  type TestApp,
+  authorizeInBrowser,
+  signInToApp,
+} from "./support/test-app";
 
 const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
 
@@ -45,7 +50,7 @@ async function appAssertion(app: TestApp): Promise<Record<string, string>> {
     client_id: app.origin,
     client_assertion_type: CLIENT_ASSERTION_TYPE,
     client_assertion: await signClientAssertion({
-      origin: app.origin,
+      clientId: app.origin,
       issuer: BASE,
       originKey: app.client.toConfig().originKey!,
     }),
@@ -407,7 +412,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
 
     const app = await local.app({ name: "CLI Demo", nativeClients: true, offlineAccess: true });
     // The CLI is the app's public client: same origin, no origin key.
-    const cli = new BouncerClient({ issuer: BASE, origin: app.origin, offlineAccess: true });
+    const cli = new BouncerClient({ issuer: BASE, privateApp: false, origin: app.origin, offlineAccess: true });
 
     // 7a. Loopback redirect to an ephemeral port on another origin than the app
     const listener = await local.loopback();
@@ -1090,7 +1095,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
 
     // 2) An assertion signed with another key under the published kid
     const forged = await signClientAssertion({
-      origin: app.origin,
+      clientId: app.origin,
       issuer: BASE,
       originKey: { seed: (await generateOriginKeyPair()).seed, kid: await app.kid() },
     });
@@ -1110,7 +1115,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       status: 401,
       body: {
         error: "invalid_client",
-        error_description: "Origin clients authenticate with private_key_jwt, not a client secret",
+        error_description: "Apps authenticate with private_key_jwt, not a client secret",
       },
     });
 
@@ -1168,7 +1173,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
 
     // 8) An origin that serves no bouncer.json is not a client
     const dead = await local.deadOrigin();
-    const ghost = new BouncerClient({ issuer: BASE, origin: dead, redirectUri: `${dead}/callback` });
+    const ghost = new BouncerClient({ issuer: BASE, privateApp: false, origin: dead, redirectUri: `${dead}/callback` });
     await page.goto((await ghost.createAuthorizationUrl()).url);
     await expect(page.getByTestId("authorize-invalid")).toContainText("invalid_client");
     await expect(page.getByTestId("authorize-invalid")).toContainText(
@@ -2334,7 +2339,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     const listener = await local.loopback();
 
     async function expectNativeRefused(app: TestApp) {
-      const cli = new BouncerClient({ issuer: BASE, origin: app.origin, offlineAccess: true });
+      const cli = new BouncerClient({ issuer: BASE, privateApp: false, origin: app.origin, offlineAccess: true });
       const loopReq = await cli.createAuthorizationUrl({ redirectUri: `${listener.origin}/callback` });
       await page.goto(loopReq.url);
       await expect(page.getByTestId("authorize-invalid")).toContainText(
@@ -2355,7 +2360,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     // 2) On: a device login yields a public refresh token; the web app holds a confidential one
     const policy = { name: "Native Toggle", offlineAccess: true };
     const toggled = await local.app({ ...policy, nativeClients: true });
-    const cli = new BouncerClient({ issuer: BASE, origin: toggled.origin, offlineAccess: true });
+    const cli = new BouncerClient({ issuer: BASE, privateApp: false, origin: toggled.origin, offlineAccess: true });
     const device = await cli.startDeviceLogin();
     const pollPromise = cli.pollDeviceLogin({ deviceCode: device.device_code, intervalSec: 1 });
     await page.goto(device.verification_uri_complete);
@@ -2680,7 +2685,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       sub: `agt_${jwtAgent.client_id}`,
       jti: jwtToken.claims?.jti,
     });
-    const resourceServerWithoutKey = new BouncerClient({ issuer: BASE, origin: jwtApp.origin });
+    const resourceServerWithoutKey = new BouncerClient({ issuer: BASE, privateApp: false, origin: jwtApp.origin });
     expect(
       (await resourceServerWithoutKey.verifyAccessToken(jwtToken.accessToken, { resource: `${jwtApp.origin}/mcp` })).sub,
     ).toBe(`agt_${jwtAgent.client_id}`);
@@ -2788,5 +2793,146 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
         await expect(card.getByTestId(`waitlist-bypass-row-${entry}`)).toHaveCount(0);
       }
     }
+  });
+
+  test("23. Private apps: an origin Bouncer cannot reach registers its document, signs users in as an unverified app, serves its keyless CLI, keeps tenants apart by key, and runs on a non-loopback http origin", async ({
+    page,
+    request,
+    local,
+  }) => {
+    const email = `private-${Date.now()}@example.com`;
+    await signInWithMagicLink(page, request, email);
+
+    // 23a. A private app on loopback: the SDK registers its document; Bouncer never fetches it.
+    const app = await local.app({ privateApp: true, name: "Flamingo", nativeClients: true, offlineAccess: true });
+    const clientId = await app.client.getClientId();
+    expect(clientId).toMatch(/^urn:bouncer:private:[A-Za-z0-9_-]{43}$/);
+    const auth = await signInToApp(page, app, {
+      beforeContinue: async (p) => {
+        await expect(p.getByTestId("unverified-badge")).toBeVisible();
+        await expect(p.getByTestId("unverified-notice")).toContainText("“Flamingo”");
+        await expect(p.getByTestId("unverified-notice")).toContainText(app.origin);
+        await expect(p.getByTestId("unverified-notice")).toContainText("on this device");
+        // The title is where it runs, never the name it claims.
+        await expect(p.getByTestId("authorize-hostname")).toContainText(new URL(app.origin).hostname);
+        await expect(p.getByTestId("authorize-hostname")).not.toContainText("Flamingo");
+        await expect(p.getByTestId("unencrypted-notice")).toHaveCount(0);
+      },
+    });
+    expect(app.requests.filter((r) => r.startsWith("/.well-known/bouncer.json"))).toEqual([]);
+    expect(auth.claims.aud).toBe(clientId);
+    expect(auth.user.sub).toMatch(/^usr_/);
+    expect(auth.claims).not.toHaveProperty("client_auth");
+    const refreshed = await app.client.refresh({ refreshToken: auth.refreshToken! });
+    expect(refreshed.user.sub).toBe(auth.user.sub);
+    // Its access tokens are for its client_id, introspected with its own app token.
+    const at = await app.client.verifyAccessToken(auth.accessToken);
+    expect(at).toMatchObject({ aud: clientId, client_id: clientId, sub: auth.user.sub });
+    // The management API works with its app token.
+    const org = await app.client.createOrg({ name: "Private Org" }, { actSub: auth.user.sub });
+    expect((await app.client.listOrgs({ actSub: auth.user.sub })).map((o) => o.organization.id)).toContain(org.id);
+
+    // 23b. A keyless CLI learns the client_id from the app itself and signs in with device login.
+    const cli = new BouncerClient({ issuer: BASE, origin: app.origin, offlineAccess: true });
+    expect(await cli.getClientId()).toBe(clientId);
+    const device = await cli.startDeviceLogin();
+    const polling = cli.pollDeviceLogin({ deviceCode: device.device_code, intervalSec: 1 });
+    await page.goto(device.verification_uri_complete);
+    await expect(page.getByTestId("device-approve-card")).toBeVisible();
+    await expect(page.getByTestId("device-requester-unverified")).toBeVisible();
+    await expect(page.getByTestId("device-requester-notice")).toContainText("“Flamingo”");
+    await page.getByTestId("device-approve-button").click();
+    await expect(page.getByTestId("device-approved")).toBeVisible();
+    const deviceAuth = await polling;
+    expect(deviceAuth.claims).toMatchObject({ aud: clientId, client_auth: "none" });
+    expect(deviceAuth.user.sub).toBe(auth.user.sub);
+
+    // A URL is never a private app's resource, even on the origin it claims.
+    const resourceStart = await request.post(`${BASE}/oauth/device_authorization`, {
+      form: { client_id: clientId, scope: "openid", resource: `${app.origin}/mcp` },
+    });
+    expect(resourceStart.status()).toBe(400);
+    expect(await resourceStart.json()).toMatchObject({ error: "invalid_target" });
+
+    // A static PKCE client of the private app is named as its client, signs users in to it, and
+    // its tokens are for the app's client_id (so the app can introspect them).
+    const listener = await local.loopback();
+    const desktop = await app.client.createClient({
+      client_name: "Flamingo Desktop",
+      client_type: "public",
+      grant_types: ["authorization_code"],
+      redirect_uris: [`${listener.origin}/callback`],
+    });
+    const pkce = await generatePkcePair();
+    const authorizeUrl = new URL(`${BASE}/oauth/authorize`);
+    for (const [k, v] of Object.entries({
+      response_type: "code",
+      client_id: desktop.client_id,
+      redirect_uri: `${listener.origin}/callback`,
+      scope: "openid",
+      state: "desktop-state",
+      code_challenge: pkce.codeChallenge,
+      code_challenge_method: "S256",
+    })) {
+      authorizeUrl.searchParams.set(k, v);
+    }
+    await page.goto(authorizeUrl.toString());
+    await expect(page.getByTestId("unverified-badge")).toBeVisible();
+    await expect(page.getByTestId("authorize-hostname")).toContainText("Flamingo Desktop (client of Flamingo (unverified app at");
+    await page.getByTestId("authorize-continue-button").click();
+    await page.waitForURL((u) => u.origin === listener.origin && u.pathname === "/callback");
+    const desktopCode = listener.callbacks().at(-1)!.searchParams.get("code")!;
+    const desktopToken = await postToken(request, {
+      grant_type: "authorization_code",
+      client_id: desktop.client_id,
+      code: desktopCode,
+      redirect_uri: `${listener.origin}/callback`,
+      code_verifier: pkce.codeVerifier,
+    });
+    expect(desktopToken.status).toBe(200);
+    const desktopAt = await app.client.verifyAccessToken(String(desktopToken.body.access_token));
+    expect(desktopAt).toMatchObject({ aud: clientId, client_id: desktop.client_id, sub: auth.user.sub });
+
+    // 23c. Another key on the same origin is another app: another client_id, another sub, and
+    //      no view of the first app's tokens.
+    const firstAppToken = await app.client.getAppToken();
+    await app.rotate({ privateApp: true, name: "Flamingo", offlineAccess: true });
+    const otherId = await app.client.getClientId();
+    expect(otherId).not.toBe(clientId);
+    const other = await signInToApp(page, app);
+    expect(other.claims.aud).toBe(otherId);
+    expect(other.user.sub).not.toBe(auth.user.sub);
+    const introspect = async (appToken: string, resource: string) =>
+      (
+        await request.post(`${BASE}/oauth/introspect`, {
+          headers: { Authorization: `Bearer ${appToken}` },
+          form: { token: auth.accessToken, resource },
+        })
+      ).json();
+    const otherAppToken = await app.client.getAppToken();
+    expect(await introspect(otherAppToken, clientId)).toEqual({ active: false });
+    expect(await introspect(otherAppToken, otherId)).toEqual({ active: false });
+    expect(await introspect(firstAppToken, clientId)).toMatchObject({ active: true, sub: auth.user.sub });
+
+    // 23d. A private app on a non-loopback origin over plain http (insecureHttp), using only the
+    //      SDK web layer: Bouncer warns that it is unverified and unencrypted.
+    const lan = await local.app({
+      privateApp: true,
+      insecureHttp: true,
+      host: PRIVATE_TEST_HOST,
+      name: "LAN Flamingo",
+      web: {},
+    });
+    await page.goto(`${lan.origin}/auth/login`);
+    await expect(page.getByTestId("authorize-card")).toBeVisible();
+    await expect(page.getByTestId("unverified-notice")).toContainText(lan.origin);
+    await expect(page.getByTestId("unverified-notice")).toContainText("cannot reach or check");
+    await expect(page.getByTestId("unencrypted-notice")).toBeVisible();
+    await page.getByTestId("authorize-continue-button").click();
+    await page.waitForURL((u) => u.origin === lan.origin && u.pathname === "/");
+    await page.goto(`${lan.origin}/me`);
+    const me = JSON.parse((await page.locator("body").textContent()) ?? "{}") as { user: { sub: string } };
+    expect(me.user.sub).toMatch(/^usr_/);
+    expect(me.user.sub).not.toBe(auth.user.sub);
   });
 });

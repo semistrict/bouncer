@@ -70,10 +70,10 @@ export function findPolicyEncryptionKey(jwks: JwksDocument): PolicyEncryptionKey
 }
 
 /**
- * HKDF-SHA256 (empty salt, `info = "bouncer-policy-v1:" || origin`) of an ML-KEM shared secret
- * into the AES-256-GCM key that seals `origin`'s policy.
+ * HKDF-SHA256 (empty salt, `info = "bouncer-policy-v1:" || client_id`) of an ML-KEM shared secret
+ * into the AES-256-GCM key that seals the policy of the app `clientId`.
  */
-async function policyKey(sharedSecret: Uint8Array, origin: string): Promise<CryptoKey> {
+async function policyKey(sharedSecret: Uint8Array, clientId: string): Promise<CryptoKey> {
   const ikm = await crypto.subtle.importKey("raw", new Uint8Array(sharedSecret), "HKDF", false, [
     "deriveKey",
   ]);
@@ -82,7 +82,7 @@ async function policyKey(sharedSecret: Uint8Array, origin: string): Promise<Cryp
       name: "HKDF",
       hash: "SHA-256",
       salt: new Uint8Array(0),
-      info: encoder.encode(`bouncer-policy-v1:${origin}`),
+      info: encoder.encode(`bouncer-policy-v1:${clientId}`),
     },
     ikm,
     { name: "AES-GCM", length: 256 },
@@ -92,12 +92,13 @@ async function policyKey(sharedSecret: Uint8Array, origin: string): Promise<Cryp
 }
 
 /**
- * Seals `policy` for `origin` to Bouncer's ML-KEM-768 encryption key (`ML-KEM-768+A256GCM`,
- * docs/app-protocol.md). The origin is bound into both the key and the AAD, so the sealed policy
- * only opens for that origin.
+ * Seals `policy` for the app `clientId` (a public app's origin, or a private app's
+ * `urn:bouncer:private:…`) to Bouncer's ML-KEM-768 encryption key (`ML-KEM-768+A256GCM`,
+ * docs/app-protocol.md). The `client_id` is bound into both the key and the AAD, so the sealed
+ * policy only opens for that app.
  */
 export async function sealPolicy(params: {
-  origin: string;
+  clientId: string;
   policy: BouncerPolicy;
   /** Bouncer's JWKS `use: "enc"` ML-KEM-768 entry (`kid` and base64url `pub`). */
   key: { kid: string; pub: string };
@@ -112,8 +113,8 @@ export async function sealPolicy(params: {
   const { cipherText, sharedSecret } = ml_kem768.encapsulate(publicKey);
   const iv = crypto.getRandomValues(new Uint8Array(AES_GCM_IV_BYTES));
   const ct = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv, additionalData: encoder.encode(params.origin) },
-    await policyKey(sharedSecret, params.origin),
+    { name: "AES-GCM", iv, additionalData: encoder.encode(params.clientId) },
+    await policyKey(sharedSecret, params.clientId),
     encoder.encode(JSON.stringify(params.policy)),
   );
   return {

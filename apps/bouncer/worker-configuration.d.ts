@@ -23,6 +23,8 @@ interface __BaseEnv_Env {
 	RL_ORIGIN_AUTHORIZE: RateLimit;
 	RL_ORIGIN_TOKEN: RateLimit;
 	RL_ORIGIN_DEVICE: RateLimit;
+	RL_PRIVATE_APP_IP: RateLimit;
+	RL_PRIVATE_APP_EMAIL_IP: RateLimit;
 	ISSUER_URL: "https://bouncer.semistrict.com";
 	EMAIL_FROM: "bouncer@mail.semistrict.com";
 	EMAIL_FROM_NAME: "Bouncer";

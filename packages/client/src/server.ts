@@ -14,13 +14,20 @@ import {
   deriveOriginKey,
   signClientAssertionWithKey,
 } from "./origin-key.js";
-import { base64UrlEncode, generatePkcePair, generateRandomString } from "./pkce.js";
+import { base64UrlDecode, base64UrlEncode, generatePkcePair, generateRandomString } from "./pkce.js";
 import {
   type PolicyEncryptionKey,
   findPolicyEncryptionKey,
   policyFromConfig,
   sealPolicy,
 } from "./policy.js";
+import {
+  PRIVATE_APP_PATH,
+  derivePrivateClientId,
+  discoverPrivateClientId,
+  isLoopbackHost,
+  isPrivateClientId,
+} from "./private-app.js";
 import { sleep } from "./sleep.js";
 import { claimsToUser } from "./user.js";
 import { BouncerWeb } from "./web.js";
@@ -86,13 +93,16 @@ export { WELL_KNOWN_BOUNCER_PATH };
 /** Header naming the user (pairwise `sub`) a management API call acts for. */
 const ACT_SUB_HEADER = "Bouncer-Act-Sub";
 
-const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1"]);
-
 /**
- * Validates an app origin: `https://<host>` on the default port, or a loopback `http` origin
- * (which only a Bouncer in development mode accepts).
+ * Validates an app origin and decides whether it is a private app (`config.privateApp`, by
+ * default: anything but `https` on port 443). A public app's origin is `https` on port 443, or
+ * loopback `http` (which only a Bouncer in development mode fetches). A private app's is any exact
+ * `http(s)` origin, but plain `http` off loopback only with `insecureHttp`.
  */
-function normalizeOrigin(input: string): string {
+function normalizeOrigin(
+  input: string,
+  config: Pick<BouncerClientConfig, "privateApp" | "insecureHttp" | "originKey" | "clientId">,
+): { origin: string; privateApp: boolean } {
   const trimmed = input.trim();
   let parsed: URL;
   try {
@@ -100,21 +110,31 @@ function normalizeOrigin(input: string): string {
   } catch {
     throw new BouncerError("invalid_config", `Invalid origin URL: "${input}"`);
   }
-  if (parsed.origin !== trimmed) {
+  if (parsed.origin !== trimmed || (parsed.protocol !== "https:" && parsed.protocol !== "http:")) {
     throw new BouncerError(
       "invalid_config",
-      `origin must be an exact origin without path or trailing slash (e.g. "${parsed.origin}")`,
+      `origin must be an exact http(s) origin without path or trailing slash (e.g. "${parsed.origin}")`,
     );
   }
-  const isHttps = parsed.protocol === "https:" && parsed.port === "";
-  const isLoopback = parsed.protocol === "http:" && LOOPBACK_HOSTS.has(parsed.hostname);
-  if (!isHttps && !isLoopback) {
+  const isDefaultHttps = parsed.protocol === "https:" && parsed.port === "";
+  const isLoopbackHttp = parsed.protocol === "http:" && isLoopbackHost(parsed.hostname);
+  const privateApp = config.privateApp ?? !isDefaultHttps;
+  if (!privateApp && !isDefaultHttps && !isLoopbackHttp) {
     throw new BouncerError(
       "invalid_config",
-      `origin must be https on port 443 (or http://localhost / http://127.0.0.1 for development), got "${parsed.origin}"`,
+      `A public app's origin must be https on port 443, got "${parsed.origin}" (leave privateApp unset or true for an origin Bouncer cannot reach)`,
     );
   }
-  return parsed.origin;
+  // A keyless native client with a pinned clientId never talks to the app's origin: its sessions
+  // and identity do not cross that network, so it needs no opt-in.
+  const talksToOrigin = config.originKey !== undefined || config.clientId === undefined;
+  if (parsed.protocol === "http:" && !isLoopbackHttp && talksToOrigin && !config.insecureHttp) {
+    throw new BouncerError(
+      "invalid_config",
+      `"${parsed.origin}" is plain http on a network: sign-in cookies and sessions would cross it unencrypted. Serve the app over https (e.g. a tailnet certificate), or set insecureHttp: true to accept that.`,
+    );
+  }
+  return { origin: parsed.origin, privateApp };
 }
 
 /** RFC 8628 §3.2: clients poll every 5 seconds when the server sends no `interval`. */
@@ -169,7 +189,14 @@ function apiPath(...segments: string[]): string {
 
 /** A fresh, empty cache: pass it as `cache` to keep a client's lookups to itself. */
 export function createBouncerClientCache(): BouncerClientCache {
-  return { discovery: new Map(), jwks: new Map(), appTokens: new Map(), originKeys: new Map(), wellKnown: new Map() };
+  return {
+    discovery: new Map(),
+    jwks: new Map(),
+    appTokens: new Map(),
+    originKeys: new Map(),
+    wellKnown: new Map(),
+    privateApps: new Map(),
+  };
 }
 
 /** Shared by every client in the isolate that is not given its own `cache`. */
@@ -179,7 +206,29 @@ const defaultClientCache: BouncerClientCache = {
   appTokens: new Map(),
   originKeys: new Map(),
   wellKnown: new Map(),
+  privateApps: new Map(),
 };
+
+/**
+ * Private-app registrations in flight per shared cache. Only the POST is shared, never a Worker
+ * request's fate: a waiter whose shared registration fails, or has not settled within
+ * {@link SHARED_REGISTRATION_WAIT_MS} (its request may have been cancelled), registers itself.
+ */
+const registrationsInFlight = new WeakMap<BouncerClientCache, Map<string, Promise<void>>>();
+const SHARED_REGISTRATION_WAIT_MS = 10_000;
+
+/** Whether `promise` fulfills within `ms` (false when it rejects or is still pending). */
+async function settlesWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<false>((resolve) => {
+    timer = setTimeout(() => resolve(false), ms);
+  });
+  try {
+    return await Promise.race([promise.then(() => true, () => false), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /** How long a cached discovery document is reused before it is looked up again. */
 const DISCOVERY_CACHE_TTL_MS = 60 * 60 * 1000;
@@ -228,14 +277,20 @@ async function errorFromResponse(res: Response, fallbackCode: string, what: stri
  * management API with an app token. Without `originKey` it is a native client of `origin`
  * (loopback redirect or device login, PKCE only).
  *
+ * A private app (an origin Bouncer cannot reach: `privateApp`) works the same way, except that its
+ * `client_id` is derived from its origin and key, and the web app registers its document with
+ * Bouncer itself before it first needs it.
+ *
  * Every user-token-returning method (`exchangeCode`, `refresh`, `pollDeviceLogin`,
  * `pollDeviceLoginOnce`) verifies the ML-DSA-65 ID token signature, `typ`, `iss`, `aud`,
  * `sub`, and `exp` before returning.
  */
 export class BouncerClient {
   readonly issuer: string;
-  /** The app's origin, which is also its OAuth `client_id`. */
+  /** Where the app runs: a public app's origin is also its `client_id` (see `getClientId`). */
   readonly origin: string;
+  /** Whether this is a private app, identified by its origin and key (`urn:bouncer:private:…`). */
+  readonly privateApp: boolean;
   readonly redirectUri?: string;
   readonly offlineAccess: boolean;
   /** The policy plaintext the web app seals into `/.well-known/bouncer.json`. */
@@ -249,6 +304,7 @@ export class BouncerClient {
   private originKeyMaterial: Promise<OriginKeyMaterial> | null = null;
   /** The app-token request in flight, shared by this client's concurrent callers. */
   private appTokenRequest: Promise<string> | null = null;
+  private clientIdRequest: Promise<string> | null = null;
   private web: BouncerWeb | null = null;
 
   constructor(config: BouncerClientConfig) {
@@ -261,7 +317,15 @@ export class BouncerClient {
         'BouncerClient requires an "origin" (e.g. "https://myapp.com")',
       );
     }
-    this.origin = normalizeOrigin(config.origin);
+    const { origin, privateApp } = normalizeOrigin(config.origin, config);
+    this.origin = origin;
+    this.privateApp = privateApp;
+    if (config.clientId !== undefined && !(privateApp && isPrivateClientId(config.clientId))) {
+      throw new BouncerError(
+        "invalid_config",
+        `clientId is only for a private app, and must be a urn:bouncer:private:… client_id (got "${config.clientId}")`,
+      );
+    }
     this.issuer = (config.issuer ?? DEFAULT_BOUNCER_ISSUER).replace(/\/+$/, "");
     this.redirectUri = config.redirectUri;
     this.offlineAccess = Boolean(config.offlineAccess);
@@ -356,19 +420,121 @@ export class BouncerClient {
   }
 
   /**
-   * Builds the document to serve at `https://<origin>/.well-known/bouncer.json`: the origin, its
-   * ML-DSA-65 public key, and the policy sealed to Bouncer's JWKS encryption key. The sealed
-   * document is cached (shared by clients with the same cache, origin, key, and policy) until
-   * that encryption key's `kid` changes.
+   * The app's OAuth `client_id`: a public app's origin, or a private app's
+   * `urn:bouncer:private:…`, derived from its origin and key (a keyless native client of a
+   * private app takes it from `clientId`, else from the app's own `/.well-known/bouncer.json`).
+   */
+  async getClientId(): Promise<string> {
+    if (!this.privateApp) return this.origin;
+    this.clientIdRequest ??= this.resolvePrivateClientId().catch((err: unknown) => {
+      this.clientIdRequest = null;
+      throw err;
+    });
+    return this.clientIdRequest;
+  }
+
+  private async resolvePrivateClientId(): Promise<string> {
+    const configured = this.plainConfig.clientId;
+    if (!this.originKeyConfig) {
+      return (
+        configured ??
+        discoverPrivateClientId(this.origin, WELL_KNOWN_BOUNCER_PATH, (input, init) =>
+          this.fetchImpl(input, init),
+        )
+      );
+    }
+    const key = await this.originKey("getClientId");
+    const derived = await derivePrivateClientId(this.origin, base64UrlDecode(key.wellKnownKey.public_key));
+    if (configured !== undefined && configured !== derived) {
+      throw new BouncerError(
+        "invalid_config",
+        `clientId "${configured}" is not this app's: its origin and key give "${derived}"`,
+      );
+    }
+    return derived;
+  }
+
+  /**
+   * Registers a private web app's document with Bouncer (`POST /oauth/private-app`), once per
+   * issuer, `client_id`, Bouncer encryption key and policy in the shared cache. A no-op for a
+   * public app (Bouncer fetches its document) and for a native client (it has no key).
+   */
+  async ensureRegistered(): Promise<void> {
+    return this.register(false);
+  }
+
+  private async registrationCacheKey(): Promise<{ key: string; document: BouncerWellKnownDocument }> {
+    const document = await this.getWellKnownBouncerJson();
+    const clientId = await this.getClientId();
+    return {
+      // The signing kid too: a renamed key keeps the client_id but publishes another document.
+      key: [this.issuer, clientId, document.keys[0].kid, document.policy.kid, JSON.stringify(this.policy)].join(" "),
+      document,
+    };
+  }
+
+  /**
+   * Registers this private web app's document, once per shared cache: clients built per request
+   * share the registration in flight. `recover` (after `private_app_not_registered`) asks Bouncer
+   * to store it only if it holds none, so a recovering instance never replaces a newer document.
+   */
+  private async register(recover: boolean): Promise<void> {
+    if (!this.privateApp || !this.originKeyConfig) return;
+    const { key, document } = await this.registrationCacheKey();
+    if (!recover && this.cache.privateApps.has(key)) return;
+
+    let inFlight = registrationsInFlight.get(this.cache);
+    if (!inFlight) {
+      inFlight = new Map();
+      registrationsInFlight.set(this.cache, inFlight);
+    }
+    const flightKey = `${recover ? "recover" : "register"} ${key}`;
+    const shared = inFlight.get(flightKey);
+    if (shared && (await settlesWithin(shared, SHARED_REGISTRATION_WAIT_MS))) return;
+
+    const own = this.postRegistration(document, recover).then(() => {
+      setBounded(this.cache.privateApps, key, true);
+    });
+    inFlight.set(flightKey, own);
+    try {
+      await own;
+    } finally {
+      if (inFlight.get(flightKey) === own) inFlight.delete(flightKey);
+    }
+  }
+
+  private async postRegistration(document: BouncerWellKnownDocument, recover: boolean): Promise<void> {
+    const [originKey, clientId] = await Promise.all([this.originKey("ensureRegistered"), this.getClientId()]);
+    const body = new URLSearchParams({
+      client_id: clientId,
+      client_assertion_type: CLIENT_ASSERTION_TYPE,
+      client_assertion: signClientAssertionWithKey(originKey, clientId, this.issuer, {
+        endpoint: PRIVATE_APP_PATH,
+        claims: { bouncer_json: document },
+      }),
+    });
+    if (recover) body.set("recover", "1");
+    await this.postForm(PRIVATE_APP_PATH, body, "private_app_registration_failed");
+  }
+
+
+
+  /**
+   * Builds the document to serve at `<origin>/.well-known/bouncer.json`: the origin, its ML-DSA-65
+   * public key, and the policy sealed to Bouncer's JWKS encryption key for the app's `client_id`.
+   * A private app registers this same document with Bouncer. The sealed document is cached
+   * (shared by clients with the same cache, `client_id`, key, and policy) until that encryption
+   * key's `kid` changes.
    */
   async getWellKnownBouncerJson(): Promise<BouncerWellKnownDocument> {
-    const [originKey, encryptionKey] = await Promise.all([
+    const [originKey, encryptionKey, clientId] = await Promise.all([
       this.originKey("getWellKnownBouncerJson"),
       this.policyEncryptionKey(),
+      this.getClientId(),
     ]);
     const cacheKey = [
       this.issuer,
-      this.origin,
+      clientId,
       originKey.kid,
       originKey.wellKnownKey.public_key,
       encryptionKey.kid,
@@ -379,7 +545,7 @@ export class BouncerClient {
       setBounded(this.cache.wellKnown, cacheKey, hit);
       return hit;
     }
-    const policy = await sealPolicy({ origin: this.origin, policy: this.policy, key: encryptionKey });
+    const policy = await sealPolicy({ clientId, policy: this.policy, key: encryptionKey });
     const document = deepFreeze({ origin: this.origin, keys: [originKey.wellKnownKey], policy });
     setBounded(this.cache.wellKnown, cacheKey, document);
     return document;
@@ -389,7 +555,9 @@ export class BouncerClient {
    * Serves `GET /.well-known/bouncer.json` (`Content-Type: application/json`,
    * `Cache-Control: public, max-age=300`). Returns `null` for any other path, so it can sit in
    * front of the app's own routing. Throws on every request when the client has no `originKey`,
-   * so a misconfigured app fails at once instead of publishing a document without keys.
+   * so a misconfigured app fails at once instead of publishing a document without keys. A private
+   * app registers with Bouncer first: a native client reads this document right before it signs
+   * in, so a freshly started app is known to Bouncer by then.
    */
   async handleWellKnownRequest(request: Request): Promise<Response | null> {
     await this.originKey("handleWellKnownRequest");
@@ -397,6 +565,7 @@ export class BouncerClient {
     if (request.method !== "GET" && request.method !== "HEAD") {
       return new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
     }
+    await this.ensureRegistered();
     const body = JSON.stringify(await this.getWellKnownBouncerJson());
     return new Response(request.method === "HEAD" ? null : body, {
       status: 200,
@@ -408,19 +577,21 @@ export class BouncerClient {
   }
 
   /**
-   * Adds `client_id` to a token request and, for the web app, its RFC 7523 client assertion.
-   * A native client sends `client_id` alone (its PKCE verifier or device code proves the rest).
+   * Adds `client_id` to a token request and, for the web app, its RFC 7523 client assertion (a
+   * private one registers first). A native client sends `client_id` alone (its PKCE verifier or
+   * device code proves the rest).
    */
   private async authenticateClient(body: URLSearchParams): Promise<void> {
-    body.set("client_id", this.origin);
+    const clientId = await this.getClientId();
+    body.set("client_id", clientId);
     if (!this.originKeyConfig) return;
-    const key = await this.originKey("authenticateClient");
+    const [key] = await Promise.all([this.originKey("authenticateClient"), this.ensureRegistered()]);
     body.set("client_assertion_type", CLIENT_ASSERTION_TYPE);
-    body.set("client_assertion", signClientAssertionWithKey(key, this.origin, this.issuer));
+    body.set("client_assertion", signClientAssertionWithKey(key, clientId, this.issuer));
   }
 
-  private appTokenCacheKey(key: OriginKeyMaterial): string {
-    return `${this.issuer} ${this.origin} ${key.kid} ${key.wellKnownKey.public_key}`;
+  private async appTokenCacheKey(key: OriginKeyMaterial): Promise<string> {
+    return `${this.issuer} ${await this.getClientId()} ${key.kid} ${key.wellKnownKey.public_key}`;
   }
 
   /**
@@ -430,7 +601,7 @@ export class BouncerClient {
    */
   async getAppToken(): Promise<string> {
     const key = await this.originKey("getAppToken");
-    const cacheKey = this.appTokenCacheKey(key);
+    const cacheKey = await this.appTokenCacheKey(key);
     const hit = this.cache.appTokens.get(cacheKey);
     if (hit && hit.expiresAt > Date.now()) {
       setBounded(this.cache.appTokens, cacheKey, hit);
@@ -444,8 +615,7 @@ export class BouncerClient {
 
   private async requestAppToken(cacheKey: string): Promise<string> {
     const body = new URLSearchParams({ grant_type: "client_credentials" });
-    await this.authenticateClient(body);
-    const tokenRes = await this.postTokenEndpoint(body);
+    const tokenRes = await this.postAuthenticatedToken(body);
     if (
       typeof tokenRes.access_token !== "string" ||
       !tokenRes.access_token ||
@@ -468,7 +638,7 @@ export class BouncerClient {
 
   /** Drops `token` from the cache (once Bouncer rejected it), unless it was already replaced. */
   private async discardAppToken(token: string): Promise<void> {
-    const cacheKey = this.appTokenCacheKey(await this.originKey("discardAppToken"));
+    const cacheKey = await this.appTokenCacheKey(await this.originKey("discardAppToken"));
     if (this.cache.appTokens.get(cacheKey)?.value === token) {
       this.cache.appTokens.delete(cacheKey);
     }
@@ -493,10 +663,12 @@ export class BouncerClient {
     const pkce = await generatePkcePair();
     const state = options.state ?? generateRandomString(24);
     const useOffline = options.offlineAccess ?? this.offlineAccess;
+    // Bouncer must know a private app's document before the browser gets there.
+    const [clientId] = await Promise.all([this.getClientId(), this.ensureRegistered()]);
 
     const url = new URL(`${this.issuer}/oauth/authorize`);
     url.searchParams.set("response_type", "code");
-    url.searchParams.set("client_id", this.origin);
+    url.searchParams.set("client_id", clientId);
     url.searchParams.set("redirect_uri", redirectUri);
     url.searchParams.set("scope", useOffline ? "openid offline_access" : "openid");
     url.searchParams.set("state", state);
@@ -535,8 +707,7 @@ export class BouncerClient {
       redirect_uri: redirectUri,
       code_verifier: params.codeVerifier,
     });
-    await this.authenticateClient(body);
-    return this.verifyAndBuildAuthResult(await this.postTokenEndpoint(body), {
+    return this.verifyAndBuildAuthResult(await this.postAuthenticatedToken(body), {
       maxAge: params.maxAge,
       clockSkewSec: params.clockSkewSec,
     });
@@ -549,8 +720,7 @@ export class BouncerClient {
       refresh_token: params.refreshToken,
     });
     if (params.organizationId) body.set("organization_id", params.organizationId);
-    await this.authenticateClient(body);
-    return this.verifyAndBuildAuthResult(await this.postTokenEndpoint(body), {
+    return this.verifyAndBuildAuthResult(await this.postAuthenticatedToken(body), {
       clockSkewSec: params.clockSkewSec,
     });
   }
@@ -560,11 +730,14 @@ export class BouncerClient {
     options: StartDeviceLoginOptions = {},
   ): Promise<DeviceAuthorizationResponse> {
     const useOffline = options.offlineAccess ?? true;
+    const [clientId] = await Promise.all([this.getClientId(), this.ensureRegistered()]);
     const body = new URLSearchParams({
-      client_id: this.origin,
+      client_id: clientId,
       scope: useOffline ? "openid offline_access" : "openid",
     });
-    const data = await this.postForm("/oauth/device_authorization", body, "device_authorization_failed");
+    const data = await this.retryUnregistered(() =>
+      this.postForm("/oauth/device_authorization", body, "device_authorization_failed"),
+    );
     return parseDeviceAuthorizationResponse(data);
   }
 
@@ -584,12 +757,13 @@ export class BouncerClient {
     const body = new URLSearchParams({
       grant_type: "urn:ietf:params:oauth:grant-type:device_code",
       device_code: params.deviceCode,
-      client_id: this.origin,
+      client_id: await this.getClientId(),
     });
 
     let tokenRes: TokenResponse;
     try {
-      tokenRes = await this.postTokenEndpoint(body, { signal: params.signal });
+      // A keyed poll (the web layer's device proxy) recovers a lost registration like a start.
+      tokenRes = await this.retryUnregistered(() => this.postTokenEndpoint(body, { signal: params.signal }));
     } catch (err) {
       if (err instanceof BouncerError && err.code === "authorization_pending") {
         return { status: "pending", intervalSec, slowDown: false };
@@ -657,7 +831,9 @@ export class BouncerClient {
     if (typeof tokenRes.access_token !== "string" || !tokenRes.access_token) {
       throw new BouncerError("invalid_token_response", "Token response has no access_token", undefined, tokenRes);
     }
-    const canVerify = isJwtAccessToken(tokenRes.access_token) || this.originKeyConfig !== undefined;
+    // A private app owns no resource URL: it never verifies a token issued for one.
+    const canVerify =
+      !this.privateApp && (isJwtAccessToken(tokenRes.access_token) || this.originKeyConfig !== undefined);
     const claims =
       params.resource && canVerify
         ? await this.verifyAccessToken(tokenRes.access_token, { resource: params.resource })
@@ -685,12 +861,13 @@ export class BouncerClient {
       nowSec?: number;
     } = {},
   ): Promise<BouncerIdTokenClaims> {
+    const clientId = await this.getClientId();
     return verifyWithJwksRefresh(
       (forceRefresh) => this.getJwks(forceRefresh),
       (jwks) =>
         verifyIdTokenWithJwks(idToken, jwks, {
           issuer: this.issuer,
-          audience: this.origin,
+          audience: clientId,
           maxAge: options.maxAge,
           clockSkewSec: options.clockSkewSec,
           nowSec: options.nowSec,
@@ -702,7 +879,8 @@ export class BouncerClient {
    * Verifies a Bouncer access token issued for an RFC 8707 `resource` or a `client_credentials`
    * grant: JWTs (`typ: "at+jwt"`) offline via cached JWKS, opaque `bat_...` tokens by
    * introspection with this app's app token (which needs `originKey`). Defaults `audience` to
-   * this client's `origin` when neither `audience` nor `resource` is passed.
+   * this app's `client_id` when neither `audience` nor `resource` is passed; a private app accepts
+   * no other audience.
    */
   async verifyAccessToken(
     accessToken: string,
@@ -711,7 +889,7 @@ export class BouncerClient {
     const verifyOptions = {
       ...options,
       issuer: this.issuer,
-      audience: options.audience ?? options.resource ?? this.origin,
+      audience: await this.ownAudience(options.audience ?? options.resource),
       resource: undefined,
     };
     return isJwtAccessToken(accessToken)
@@ -726,18 +904,36 @@ export class BouncerClient {
   }
 
   /**
+   * The audience(s) this app accepts tokens for: `requested` (resources on a public app's
+   * origin), else its `client_id`. A private app owns no URL, so it accepts only its `client_id`.
+   */
+  private async ownAudience<T extends string | string[]>(requested: T | undefined): Promise<T | string> {
+    const clientId = await this.getClientId();
+    if (requested === undefined) return clientId;
+    const audiences: string[] = Array.isArray(requested) ? requested : [requested];
+    if (this.privateApp && audiences.some((aud) => aud !== clientId)) {
+      throw new BouncerError(
+        "invalid_config",
+        `A private app accepts tokens only for its own client_id (${clientId}), not "${audiences.join(", ")}"`,
+      );
+    }
+    return requested;
+  }
+
+  /**
    * RFC 7662 introspection of an access token (opaque or JWT) for `resource`, which defaults to
-   * this client's `origin` and must be on it. Authenticated with this app's app token, so it
+   * this app's `client_id` and must be its own. Authenticated with this app's app token, so it
    * needs `originKey`. Prefer `verifyAccessToken`, which also checks the claims.
    */
   async introspectToken(
     token: string,
     options: { resource?: string } = {},
   ): Promise<BouncerIntrospectionResponse> {
+    const resource = await this.ownAudience(options.resource);
     return this.withAppToken((appToken) =>
       introspectToken(token, {
         issuer: this.issuer,
-        resource: options.resource ?? this.origin,
+        resource,
         appToken,
         fetch: (input, init) => this.fetchImpl(input, init),
       }),
@@ -776,9 +972,9 @@ export class BouncerClient {
    * Builds an OIDC RP-Initiated Logout URL (`/oauth/logout`) that clears Bouncer's
    * remembered browser session cookie and redirects back to `postLogoutRedirectUri`.
    */
-  createLogoutUrl(options: CreateLogoutUrlOptions = {}): string {
+  async createLogoutUrl(options: CreateLogoutUrlOptions = {}): Promise<string> {
     const url = new URL(`${this.issuer}/oauth/logout`);
-    url.searchParams.set("client_id", this.origin);
+    url.searchParams.set("client_id", await this.getClientId());
     if (options.postLogoutRedirectUri) {
       url.searchParams.set("post_logout_redirect_uri", options.postLogoutRedirectUri);
     }
@@ -804,7 +1000,7 @@ export class BouncerClient {
       await Promise.all(tokens.map((t) => this.revokeToken(t)));
     }
     return {
-      url: this.createLogoutUrl({
+      url: await this.createLogoutUrl({
         postLogoutRedirectUri: options.postLogoutRedirectUri,
         idTokenHint: options.idTokenHint,
         state: options.state,
@@ -824,6 +1020,12 @@ export class BouncerClient {
     /** Human-readable name of the resource (RFC 9728 `resource_name`). */
     resourceName?: string;
   }): Record<string, unknown> {
+    if (this.privateApp) {
+      throw new BouncerError(
+        "invalid_config",
+        "A private app cannot be an RFC 9728 protected resource: Bouncer cannot tell which app a private URL belongs to",
+      );
+    }
     return {
       resource: options.resource,
       ...(options.resourceName ? { resource_name: options.resourceName } : {}),
@@ -1141,6 +1343,32 @@ export class BouncerClient {
   ): Promise<TokenResponse> {
     const data = await this.postForm("/oauth/token", body, "token_exchange_failed", options);
     return data as unknown as TokenResponse;
+  }
+
+  /** A token request authenticated as this app (`client_id`, and its assertion for the web app). */
+  private postAuthenticatedToken(body: URLSearchParams): Promise<TokenResponse> {
+    return this.retryUnregistered(async () => {
+      await this.authenticateClient(body); // a fresh assertion on every attempt
+      return this.postTokenEndpoint(body);
+    });
+  }
+
+  /**
+   * Runs `call`, and once more after registering again when Bouncer answers that this private web
+   * app is not registered (`error_reason: "private_app_not_registered"`, e.g. its data was reset).
+   * Nothing else forgets a registration, so an unrelated failure never re-registers a stale policy.
+   */
+  private async retryUnregistered<T>(call: () => Promise<T>): Promise<T> {
+    try {
+      return await call();
+    } catch (err) {
+      const unregistered =
+        err instanceof BouncerError &&
+        (err.details as { error_reason?: unknown } | undefined)?.error_reason === "private_app_not_registered";
+      if (!unregistered || !this.privateApp || !this.originKeyConfig) throw err;
+      await this.register(true);
+      return call();
+    }
   }
 
   /** POSTs a form to a Bouncer endpoint; throws `BouncerError` with the OAuth error on failure. */

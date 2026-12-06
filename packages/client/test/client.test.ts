@@ -74,22 +74,23 @@ afterEach(() => {
 });
 
 describe("BouncerClient configuration", () => {
-  it("accepts https origins and loopback http origins for development", () => {
+  it("accepts https origins, and loopback http origins as private apps", () => {
     expect(isolatedClient({ origin: "https://app.example" }).origin).toBe("https://app.example");
     expect(isolatedClient({ origin: "http://localhost:8787" }).origin).toBe("http://localhost:8787");
     expect(isolatedClient({ origin: "http://127.0.0.1:5173" }).origin).toBe("http://127.0.0.1:5173");
   });
 
-  it("rejects non-https origins, other ports, and paths", () => {
+  it("rejects plain http on a network without insecureHttp, a public app off port 443, and paths", () => {
     expect(() => isolatedClient({ origin: "http://app.example" })).toThrow(
-      'origin must be https on port 443 (or http://localhost / http://127.0.0.1 for development), got "http://app.example"',
+      '"http://app.example" is plain http on a network',
     );
-    expect(() => isolatedClient({ origin: "https://app.example:8443" })).toThrow(
-      'origin must be https on port 443 (or http://localhost / http://127.0.0.1 for development), got "https://app.example:8443"',
+    expect(() => isolatedClient({ origin: "https://app.example:8443", privateApp: false })).toThrow(
+      'A public app\'s origin must be https on port 443, got "https://app.example:8443"',
     );
     expect(() => isolatedClient({ origin: "https://app.example/" })).toThrow(
-      'origin must be an exact origin without path or trailing slash (e.g. "https://app.example")',
+      'origin must be an exact http(s) origin without path or trailing slash (e.g. "https://app.example")',
     );
+    expect(() => isolatedClient({ origin: "ftp://app.example" })).toThrow("exact http(s) origin");
   });
 
   it("rejects a minAge outside 1-120", () => {
@@ -672,7 +673,7 @@ describe("logout", () => {
     const client = isolatedClient({ issuer: ISSUER, origin: ORIGIN, fetch: fetchImpl });
 
     const url = new URL(
-      client.createLogoutUrl({
+      await client.createLogoutUrl({
         postLogoutRedirectUri: `${ORIGIN}/signed-out`,
         idTokenHint: "id.jwt.hint",
         state: "bye_1",

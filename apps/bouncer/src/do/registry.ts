@@ -42,6 +42,7 @@ import {
 function toAppRecord(row: typeof schema.appsIndex.$inferSelect): AppRecord {
   return {
     id: row.id,
+    clientId: row.clientId ?? row.origin,
     origin: row.origin,
     name: row.name,
     allowRememberMe: row.allowRememberMe === 1,
@@ -498,16 +499,18 @@ export class RegistryDO extends DurableObject<Env> {
   // --- Apps Directory (routes to per-app AppDO via Workers RPC) ---
 
   /**
-   * The app for `origin`, created on first sight (owned by the superadmin). Idempotent under
-   * concurrent first requests, and repairs an app whose AppDO was never initialized (a create
-   * that failed half-way). Callers must have validated the origin's manifest first.
+   * The app whose `client_id` is `clientId`, created when missing (owned by the superadmin).
+   * Idempotent under concurrent first requests, and repairs an app whose AppDO was never
+   * initialized (a create that failed half-way). Callers must have validated the app first: a
+   * public origin's manifest, or a private app's signed registration.
    */
-  async ensureAppForOrigin(input: {
+  async ensureApp(input: {
+    clientId: string;
     origin: string;
     name: string;
     ownerEmail: string;
   }): Promise<AppRecord> {
-    const existing = this.findCanonicalApp(input.origin);
+    const existing = this.findCanonicalApp(input.clientId);
     if (existing) return this.initAppDo(existing);
 
     // Awaiting another Durable Object lets other requests run: re-check afterwards.
@@ -520,6 +523,7 @@ export class RegistryDO extends DurableObject<Env> {
       .insert(schema.appsIndex)
       .values({
         id: randomId("app_", 10),
+        clientId: input.clientId,
         origin: input.origin,
         policyHash: "",
         name: input.name,
@@ -530,9 +534,9 @@ export class RegistryDO extends DurableObject<Env> {
       })
       .onConflictDoNothing()
       .run();
-    const created = this.findCanonicalApp(input.origin);
+    const created = this.findCanonicalApp(input.clientId);
     if (!created) {
-      throw new Error(`Failed to create the app for ${input.origin}`);
+      throw new Error(`Failed to create the app for ${input.clientId}`);
     }
     return this.initAppDo(created);
   }
@@ -551,6 +555,7 @@ export class RegistryDO extends DurableObject<Env> {
       .insert(schema.appsIndex)
       .values({
         id: input.id,
+        clientId: input.origin,
         origin: input.origin,
         policyHash: "",
         name: input.name,
@@ -585,24 +590,24 @@ export class RegistryDO extends DurableObject<Env> {
   }
 
   /**
-   * The one app for `origin`: its row with `policy_hash = ""`. Rows from before policies moved to
-   * bouncer.json (one per inline policy) are never adopted: nothing proves which of them the app
-   * really used, so an origin without a canonical row gets a fresh app, and grants bound to the
-   * old rows are refused at redemption (`requireCanonicalApp` in lib/oidc.ts).
+   * The one app whose `client_id` is `clientId`. Rows from before policies moved to bouncer.json
+   * (one per inline policy) have no `client_id` and are never adopted: nothing proves which of them
+   * the app really used, so an origin without a canonical row gets a fresh app, and grants bound
+   * to the old rows are refused at redemption (`requireCanonicalApp` in lib/oidc.ts).
    */
-  private findCanonicalApp(origin: string): AppRecord | null {
+  private findCanonicalApp(clientId: string): AppRecord | null {
     const row = this.db
       .select()
       .from(schema.appsIndex)
-      .where(and(eq(schema.appsIndex.origin, origin), eq(schema.appsIndex.policyHash, "")))
+      .where(eq(schema.appsIndex.clientId, clientId))
       .limit(1)
       .get();
     return row ? toAppRecord(row) : null;
   }
 
-  /** The canonical app id for `origin`, if any app exists for it (never creates one). */
-  async getCanonicalAppId(origin: string): Promise<string | null> {
-    return this.findCanonicalApp(origin)?.id ?? null;
+  /** The canonical app id for `clientId`, if that app exists (never creates one). */
+  async getCanonicalAppId(clientId: string): Promise<string | null> {
+    return this.findCanonicalApp(clientId)?.id ?? null;
   }
 
   async listApps(): Promise<AppRecord[]> {

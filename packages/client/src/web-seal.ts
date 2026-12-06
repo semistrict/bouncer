@@ -18,29 +18,32 @@ export type SealPurpose = "state" | "session" | "device";
 /**
  * Seals and opens the web layer's values (sign-in state, sessions, device-login handles) with
  * AES-256-GCM. Keys come from the origin key's seed by HKDF-SHA256, one per purpose, so an app
- * needs no secret beyond `BOUNCER_ORIGIN_SEED`. The origin is in both the HKDF `info` and the
- * AAD, and every payload carries its own expiry (`exp`, Unix seconds).
+ * needs no secret beyond `BOUNCER_ORIGIN_SEED`. The app's tenant (`binding`: a public app's
+ * origin, a private app's `client_id`) is in both the HKDF `info` and the AAD, so one seed used as
+ * two apps never opens the other's values; every payload carries its own expiry (`exp`, Unix
+ * seconds).
  */
 export class WebSealer {
   private readonly keys = new Map<SealPurpose, Promise<CryptoKey>>();
 
   constructor(
     private readonly seed: Uint8Array,
-    private readonly origin: string,
+    private readonly binding: Promise<string>,
   ) {}
 
-  private label(purpose: SealPurpose): Uint8Array<ArrayBuffer> {
-    return encoder.encode(`bouncer-web-v1:${purpose}:${this.origin}`);
+  private async label(purpose: SealPurpose): Promise<Uint8Array<ArrayBuffer>> {
+    return encoder.encode(`bouncer-web-v1:${purpose}:${await this.binding}`);
   }
 
   private key(purpose: SealPurpose): Promise<CryptoKey> {
     let key = this.keys.get(purpose);
     if (!key) {
-      key = crypto.subtle
-        .importKey("raw", new Uint8Array(this.seed), "HKDF", false, ["deriveKey"])
-        .then((ikm) =>
+      key = Promise.all([
+        crypto.subtle.importKey("raw", new Uint8Array(this.seed), "HKDF", false, ["deriveKey"]),
+        this.label(purpose),
+      ]).then(([ikm, info]) =>
           crypto.subtle.deriveKey(
-            { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info: this.label(purpose) },
+            { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info },
             ikm,
             { name: "AES-GCM", length: 256 },
             false,
@@ -57,7 +60,7 @@ export class WebSealer {
     const iv = crypto.getRandomValues(new Uint8Array(IV_BYTES));
     const plaintext = encoder.encode(JSON.stringify({ ...payload, exp }));
     const ciphertext = await crypto.subtle.encrypt(
-      { name: "AES-GCM", iv, additionalData: this.label(purpose) },
+      { name: "AES-GCM", iv, additionalData: await this.label(purpose) },
       await this.key(purpose),
       plaintext,
     );
@@ -84,7 +87,7 @@ export class WebSealer {
     let plaintext: ArrayBuffer;
     try {
       plaintext = await crypto.subtle.decrypt(
-        { name: "AES-GCM", iv: sealed.subarray(0, IV_BYTES), additionalData: this.label(purpose) },
+        { name: "AES-GCM", iv: sealed.subarray(0, IV_BYTES), additionalData: await this.label(purpose) },
         await this.key(purpose),
         sealed.subarray(IV_BYTES),
       );

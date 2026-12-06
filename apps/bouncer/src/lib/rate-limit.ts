@@ -1,4 +1,5 @@
 import { getEnv, isDevMode } from "./db";
+import { isPrivateClientId } from "./private-app-core";
 import {
   RATE_LIMITS,
   RATE_LIMIT_PERIOD_SEC,
@@ -73,6 +74,22 @@ export async function enforceOriginRateLimit(
     key: clean,
     message: "Too many requests for this app origin. Try again shortly.",
   });
+}
+
+/**
+ * Private apps can be minted at will, so every email one makes Bouncer send (invitations,
+ * approvals) counts against a per-IP budget. Call it before the side effect the email reports.
+ */
+export async function enforcePrivateAppEmailBudget(
+  request: Request | undefined,
+  app: { clientId: string },
+): Promise<void> {
+  if (!isPrivateClientId(app.clientId)) return;
+  await enforceIpRateLimit(
+    request,
+    RATE_LIMITS.privateAppEmailIp,
+    "Too many emails sent for unverified apps from this address. Try again shortly.",
+  );
 }
 
 /** The limits of an authorization request: per IP, per redirect URL and per client origin. */

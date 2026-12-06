@@ -10,6 +10,7 @@ import {
   clientAssertionSpec,
   managementRequests,
   nativeClientRequests,
+  privateAppRegistrationSpec,
   sealSteps,
   tokenRequests,
 } from "./docs-snippets";
@@ -46,7 +47,7 @@ export function buildLlmsTxt(issuer: string): string {
   const base = issuer.replace(/\/+$/, "");
   return `# Bouncer
 
-> Passwordless email magic-link and OpenID Connect 1.0 identity provider at ${base}. No app registration and no client secrets: an app is its https origin and publishes \`/.well-known/bouncer.json\` (its ML-DSA-65 public key plus its policy sealed to Bouncer). Anonymous pairwise user IDs, private waitlist and admin lists, RBAC, multi-tenant Organizations, rotating refresh tokens, and CLI login. SDK: TypeScript (\`@bouncer/client\`); other languages use the raw protocol.
+> Passwordless email magic-link and OpenID Connect 1.0 identity provider at ${base}. No app registration and no client secrets: an app is its https origin and publishes \`/.well-known/bouncer.json\` (its ML-DSA-65 public key plus its policy sealed to Bouncer); an app Bouncer cannot reach (localhost, LAN, VPC, tailnet) is a private app that pushes the same document. Anonymous pairwise user IDs, private waitlist and admin lists, RBAC, multi-tenant Organizations, rotating refresh tokens, and CLI login. SDK: TypeScript (\`@bouncer/client\`); other languages use the raw protocol.
 
 ## How an app identifies itself
 
@@ -56,10 +57,11 @@ export function buildLlmsTxt(issuer: string): string {
 - Each token request from the web app carries an RFC 7523 \`client_assertion\` signed with the origin key (the SDKs sign it).
 - CLIs and desktop apps hold no key: they are public native clients of the web app (same origin as \`client_id\`, loopback redirect or device flow, PKCE), allowed by the policy field \`native_clients: true\`.
 - The management API (\`/api/v1\`) takes only an app token (\`bapp_...\`) from \`grant_type=client_credentials\` + client assertion; \`Bouncer-Act-Sub: <sub>\` acts for one user.
+- **Private apps** (an origin Bouncer cannot reach: \`http://localhost:8787\`, a LAN/VPC address, a tailnet name): set \`origin\` to where the app runs; anything but https on 443 is private (\`privateApp: true\` for an internal https name). Its \`client_id\` is \`urn:bouncer:private:\` + SHA-256 of origin and public key; the SDK registers its document with \`POST ${base}/oauth/private-app\` (no public exposure, no tunnel). Users see it as unverified; its tokens' only audience is its \`client_id\`; plain http off loopback needs \`insecureHttp: true\`; a CLI reads its \`client_id\` from the app's own \`bouncer.json\`.
 
 ## Setup Steps
 
-1. **Fix the origin**: the exact https origin of the web app (e.g. \`https://myapp.com\`). Bouncer must be able to fetch \`https://<origin>/.well-known/bouncer.json\`.
+1. **Fix the origin**: the exact https origin of the web app (e.g. \`https://myapp.com\`). Bouncer must be able to fetch \`https://<origin>/.well-known/bouncer.json\`; if it cannot (localhost, LAN, VPC, tailnet), the app is a private app and the SDK registers the document instead (see above).
    - Done when: \`origin\` is set in server configuration and the callback URL is on it.
 2. **Generate the origin key and store the seed as a secret**: \`generateOriginKeyPair()\`. Store the \`bqs_...\` seed as \`BOUNCER_ORIGIN_SEED\` in the secret store; never commit it.
    - Done when: the server reads the seed from its secrets and passes it as \`originKey\` / \`OriginKey\` / \`origin_key\`.
@@ -98,22 +100,23 @@ export function buildLlmsTxt(issuer: string): string {
 - Token (authorization_code, refresh_token, client_credentials, device_code): \`POST ${base}/oauth/token\`
 - Device Authorization: \`POST ${base}/oauth/device_authorization\`
 - Device Verification UI: \`${base}/device\`
+- Private app registration: \`POST ${base}/oauth/private-app\` (client assertion carrying \`bouncer_json\`)
 - UserInfo: \`GET ${base}/oauth/userinfo\`
 - Token Introspection (RFC 7662, for resource servers): \`POST ${base}/oauth/introspect\`
 - Revocation: \`POST ${base}/oauth/revoke\`
 - End Session / Logout: \`GET / POST ${base}/oauth/logout\`
 - Management API (\`Authorization: Bearer bapp_...\`): \`${base}/api/v1/orgs\` (\`/:orgId\`, \`/members\`, \`/roles\`, \`/invitations\`, \`/clients\`), \`${base}/api/v1/clients\`
 - Invitation Accept UI: \`${base}/invite?token=...\`
-- Each app: \`GET https://<origin>/.well-known/bouncer.json\` (served by the app, fetched and cached by Bouncer)
+- Each public app: \`GET https://<origin>/.well-known/bouncer.json\` (served by the app, fetched and cached by Bouncer)
 
 ## Core Invariants
 
-- \`client_id\` is always an exact https origin; there is no registration and no client secret. The origin key's seed is the app's only secret.
+- \`client_id\` is an exact https origin, or a private app's \`urn:bouncer:private:...\` derived from its origin and key; there is no client secret. The origin key's seed is the app's only secret.
 - Bouncer reads an app's policy only from that app's own \`bouncer.json\`, cached for its \`Cache-Control: max-age\` (60-3600 s; the SDKs send 300). Policy changes take effect within that time; no tokens break.
 - The policy is sealed to Bouncer's ML-KEM-768 key and bound to the origin; only Bouncer can read \`admins\` and \`allowed_domains\`.
 - Web apps sign one client assertion per token request (never per API call). App tokens last 10 minutes and only while the signing key is still published, so removing a key from \`bouncer.json\` revokes its tokens.
 - Native clients need \`native_clients: true\`, use the app's origin as \`client_id\`, hold no secret, and receive tokens with \`"client_auth": "none"\`.
-- Bouncer never sends user emails to apps: \`sub\` is pairwise per origin (\`usr_...\`), member listings return pairwise \`user_sub\`, invitation listings return a masked \`invited_hint\`.
+- Bouncer never sends user emails to apps: \`sub\` is pairwise per app (\`client_id\`) (\`usr_...\`), member listings return pairwise \`user_sub\`, invitation listings return a masked \`invited_hint\`.
 - SDK sign-in methods (\`exchangeCode\`, \`refresh\`, \`pollDeviceLogin\`) verify the ML-DSA-65 \`id_token\` (signature, \`iss\`, \`aud\`, \`exp\`) before returning.
 - Access tokens are opaque by default (~47-character \`bat_...\` strings, not ~4.6KB ML-DSA JWTs). Resource servers check them with the SDK's \`verifyAccessToken\`, which introspects opaque tokens with the app's own app token, verifies JWTs offline, and enforces the audience and scopes; don't hand-roll this. An app opts out to \`at+jwt\` for its resources with the policy field \`access_token_format: "jwt"\` (\`accessTokenFormat: "jwt"\` in the SDK). ID tokens are always ML-DSA-65 JWTs: verify once at sign-in, never store them in cookies.
 - Refresh tokens are single use and rotate on every refresh; \`organization_id\` switches the active org; denying, revoking or deactivating a user fails later refreshes with \`access_denied\`.
@@ -315,14 +318,22 @@ Token response (200 JSON): \`{ "access_token", "token_type": "Bearer", "expires_
 ${nativeClientRequests(base)}
 \`\`\`
 
+### 7b. Private apps (origins Bouncer cannot reach)
+
+\`\`\`http
+${privateAppRegistrationSpec(base)}
+\`\`\`
+
+Two apps on one origin with different keys are different apps (own users, subs, tokens). Users see a private app as unverified. Its tokens' only audience is its \`client_id\` (a \`resource\` URL always means a public app's resource), introspection takes only \`resource=<client_id>\`, and its static clients take no \`allowed_resources\`. The key cannot rotate; Bouncer's superadmin can disable a leaked one.
+
 ### 8. ID token verification
 
 1. Header \`alg === "ML-DSA-65"\`; find \`kid\` among the \`use: "sig"\` keys of \`GET ${base}/.well-known/jwks.json\` (\`kty: "AKP"\`, \`pub\`: 1952-byte public key); refetch once on an unknown \`kid\`.
 2. Verify the ML-DSA-65 signature (3309 bytes) over ASCII \`header.payload\` with an empty context.
-3. \`iss === "${base}"\`, \`aud === <your origin>\`, \`exp\` in the future (60 s skew).
-4. Read \`sub\` (pairwise per origin), \`role\`, \`roles\`, \`permissions\`, \`waitlisted\`, \`org_id\` / \`org_name\`, \`client_auth\` (\`"none"\` for native clients), and the profile claims the policy requested (\`given_name\`, \`family_name\`, \`name\`, \`preferred_username\`, \`age_verified\`, \`min_age_verified\`).
+3. \`iss === "${base}"\`, \`aud === <your client_id>\` (your origin, or a private app's URN), \`exp\` in the future (60 s skew).
+4. Read \`sub\` (pairwise per app), \`role\`, \`roles\`, \`permissions\`, \`waitlisted\`, \`org_id\` / \`org_name\`, \`client_auth\` (\`"none"\` for native clients), and the profile claims the policy requested (\`given_name\`, \`family_name\`, \`name\`, \`preferred_username\`, \`age_verified\`, \`min_age_verified\`).
 
-Nothing else needs checking: the policy reaches Bouncer only from the app's own origin.
+Nothing else needs checking: the policy reaches Bouncer only from the app itself (its origin, or its own signed registration).
 
 ### 9. Access tokens for resource servers (MCP) & introspection
 
@@ -339,7 +350,7 @@ token=<access_token>&resource=<your RFC 8707 resource URI, or your origin for to
 - The caller is the resource's own app, authenticated by its app token (\`client_credentials\` with its client assertion, cached for 10 minutes), so one signature covers many introspections. Missing or rejected app token: \`401 invalid_client\`.
 - Active: \`200 { "active": true, "token_type": "Bearer", "iss", "sub", "aud", "client_id", "client_auth"?, "scope", "exp", "iat", "jti", "actor_type": "user" | "agent", "app_role", "role", "roles", "permissions", "org_id"?, "org_name"?, "waitlisted"?, "given_name"?, "family_name"?, "name"?, "preferred_username"?, "agent_name"?, "agent_kind"? }\`
 - Anything else (unknown, expired, revoked, minted for a different \`resource\`, or a \`resource\` that is not on the caller's own origin): \`200 { "active": false }\`. Missing \`token\` or \`resource\`: \`400 invalid_request\`.
-- A token is active only for the exact audience it was minted for (string equality, as for a JWT \`aud\`), and only while the app its grant is bound to is still its origin's app and its \`bouncer.json\` still resolves.
+- A token is active only for the exact audience it was minted for (string equality, as for a JWT \`aud\`), only when its grant is bound to the calling app, and only while that app is still its \`client_id\`'s app with a document that still resolves.
 - Claims are fixed at mint time (like a JWT): role and org changes apply on the next refresh; names appear only with the consent the grant carried. Decide app-wide admin rights from \`app_role\`.
 - Results are served from a globally replicated edge cache. Revocation (\`POST /oauth/revoke\`) takes effect for introspection within about a minute.
 - JWT access tokens can also be introspected, but offline JWT verification cannot see revocation.

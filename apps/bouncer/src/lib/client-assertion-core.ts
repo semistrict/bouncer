@@ -27,6 +27,8 @@ export interface ClientAssertionClaims {
 export interface ParsedClientAssertion {
   kid: string;
   claims: ClientAssertionClaims;
+  /** The whole payload, for claims beyond the RFC 7523 ones (a private app's `bouncer_json`). */
+  payload: Record<string, unknown>;
   signingInput: string;
   signature: Uint8Array;
 }
@@ -108,6 +110,7 @@ export function parseClientAssertion(jws: string): ParsedClientAssertion {
   return {
     kid: header.kid,
     claims: { iss, sub, aud: aud as string | string[], iat, exp, jti },
+    payload,
     signingInput: `${headerB64}.${payloadB64}`,
     signature,
   };

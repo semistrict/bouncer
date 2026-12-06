@@ -15,6 +15,7 @@ import {
 function toAppRecord(row: typeof schema.appConfig.$inferSelect): AppRecord {
   return {
     id: row.id,
+    clientId: row.clientId ?? row.origin,
     origin: row.origin,
     name: row.name,
     allowRememberMe: row.allowRememberMe === 1,
@@ -25,6 +26,7 @@ function toAppRecord(row: typeof schema.appConfig.$inferSelect): AppRecord {
 }
 
 const SUBJECT_BACKFILL_KEY = "subjects_backfilled_at";
+const PRIVATE_APP_DISABLED_KEY = "private_app_disabled_at";
 
 const STATUS_ORDER: Record<MembershipStatus, number> = {
   waitlisted: 0,
@@ -66,6 +68,7 @@ export class AppDO extends DurableObject<Env> {
       .insert(schema.appConfig)
       .values({
         id: input.id,
+        clientId: input.clientId,
         origin: input.origin,
         name: input.name,
         allowRememberMe: input.allowRememberMe ? 1 : 0,
@@ -256,6 +259,83 @@ export class AppDO extends DurableObject<Env> {
     return "fresh";
   }
 
+  // --- A private app's registered document ---
+
+  /**
+   * Registers a private app's document under a single-use assertion: uses up the assertion's
+   * `jti` exactly as {@link consumeAssertionJti} does and, only when it was fresh, stores
+   * `documentJson` (already validated by the caller) in place of the previous one. A disabled app
+   * takes no registration at all.
+   */
+  async registerPrivateDocument(input: {
+    jtiHash: string;
+    acceptanceEndMs: number;
+    documentJson: string;
+    /**
+     * Recovery (the app was told it is not registered): store only when no document is stored, so
+     * a recovering instance never replaces a newer document another instance registered since.
+     */
+    onlyIfAbsent: boolean;
+  }): Promise<
+    | { use: "fresh"; documentJson: string }
+    | { use: "replayed" | "expired" | "disabled" }
+  > {
+    if (this.privateAppDisabledAt() !== null) return { use: "disabled" };
+    const use = await this.consumeAssertionJti(input.jtiHash, input.acceptanceEndMs);
+    if (use !== "fresh") return { use };
+    const stored = this.db.select().from(schema.privateDocument).limit(1).get();
+    if (stored && input.onlyIfAbsent) return { use, documentJson: stored.documentJson };
+    this.db
+      .insert(schema.privateDocument)
+      .values({ id: 1, documentJson: input.documentJson, updatedAt: Date.now() })
+      .onConflictDoUpdate({
+        target: schema.privateDocument.id,
+        set: { documentJson: input.documentJson, updatedAt: Date.now() },
+      })
+      .run();
+    return { use, documentJson: input.documentJson };
+  }
+
+  /** The private app's registered document (JSON), whether it is disabled, or null when none was registered. */
+  async getPrivateDocument(): Promise<{ documentJson: string; disabled: boolean } | null> {
+    const row = this.db.select().from(schema.privateDocument).limit(1).get();
+    return row ? { documentJson: row.documentJson, disabled: this.privateAppDisabledAt() !== null } : null;
+  }
+
+  /**
+   * Disables a private app for good (a superadmin retiring a leaked key): its document no longer
+   * resolves and no registration is taken again, whoever holds the key. Idempotent.
+   */
+  /** Whether this (private) app has been disabled. */
+  async isPrivateAppDisabled(): Promise<boolean> {
+    return this.privateAppDisabledAt() !== null;
+  }
+
+  async disablePrivateApp(): Promise<void> {
+    this.db
+      .insert(schema.appMeta)
+      .values({ key: PRIVATE_APP_DISABLED_KEY, value: String(Date.now()) })
+      .onConflictDoNothing()
+      .run();
+  }
+
+  private refuseIfDisabled(): void {
+    if (this.privateAppDisabledAt() !== null) {
+      throw new Error(
+        "A disabled private app cannot be deleted: it is what keeps its retired key from registering again",
+      );
+    }
+  }
+
+  private privateAppDisabledAt(): number | null {
+    const row = this.db
+      .select()
+      .from(schema.appMeta)
+      .where(eq(schema.appMeta.key, PRIVATE_APP_DISABLED_KEY))
+      .get();
+    return row ? Number(row.value) : null;
+  }
+
   // --- Organization Pointer Refs ---
 
   async registerOrgRef(input: AppOrgRefRecord): Promise<void> {
@@ -310,7 +390,12 @@ export class AppDO extends DurableObject<Env> {
     return orgs.filter((o) => o.autoJoinDomains && o.domains.includes(domain));
   }
 
+  /**
+   * Deletes everything the app holds. A disabled private app refuses: it is the tombstone that
+   * keeps its retired key from registering again, so it outlives any clean-up.
+   */
   async destroy(): Promise<void> {
+    this.refuseIfDisabled();
     const orgRows = this.db.select().from(schema.orgRefs).all();
     await Promise.all(orgRows.map((o) => this.env.ORG_DO.getByName(o.orgId).destroy()));
 
@@ -318,11 +403,15 @@ export class AppDO extends DurableObject<Env> {
     await Promise.all(
       refs.map((ref) => this.env.MEMBERSHIP_DO.getByName(ref.membershipKey).remove()),
     );
+    // A disable may have run while the awaits above let other calls in: check again, with no
+    // await between this check and the deletes, so the marker is never erased.
+    this.refuseIfDisabled();
     this.db.delete(schema.orgRefs).run();
     this.db.delete(schema.memberRefs).run();
     this.db.delete(schema.subjects).run();
     this.db.delete(schema.assertionJtis).run();
     this.db.delete(schema.appMeta).run();
+    this.db.delete(schema.privateDocument).run();
     this.db.delete(schema.appConfig).run();
   }
 }

@@ -8,8 +8,8 @@ import {
 } from "./app-token-core";
 
 const claims: AppTokenClaims = {
-  v: 1,
-  origin: "https://app.example.com",
+  v: 2,
+  client_id: "https://app.example.com",
   app: "app_123",
   kid: "pq_1",
   iat: 1_800_000_000,

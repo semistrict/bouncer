@@ -11,8 +11,9 @@ export const APP_TOKEN_PREFIX = "bapp_";
 export const APP_TOKEN_TTL_SEC = 600;
 
 export interface AppTokenClaims {
-  v: 1;
-  origin: string;
+  /** v2: apps are identified by `client_id` (a public app's origin, or a private app's URN). */
+  v: 2;
+  client_id: string;
   /** The app's id. */
   app: string;
   /** The `kid` of the app key that authenticated; the token dies when it is unpublished. */
@@ -90,7 +91,7 @@ export async function verifyAppToken(
     throw new AppTokenError("App token signature is invalid");
   }
   const claims = JSON.parse(decoder.decode(base64UrlDecode(payload))) as AppTokenClaims;
-  if (claims.v !== 1) {
+  if (claims.v !== 2) {
     throw new AppTokenError("Unsupported app token version");
   }
   if (claims.exp <= nowSec) {

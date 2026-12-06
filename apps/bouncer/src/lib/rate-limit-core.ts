@@ -33,11 +33,14 @@ export const RATE_LIMITS = {
   oauthLogoutIp: "RL_OAUTH_LOGOUT_IP",
   oauthRegisterIp: "RL_OAUTH_REGISTER_IP",
   managementApiIp: "RL_MANAGEMENT_API_IP",
+  // Private apps can be minted at will: their registrations, and the emails they make Bouncer send
+  privateAppIp: "RL_PRIVATE_APP_IP",
+  privateAppEmailIp: "RL_PRIVATE_APP_EMAIL_IP",
 
   // Per email address
   magicSendEmail: "RL_MAGIC_SEND_EMAIL",
 
-  // High but bounded, per normalized redirect URL and per client origin
+  // High but bounded, per normalized redirect URL and per client (`client_id`)
   redirectUriAuthorize: "RL_REDIRECT_URI_AUTHORIZE",
   redirectUriToken: "RL_REDIRECT_URI_TOKEN",
   originAuthorize: "RL_ORIGIN_AUTHORIZE",

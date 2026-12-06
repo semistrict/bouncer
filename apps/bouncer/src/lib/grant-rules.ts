@@ -25,10 +25,10 @@ export function mayIssueIdToken(clientOrigin: string | null, resource: string | 
  */
 export function grantManifestRequirement(
   clientId: string,
-  appOrigin: string,
+  appClientId: string,
   resource: string | null,
 ): ManifestRequirement {
-  return !resource && isCimdClientId(clientId) && new URL(clientId).origin === appOrigin
+  return !resource && isCimdClientId(clientId) && new URL(clientId).origin === appClientId
     ? "optional"
     : "required";
 }

@@ -254,17 +254,30 @@ describe("oauth-clients validation & SSRF protection", () => {
 });
 
 describe("static client allowed_resources", () => {
+  const APP = { clientId: "https://app.example.com", origin: "https://app.example.com" };
+
   it("accepts only resources on the app's own origin", () => {
     expect(
       validateStaticAllowedResources(
         ["https://app.example.com/mcp", " https://app.example.com/mcp ", "https://app.example.com/api"],
-        "https://app.example.com",
+        APP,
       ),
     ).toEqual(["https://app.example.com/mcp", "https://app.example.com/api"]);
     expect(() =>
-      validateStaticAllowedResources(["https://victim.example.com/mcp"], "https://app.example.com"),
+      validateStaticAllowedResources(["https://victim.example.com/mcp"], APP),
     ).toThrow(
       'allowed_resources must be on the app\'s own origin (https://app.example.com): "https://victim.example.com/mcp"',
+    );
+  });
+
+  it("takes none for a private app, whose only audience is its client_id", () => {
+    const PRIVATE = {
+      clientId: "urn:bouncer:private:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      origin: "http://localhost:8787",
+    };
+    expect(validateStaticAllowedResources([], PRIVATE)).toEqual([]);
+    expect(() => validateStaticAllowedResources(["http://localhost:8787/api"], PRIVATE)).toThrow(
+      "A private app's clients take no allowed_resources",
     );
   });
 });

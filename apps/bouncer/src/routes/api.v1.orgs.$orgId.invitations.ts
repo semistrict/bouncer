@@ -2,7 +2,9 @@ import { createFileRoute } from "@tanstack/react-router";
 import { isValidEmail, normalizeEmail } from "@/lib/auth";
 import { randomId, randomToken, sha256Base64Url } from "@/lib/crypto";
 import { getIssuer, getOrgStub } from "@/lib/db";
+import { appDisplayName } from "@/lib/apps";
 import { sendOrgInvitationEmail } from "@/lib/email";
+import { enforcePrivateAppEmailBudget } from "@/lib/rate-limit";
 import { CORS_HEADERS, jsonResponse } from "@/lib/oidc";
 import {
   ApiError,
@@ -76,6 +78,8 @@ export const Route = createFileRoute("/api/v1/orgs/$orgId/invitations")({
               : DEFAULT_INVITE_TTL_DAYS;
           const expiresAt = Date.now() + days * 24 * 60 * 60 * 1000;
 
+          if (body.send_email !== false) await enforcePrivateAppEmailBudget(request, ctx.app);
+
           const invitationId = randomId("inv_", 12);
           const rawToken = randomToken(32);
           const tokenHash = await sha256Base64Url(rawToken);
@@ -96,7 +100,7 @@ export const Route = createFileRoute("/api/v1/orgs/$orgId/invitations")({
             await sendOrgInvitationEmail({
               to: email,
               orgName: org.name,
-              appName: ctx.app.name,
+              appName: appDisplayName(ctx.app, ctx.policy),
               roleSlugs,
               acceptUrl,
             });

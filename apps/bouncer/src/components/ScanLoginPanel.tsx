@@ -32,12 +32,10 @@ const FINAL_STATUSES = new Set(["authenticated", "denied", "expired", "consumed"
 export function ScanLoginPanel({
   rememberMe,
   returnTo,
-  appName,
   onAuthenticated,
 }: {
   rememberMe: boolean;
   returnTo: string;
-  appName: string | null;
   onAuthenticated: (returnTo: string) => void | Promise<void>;
 }) {
   const [session, setSession] = useState<TransferSession | null>(null);
@@ -45,7 +43,7 @@ export function ScanLoginPanel({
   const startMutation = useMutation({
     mutationFn: async () => {
       const sent = rememberMe;
-      const res = await startLoginTransferFn({ data: { rememberMe: sent, returnTo, appName } });
+      const res = await startLoginTransferFn({ data: { rememberMe: sent, returnTo } });
       return { ...res, rememberMe: sent };
     },
     onSuccess: (res) => setSession({ ...res, startedAt: Date.now() }),

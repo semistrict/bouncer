@@ -12,6 +12,7 @@ const ORIGIN = "https://app.example.com";
 
 function doc(...kids: string[]): AppManifestDocument {
   return {
+    clientId: ORIGIN,
     origin: ORIGIN,
     keys: kids.map((kid) => ({ kid, alg: "ML-DSA-65" as const, public_key: `pk-${kid}` })),
     sealedPolicy: null,
@@ -39,7 +40,10 @@ function harness(options: {
     },
     open:
       options.open ??
-      (async (d) => ({ ok: true, manifest: { origin: d.origin, keys: d.keys, policy: DEFAULT_APP_POLICY } })),
+      (async (d) => ({
+        ok: true,
+        manifest: { clientId: d.clientId, origin: d.origin, keys: d.keys, policy: DEFAULT_APP_POLICY },
+      })),
     kvGet: options.kvGet ?? (async () => kv.get(ORIGIN) ?? null),
     kvPut: async (_origin, entry) => {
       kvWrites.push(entry);
@@ -123,6 +127,31 @@ describe("ManifestStore", () => {
     expect(h.fetched).toEqual([ORIGIN]);
     expect(a).toEqual(b);
     expect((c as { key: { kid: string } }).key.kid).toBe("pq_1");
+  });
+
+  it("takes a primed document at once, over a remembered failure, and writes it to KV", async () => {
+    const h = harness({ fetches: [{ ok: false, error: "is not registered", ttlSec: 60, absent: true }] });
+    expect((await h.store.load(ORIGIN)).ok).toBe(false);
+    const primed = await h.store.prime(doc("pq_1"), 60);
+    expect(primed.ok).toBe(true);
+    expect((await h.store.findKey(ORIGIN, "pq_1"))?.key.kid).toBe("pq_1");
+    expect(h.fetched).toEqual([ORIGIN]);
+    await h.settle();
+    expect(h.kvWrites.at(-1)).toMatchObject({ ok: true, expiresAt: 1_000_000 + 60_000 });
+  });
+
+  it("forgets a cached outcome on request", async () => {
+    const h = harness({
+      fetches: [
+        { ok: true, doc: doc("pq_1"), ttlSec: 300 },
+        { ok: false, error: "has been disabled", ttlSec: 60 },
+      ],
+      kvGet: async () => null,
+    });
+    expect((await h.store.load(ORIGIN)).ok).toBe(true);
+    h.store.forget(ORIGIN);
+    expect((await h.store.load(ORIGIN)).ok).toBe(false);
+    expect(h.fetched).toEqual([ORIGIN, ORIGIN]);
   });
 
   it("never fails a lookup because a KV write failed", async () => {

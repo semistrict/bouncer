@@ -140,6 +140,36 @@ export const TS_SERVE_WELL_KNOWN = `// Serves /.well-known/bouncer.json and the 
 const handled = await bouncer.handleRequest(request);
 if (handled) return handled;`;
 
+export const TS_PRIVATE_APP = `// An app Bouncer cannot reach (localhost, LAN, VPC, tailnet): the same config, its own origin.
+const bouncer = new BouncerClient({
+  origin: "http://localhost:8787",                   // anything but https:443 is a private app
+  // origin: "https://box.tail1234.ts.net", privateApp: true,   // internal name on 443
+  // origin: "http://10.0.0.5:8080", insecureHttp: true,         // plain http on a network
+  originKey: { seed: env.BOUNCER_ORIGIN_SEED },
+  name: "Flamingo",
+});
+// client_id = urn:bouncer:private:<SHA-256 of origin + public key> (await bouncer.getClientId()).
+// The SDK registers the app's document with Bouncer itself: nothing is exposed or tunnelled.`;
+
+export function privateAppRegistrationSpec(issuer: string): string {
+  const base = issuer.replace(/\/+$/, "");
+  return `# A private app pushes its bouncer.json instead of publishing it
+client_id = "urn:bouncer:private:" + b64url(SHA-256("bouncer-private-app-v1" || 0x00 || origin || 0x00 || public_key))
+
+POST ${base}/oauth/private-app
+Content-Type: application/x-www-form-urlencoded
+
+client_id=urn:bouncer:private:...
+client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer
+client_assertion=<JWS signed by the document's key>
+# payload = { iss: client_id, sub: client_id, aud: "${base}/oauth/private-app", iat, exp, jti,
+#             bouncer_json: { origin, keys: [exactly one ML-DSA-65 key], policy: <sealed to client_id> } }
+
+HTTP/1.1 200 OK
+{ "client_id": "urn:bouncer:private:...", "origin": "http://localhost:8787" }
+# Then use client_id everywhere (authorize, token, device, logout). Its tokens' only audience is client_id.`;
+}
+
 export const TS_SERVER_QUICKSTART = `import { BouncerClient } from "@bouncer/client";
 
 const bouncer = new BouncerClient({
@@ -280,11 +310,11 @@ export function sealSteps(issuer: string): string {
   return `# Bouncer's encryption key: the "use": "enc" entry of GET ${base}/.well-known/jwks.json
 { "kty": "AKP", "alg": "ML-KEM-768", "use": "enc", "kid": "kem_...", "pub": "<base64url, 1184 bytes>" }
 
-# Seal policy JSON P for origin O (e.g. "https://myapp.com"):
+# Seal policy JSON P for the app C: its client_id (its origin "https://myapp.com", or a private app's urn:bouncer:private:...):
 1. (ek, ss) = ML-KEM-768.Encaps(pub)                                      # FIPS 203
-2. key = HKDF-SHA256(ikm = ss, salt = "" (empty), info = "bouncer-policy-v1:" || O, L = 32)
+2. key = HKDF-SHA256(ikm = ss, salt = "" (empty), info = "bouncer-policy-v1:" || C, L = 32)
 3. iv  = 12 random bytes
-   ct  = AES-256-GCM.Seal(key, iv, plaintext = UTF-8(P), aad = UTF-8(O))  # ct includes the tag
+   ct  = AES-256-GCM.Seal(key, iv, plaintext = UTF-8(P), aad = UTF-8(C))  # ct includes the tag
 4. policy = { "alg": "ML-KEM-768+A256GCM", "kid": <enc key kid>, "ek", "iv", "ct" }  # base64url, no padding
 
 # Re-seal whenever the JWKS "enc" kid changes (Bouncer keeps retired keys, so old seals keep working meanwhile).`;

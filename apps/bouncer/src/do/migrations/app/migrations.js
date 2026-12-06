@@ -5,6 +5,7 @@ import m0002 from './0002_chief_ma_gnuci.sql';
 import m0003 from './0003_spotty_agent_zero.sql';
 import m0004 from './0004_sparkling_blindfold.sql';
 import m0005 from './0005_assertion_jtis_and_meta.sql';
+import m0006 from './0006_private_apps.sql';
 
   export default {
     journal,
@@ -14,7 +15,8 @@ m0001,
 m0002,
 m0003,
 m0004,
-m0005
+m0005,
+m0006
     }
   }
   

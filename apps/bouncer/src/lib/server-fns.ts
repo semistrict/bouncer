@@ -23,7 +23,11 @@ import {
   verifyMagicLinkToken,
 } from "./auth";
 import { isLoginTransferToken } from "./login-transfer-core";
-import { RateLimitError, enforceAuthorizeRateLimits } from "./rate-limit";
+import {
+  RateLimitError,
+  enforceAuthorizeRateLimits,
+  enforcePrivateAppEmailBudget,
+} from "./rate-limit";
 import {
   BOUNCER_SELF_APP_ID,
   ensureBouncerSelfApp,
@@ -36,7 +40,7 @@ import {
   getUserStub,
 } from "./db";
 import { sha256Base64Url } from "./crypto";
-import { AppManifestError } from "./app-manifest";
+import { AppManifestError, forgetAppManifest } from "./app-manifest";
 import type { AppPolicy } from "./app-policy";
 import {
   type AccessResult,
@@ -47,11 +51,15 @@ import {
   evaluateAccess,
   getAppPolicy,
   getAppPolicyOrDefault,
+  isPrivateApp,
   invalidateAppCache,
   isAppAdmin,
 } from "./apps";
 import type { AppRecord } from "@/do";
+import { appParty, requestingClientParty } from "./client-party";
+import { signInAppName } from "./sign-in-label";
 import { sendWaitlistApprovedEmail } from "./email";
+import { isUnencryptedOrigin, privateClientFingerprint } from "./private-app-core";
 import {
   OAuthClientError,
   createStaticOAuthClient,
@@ -330,7 +338,6 @@ export const startMagicLoginFn = createServerFn({ method: "POST" })
       email: z.string().min(3),
       rememberMe: z.boolean().default(false),
       returnTo: z.string().optional(),
-      appName: z.string().nullable().optional(),
     }),
   )
   .handler(async ({ data }) => {
@@ -339,7 +346,7 @@ export const startMagicLoginFn = createServerFn({ method: "POST" })
       email: data.email,
       rememberMe: data.rememberMe,
       returnTo: data.returnTo,
-      appName: data.appName,
+      resolveAppName: signInAppName,
       request,
     });
   });
@@ -411,7 +418,6 @@ export const startLoginTransferFn = createServerFn({ method: "POST" })
     z.object({
       rememberMe: z.boolean().default(false),
       returnTo: z.string().optional(),
-      appName: z.string().nullable().optional(),
     }),
   )
   .handler(async ({ data }) => {
@@ -419,7 +425,7 @@ export const startLoginTransferFn = createServerFn({ method: "POST" })
     return startLoginTransfer({
       rememberMe: data.rememberMe,
       returnTo: data.returnTo,
-      appName: data.appName,
+      resolveAppName: signInAppName,
       request,
     });
   });
@@ -634,6 +640,21 @@ export const getAuthorizeContextFn = createServerFn({ method: "POST" })
         clientKind: client.clientKind,
         origin: client.origin,
         displayName: client.displayName,
+        party: {
+          name: client.displayName,
+          claimedName: client.claimedName,
+          origin: client.origin,
+          unverified: client.unverified,
+          // A private app's own client_id; a static client of one, its parent's (the app it signs
+          // in to), so two same-named tenants on one host still differ.
+          fingerprint:
+            client.clientKind === "private"
+              ? privateClientFingerprint(client.clientId)
+              : client.unverified
+                ? privateClientFingerprint(client.app.clientId)
+                : null,
+          unencrypted: isUnencryptedOrigin(client.origin),
+        },
         accessMode: policy.waitlist ? ("waitlist" as const) : ("open" as const),
         allowRememberMe: client.app.allowRememberMe,
         orgsEnabled: policy.orgs || userOrgs.length > 0,
@@ -923,12 +944,18 @@ export const getDeviceCodeContextFn = createServerFn({ method: "POST" })
         ? ((await getMembershipStub(app.id, current.user.email).get())?.username ?? null)
         : null;
 
+    // The client asking (e.g. a private app's CLI) and the app it signs in to (e.g. a public
+    // resource) are separate parties, each shown with its own trust status.
+    const target = appParty(app, policy);
+    const requester = await requestingClientParty(row.clientId);
     return {
       valid: true as const,
       appId: app.id,
       userCode: row.userCode,
-      origin: row.clientId,
-      appName: appDisplayName(app, policy),
+      requester,
+      target,
+      sameParty: requester.name === target.name && requester.origin === target.origin,
+      appName: target.name,
       accessMode: policy.waitlist ? ("waitlist" as const) : ("open" as const),
       allowRememberMe: app.allowRememberMe,
       offlineAccess: row.scope.split(/\s+/).includes("offline_access"),
@@ -1048,6 +1075,7 @@ export const listAppsFn = createServerFn({ method: "GET" }).handler(async () => 
     apps: apps.map((app) => ({
       ...app,
       isSystemApp: app.id === BOUNCER_SELF_APP_ID,
+      isPrivate: isPrivateApp(app),
     })),
   };
 });
@@ -1066,7 +1094,10 @@ export const getAppDetailFn = createServerFn({ method: "GET" })
       issuer: getIssuer(request),
       app: {
         id: app.id,
+        clientId: app.clientId,
         origin: app.origin,
+        isPrivate: isPrivateApp(app),
+        disabled: isPrivateApp(app) && (await getAppStub(app.id).isPrivateAppDisabled()),
         adminCount: policy.admins.length,
         isSystemApp: app.id === BOUNCER_SELF_APP_ID,
         name: appDisplayName(app, policy),
@@ -1244,6 +1275,27 @@ export const deleteAppFn = createServerFn({ method: "POST" })
     return { ok: true };
   });
 
+/**
+ * Disables a private app for good: the superadmin's way to retire a leaked key, since the key is
+ * the app's identity and anyone holding it could otherwise keep registering it.
+ */
+export const disablePrivateAppFn = createServerFn({ method: "POST" })
+  .validator(z.object({ appId: z.string().min(1) }))
+  .handler(async ({ data }) => {
+    const { user } = await requireAuth();
+    if (!user.isSuperadmin) {
+      throw new Error("Forbidden: only the superadmin can disable an app");
+    }
+    const app = await getAppStub(data.appId).getConfig();
+    if (!app) throw new Error("App not found");
+    if (!isPrivateApp(app)) {
+      throw new Error("Only a private app can be disabled (a public app is its origin's)");
+    }
+    await getAppStub(app.id).disablePrivateApp();
+    await Promise.all([forgetAppManifest(app.clientId), invalidateAppCache(app)]);
+    return { ok: true };
+  });
+
 export const inviteMemberFn = createServerFn({ method: "POST" })
   .validator(
     z.object({
@@ -1261,6 +1313,7 @@ export const inviteMemberFn = createServerFn({ method: "POST" })
     }
 
     const existingUser = await getRegistryStub().findUserByEmail(email);
+    if (data.notifyEmail) await enforcePrivateAppEmailBudget(request, app);
 
     await getMembershipStub(app.id, email).inviteOrApprove({
       appId: app.id,
@@ -1297,6 +1350,9 @@ export const setMemberStatusFn = createServerFn({ method: "POST" })
       throw new Error("Member not found");
     }
 
+    if (data.status === "approved" && data.notifyEmail) {
+      await enforcePrivateAppEmailBudget(request, app);
+    }
     const updated = await getMembershipStub(app.id, member.email).setStatus(data.status);
     if (!updated) {
       throw new Error("Member not found");

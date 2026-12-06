@@ -40,7 +40,7 @@ describe("policy sealing (ML-KEM-768 + HKDF-SHA256 + AES-256-GCM)", () => {
   it("opens the cross-language fixture for its origin", async () => {
     const sealed = parseSealedPolicy(fixture.envelope);
     const plaintext = await openPolicy({
-      origin: fixture.origin,
+      clientId: fixture.origin,
       sealed,
       secretKey: keyPair.secretKey,
     });
@@ -48,16 +48,16 @@ describe("policy sealing (ML-KEM-768 + HKDF-SHA256 + AES-256-GCM)", () => {
     expect(JSON.parse(plaintext)).toEqual(fixture.policy);
   });
 
-  it("refuses to open the fixture for any other origin", async () => {
+  it("refuses to open the fixture for any other client_id", async () => {
     const sealed = parseSealedPolicy(fixture.envelope);
     await expect(
-      openPolicy({ origin: "https://evil.example.com", sealed, secretKey: keyPair.secretKey }),
-    ).rejects.toThrow("Sealed policy does not decrypt for this origin and key");
+      openPolicy({ clientId: "https://evil.example.com", sealed, secretKey: keyPair.secretKey }),
+    ).rejects.toThrow("Sealed policy does not decrypt for this app and key");
   });
 
-  it("round-trips a freshly sealed policy and binds it to the origin", async () => {
+  it("round-trips a freshly sealed policy and binds it to the client_id", async () => {
     const sealed = await sealPolicy({
-      origin: "https://app.example.com",
+      clientId: "https://app.example.com",
       plaintext: '{"v":1,"waitlist":true}',
       kid: "kem_test",
       publicKey: keyPair.publicKey,
@@ -65,10 +65,18 @@ describe("policy sealing (ML-KEM-768 + HKDF-SHA256 + AES-256-GCM)", () => {
     expect(sealed.alg).toBe("ML-KEM-768+A256GCM");
     expect(sealed.kid).toBe("kem_test");
     expect(
-      await openPolicy({ origin: "https://app.example.com", sealed, secretKey: keyPair.secretKey }),
+      await openPolicy({ clientId: "https://app.example.com", sealed, secretKey: keyPair.secretKey }),
     ).toBe('{"v":1,"waitlist":true}');
     await expect(
-      openPolicy({ origin: "https://app.example.co", sealed, secretKey: keyPair.secretKey }),
+      openPolicy({ clientId: "https://app.example.co", sealed, secretKey: keyPair.secretKey }),
+    ).rejects.toThrow(PolicySealError);
+    // A private app on the same origin is another app: the public app's policy never opens there.
+    await expect(
+      openPolicy({
+        clientId: "urn:bouncer:private:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        sealed,
+        secretKey: keyPair.secretKey,
+      }),
     ).rejects.toThrow(PolicySealError);
   });
 

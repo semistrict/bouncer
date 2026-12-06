@@ -35,8 +35,8 @@ export async function issueAppToken(params: { app: AppRecord; kid: string }): Pr
   const iat = Math.floor(Date.now() / 1000);
   const token = await mintAppToken(
     {
-      v: 1,
-      origin: params.app.origin,
+      v: 2,
+      client_id: params.app.clientId,
       app: params.app.id,
       kid: params.kid,
       iat,
@@ -48,13 +48,13 @@ export async function issueAppToken(params: { app: AppRecord; kid: string }): Pr
 }
 
 /**
- * Verifies an app token and that the key which authenticated it is still published in the
- * origin's `bouncer.json` (so unpublishing a key revokes its tokens within the cache TTL).
- * Throws `AppTokenError` or `AppManifestError`.
+ * Verifies an app token and that the key which authenticated it is still the app's (so
+ * unpublishing a key from a public app's `bouncer.json`, or disabling a private app, revokes its
+ * tokens within the cache TTL). Throws `AppTokenError` or `AppManifestError`.
  */
 export async function authenticateAppToken(token: string): Promise<AppTokenClaims> {
   const claims = await verifyAppToken(token, await appTokenKey(), Math.floor(Date.now() / 1000));
-  const manifest = await loadAppManifest(claims.origin);
+  const manifest = await loadAppManifest(claims.client_id);
   if (!manifest.keys.some((k) => k.kid === claims.kid)) {
     throw new AppTokenKeyRevokedError(claims.kid);
   }

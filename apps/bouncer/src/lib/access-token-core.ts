@@ -1,5 +1,6 @@
 import type { AccessTokenClaims, AccessTokenFormat } from "@/do";
 import type { AppPolicy } from "./app-policy";
+import { isPrivateClientId } from "./private-app-core";
 
 /** Prefix of opaque access tokens, so secret scanners and humans can recognize them. */
 export const OPAQUE_ACCESS_TOKEN_PREFIX = "bat_";
@@ -24,11 +25,13 @@ export const INTROSPECTION_CACHE_TTL_SEC = 30;
 const KV_MIN_EXPIRATION_TTL_SEC = 60;
 
 /**
- * The app a token's grant is bound to. Introspection re-checks it on every call: the app must
- * still be its origin's canonical app, and its bouncer.json must still resolve.
+ * The app a token's grant is bound to. Introspection re-checks it on every call: the app must be
+ * the caller, still its `client_id`'s canonical app, with a document that still resolves.
  */
 export interface AccessTokenBinding {
   appId: string;
+  /** The app's `client_id`. Entries written before private apps carry only `appOrigin`. */
+  appClientId: string;
   appOrigin: string;
   /** The grant's RFC 8707 resource, or null. */
   resource: string | null;
@@ -82,7 +85,9 @@ function parseBinding(raw: unknown): AccessTokenBinding | null {
   const b = raw as Partial<AccessTokenBinding>;
   if (typeof b.appId !== "string" || typeof b.appOrigin !== "string") return null;
   if (b.resource !== null && typeof b.resource !== "string") return null;
-  return { appId: b.appId, appOrigin: b.appOrigin, resource: b.resource };
+  if (b.appClientId !== undefined && typeof b.appClientId !== "string") return null;
+  // Every entry written before private apps belongs to a public app, whose client_id is its origin.
+  return { appId: b.appId, appClientId: b.appClientId ?? b.appOrigin, appOrigin: b.appOrigin, resource: b.resource };
 }
 
 export function parseAccessTokenCacheEntry(raw: unknown): AccessTokenCacheEntry | null {
@@ -104,7 +109,7 @@ export function audienceMatches(aud: string, resource: string): boolean {
   return expected !== "" && aud === expected;
 }
 
-/** Whether `resource` is on `origin`: the only audiences an app may introspect tokens for. */
+/** Whether `resource` is on `origin`. */
 export function isResourceOnOrigin(resource: string, origin: string): boolean {
   try {
     return new URL(resource.trim()).origin === origin;
@@ -114,22 +119,35 @@ export function isResourceOnOrigin(resource: string, origin: string): boolean {
 }
 
 /**
- * The introspection answer from a token's claims alone: active only while unexpired, for exactly
- * the audience the caller names, and only when that audience is on the caller's own origin.
- * The grant's binding is checked separately (it needs the app directory and manifest).
+ * Whether the app `callerClientId` may introspect tokens for `resource`: a public app for URLs on
+ * its verified origin (its client_id included); a private app, which owns no URL, only for its own
+ * client_id.
+ */
+export function isCallerAudience(resource: string, callerClientId: string): boolean {
+  if (isPrivateClientId(callerClientId)) return resource.trim() === callerClientId;
+  return isResourceOnOrigin(resource, callerClientId);
+}
+
+/**
+ * The introspection answer from a token's claims and binding: active only while unexpired, for
+ * exactly the audience the caller names, only when that audience is the caller's own
+ * ({@link isCallerAudience}), and only when the token's grant is bound to the caller's own app.
+ * Whether that app still stands behind the grant is checked separately (it needs the app
+ * directory and manifest).
  */
 export function buildIntrospectionResponse(
-  claims: AccessTokenClaims | null,
-  params: { resource: string; callerOrigin: string },
+  found: { claims: AccessTokenClaims; binding: Pick<AccessTokenBinding, "appId"> } | null,
+  params: { resource: string; caller: { clientId: string; appId: string } },
   nowSec: number,
 ): IntrospectionResponse {
   if (
-    !claims ||
-    claims.exp <= nowSec ||
-    !isResourceOnOrigin(params.resource, params.callerOrigin) ||
-    !audienceMatches(claims.aud, params.resource)
+    !found ||
+    found.claims.exp <= nowSec ||
+    found.binding.appId !== params.caller.appId ||
+    !isCallerAudience(params.resource, params.caller.clientId) ||
+    !audienceMatches(found.claims.aud, params.resource)
   ) {
     return { active: false };
   }
-  return { active: true, token_type: "Bearer", ...claims };
+  return { active: true, token_type: "Bearer", ...found.claims };
 }

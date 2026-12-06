@@ -294,6 +294,7 @@ function DashboardView({
                           <CardTitle className="group-hover:underline underline-offset-4 flex flex-wrap items-center gap-2 min-w-0 break-all">
                             <span>{app.name}</span>
                             {app.isSystemApp && <Badge variant="outline">System</Badge>}
+                            {app.isPrivate && <Badge variant="warning">Private · unverified</Badge>}
                           </CardTitle>
                         </div>
                         <CardDescription className="font-mono text-xs break-all">

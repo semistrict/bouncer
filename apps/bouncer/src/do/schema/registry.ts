@@ -28,9 +28,14 @@ export const appsIndex = sqliteTable(
   "apps_index",
   {
     id: text("id").primaryKey(),
+    /** Where the app runs: its redirect URIs live here. */
     origin: text("origin").notNull(),
-    // "" marks an origin's one (canonical) app. Rows from before policies moved to bouncer.json
-    // carry their inline policy's hash; they are kept, unreferenced, and never become canonical.
+    /**
+     * The app's identity, unique: its origin for a public app, `urn:bouncer:private:…` for a
+     * private one. Null only on rows from before policies moved to bouncer.json (one per inline
+     * policy, carrying its hash in `policy_hash`): kept, unreferenced, never canonical.
+     */
+    clientId: text("client_id"),
     policyHash: text("policy_hash").notNull().default(""),
     name: text("name").notNull(),
     allowRememberMe: integer("allow_remember_me").notNull().default(1),
@@ -39,7 +44,8 @@ export const appsIndex = sqliteTable(
     updatedAt: integer("updated_at").notNull(),
   },
   (table) => [
-    uniqueIndex("idx_apps_origin_policy").on(table.origin, table.policyHash),
+    uniqueIndex("idx_apps_client_id").on(table.clientId),
+    index("idx_apps_origin").on(table.origin),
   ],
 );
 

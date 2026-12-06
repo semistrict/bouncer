@@ -6,8 +6,8 @@ import { base64UrlDecode, base64UrlEncode } from "./crypto";
  * `docs/app-protocol.md` ("Policy encryption"):
  *
  *   (ek, ss) = ML-KEM-768.Encaps(pub)
- *   key      = HKDF-SHA256(ikm = ss, salt = "", info = "bouncer-policy-v1:" || origin, L = 32)
- *   ct       = AES-256-GCM.Seal(key, iv, plaintext, aad = origin)
+ *   key      = HKDF-SHA256(ikm = ss, salt = "", info = "bouncer-policy-v1:" || client_id, L = 32)
+ *   ct       = AES-256-GCM.Seal(key, iv, plaintext, aad = client_id)
  */
 
 export const POLICY_SEAL_ALG = "ML-KEM-768+A256GCM" as const;
@@ -38,7 +38,7 @@ export class PolicySealError extends Error {
   }
 }
 
-async function deriveAesKey(sharedSecret: Uint8Array, origin: string): Promise<CryptoKey> {
+async function deriveAesKey(sharedSecret: Uint8Array, clientId: string): Promise<CryptoKey> {
   const ikm = await crypto.subtle.importKey("raw", Uint8Array.from(sharedSecret), "HKDF", false, [
     "deriveKey",
   ]);
@@ -47,7 +47,7 @@ async function deriveAesKey(sharedSecret: Uint8Array, origin: string): Promise<C
       name: "HKDF",
       hash: "SHA-256",
       salt: new Uint8Array(0),
-      info: encoder.encode(`bouncer-policy-v1:${origin}`),
+      info: encoder.encode(`bouncer-policy-v1:${clientId}`),
     },
     ikm,
     { name: "AES-GCM", length: 256 },
@@ -67,9 +67,9 @@ export function mlKem768KeyPairFromSeed(seed: Uint8Array): {
   return ml_kem768.keygen(seed);
 }
 
-/** Seals `plaintext` (the policy JSON) for `origin` to an ML-KEM-768 public key. */
+/** Seals `plaintext` (the policy JSON) for the app `clientId` to an ML-KEM-768 public key. */
 export async function sealPolicy(params: {
-  origin: string;
+  clientId: string;
   plaintext: string;
   kid: string;
   publicKey: Uint8Array;
@@ -78,10 +78,10 @@ export async function sealPolicy(params: {
     throw new PolicySealError("Invalid ML-KEM-768 public key length");
   }
   const { cipherText, sharedSecret } = ml_kem768.encapsulate(params.publicKey);
-  const key = await deriveAesKey(sharedSecret, params.origin);
+  const key = await deriveAesKey(sharedSecret, params.clientId);
   const iv = crypto.getRandomValues(new Uint8Array(AES_GCM_IV_BYTES));
   const ct = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv, additionalData: encoder.encode(params.origin) },
+    { name: "AES-GCM", iv, additionalData: encoder.encode(params.clientId) },
     key,
     encoder.encode(params.plaintext),
   );
@@ -137,9 +137,12 @@ export function parseSealedPolicy(raw: unknown): SealedPolicy {
   };
 }
 
-/** Opens a sealed policy for `origin` with the ML-KEM-768 secret key; returns the plaintext JSON. */
+/**
+ * Opens a sealed policy for the app `clientId` (a public app's origin, or a private app's URN) with
+ * the ML-KEM-768 secret key; returns the plaintext JSON.
+ */
 export async function openPolicy(params: {
-  origin: string;
+  clientId: string;
   sealed: SealedPolicy;
   secretKey: Uint8Array;
 }): Promise<string> {
@@ -147,16 +150,16 @@ export async function openPolicy(params: {
   const iv = decodeField(params.sealed.iv, "iv", AES_GCM_IV_BYTES);
   const ct = decodeField(params.sealed.ct, "ct");
   const sharedSecret = ml_kem768.decapsulate(ek, params.secretKey);
-  const key = await deriveAesKey(sharedSecret, params.origin);
+  const key = await deriveAesKey(sharedSecret, params.clientId);
   let plaintext: ArrayBuffer;
   try {
     plaintext = await crypto.subtle.decrypt(
-      { name: "AES-GCM", iv: Uint8Array.from(iv), additionalData: encoder.encode(params.origin) },
+      { name: "AES-GCM", iv: Uint8Array.from(iv), additionalData: encoder.encode(params.clientId) },
       key,
       Uint8Array.from(ct),
     );
   } catch {
-    throw new PolicySealError("Sealed policy does not decrypt for this origin and key");
+    throw new PolicySealError("Sealed policy does not decrypt for this app and key");
   }
   return decoder.decode(plaintext);
 }

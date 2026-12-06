@@ -21,8 +21,13 @@ export const MANIFEST_MAX_TTL_SEC = 3600;
 /** How long a failed fetch is remembered before Bouncer tries again. */
 export const MANIFEST_FAILURE_TTL_SEC = 60;
 
-/** The validated, still-sealed contents of an app's `bouncer.json`. */
+/**
+ * The validated, still-sealed contents of an app's `bouncer.json`: fetched from a public app's
+ * origin, or registered by a private app (`private-app-core.ts`).
+ */
 export interface AppManifestDocument {
+  /** The app's identity: the origin of a public app, the derived URN of a private one. */
+  clientId: string;
   origin: string;
   keys: AppPublicKeyRecord[];
   sealedPolicy: SealedPolicy | null;
@@ -74,10 +79,13 @@ export function manifestTtlSec(cacheControl: string | null): number {
 }
 
 /**
- * Reads at most `maxBytes` of a response body. Returns null (and cancels the stream) as soon
- * as the body grows past the limit, so an oversized response is never fully buffered.
+ * Reads at most `maxBytes` of a request or response body. Returns null (and cancels the stream)
+ * as soon as the body grows past the limit, so an oversized response is never fully buffered.
  */
-export async function readBodyWithLimit(res: Response, maxBytes: number): Promise<Uint8Array | null> {
+export async function readBodyWithLimit(
+  res: Request | Response,
+  maxBytes: number,
+): Promise<Uint8Array | null> {
   const declared = res.headers.get("content-length");
   if (declared && Number(declared) > maxBytes) {
     await res.body?.cancel();
@@ -106,7 +114,8 @@ export async function readBodyWithLimit(res: Response, maxBytes: number): Promis
   return out;
 }
 
-function parseKeys(raw: unknown): AppPublicKeyRecord[] {
+/** Validates a document's `keys`: 1–10 entries, keeping the ML-DSA-65 ones (at least one). */
+export function parseManifestKeys(raw: unknown): AppPublicKeyRecord[] {
   if (!Array.isArray(raw) || raw.length === 0) {
     throw new ManifestError('"keys" must be a non-empty array');
   }
@@ -160,7 +169,7 @@ export function parseManifestDocument(origin: string, raw: unknown): AppManifest
   if (doc.origin !== origin) {
     throw new ManifestError(`bouncer.json "origin" must be exactly "${origin}"`);
   }
-  const keys = parseKeys(doc.keys);
+  const keys = parseManifestKeys(doc.keys);
   let sealedPolicy: SealedPolicy | null = null;
   if (doc.policy !== undefined && doc.policy !== null) {
     try {
@@ -169,7 +178,7 @@ export function parseManifestDocument(origin: string, raw: unknown): AppManifest
       throw new ManifestError(err instanceof Error ? err.message : "Invalid policy");
     }
   }
-  return { origin, keys, sealedPolicy };
+  return { clientId: origin, origin, keys, sealedPolicy };
 }
 
 /** Fetches and validates `origin`'s manifest. Never throws: failures carry a message. */

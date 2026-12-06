@@ -27,6 +27,7 @@ async function legacyApp(id: string) {
   );
   await t.APP_DO.getByName(id).init({
     id,
+    clientId: ORIGIN,
     origin: ORIGIN,
     name: "app.example.com",
     allowRememberMe: true,

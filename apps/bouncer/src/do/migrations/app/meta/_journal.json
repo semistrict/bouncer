@@ -43,6 +43,13 @@
       "when": 1796512128534,
       "tag": "0005_assertion_jtis_and_meta",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1796579749545,
+      "tag": "0006_private_apps",
+      "breakpoints": true
     }
   ]
 }

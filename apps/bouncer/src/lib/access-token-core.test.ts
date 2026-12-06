@@ -7,6 +7,7 @@ import {
   audienceMatches,
   buildIntrospectionResponse,
   currentProtocolClaims,
+  isCallerAudience,
   isResourceOnOrigin,
   parseAccessTokenCacheEntry,
 } from "./access-token-core";
@@ -14,7 +15,8 @@ import { DEFAULT_APP_POLICY } from "./app-policy";
 
 const ORIGIN = "https://mcp.example.com";
 const RESOURCE = `${ORIGIN}/mcp`;
-const caller = { resource: RESOURCE, callerOrigin: ORIGIN };
+const APP_ID = "app_1";
+const caller = { resource: RESOURCE, caller: { clientId: ORIGIN, appId: APP_ID } };
 
 const claims: AccessTokenClaims = {
   iss: "https://bouncer.example.com",
@@ -34,7 +36,13 @@ const claims: AccessTokenClaims = {
   org_name: "Acme",
 };
 
-const binding: AccessTokenBinding = { appId: "app_1", appOrigin: ORIGIN, resource: RESOURCE };
+const binding: AccessTokenBinding = {
+  appId: APP_ID,
+  appClientId: ORIGIN,
+  appOrigin: ORIGIN,
+  resource: RESOURCE,
+};
+const found = { claims, binding };
 
 describe("access token format", () => {
   it("follows the owning app's policy for resource and agent tokens, opaque by default", () => {
@@ -49,7 +57,7 @@ describe("access token format", () => {
 
 describe("introspection response", () => {
   it("returns the claims for a live token minted for the caller's own resource", () => {
-    expect(buildIntrospectionResponse(claims, caller, 2_000)).toEqual({
+    expect(buildIntrospectionResponse(found, caller, 2_000)).toEqual({
       active: true,
       token_type: "Bearer",
       ...claims,
@@ -58,22 +66,53 @@ describe("introspection response", () => {
 
   it("is inactive, with nothing else, for an unknown, expired, or foreign token", () => {
     expect(buildIntrospectionResponse(null, caller, 2_000)).toEqual({ active: false });
-    expect(buildIntrospectionResponse(claims, caller, 4_600)).toEqual({ active: false });
+    expect(buildIntrospectionResponse(found, caller, 4_600)).toEqual({ active: false });
     expect(
-      buildIntrospectionResponse(claims, { ...caller, resource: `${ORIGIN}/other` }, 2_000),
+      buildIntrospectionResponse(found, { ...caller, resource: `${ORIGIN}/other` }, 2_000),
     ).toEqual({ active: false });
-    expect(buildIntrospectionResponse(claims, { ...caller, resource: ORIGIN }, 2_000)).toEqual({
+    expect(buildIntrospectionResponse(found, { ...caller, resource: ORIGIN }, 2_000)).toEqual({
       active: false,
     });
   });
 
   it("never answers for an audience on another origin than the caller's", () => {
     expect(
-      buildIntrospectionResponse(claims, { resource: RESOURCE, callerOrigin: "https://evil.example" }, 2_000),
+      buildIntrospectionResponse(
+        found,
+        { resource: RESOURCE, caller: { clientId: "https://evil.example", appId: APP_ID } },
+        2_000,
+      ),
     ).toEqual({ active: false });
     expect(isResourceOnOrigin(RESOURCE, ORIGIN)).toBe(true);
     expect(isResourceOnOrigin("dcr_client", ORIGIN)).toBe(false);
     expect(isResourceOnOrigin("https://mcp.example.com.evil.example/mcp", ORIGIN)).toBe(false);
+  });
+
+  it("never answers for a token whose grant is bound to another app than the caller", () => {
+    // A private app claiming the same origin must not see the public app's tokens, nor vice versa.
+    expect(
+      buildIntrospectionResponse(
+        found,
+        { resource: RESOURCE, caller: { clientId: ORIGIN, appId: "app_other" } },
+        2_000,
+      ),
+    ).toEqual({ active: false });
+  });
+
+  it("lets a private app introspect only for its own client_id", () => {
+    const PRIVATE = "urn:bouncer:private:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const privateFound = {
+      claims: { ...claims, aud: PRIVATE, client_id: PRIVATE },
+      binding: { ...binding, appClientId: PRIVATE, appOrigin: "http://localhost:8787", resource: null },
+    };
+    const privateCaller = { clientId: PRIVATE, appId: APP_ID };
+    expect(
+      buildIntrospectionResponse(privateFound, { resource: PRIVATE, caller: privateCaller }, 2_000).active,
+    ).toBe(true);
+    expect(isCallerAudience(PRIVATE, PRIVATE)).toBe(true);
+    // No URL is a private app's own, not even on the origin it claims.
+    expect(isCallerAudience("http://localhost:8787/api", PRIVATE)).toBe(false);
+    expect(isCallerAudience(PRIVATE, ORIGIN)).toBe(false);
   });
 
   it("matches the audience exactly, as a JWT aud check does", () => {
@@ -96,6 +135,15 @@ describe("stored claims", () => {
 });
 
 describe("KV cache entries", () => {
+  it("reads entries written before private apps as their origin's public app", () => {
+    const { appClientId: _, ...older } = binding;
+    expect(parseAccessTokenCacheEntry({ active: true, claims, binding: older })).toEqual({
+      active: true,
+      claims,
+      binding,
+    });
+  });
+
   it("round-trips active entries and tombstones, rejecting anything else", () => {
     expect(parseAccessTokenCacheEntry({ active: true, claims, binding })).toEqual({
       active: true,

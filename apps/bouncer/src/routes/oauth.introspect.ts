@@ -32,11 +32,12 @@ function invalidClient(description: string): Response {
 }
 
 /**
- * RFC 7662 token introspection for resource servers. The caller is an origin app authenticated
- * by its app token (`Authorization: Bearer bapp_…`, from `client_credentials` with its RFC 7523
- * client assertion), and names the audience it accepts with `resource`: one of its own RFC 8707
- * resource URIs, or its origin for tokens issued to it without one. A token is active only for
- * exactly that audience, and only when the audience is on the caller's origin.
+ * RFC 7662 token introspection for resource servers. The caller is an app authenticated by its
+ * app token (`Authorization: Bearer bapp_…`, from `client_credentials` with its RFC 7523 client
+ * assertion), and names the audience it accepts with `resource`: one of its own RFC 8707 resource
+ * URIs, or its `client_id` for tokens issued to it without one. A token is active only for exactly
+ * that audience, only when the audience is the caller's own, and only when its grant is bound to
+ * the caller's app.
  */
 export const Route = createFileRoute("/oauth/introspect")({
   server: {
@@ -49,9 +50,10 @@ export const Route = createFileRoute("/oauth/introspect")({
             "Missing Authorization: Bearer <app token> (get one from POST /oauth/token with grant_type=client_credentials and your client assertion)",
           );
         }
-        let callerOrigin: string;
+        let caller: { clientId: string; appId: string };
         try {
-          callerOrigin = (await authenticateAppToken(appToken)).origin;
+          const claims = await authenticateAppToken(appToken);
+          caller = { clientId: claims.client_id, appId: claims.app };
         } catch (err) {
           if (isAppTokenRejection(err)) return invalidClient(err.message);
           throw err;
@@ -70,7 +72,7 @@ export const Route = createFileRoute("/oauth/introspect")({
         }
         try {
           return jsonResponse(
-            await introspectAccessToken({ request, token, resource, callerOrigin }),
+            await introspectAccessToken({ request, token, resource, caller }),
             { headers: CORS_HEADERS },
           );
         } catch (err) {

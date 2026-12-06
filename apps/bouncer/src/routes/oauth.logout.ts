@@ -4,6 +4,7 @@ import {
   getSessionFromRequest,
   revokeSessionById,
 } from "@/lib/auth";
+import { tryLoadAppManifest } from "@/lib/app-manifest";
 import { getIssuer } from "@/lib/db";
 import { getSigningJwks } from "@/lib/issuer-keys";
 import {
@@ -16,12 +17,26 @@ import {
   verifyIdTokenHint,
 } from "@/lib/logout";
 import { jsonResponse, revokeToken } from "@/lib/oidc";
+import { isPrivateClientId } from "@/lib/private-app-core";
 import {
   RATE_LIMITS,
   RateLimitError,
   enforceIpRateLimit,
   rateLimitJsonResponse,
 } from "@/lib/rate-limit";
+
+/** The registered origins of the private apps among `clientIds` (an unknown one is left out). */
+async function resolvePrivateAppOrigins(
+  clientIds: Array<string | null>,
+): Promise<Map<string, string>> {
+  const origins = new Map<string, string>();
+  for (const clientId of new Set(clientIds)) {
+    if (!clientId || !isPrivateClientId(clientId)) continue;
+    const manifest = await tryLoadAppManifest(clientId);
+    if (manifest) origins.set(clientId, manifest.origin);
+  }
+  return origins;
+}
 
 async function handleLogout(request: Request): Promise<Response> {
   const corsHeaders = buildLogoutCorsHeaders(request);
@@ -45,6 +60,7 @@ async function handleLogout(request: Request): Promise<Response> {
       idTokenHintAud,
       issuer,
       state: params.state,
+      privateAppOrigins: await resolvePrivateAppOrigins([params.clientId, idTokenHintAud]),
     });
 
     const current = await getSessionFromRequest(request);

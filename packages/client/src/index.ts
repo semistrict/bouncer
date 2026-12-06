@@ -38,6 +38,7 @@ export {
   type SignClientAssertionParams,
 } from "./origin-key.js";
 export { findPolicyEncryptionKey, sealPolicy, type PolicyEncryptionKey } from "./policy.js";
+export { derivePrivateClientId, isPrivateClientId } from "./private-app.js";
 export {
   BouncerError,
   DEFAULT_BOUNCER_ISSUER,

@@ -377,12 +377,12 @@ export function validateStaticClientRedirectUris(uris: string[]): string[] {
   return out;
 }
 
-async function requireClientAppOrigin(appId: string | null): Promise<string> {
+async function requireClientAppRef(appId: string | null): Promise<{ clientId: string; origin: string }> {
   const app = appId ? await getAppStub(appId).getConfig() : null;
   if (!app) {
     throw new OAuthClientError("invalid_request", "The client's app no longer exists", 400);
   }
-  return app.origin;
+  return app;
 }
 
 export function serializeOAuthClient(
@@ -492,7 +492,7 @@ export async function createStaticOAuthClient(
   const scopes = parseScopeList(input.scopes);
   const allowedResources = validateStaticAllowedResources(
     input.allowedResources ?? [],
-    await requireClientAppOrigin(input.appId),
+    await requireClientAppRef(input.appId),
   );
 
   const rolesList =
@@ -621,7 +621,7 @@ export async function updateStaticOAuthClient(
   if (input.allowedResources !== undefined) {
     patch.allowedResources = validateStaticAllowedResources(
       input.allowedResources,
-      await requireClientAppOrigin(existing.appId),
+      await requireClientAppRef(existing.appId),
     );
   }
   if (input.roles !== undefined || input.role !== undefined) {

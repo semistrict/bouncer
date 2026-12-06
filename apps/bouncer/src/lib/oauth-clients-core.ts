@@ -1,5 +1,6 @@
 import type { TokenEndpointAuthMethod } from "@/do";
 import { CLIENT_ASSERTION_TYPE } from "./client-assertion-core";
+import { isPrivateClientId } from "./private-app-core";
 
 export const ALLOWED_STATIC_GRANT_TYPES = new Set([
   "authorization_code",
@@ -702,13 +703,25 @@ export function extractClientAuth(
 
 /**
  * Validates a static client's `allowed_resources`: each must be a resource on the app's own
- * origin. An app speaks only for itself; it cannot mint agent tokens for another service.
+ * verified origin. An app speaks only for itself; it cannot mint agent tokens for another service.
+ * A private app owns no URL, so its clients take none (their only audience is its client_id).
  */
-export function validateStaticAllowedResources(resources: string[], appOrigin: string): string[] {
+export function validateStaticAllowedResources(
+  resources: string[],
+  app: { clientId: string; origin: string },
+): string[] {
+  const appOrigin = app.origin;
   const out: string[] = [];
   for (const raw of resources) {
     const trimmed = raw.trim();
     if (!trimmed) continue;
+    if (isPrivateClientId(app.clientId)) {
+      throw new OAuthClientError(
+        "invalid_request",
+        `A private app's clients take no allowed_resources: their only audience is ${app.clientId}`,
+        400,
+      );
+    }
     const normalized = normalizeResourceUri(trimmed);
     if (!normalized) {
       throw new OAuthClientError("invalid_request", `Invalid resource URI: "${trimmed}"`, 400);

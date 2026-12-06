@@ -13,6 +13,11 @@ export default defineConfig({
   use: {
     baseURL: BASE,
     trace: "on-first-retry",
+    launchOptions: {
+      // A private app on a non-loopback origin (e2e/support/test-app.ts PRIVATE_TEST_HOST): only
+      // the browser resolves it, so Bouncer could never reach it.
+      args: ["--host-resolver-rules=MAP *.private.test 127.0.0.1"],
+    },
   },
   webServer: {
     command: `pnpm --filter @bouncer/web exec vite dev --port ${E2E_PORT} --strictPort`,

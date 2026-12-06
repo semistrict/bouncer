@@ -99,6 +99,13 @@
       "when": 1796579568049,
       "tag": "0013_waitlist_bypass",
       "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1796581748894,
+      "tag": "0014_apps_client_id",
+      "breakpoints": true
     }
   ]
 }

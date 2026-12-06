@@ -73,6 +73,8 @@
     { "name": "RL_ORIGIN_AUTHORIZE",         "namespace_id": "2026120517", "simple": { "limit": 600, "period": 60 } }, // per app
     { "name": "RL_ORIGIN_TOKEN",             "namespace_id": "2026120518", "simple": { "limit": 2000, "period": 60 } }, // per app: code exchanges and refreshes
     { "name": "RL_ORIGIN_DEVICE",            "namespace_id": "2026120519", "simple": { "limit": 120, "period": 60 } }, // per app
+    { "name": "RL_PRIVATE_APP_IP",           "namespace_id": "2026120520", "simple": { "limit": 30, "period": 60 } }, // private app registrations, per IP
+    { "name": "RL_PRIVATE_APP_EMAIL_IP",     "namespace_id": "2026120521", "simple": { "limit": 10, "period": 60 } }, // invitation emails private apps send, per IP
   ],
   "kv_namespaces": [
     {

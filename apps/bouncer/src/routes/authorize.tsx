@@ -23,6 +23,7 @@ import { useEffect, useMemo, useState } from "react";
 import { z } from "zod";
 import { BouncerLogo } from "@/components/BouncerLogo";
 import { HostUrlDisplay } from "@/components/HostUrlDisplay";
+import { UnverifiedAppNotice, UnverifiedBadge } from "@/components/UnverifiedAppNotice";
 import { MagicLoginCard } from "@/components/MagicLoginCard";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { Alert } from "@/components/ui/alert";
@@ -228,22 +229,30 @@ function AuthorizePage() {
     () => (ctx?.valid && ctx.resource ? parseHostDisplay(ctx.resource) : null),
     [ctx],
   );
-  const isOAuthClient = Boolean(ctx?.valid && (ctx.client.clientKind !== "origin" || ctx.resource));
+  // An app (public or private) signs users in to itself; any other client asks for authorization.
+  const isAppClient = Boolean(
+    ctx?.valid && (ctx.client.clientKind === "origin" || ctx.client.clientKind === "private"),
+  );
+  const isOAuthClient = Boolean(ctx?.valid && (!isAppClient || ctx.resource));
+  // A private app's name is only a claim: its title is always its host, the name sits in the warning.
   const showSeparateDisplayName =
     Boolean(ctx?.valid) &&
     Boolean(ctx?.valid && ctx.client.displayName) &&
     ctx?.valid &&
-    (ctx.client.clientKind !== "origin" ||
+    ctx.client.clientKind !== "private" &&
+    (!isAppClient ||
       ctx.client.displayName.toLowerCase() !== hostInfo.fullHostname.toLowerCase());
   const privacyRecipientLabel = resourceHostInfo
     ? resourceHostInfo.fullHostname
-    : ctx?.valid && ctx.client.clientKind !== "origin"
+    : ctx?.valid && !isAppClient
       ? ctx.client.displayName
       : hostInfo.fullHostname;
   const customOrResourceScopes = useMemo(() => {
     if (!ctx?.valid) return [];
     const list = ctx.scopes ?? [];
-    if (ctx.resource || ctx.client.clientKind !== "origin") return list;
+    if (ctx.resource || !(ctx.client.clientKind === "origin" || ctx.client.clientKind === "private")) {
+      return list;
+    }
     const hasCustom = list.some((s) => s !== "openid" && s !== "offline_access");
     return hasCustom ? list : [];
   }, [ctx]);
@@ -346,6 +355,9 @@ function AuthorizePage() {
                   <EyeOff className="size-3" />
                   Anonymous ID
                 </Badge>
+                <UnverifiedBadge
+                  party={ctx.client.party}
+                />
                 {ctx.client.clientKind === "dynamic" && (
                   <Badge variant="outline" className="gap-1" data-testid="client-kind-badge">
                     <KeyRound className="size-3" />
@@ -474,6 +486,10 @@ function AuthorizePage() {
                   </p>
                 )}
               </div>
+
+              <UnverifiedAppNotice
+                party={ctx.client.party}
+              />
 
               <Alert variant="info" className="text-xs" data-testid="privacy-notice">
                 <EyeOff className="size-4 shrink-0 mt-0.5 text-muted-foreground" />
@@ -902,7 +918,6 @@ function AuthorizePage() {
               ) : (
                 <MagicLoginCard
                   returnTo={returnToAfterMagic}
-                  appName={ctx.client.displayName}
                   allowRememberMe={ctx.client.allowRememberMe}
                   defaultEmail={search.login_hint || ""}
                   onAuthenticated={async () => {

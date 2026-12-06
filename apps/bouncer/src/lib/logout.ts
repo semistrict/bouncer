@@ -1,4 +1,5 @@
 import { BOUNCER_SIGNING_ALG, type PublicJwk, base64UrlDecode, verifyJwt } from "./crypto";
+import { isPrivateClientId } from "./private-app-core";
 
 const decoder = new TextDecoder();
 
@@ -30,6 +31,7 @@ export interface ParsedLogoutParams {
 }
 
 export interface VerifiedIdTokenHint {
+  /** The client the token was issued to: a public app's origin or a private app's `client_id`. */
   aud: string;
   sub: string | null;
 }
@@ -145,20 +147,56 @@ export async function verifyIdTokenHint(
     rawAud = claims.aud[0];
   }
 
-  const audOrigin = parseLogoutClientOrigin(rawAud);
-  if (!audOrigin) {
-    throw new LogoutValidationError("invalid_request", "Invalid id_token_hint audience");
+  let aud: string;
+  if (isPrivateClientId(rawAud)) {
+    aud = rawAud;
+  } else {
+    const audOrigin = parseLogoutClientOrigin(rawAud);
+    if (!audOrigin) {
+      throw new LogoutValidationError("invalid_request", "Invalid id_token_hint audience");
+    }
+    aud = audOrigin.origin;
   }
 
   return {
-    aud: audOrigin.origin,
+    aud,
     sub: typeof claims.sub === "string" && claims.sub ? claims.sub : null,
   };
 }
 
+/** A logout party: a public app named by its origin, or a private app by its exact `client_id`. */
+type LogoutParty =
+  | ({ kind: "public" } & LogoutClientOrigin)
+  | { kind: "private"; clientId: string; origin: string };
+
+function parseLogoutParty(
+  raw: string,
+  privateAppOrigins: ReadonlyMap<string, string>,
+  invalid: LogoutValidationError,
+): LogoutParty {
+  if (isPrivateClientId(raw)) {
+    const origin = privateAppOrigins.get(raw);
+    if (!origin) {
+      throw new LogoutValidationError("invalid_client", `${raw} is not a registered private app`);
+    }
+    return { kind: "private", clientId: raw, origin };
+  }
+  const parsed = parseLogoutClientOrigin(raw);
+  if (!parsed) throw invalid;
+  return { kind: "public", ...parsed };
+}
+
+function sameParty(a: LogoutParty, b: LogoutParty): boolean {
+  if (a.kind === "private" && b.kind === "private") return a.clientId === b.clientId;
+  if (a.kind === "public" && b.kind === "public") return a.origin === b.origin;
+  return false;
+}
+
 /**
  * Validates `client_id`, `id_token_hint` audience, and `post_logout_redirect_uri`
- * to prevent open redirects.
+ * to prevent open redirects. A private app's `client_id` is compared exactly (never by the origin
+ * it claims), and its redirect must be on exactly its registered origin (`privateAppOrigins`,
+ * resolved by the caller for every private `client_id` involved).
  */
 export function validatePostLogoutRedirect(params: {
   postLogoutRedirectUri?: string | null;
@@ -166,61 +204,69 @@ export function validatePostLogoutRedirect(params: {
   idTokenHintAud?: string | null;
   issuer: string;
   state?: string | null;
+  privateAppOrigins?: ReadonlyMap<string, string>;
 }): { redirectUrl: string | null; clientOrigin: string | null } {
   const rawClientId = params.clientId?.trim() || null;
   const rawHintAud = params.idTokenHintAud?.trim() || null;
   const rawRedirectUri = params.postLogoutRedirectUri?.trim() || null;
   const state = params.state?.trim() || null;
+  const privateAppOrigins = params.privateAppOrigins ?? new Map<string, string>();
 
-  let clientOriginInfo: LogoutClientOrigin | null = null;
-  if (rawClientId) {
-    clientOriginInfo = parseLogoutClientOrigin(rawClientId);
-    if (!clientOriginInfo) {
-      throw new LogoutValidationError(
-        "invalid_client",
-        "client_id must be a valid origin URL (e.g. https://myapp.com or http://127.0.0.1).",
-      );
-    }
-  }
+  const clientParty = rawClientId
+    ? parseLogoutParty(
+        rawClientId,
+        privateAppOrigins,
+        new LogoutValidationError(
+          "invalid_client",
+          "client_id must be a valid origin URL (e.g. https://myapp.com or http://127.0.0.1) or a private app's client_id.",
+        ),
+      )
+    : null;
+  const hintParty = rawHintAud
+    ? parseLogoutParty(
+        rawHintAud,
+        privateAppOrigins,
+        new LogoutValidationError("invalid_request", "Invalid id_token_hint audience"),
+      )
+    : null;
 
-  let hintOriginInfo: LogoutClientOrigin | null = null;
-  if (rawHintAud) {
-    hintOriginInfo = parseLogoutClientOrigin(rawHintAud);
-    if (!hintOriginInfo) {
-      throw new LogoutValidationError("invalid_request", "Invalid id_token_hint audience");
-    }
-  }
-
-  if (clientOriginInfo && hintOriginInfo && clientOriginInfo.origin !== hintOriginInfo.origin) {
+  if (clientParty && hintParty && !sameParty(clientParty, hintParty)) {
     throw new LogoutValidationError(
       "invalid_request",
       "client_id does not match id_token_hint audience",
     );
   }
 
-  const expectedOriginInfo = hintOriginInfo ?? clientOriginInfo;
+  const expected = hintParty ?? clientParty;
 
   if (!rawRedirectUri) {
     return {
       redirectUrl: null,
-      clientOrigin: expectedOriginInfo?.origin ?? null,
+      clientOrigin: expected?.origin ?? null,
     };
   }
 
-  if (!isValidPostLogoutRedirectUri(rawRedirectUri)) {
+  const validUri =
+    expected?.kind === "private"
+      ? isOnExactOrigin(rawRedirectUri, expected.origin)
+      : isValidPostLogoutRedirectUri(rawRedirectUri);
+  if (!validUri) {
     throw new LogoutValidationError(
       "invalid_request",
-      "Invalid post_logout_redirect_uri (must be an https:// or loopback http:// URL without fragment or credentials)",
+      expected?.kind === "private"
+        ? `post_logout_redirect_uri must be on the app's registered origin (${expected.origin})`
+        : "Invalid post_logout_redirect_uri (must be an https:// or loopback http:// URL without fragment or credentials)",
     );
   }
 
   const parsedRedirect = new URL(rawRedirectUri);
 
-  if (expectedOriginInfo) {
-    const matches = expectedOriginInfo.isLoopbackNoPort
-      ? parsedRedirect.protocol === "http:" &&
-        parsedRedirect.hostname === expectedOriginInfo.hostname
-      : parsedRedirect.origin === expectedOriginInfo.origin;
+  if (expected) {
+    const matches =
+      expected.kind === "public" && expected.isLoopbackNoPort
+        ? parsedRedirect.protocol === "http:" &&
+          parsedRedirect.hostname === expected.hostname
+        : parsedRedirect.origin === expected.origin;
 
     if (!matches) {
       throw new LogoutValidationError(
@@ -244,8 +290,19 @@ export function validatePostLogoutRedirect(params: {
 
   return {
     redirectUrl: parsedRedirect.toString(),
-    clientOrigin: expectedOriginInfo?.origin ?? new URL(params.issuer).origin,
+    clientOrigin: expected?.origin ?? new URL(params.issuer).origin,
   };
+}
+
+/** A redirect URI on exactly `origin` (scheme, host and port), without fragment or credentials. */
+function isOnExactOrigin(uri: string, origin: string): boolean {
+  if (/[\s\u0000-\u001f\u007f]/.test(uri)) return false;
+  try {
+    const url = new URL(uri);
+    return !url.hash && !url.username && !url.password && url.origin === origin;
+  } catch {
+    return false;
+  }
 }
 
 function cleanString(value: unknown): string | null {

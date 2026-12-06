@@ -83,6 +83,7 @@ export async function issueAccessToken(params: {
   if (kv) {
     const binding: AccessTokenBinding = {
       appId: app.id,
+      appClientId: app.clientId,
       appOrigin: app.origin,
       resource: grant.resource ?? null,
     };
@@ -107,21 +108,26 @@ async function loadFromRegistry(
   if (!app) return null;
   return {
     claims,
-    binding: { appId: app.id, appOrigin: app.origin, resource: row.resource ?? null },
+    binding: {
+      appId: app.id,
+      appClientId: app.clientId,
+      appOrigin: app.origin,
+      resource: row.resource ?? null,
+    },
   };
 }
 
 /**
  * Whether the app a grant is bound to still stands behind it, as at redemption and refresh:
- * still its origin's canonical app, with a bouncer.json that still resolves (cached).
+ * still its `client_id`'s canonical app, with a document that still resolves (cached).
  */
 async function bindingHolds(claims: AccessTokenClaims, binding: AccessTokenBinding): Promise<boolean> {
-  const app = { id: binding.appId, origin: binding.appOrigin };
+  const app = { id: binding.appId, clientId: binding.appClientId, origin: binding.appOrigin };
   if (!(await isCanonicalApp(app))) return false;
   try {
     await getAppPolicy(
       app,
-      grantManifestRequirement(claims.client_id, binding.appOrigin, binding.resource),
+      grantManifestRequirement(claims.client_id, binding.appClientId, binding.resource),
     );
     return true;
   } catch (err) {
@@ -131,15 +137,15 @@ async function bindingHolds(claims: AccessTokenClaims, binding: AccessTokenBindi
 }
 
 /**
- * RFC 7662 introspection for the app at `callerOrigin` (authenticated by its app token), asking
- * about a token for `resource`, one of its own audiences. Reads KV first; only a miss reaches
- * RegistryDO, and misses are rate limited per IP so random tokens cannot load the registry.
+ * RFC 7662 introspection for the app `caller` (authenticated by its app token), asking about a
+ * token for `resource`, one of its own audiences. Reads KV first; only a miss reaches RegistryDO,
+ * and misses are rate limited per IP so random tokens cannot load the registry.
  */
 export async function introspectAccessToken(params: {
   request: Request;
   token: string;
   resource: string;
-  callerOrigin: string;
+  caller: { clientId: string; appId: string };
 }): Promise<IntrospectionResponse> {
   // An app token authenticates apps; it is never an access token.
   if (isAppTokenShaped(params.token)) return { active: false };
@@ -162,7 +168,7 @@ export async function introspectAccessToken(params: {
     found = await loadFromRegistry(tokenHash);
   }
 
-  const response = buildIntrospectionResponse(found?.claims ?? null, params, nowSec());
+  const response = buildIntrospectionResponse(found, params, nowSec());
   if (!response.active || !found) return response;
   return (await bindingHolds(found.claims, found.binding)) ? response : { active: false };
 }

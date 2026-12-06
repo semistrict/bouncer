@@ -210,7 +210,12 @@ export class BouncerWeb {
 
   /** Seals with keys from the origin seed, which only a route or session that needs it reads. */
   private sealerFor(operation: string): WebSealer {
-    this.sealerInstance ??= new WebSealer(this.seed(operation), this.client.origin);
+    // A public app's sessions stay bound to its origin; a private app's to its client_id, so one
+    // seed used both ways on one origin never mixes the two tenants' sessions.
+    this.sealerInstance ??= new WebSealer(
+      this.seed(operation),
+      this.client.privateApp ? this.client.getClientId() : Promise.resolve(this.client.origin),
+    );
     return this.sealerInstance;
   }
 
@@ -601,7 +606,7 @@ export class BouncerWeb {
       // and Bouncer's /oauth/logout below ends the Bouncer session either way.
       await this.client.revokeToken(source.session.refreshToken).catch(() => undefined);
     }
-    const logoutUrl = this.client.createLogoutUrl({
+    const logoutUrl = await this.client.createLogoutUrl({
       postLogoutRedirectUri: new URL(this.afterLogoutPath, this.client.origin).toString(),
     });
     if (source?.mode === "token") {
@@ -686,6 +691,12 @@ export class BouncerWeb {
   private protectedResourceResponse(request: Request, pathname: string): Response | null {
     const resource = this.options.protectedResource;
     if (!resource) return null;
+    if (this.client.privateApp) {
+      throw new BouncerError(
+        "invalid_config",
+        "web.protectedResource is not available to a private app: Bouncer cannot tell which app a private URL belongs to",
+      );
+    }
     const own = new URL(this.metadataUrl(resource.resource)).pathname;
     if (pathname !== PROTECTED_RESOURCE_PATH && pathname !== own) return null;
     const cors = {
@@ -703,8 +714,28 @@ export class BouncerWeb {
     });
   }
 
+  /** The audience bearer tokens must carry: the configured resource, or a private app's client_id. */
+  private async bearerResource(configured: string | undefined): Promise<string> {
+    if (this.client.privateApp) {
+      const clientId = await this.client.getClientId();
+      if (configured !== undefined && configured !== clientId) {
+        throw new BouncerError(
+          "invalid_config",
+          `A private app accepts tokens only for its client_id (${clientId}): leave verifyBearerRequest's resource out`,
+        );
+      }
+      return clientId;
+    }
+    if (!configured) {
+      throw new BouncerError("invalid_config", "verifyBearerRequest needs the resource its tokens are for");
+    }
+    return configured;
+  }
+
   async verifyBearerRequest(request: Request, options: VerifyBearerRequestOptions): Promise<BearerRequestResult> {
-    const metadata = this.metadataUrl(options.resource);
+    // A private app's only audience is its client_id, and it has no RFC 9728 metadata.
+    const resource = await this.bearerResource(options.resource);
+    const metadata = this.client.privateApp ? null : this.metadataUrl(resource);
     // The challenge carries only fixed text: a verification error can quote the token itself,
     // which may hold characters a header cannot (the JSON body gets the details instead).
     const deny = (
@@ -718,7 +749,7 @@ export class BouncerWeb {
         ...(error ? [`error=${quote(error)}`] : []),
         ...(description ? [`error_description=${quote(description)}`] : []),
         ...(extra ? [extra] : []),
-        `resource_metadata=${quote(metadata)}`,
+        ...(metadata ? [`resource_metadata=${quote(metadata)}`] : []),
       ];
       const body = error
         ? { error, ...(description ? { error_description: detail ?? description } : {}) }
@@ -736,7 +767,7 @@ export class BouncerWeb {
     let claims;
     try {
       claims = await this.client.verifyAccessToken(token, {
-        resource: options.resource,
+        resource,
         ...(options.requiredScopes ? { requiredScopes: options.requiredScopes } : {}),
       });
     } catch (err) {

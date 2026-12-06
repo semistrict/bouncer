@@ -35,6 +35,8 @@ try {
   const config: BouncerClientConfig = {
     issuer,
     origin,
+    // A loopback origin is a private app by default; this consumer checks the public path.
+    privateApp: false,
     originKey: { seed: key.seed },
     redirectUri: `${origin}/callback`,
     name: "npm consumer",

@@ -125,7 +125,6 @@ function InviteAcceptPage() {
                   </Alert>
                   <MagicLoginCard
                     returnTo={`/invite?token=${encodeURIComponent(token)}`}
-                    appName={inv.orgName}
                     defaultEmail={inv.email}
                     onAuthenticated={async () => {
                       await queryClient.invalidateQueries({ queryKey: ["me"] });

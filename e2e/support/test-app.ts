@@ -10,11 +10,22 @@ import {
 } from "../../packages/client/src";
 import { BASE } from "./bouncer";
 
-/** Everything an app configures except its identity: the policy plus client options. */
+/**
+ * Everything an app configures except its identity: the policy plus client options. An app is a
+ * public app on its loopback origin (Bouncer in DEV_MODE fetches its bouncer.json) unless it sets
+ * `privateApp: true`; `host` puts a private app on a name other than 127.0.0.1 (see
+ * `PRIVATE_TEST_HOST`).
+ */
 export type AppPolicyConfig = Omit<
   BouncerClientConfig,
   "origin" | "issuer" | "originKey" | "redirectUri" | "fetch" | "cache"
->;
+> & { host?: string };
+
+/**
+ * A host name the e2e browser resolves to 127.0.0.1 (playwright.config.ts host-resolver rules) but
+ * nothing else does: an app there is on a non-loopback origin Bouncer could never reach.
+ */
+export const PRIVATE_TEST_HOST = "flamingo.private.test";
 
 export interface RouteResponse {
   status?: number;
@@ -63,8 +74,10 @@ export class LocalServer {
     readonly origin: string,
   ) {}
 
+  /** Listens on 127.0.0.1; `host` names its origin (a name the browser maps to 127.0.0.1). */
   static async start(
     handle: (req: IncomingMessage, res: ServerResponse, url: URL) => Promise<void>,
+    host = "127.0.0.1",
   ): Promise<LocalServer> {
     let self: LocalServer | null = null;
     const server = createServer((req, res) => {
@@ -76,7 +89,7 @@ export class LocalServer {
       });
     });
     const port = await listenOnUnusedPort(server);
-    self = new LocalServer(server, `http://127.0.0.1:${port}`);
+    self = new LocalServer(server, `http://${host}:${port}`);
     return self;
   }
 
@@ -173,7 +186,7 @@ export class TestApp {
         return;
       }
       send(res, routes?.(url, method) ?? { body: url.pathname === "/callback" ? "signed in" : "ok" });
-    });
+    }, policy.host);
     app = new TestApp(server, await TestApp.newClient(server.origin, policy));
     return app;
   }
@@ -194,19 +207,27 @@ export class TestApp {
       return sendFetchResponse(res, response);
     }
     if (url.pathname === "/mcp") {
-      const auth = await this.client.verifyBearerRequest(request, { resource: `${this.origin}/mcp` });
+      // A private app's tokens are for its client_id; a public app's for its /mcp resource.
+      const auth = await this.client.verifyBearerRequest(
+        request,
+        this.client.privateApp ? {} : { resource: `${this.origin}/mcp` },
+      );
       return sendFetchResponse(res, auth.ok ? Response.json({ sub: auth.user.sub }) : auth.response);
     }
     send(res, { body: "ok" });
   }
 
   /** A web client for `origin` with a fresh origin key and its document sealed ahead of time. */
-  private static async newClient(origin: string, policy: AppPolicyConfig): Promise<BouncerClient> {
+  private static async newClient(
+    origin: string,
+    { host: _host, ...policy }: AppPolicyConfig,
+  ): Promise<BouncerClient> {
     const { seed } = await generateOriginKeyPair();
     // A protected resource given as a path ("/mcp") is on the app's origin, unknown until it listens.
     const resource = policy.web?.protectedResource;
     const web = resource ? { ...policy.web, protectedResource: { ...resource, resource: new URL(resource.resource, origin).toString() } } : policy.web;
     const client = new BouncerClient({
+      privateApp: false,
       ...policy,
       ...(web ? { web } : {}),
       issuer: BASE,
@@ -248,7 +269,8 @@ export class TestApp {
 
   /**
    * Publishes `policy` under a new origin key (the old key is unpublished) and makes Bouncer
-   * pick it up now by requesting an app token signed with the new key.
+   * pick it up now by requesting an app token signed with the new key. For a private app a new
+   * key is a new app on the same origin (another `client_id`).
    */
   async rotate(policy: AppPolicyConfig): Promise<void> {
     this.client = await TestApp.newClient(this.origin, policy);

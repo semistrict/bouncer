@@ -76,18 +76,23 @@ export async function generateOriginKeyPair(options?: {
   };
 }
 
-/** Signs an RFC 7523 client assertion with an already derived origin key. */
+/**
+ * Signs an RFC 7523 client assertion for the app `clientId` with an already derived origin key,
+ * addressed to `<issuer><endpoint>` (the token endpoint by default), with any `claims` added.
+ */
 export function signClientAssertionWithKey(
   key: OriginKeyMaterial,
-  origin: string,
+  clientId: string,
   issuer: string,
+  options: { endpoint?: string; claims?: Record<string, unknown> } = {},
 ): string {
   const iat = Math.floor(Date.now() / 1000);
   const header = { alg: "ML-DSA-65", typ: "JWT", kid: key.kid };
   const payload = {
-    iss: origin,
-    sub: origin,
-    aud: `${issuer.replace(/\/+$/, "")}/oauth/token`,
+    ...options.claims,
+    iss: clientId,
+    sub: clientId,
+    aud: `${issuer.replace(/\/+$/, "")}${options.endpoint ?? "/oauth/token"}`,
     iat,
     exp: iat + CLIENT_ASSERTION_TTL_SEC,
     jti: generateRandomString(16),
@@ -100,8 +105,8 @@ export function signClientAssertionWithKey(
 }
 
 export interface SignClientAssertionParams {
-  /** The app's origin: the assertion's `iss` and `sub`, and its `client_id`. */
-  origin: string;
+  /** The app's `client_id` (its origin, or a private app's URN): the assertion's `iss` and `sub`. */
+  clientId: string;
   /** Bouncer issuer (default `https://bouncer.semistrict.com`); `aud` is `<issuer>/oauth/token`. */
   issuer?: string;
   originKey: BouncerOriginKeyConfig;
@@ -109,12 +114,12 @@ export interface SignClientAssertionParams {
 
 /**
  * Signs the RFC 7523 JWT client assertion (ML-DSA-65, valid 60 s) an app sends as
- * `client_assertion` on `POST <issuer>/oauth/token` to prove it is `origin`.
+ * `client_assertion` on `POST <issuer>/oauth/token` to prove it is `clientId`.
  */
 export async function signClientAssertion(params: SignClientAssertionParams): Promise<string> {
   return signClientAssertionWithKey(
     await deriveOriginKey(params.originKey),
-    params.origin,
+    params.clientId,
     params.issuer ?? DEFAULT_BOUNCER_ISSUER,
   );
 }

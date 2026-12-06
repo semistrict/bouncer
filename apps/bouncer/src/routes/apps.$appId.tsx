@@ -35,6 +35,7 @@ import {
   createAppOAuthClientFn,
   deleteAppFn,
   deleteAppOAuthClientFn,
+  disablePrivateAppFn,
   getAppDetailFn,
   getMeFn,
   inviteMemberFn,
@@ -163,6 +164,13 @@ function AppDetailPage() {
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["apps"] });
       await navigate({ to: "/" });
+    },
+  });
+
+  const disableMutation = useMutation({
+    mutationFn: () => disablePrivateAppFn({ data: { appId } }),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["app-detail", appId] });
     },
   });
 
@@ -303,6 +311,11 @@ function AppDetailPage() {
             <div className="flex items-center gap-2.5 flex-wrap">
               <h1 className="font-display text-2xl sm:text-3xl tracking-tight">{app!.name}</h1>
               {app!.isSystemApp && <Badge variant="outline">System</Badge>}
+              {app!.isPrivate && (
+                <Badge variant="warning" data-testid="app-private-badge">
+                  Private · unverified
+                </Badge>
+              )}
               <Badge variant={app!.accessMode === "waitlist" ? "warning" : "success"}>
                 {app!.accessMode === "waitlist" ? (
                   <>
@@ -317,6 +330,14 @@ function AppDetailPage() {
             <p className="text-xs font-mono text-muted-foreground break-all">
               {app!.origin}
             </p>
+            {app!.isPrivate && (
+              <p
+                className="text-xs font-mono text-muted-foreground break-all"
+                data-testid="app-client-id"
+              >
+                {app!.clientId}
+              </p>
+            )}
           </div>
         </div>
 
@@ -935,7 +956,7 @@ function AppDetailPage() {
                   </Button>
                 </form>
 
-                {!app!.isSystemApp && (
+                {!app!.isSystemApp && !app!.disabled && (
                   <>
                     <Separator className="my-6" />
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -958,6 +979,37 @@ function AppDetailPage() {
                         Delete
                       </Button>
                     </div>
+                  </>
+                )}
+
+                {app!.isPrivate && meQuery.data?.user?.isSuperadmin && (
+                  <>
+                    <Separator className="my-6" />
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div>
+                        <div className="text-sm font-medium text-red-700 dark:text-red-400">
+                          Disable private app
+                        </div>
+                        <div className="text-xs text-muted-foreground">
+                          Retires this key for good (e.g. it leaked): sign-in, tokens and new
+                          registrations stop, whoever holds the key. Users move to a new key.
+                        </div>
+                      </div>
+                      <Button
+                        variant="destructive"
+                        size="sm"
+                        onClick={() => disableMutation.mutate()}
+                        disabled={disableMutation.isPending || app!.disabled}
+                        data-testid="disable-private-app-button"
+                      >
+                        {app!.disabled ? "Disabled" : "Disable"}
+                      </Button>
+                    </div>
+                    {disableMutation.error && (
+                      <Alert variant="destructive" className="mt-3">
+                        {disableMutation.error.message}
+                      </Alert>
+                    )}
                   </>
                 )}
               </CardContent>

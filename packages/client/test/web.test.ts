@@ -383,7 +383,7 @@ describe("sessions", () => {
 
   it("never opens a session sealed without a session id", async () => {
     const { client } = webApp();
-    const legacy = await new WebSealer(SEED, ORIGIN).seal(
+    const legacy = await new WebSealer(SEED, Promise.resolve(ORIGIN)).seal(
       "session",
       { user: MEMBER_USER, verifiedAt: NOW_SEC, claimsExp: NOW_SEC + 3600 },
       NOW_SEC + 3600,
@@ -1020,7 +1020,11 @@ describe("resource servers", () => {
 describe("configuration", () => {
   it("names cookies without prefixes and drops Secure on a loopback http origin", async () => {
     const loopback = "http://127.0.0.1:8787";
-    const { client } = webApp({}, { origin: loopback });
+    // A loopback app is a private app: it registers with Bouncer before its first sign-in.
+    const { client } = webApp(
+      { "POST /oauth/private-app": (req) => json({ client_id: formOf(req).client_id, origin: loopback }) },
+      { origin: loopback },
+    );
     const res = await handle(client, new Request(`${loopback}/auth/login`));
     expect(setCookies(res)).toEqual([
       expect.stringMatching(/^bouncer_state_[A-Za-z0-9_-]{16}=bws1\.[^;]+; Path=\/; Max-Age=600; HttpOnly; SameSite=Lax$/),
@@ -1092,13 +1096,13 @@ describe("configuration", () => {
 
 describe("WebSealer", () => {
   it("opens only for its own purpose and origin, before expiry", async () => {
-    const sealer = new WebSealer(SEED, ORIGIN);
+    const sealer = new WebSealer(SEED, Promise.resolve(ORIGIN));
     const sealed = await sealer.seal("session", { a: 1 }, NOW_SEC + 10);
     expect(await sealer.open("session", sealed, NOW_SEC)).toEqual({ a: 1, exp: NOW_SEC + 10 });
     expect(await sealer.open("session", sealed, NOW_SEC + 10)).toBeNull();
     expect(await sealer.open("state", sealed, NOW_SEC)).toBeNull();
-    expect(await new WebSealer(SEED, "https://other.example.com").open("session", sealed, NOW_SEC)).toBeNull();
-    expect(await new WebSealer(new Uint8Array(32).fill(8), ORIGIN).open("session", sealed, NOW_SEC)).toBeNull();
+    expect(await new WebSealer(SEED, Promise.resolve("https://other.example.com")).open("session", sealed, NOW_SEC)).toBeNull();
+    expect(await new WebSealer(new Uint8Array(32).fill(8), Promise.resolve(ORIGIN)).open("session", sealed, NOW_SEC)).toBeNull();
     expect(await sealer.open("session", "bws1.!!!", NOW_SEC)).toBeNull();
     expect(await sealer.open("session", `bws2.${sealed.slice(5)}`, NOW_SEC)).toBeNull();
   });

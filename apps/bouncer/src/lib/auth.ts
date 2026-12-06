@@ -64,15 +64,24 @@ export interface SessionWithUser {
 
 export { isValidEmail, normalizeEmail };
 
+const RETURN_TO_BASE = "https://bouncer.invalid";
+
 /**
- * Only allow relative internal paths for returnTo to prevent open redirects.
+ * A `returnTo` as a path on Bouncer itself, else "/", to prevent open redirects. It is resolved
+ * the way a browser resolves it, so a string that only looks relative (`/\\evil.example`,
+ * `//evil.example`, one with a tab or newline) cannot leave Bouncer.
  */
 export function sanitizeReturnTo(returnTo?: string | null): string {
-  if (!returnTo) return "/";
-  if (!returnTo.startsWith("/") || returnTo.startsWith("//")) {
+  if (!returnTo || !returnTo.startsWith("/")) return "/";
+  let url: URL;
+  try {
+    url = new URL(returnTo, RETURN_TO_BASE);
+  } catch {
     return "/";
   }
-  return returnTo;
+  // A path that normalizes to "//host..." would read as another host the next time it is parsed.
+  if (url.origin !== RETURN_TO_BASE || url.pathname.startsWith("//")) return "/";
+  return `${url.pathname}${url.search}${url.hash}`;
 }
 
 export function parseCookieHeader(cookieHeader: string | null): Record<string, string> {
@@ -243,7 +252,8 @@ export async function startMagicLinkChallenge(params: {
   email: string;
   rememberMe: boolean;
   returnTo?: string | null;
-  appName?: string | null;
+  /** Names the app the sign-in continues to (from the sanitized `returnTo`), after admission. */
+  resolveAppName?: (returnTo: string) => Promise<string | null>;
   request: Request;
 }): Promise<{
   challengeId: string;
@@ -304,7 +314,7 @@ export async function startMagicLinkChallenge(params: {
     to: email,
     magicLink,
     code: rawCode,
-    appName: params.appName,
+    appName: (await params.resolveAppName?.(returnTo)) ?? null,
     rememberMe: params.rememberMe,
   });
 
@@ -556,7 +566,8 @@ async function loadLoginTransferForPoller(params: {
 export async function startLoginTransfer(params: {
   rememberMe: boolean;
   returnTo?: string | null;
-  appName?: string | null;
+  /** Names the app the sign-in continues to (from the sanitized `returnTo`), after admission. */
+  resolveAppName?: (returnTo: string) => Promise<string | null>;
   request: Request;
 }): Promise<{
   transferId: string;
@@ -569,6 +580,7 @@ export async function startLoginTransfer(params: {
     "Too many scan sign-in codes requested. Try again shortly.",
   );
 
+  const returnTo = sanitizeReturnTo(params.returnTo);
   const transferId = randomId("xfr_", 12);
   const pollToken = randomToken(24);
   const now = Date.now();
@@ -588,8 +600,8 @@ export async function startLoginTransfer(params: {
       pollTokenHash,
       claimedTokenHash: null,
       rememberMe: params.rememberMe,
-      returnTo: sanitizeReturnTo(params.returnTo),
-      appName: params.appName ?? null,
+      returnTo,
+      appName: (await params.resolveAppName?.(returnTo)) ?? null,
       targetUserAgent: params.request.headers.get("user-agent")?.slice(0, 240) ?? null,
       targetCountry,
       status: "pending",

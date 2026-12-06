@@ -121,7 +121,9 @@ export const Route = createFileRoute("/oauth/token")({
               headers["WWW-Authenticate"] = 'Basic realm="bouncer"';
             }
             return jsonResponse(
-              { error: err.errorCode, error_description: err.errorDescription },
+              err instanceof OAuthError
+                ? err.body()
+                : { error: err.errorCode, error_description: err.errorDescription },
               { status: err.status, headers },
             );
           }

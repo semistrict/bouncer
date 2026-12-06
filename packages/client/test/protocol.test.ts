@@ -78,9 +78,9 @@ describe("policy-seal-v1 fixture", () => {
 });
 
 describe("sealPolicy", () => {
-  it("round-trips through the spec's open for the same origin only", async () => {
+  it("round-trips through the spec's open for the same client_id only", async () => {
     const policy = { v: 1 as const, name: "Round Trip", admins: ["a@example.com"], min_age: 18 };
-    const sealed = await sealPolicy({ origin: ORIGIN, policy, key: fixtureKemJwk });
+    const sealed = await sealPolicy({ clientId: ORIGIN, policy, key: fixtureKemJwk });
 
     expect(sealed).toEqual({
       alg: "ML-KEM-768+A256GCM",
@@ -99,7 +99,7 @@ describe("sealPolicy", () => {
 
   it("rejects a key that is not an ML-KEM-768 public key", async () => {
     expect(
-      await rejection(sealPolicy({ origin: ORIGIN, policy: { v: 1 }, key: { kid: "k", pub: "AAAA" } })),
+      await rejection(sealPolicy({ clientId: ORIGIN, policy: { v: 1 }, key: { kid: "k", pub: "AAAA" } })),
     ).toEqual({ code: "invalid_key", message: "ML-KEM-768 public key must be 1184 bytes, got 3" });
   });
 
@@ -115,7 +115,7 @@ describe("signClientAssertion", () => {
     vi.useFakeTimers({ now: new Date("2026-12-05T12:00:00Z"), toFake: ["Date"] });
     const pair = await generateOriginKeyPair({ seed: SEED });
     const assertion = await signClientAssertion({
-      origin: ORIGIN,
+      clientId: ORIGIN,
       issuer: `${ISSUER}/`,
       originKey: { seed: pair.seed },
     });
@@ -138,7 +138,7 @@ describe("signClientAssertion", () => {
 
   it("uses a fresh jti for every assertion and an explicit kid when given", async () => {
     const pair = await generateOriginKeyPair({ seed: SEED });
-    const sign = () => signClientAssertion({ origin: ORIGIN, originKey: { seed: SEED, kid: "pq_custom" } });
+    const sign = () => signClientAssertion({ clientId: ORIGIN, originKey: { seed: SEED, kid: "pq_custom" } });
     const [a, b] = [decodeVerifiedJws(await sign(), pair.publicKey), decodeVerifiedJws(await sign(), pair.publicKey)];
     expect(a.header.kid).toBe("pq_custom");
     expect(a.payload.aud).toBe("https://bouncer.semistrict.com/oauth/token");

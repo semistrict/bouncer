@@ -38,6 +38,12 @@ export interface EncryptionKeyRecord {
  */
 export interface AppRecord {
   id: string;
+  /**
+   * The app's identity: its origin for a public app, `urn:bouncer:private:…` for a private one
+   * (lib/private-app-core.ts). Pairwise subs, app tokens and the policy seal bind it.
+   */
+  clientId: string;
+  /** Where the app runs: its redirect URIs live here. Verified only for public apps. */
   origin: string;
   /** Stored display name (the hostname when created); the policy's `name` takes precedence. */
   name: string;

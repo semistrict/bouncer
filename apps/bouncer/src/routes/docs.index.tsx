@@ -10,6 +10,7 @@ import {
 import { Button } from "@/components/ui/button";
 import {
   TS_GENERATE_KEY,
+  TS_PRIVATE_APP,
   TS_SERVE_WELL_KNOWN,
   TS_SERVER_QUICKSTART,
 } from "@/lib/docs-snippets";
@@ -60,6 +61,28 @@ function DocsQuickstartPage() {
           directly (a 2xx JSON response, no redirect, at most 64 KiB). It caches the document for
           its <C>Cache-Control: max-age</C> (clamped to 60–3600 s; the SDK sends 300), so policy
           changes take effect within that time.
+        </p>
+      </ProseCard>
+
+      <ProseCard
+        title="Local, LAN and self-hosted apps"
+        description="An app Bouncer cannot reach still signs users in with the hosted Bouncer: no public exposure, no tunnel, no Bouncer of your own."
+      >
+        <CodeCard title="TypeScript" code={TS_PRIVATE_APP} />
+        <p>
+          Any origin other than <C>https</C> on port 443 is a <strong className="text-foreground">private app</strong>{" "}
+          (set <C>privateApp: true</C> for an internal <C>https</C> name). Nobody can prove they
+          control <C>http://localhost:8787</C>, so its <C>client_id</C> is derived from its origin
+          and its key, and the SDK registers its document with Bouncer instead of Bouncer fetching
+          it. Two apps on one origin with different keys are different apps, with their own users.
+        </p>
+        <p>
+          Users see it as an <strong className="text-foreground">unverified app</strong> at its
+          origin. Its tokens&apos; only audience is its <C>client_id</C>, so third-party MCP
+          clients cannot target it. Plain <C>http</C> on a network needs{" "}
+          <C>insecureHttp: true</C>: prefer <C>https</C> (a tailnet certificate works). The key is
+          its identity and cannot rotate; see{" "}
+          <Link to="/docs/oidc" className="underline">Raw protocol</Link> for the wire format.
         </p>
       </ProseCard>
 

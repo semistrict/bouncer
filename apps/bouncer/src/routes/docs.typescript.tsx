@@ -29,7 +29,27 @@ const CONSTRUCTOR_OPTIONS: OptionRow[] = [
     type: "string",
     required: true,
     description:
-      'Your app\'s https origin (e.g. "https://myapp.com", port 443, no path): its client_id. A native client (CLI) uses its web app\'s origin.',
+      'Where your app runs, as an exact origin (no path). https on port 443 (e.g. "https://myapp.com") is a public app whose client_id is the origin; anything else (http://localhost:8787, a LAN or VPC address) is a private app. A native client (CLI) uses its web app\'s origin.',
+  },
+  {
+    name: "privateApp",
+    type: "boolean",
+    defaultValue: "false for https on 443, true otherwise",
+    description:
+      "A private app: an origin Bouncer cannot reach, identified by its origin and key (client_id urn:bouncer:private:...), registered with Bouncer by the SDK, shown to users as unverified. Set true for an internal https name on 443 (tailnet, split DNS).",
+  },
+  {
+    name: "insecureHttp",
+    type: "boolean",
+    defaultValue: "false",
+    description:
+      "Allow a private app on plain http off loopback (e.g. http://10.0.0.5:8080). Its sessions then cross the network unencrypted.",
+  },
+  {
+    name: "clientId",
+    type: "string",
+    description:
+      "A private app's client_id, for a native client. Without it the native client derives it from the app's own /.well-known/bouncer.json.",
   },
   {
     name: "originKey",
@@ -319,7 +339,13 @@ const METHODS: OptionRow[] = [
     name: "logout({ refreshToken?, accessToken?, idTokenHint?, postLogoutRedirectUri?, state? })",
     type: "Promise<{ url }>",
     description:
-      "Revokes the given tokens and returns the /oauth/logout URL that also clears Bouncer's browser session. createLogoutUrl() builds the URL alone.",
+      "Revokes the given tokens and returns the /oauth/logout URL that also clears Bouncer's browser session. await createLogoutUrl() builds the URL alone.",
+  },
+  {
+    name: "getClientId() / ensureRegistered()",
+    type: "Promise<string> / Promise<void>",
+    description:
+      "The app's client_id (its origin, or a private app's derived URN). ensureRegistered() registers a private web app's document with Bouncer now; the SDK otherwise does it before it is first needed.",
   },
   {
     name: "toConfig()",
@@ -335,15 +361,20 @@ const HELPERS: OptionRow[] = [
     description: "Generates an ML-DSA-65 origin key, or derives the public half from an existing seed.",
   },
   {
-    name: "signClientAssertion({ origin, originKey })",
+    name: "signClientAssertion({ clientId, originKey })",
     type: "Promise<string>",
     description:
       "One RFC 7523 client assertion (valid 60 s), sent with client_assertion_type = CLIENT_ASSERTION_TYPE.",
   },
   {
-    name: "sealPolicy({ origin, policy, key }) / findPolicyEncryptionKey(jwks)",
+    name: "sealPolicy({ clientId, policy, key }) / findPolicyEncryptionKey(jwks)",
     type: "Promise<SealedPolicy>",
-    description: "Seals a policy plaintext to Bouncer's ML-KEM-768 JWKS key.",
+    description: "Seals a policy plaintext for an app's client_id to Bouncer's ML-KEM-768 JWKS key.",
+  },
+  {
+    name: "derivePrivateClientId(origin, publicKey) / isPrivateClientId(id)",
+    type: "Promise<string> / boolean",
+    description: "Computes and recognizes a private app's client_id (urn:bouncer:private:...).",
   },
   {
     name: "verifyIdToken / verifyAccessToken / fetchJwks / claimsToUser",

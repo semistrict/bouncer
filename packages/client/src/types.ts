@@ -443,7 +443,7 @@ export interface BouncerClientCache {
   readonly discovery: Map<string, BouncerCacheEntry<OidcDiscoveryDocument>>;
   /** JWKS document per JWKS URI. */
   readonly jwks: Map<string, JwksCacheEntry>;
-  /** App token (`bapp_...`) per issuer, origin, and signing key, until shortly before it expires. */
+  /** App token (`bapp_...`) per issuer, `client_id`, and signing key, until shortly before it expires. */
   readonly appTokens: Map<string, BouncerCacheEntry<string>>;
   /**
    * Origin keys derived from their seeds (an ML-DSA-65 keygen each), keyed by a hash of the seed
@@ -455,6 +455,11 @@ export interface BouncerClientCache {
    * and policy, so the policy is sealed once per isolate rather than once per client.
    */
   readonly wellKnown: Map<string, BouncerWellKnownDocument>;
+  /**
+   * Private apps registered with Bouncer (`POST /oauth/private-app`) per issuer, `client_id`,
+   * Bouncer encryption key and policy, so each isolate registers once, not once per client.
+   */
+  readonly privateApps: Map<string, true>;
 }
 
 /**
@@ -595,8 +600,11 @@ export interface GetSessionOptions {
 }
 
 export interface VerifyBearerRequestOptions {
-  /** The protected resource the token must be for (e.g. `"https://myapp.com/mcp"`). */
-  resource: string;
+  /**
+   * The protected resource the token must be for (e.g. `"https://myapp.com/mcp"`). Required for a
+   * public app. A private app owns no URL: leave it out (its tokens are for its `client_id`).
+   */
+  resource?: string;
   requiredScopes?: string[];
 }
 
@@ -610,11 +618,35 @@ export type BearerRequestResult =
 
 export interface BouncerClientConfig {
   /**
-   * Your app's origin (e.g. `"https://myapp.com"`): its OAuth `client_id`. Also the `client_id`
-   * of its native clients (CLIs, desktop apps). `http://localhost:<port>` and
-   * `http://127.0.0.1:<port>` are accepted for a Bouncer running in development mode.
+   * Your app's origin (e.g. `"https://myapp.com"`, `"http://localhost:8787"`,
+   * `"http://10.0.0.5:8080"`): where it runs and where its redirect URIs live. An `https` origin
+   * on port 443 is a public app whose `client_id` is the origin; anything else is a private app
+   * (see `privateApp`).
    */
   origin: string;
+  /**
+   * Whether this is a private app: one on an origin Bouncer cannot reach (loopback, LAN, VPC,
+   * tailnet), identified by its origin and key together (`client_id` =
+   * `urn:bouncer:private:…`) instead of its origin, and shown to users as unverified. The SDK
+   * registers its document with Bouncer itself; nothing has to be exposed publicly.
+   *
+   * Default: `false` for an `https` origin on port 443, `true` otherwise. Set `true` for an
+   * internal `https` name on port 443 (a tailnet `*.ts.net` name, split DNS, `.internal`); set
+   * `false` only to use the public path on loopback against a Bouncer in development mode.
+   */
+  privateApp?: boolean;
+  /**
+   * Allow a private app on a plain `http://` origin other than loopback (e.g.
+   * `http://10.0.0.5:8080`). Off by default: sessions and sign-in cookies then cross the network
+   * unencrypted, so anyone on it can replay them. Prefer `https` (e.g. a tailnet certificate).
+   */
+  insecureHttp?: boolean;
+  /**
+   * A private app's `client_id`, for a native client (no `originKey`). Without it the native
+   * client derives it from the app's own `GET <origin>/.well-known/bouncer.json` (which it can
+   * reach: it signs in to that app). With `originKey`, it must match the derived one.
+   */
+  clientId?: string;
   /**
    * The app's ML-DSA-65 signing key. With it the client is the web app: it serves
    * `/.well-known/bouncer.json`, authenticates every token request with a client assertion, and

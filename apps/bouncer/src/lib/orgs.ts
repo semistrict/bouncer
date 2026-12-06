@@ -9,7 +9,7 @@ import type {
 } from "@/do";
 import type { AppPolicy } from "./app-policy";
 import { authenticateAppToken, isAppTokenRejection, readBearerToken } from "./app-token";
-import { evaluateAccess, getAppPolicy, isAppAdmin } from "./apps";
+import { evaluateAccess, getAppPolicy, isAppAdmin, isPrivateApp } from "./apps";
 import { meetsMinAge } from "./age";
 import { computePairwiseSub } from "./crypto";
 import { normalizeEmailDomain } from "./email-address";
@@ -141,7 +141,7 @@ export async function authenticateApiRequest(request: Request): Promise<ApiAuthC
     getAppStub(claims.app).getConfig(),
     getSigningKey(),
   ]);
-  if (!app || app.origin !== claims.origin) {
+  if (!app || app.clientId !== claims.client_id) {
     throw new ApiError("unauthorized", "App not found", 401);
   }
   const policy = await getAppPolicy(app);
@@ -195,13 +195,15 @@ async function resolveActingUserId(
   const appStub = getAppStub(app.id);
   const known = await appStub.resolveSubject(sub);
   if (known) return known;
+  // Private apps came after the index: every sub they were issued is in it.
+  if (isPrivateApp(app)) return null;
 
   const candidates = await appStub.subjectBackfillCandidates();
   if (candidates === null) return null;
   const entries = await Promise.all(
     candidates.map(async (userId) => ({
       userId,
-      sub: await computePairwiseSub(signingKey.pairwiseSecret, app.origin, userId),
+      sub: await computePairwiseSub(signingKey.pairwiseSecret, app.clientId, userId),
     })),
   );
   await appStub.completeSubjectBackfill(entries);
@@ -474,7 +476,7 @@ export async function serializeOrgMembers(
   const subs = await Promise.all(
     members.map((m) =>
       m.userId
-        ? computePairwiseSub(ctx.signingKey.pairwiseSecret, ctx.app.origin, m.userId)
+        ? computePairwiseSub(ctx.signingKey.pairwiseSecret, ctx.app.clientId, m.userId)
         : Promise.resolve(null),
     ),
   );

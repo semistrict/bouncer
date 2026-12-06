@@ -54,9 +54,7 @@ export const Route = createFileRoute("/oauth/device_authorization")({
             return rateLimitJsonResponse(err, CORS_HEADERS);
           }
           if (err instanceof OAuthError) {
-            return jsonResponse(
-              { error: err.errorCode, error_description: err.errorDescription },
-              { status: err.status, headers: CORS_HEADERS },
+            return jsonResponse(err.body(), { status: err.status, headers: CORS_HEADERS },
             );
           }
           return jsonResponse(

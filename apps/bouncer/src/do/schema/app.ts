@@ -3,6 +3,9 @@ import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 export const appConfig = sqliteTable("app_config", {
   id: text("id").primaryKey(),
   origin: text("origin").notNull(),
+  /** Null on rows written before apps had a `client_id`: every one of them is a public app, whose
+   * `client_id` is its origin. */
+  clientId: text("client_id"),
   name: text("name").notNull(),
   allowRememberMe: integer("allow_remember_me").notNull().default(1),
   ownerUserId: text("owner_user_id").notNull(),
@@ -61,4 +64,15 @@ export const assertionJtis = sqliteTable(
 export const appMeta = sqliteTable("app_meta", {
   key: text("key").primaryKey(),
   value: text("value").notNull(),
+});
+
+/**
+ * A private app's registered document (at most one row): its origin, its one ML-DSA-65 key and its
+ * policy, still sealed to Bouncer. Replaced by every registration that changes it.
+ */
+export const privateDocument = sqliteTable("private_document", {
+  id: integer("id").primaryKey(),
+  /** The validated `bouncer_json` (AppManifestDocument) as JSON. */
+  documentJson: text("document_json").notNull(),
+  updatedAt: integer("updated_at").notNull(),
 });

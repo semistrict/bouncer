@@ -11,7 +11,6 @@ import { pollMagicChallengeFn, startMagicLoginFn, verifyMagicCodeFn } from "@/li
 
 export function MagicLoginCard({
   returnTo = "/",
-  appName = null,
   allowRememberMe = true,
   defaultEmail = "",
   allowScanTransfer = true,
@@ -19,7 +18,6 @@ export function MagicLoginCard({
   onAuthenticated,
 }: {
   returnTo?: string;
-  appName?: string | null;
   allowRememberMe?: boolean;
   defaultEmail?: string;
   allowScanTransfer?: boolean;
@@ -55,7 +53,6 @@ export function MagicLoginCard({
           email,
           rememberMe: allowRememberMe ? rememberMe : false,
           returnTo,
-          appName,
         },
       }),
     onSuccess: (res) => {
@@ -272,7 +269,6 @@ export function MagicLoginCard({
           <ScanLoginPanel
             rememberMe={allowRememberMe ? rememberMe : false}
             returnTo={returnTo}
-            appName={appName}
             onAuthenticated={onAuthenticated}
           />
 

@@ -35,6 +35,47 @@ describe("RP-Initiated Logout validation & helpers", () => {
     expect(res.redirectUrl).toBe("http://127.0.0.1:54321/signed-out");
   });
 
+  it("matches a private app by its exact client_id and redirects only to its registered origin", () => {
+    const A = "urn:bouncer:private:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const B = "urn:bouncer:private:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    // Two private apps claiming one host: never the same party.
+    const privateAppOrigins = new Map([
+      [A, "http://10.0.0.5:8080"],
+      [B, "http://10.0.0.5:8080"],
+    ]);
+    expect(
+      validatePostLogoutRedirect({
+        clientId: A,
+        idTokenHintAud: A,
+        postLogoutRedirectUri: "http://10.0.0.5:8080/signed-out",
+        issuer: ISSUER,
+        privateAppOrigins,
+      }),
+    ).toEqual({ redirectUrl: "http://10.0.0.5:8080/signed-out", clientOrigin: "http://10.0.0.5:8080" });
+    expect(() =>
+      validatePostLogoutRedirect({ clientId: A, idTokenHintAud: B, issuer: ISSUER, privateAppOrigins }),
+    ).toThrow("client_id does not match id_token_hint audience");
+    // A public client_id on the claimed origin is another party.
+    expect(() =>
+      validatePostLogoutRedirect({
+        clientId: "http://localhost:8787",
+        idTokenHintAud: A,
+        issuer: ISSUER,
+        privateAppOrigins: new Map([[A, "http://localhost:8787"]]),
+      }),
+    ).toThrow("client_id does not match id_token_hint audience");
+    // Exactly the registered origin: no other port, no loopback wildcard.
+    for (const uri of ["http://10.0.0.5:8081/x", "https://10.0.0.5:8080/x", "http://10.0.0.5/x"]) {
+      expect(() =>
+        validatePostLogoutRedirect({ clientId: A, postLogoutRedirectUri: uri, issuer: ISSUER, privateAppOrigins }),
+      ).toThrow(LogoutValidationError);
+    }
+    // An unregistered private client_id names nobody.
+    expect(() => validatePostLogoutRedirect({ clientId: A, issuer: ISSUER })).toThrow(
+      "is not a registered private app",
+    );
+  });
+
   it("allows same-origin Bouncer post_logout_redirect_uri without client_id or id_token_hint", () => {
     const res = validatePostLogoutRedirect({
       postLogoutRedirectUri: "https://bouncer.semistrict.com/login",
