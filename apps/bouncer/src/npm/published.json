@@ -341,6 +341,59 @@
           "test": "vitest run"
         }
       }
+    },
+    "0.6.0": {
+      "time": "2026-12-06T01:56:56.136Z",
+      "integrity": "sha512-tpUwgMbz3sIWR5JljJprujNalqTEaYwixEuZa0YRlIFW4FCfBXKDmf2FUplhNdIWPFzcXuRfh9G/Dli735cqJw==",
+      "shasum": "418f0f9cd84b0b2d2902c37be8264247d76a2679",
+      "manifest": {
+        "name": "@bouncer/client",
+        "version": "0.6.0",
+        "description": "Post-Quantum (ML-DSA-65) TypeScript client for Bouncer (bouncer.semistrict.com) OpenID Connect & magic-link auth",
+        "license": "BSD-3-Clause",
+        "homepage": "https://bouncer.semistrict.com/docs/typescript",
+        "repository": {
+          "type": "git",
+          "url": "git+https://github.com/semistrict/bouncer.git",
+          "directory": "packages/client"
+        },
+        "type": "module",
+        "sideEffects": false,
+        "exports": {
+          ".": {
+            "types": "./dist/index.d.ts",
+            "default": "./dist/index.js"
+          },
+          "./token": {
+            "types": "./dist/token-client.d.ts",
+            "default": "./dist/token-client.js"
+          }
+        },
+        "main": "./dist/index.js",
+        "types": "./dist/index.d.ts",
+        "files": [
+          "dist",
+          "src",
+          "README.md",
+          "LICENSE"
+        ],
+        "publishConfig": {
+          "registry": "https://bouncer.semistrict.com/npm/"
+        },
+        "devDependencies": {
+          "@types/node": "^22.15.0",
+          "typescript": "^5.8.3",
+          "vitest": "^4.0.0"
+        },
+        "dependencies": {
+          "@noble/post-quantum": "^0.7.1"
+        },
+        "scripts": {
+          "build": "rm -rf dist && tsc -p tsconfig.build.json",
+          "typecheck": "tsc --noEmit",
+          "test": "vitest run"
+        }
+      }
     }
   }
 }
