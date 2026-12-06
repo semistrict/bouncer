@@ -189,6 +189,8 @@ export interface AccessResult {
   role: "admin" | "member";
   /** Waitlisted, but the policy returns waitlisted users to the app (`waitlist_mode: "app"`). */
   passthroughWaitlisted: boolean;
+  /** The app membership this decision was recorded on. */
+  membershipId: string;
 }
 
 /**
@@ -214,5 +216,6 @@ export async function evaluateAccess(
     status: decision.status,
     role: isAdmin ? "admin" : "member",
     passthroughWaitlisted: decision.status === "waitlisted" && policy.waitlistMode === "app",
+    membershipId: decision.membership.id,
   };
 }

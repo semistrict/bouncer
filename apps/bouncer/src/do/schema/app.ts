@@ -22,14 +22,19 @@ export const memberRefs = sqliteTable("member_refs", {
   email: text("email").primaryKey(),
   membershipKey: text("membership_key").notNull().unique(),
   userId: text("user_id"),
-  /** The membership's per-app username, mirrored by every write of the membership. */
+  /** Mirrored from the membership by every write of it (`MembershipDO.syncPointers`). */
+  membershipId: text("membership_id"),
+  status: text("status"),
   username: text("username"),
   /**
-   * 0 on rows written before `username` was mirrored: their username is read from the membership
-   * the first time it is needed (`memberDisclosures`).
+   * 0 on rows written before the membership was mirrored here: the mirror is read from the
+   * membership the first time it is needed (`memberDisclosures`).
    */
-  usernameSynced: integer("username_synced").notNull().default(0),
-  /** The full name (`name` claim) the app's tokens last carried, with the user's consent. */
+  synced: integer("synced").notNull().default(0),
+  /**
+   * The full name (`name` claim) the app's tokens last carried for this membership of this user,
+   * with their consent. Cleared when the membership is re-created or the email changes hands.
+   */
   sharedName: text("shared_name"),
   addedAt: integer("added_at").notNull(),
 });

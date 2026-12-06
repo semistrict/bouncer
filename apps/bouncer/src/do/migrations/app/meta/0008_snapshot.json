@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "e8d48e32-1e76-48a3-a4ba-6bfff734a4d9",
+  "id": "2495bf07-c9da-49f1-91db-12c863c41e6d",
   "prevId": "4196aa84-d59b-46fc-ad45-23f5bbbc042b",
   "tables": {
     "app_config": {
@@ -211,6 +211,20 @@
           "notNull": false,
           "autoincrement": false
         },
+        "membership_id": {
+          "name": "membership_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "status": {
+          "name": "status",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
         "username": {
           "name": "username",
           "type": "text",
@@ -218,8 +232,8 @@
           "notNull": false,
           "autoincrement": false
         },
-        "username_synced": {
-          "name": "username_synced",
+        "synced": {
+          "name": "synced",
           "type": "integer",
           "primaryKey": false,
           "notNull": true,

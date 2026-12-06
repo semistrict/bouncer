@@ -98,6 +98,8 @@ export interface MembershipRecord {
 export interface MemberDisclosure {
   email: string;
   userId: string | null;
+  /** The app membership's status, or null if it is unknown (its membership is gone). */
+  status: MembershipStatus | null;
   /** The per-app username, or null if none was chosen. */
   username: string | null;
   /** The full name the app's tokens last carried, or null if the member never shared one. */

@@ -82,12 +82,7 @@ export class MembershipDO extends DurableObject<Env> {
   private async syncPointers(record: MembershipRecord): Promise<void> {
     const key = membershipDoKey(record.appId, record.email);
     const ops: Promise<unknown>[] = [
-      this.env.APP_DO.getByName(record.appId).registerMemberRef({
-        email: record.email,
-        membershipKey: key,
-        userId: record.userId,
-        username: record.username ?? null,
-      }),
+      this.env.APP_DO.getByName(record.appId).registerMemberRef({ membershipKey: key, membership: record }),
     ];
     if (record.userId) {
       ops.push(
@@ -328,14 +323,16 @@ export class MembershipDO extends DurableObject<Env> {
     const existing = this.db.select().from(schema.membership).limit(1).get();
     if (existing?.status === "denied") return null;
     if (existing?.status === "approved") {
-      if (existing.userId !== input.userId) {
-        this.db
-          .update(schema.membership)
-          .set({ userId: input.userId, updatedAt: Date.now() })
-          .where(eq(schema.membership.id, existing.id))
-          .run();
-      }
-      return { ...toRecord(existing), userId: input.userId };
+      if (existing.userId === input.userId) return toRecord(existing);
+      const now = Date.now();
+      this.db
+        .update(schema.membership)
+        .set({ userId: input.userId, updatedAt: now })
+        .where(eq(schema.membership.id, existing.id))
+        .run();
+      const record: MembershipRecord = { ...toRecord(existing), userId: input.userId, updatedAt: now };
+      await this.syncPointers(record);
+      return record;
     }
     return this.inviteOrApprove(input);
   }
@@ -360,6 +357,7 @@ export class MembershipDO extends DurableObject<Env> {
       status,
       updatedAt: now,
     };
+    await this.syncPointers(record);
     return { previousStatus, record };
   }
 

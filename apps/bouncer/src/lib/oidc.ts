@@ -990,6 +990,7 @@ async function mintTokens(params: {
       sub,
       userId: user.id,
       email: user.email,
+      membershipId: access.membershipId,
       sharedName,
     }),
   ]);

@@ -178,7 +178,8 @@ member's ID tokens carry, and nothing else:
 - `name`: their `name` claim as the app's tokens last carried it, while the policy has
   `request_name` and the member has shared their name with this app.
 
-Both are `null` otherwise, and for an invited member who has not signed in yet.
+Both are `null` otherwise, for an invited member who has not signed in yet, and for a member the
+app is not issued tokens for (denied, or waiting on Bouncer's waitlist).
 
 ## Organizations per work email domain
 

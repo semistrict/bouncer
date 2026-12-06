@@ -109,40 +109,54 @@ export class AppDO extends DurableObject<Env> {
     return { ...toAppRecord(existing), allowRememberMe: input.allowRememberMe, updatedAt: now };
   }
 
+  /** Mirrors an app membership (`MembershipDO.syncPointers`, on every write of it). */
   async registerMemberRef(input: {
-    email: string;
     membershipKey: string;
-    userId: string | null;
-    username: string | null;
+    membership: Pick<MembershipRecord, "id" | "email" | "userId" | "status" | "username">;
   }): Promise<void> {
-    const email = input.email.trim().toLowerCase();
-    const now = Date.now();
-    const mirrored = { userId: input.userId, username: input.username, usernameSynced: 1 };
+    const { membership } = input;
+    const email = membership.email.trim().toLowerCase();
+    const existing = this.db
+      .select()
+      .from(schema.memberRefs)
+      .where(eq(schema.memberRefs.email, email))
+      .get();
+    // A shared name belongs to one membership of one account: a re-created membership, or another
+    // account signing in under this email, starts without it.
+    const keepsName =
+      existing?.membershipId === membership.id && existing.userId === membership.userId;
+    const mirrored = {
+      membershipKey: input.membershipKey,
+      userId: membership.userId,
+      membershipId: membership.id,
+      status: membership.status,
+      username: membership.username ?? null,
+      synced: 1,
+      sharedName: keepsName ? existing.sharedName : null,
+    };
     this.db
       .insert(schema.memberRefs)
-      .values({ email, membershipKey: input.membershipKey, ...mirrored, addedAt: now })
-      .onConflictDoUpdate({
-        target: schema.memberRefs.email,
-        set: { membershipKey: input.membershipKey, ...mirrored },
-      })
+      .values({ email, ...mirrored, addedAt: Date.now() })
+      .onConflictDoUpdate({ target: schema.memberRefs.email, set: mirrored })
       .run();
   }
 
   /**
-   * What the app's tokens disclose about the members with these emails: the per-app username and
-   * the name they last shared. Policy decides which of them the app may see (`serializeOrgMembers`).
+   * What the app's tokens disclose about the members with these emails, as mirrored from their
+   * memberships, and the name they last shared. `serializeOrgMembers` decides what the app sees.
    */
   async memberDisclosures(emails: string[]): Promise<MemberDisclosure[]> {
     const wanted = Array.from(new Set(emails.map((e) => e.trim().toLowerCase())));
     let rows = this.selectMemberRefs(wanted);
-    const unsynced = rows.filter((r) => r.usernameSynced === 0);
+    const unsynced = rows.filter((r) => r.synced === 0);
     if (unsynced.length > 0) {
-      await this.syncUsernames(unsynced);
+      await this.syncLegacyRefs(unsynced);
       rows = this.selectMemberRefs(wanted);
     }
     return rows.map((r) => ({
       email: r.email,
       userId: r.userId,
+      status: r.synced ? ((r.status as MembershipStatus | null) ?? null) : null,
       username: r.username,
       sharedName: r.sharedName,
     }));
@@ -164,26 +178,38 @@ export class AppDO extends DurableObject<Env> {
   }
 
   /**
-   * Fills in `username` on rows written before it was mirrored, reading each from its membership.
-   * A row the membership rewrote (or removed) meanwhile keeps that write.
+   * Mirrors the memberships of rows written before they were mirrored here, once each. A row the
+   * membership rewrote meanwhile keeps that write; every row read is saved before a failed read
+   * is rethrown, so a retry picks up where this left off.
    */
-  private async syncUsernames(rows: Array<typeof schema.memberRefs.$inferSelect>): Promise<void> {
-    const records = await Promise.all(
+  private async syncLegacyRefs(rows: Array<typeof schema.memberRefs.$inferSelect>): Promise<void> {
+    const reads = await Promise.allSettled(
       rows.map((r) => this.env.MEMBERSHIP_DO.getByName(r.membershipKey).get()),
     );
     rows.forEach((row, i) => {
+      const read = reads[i];
+      if (read.status === "rejected") return;
+      const record = read.value;
       this.db
         .update(schema.memberRefs)
-        .set({ username: records[i]?.username ?? null, usernameSynced: 1 })
+        .set({
+          // A ref without its membership mirrors nothing (and is not disclosed).
+          membershipId: record?.id ?? null,
+          status: record?.status ?? null,
+          username: record?.username ?? null,
+          synced: 1,
+        })
         .where(
           and(
             eq(schema.memberRefs.email, row.email),
             eq(schema.memberRefs.membershipKey, row.membershipKey),
-            eq(schema.memberRefs.usernameSynced, 0),
+            eq(schema.memberRefs.synced, 0),
           ),
         )
         .run();
     });
+    const failed = reads.find((r) => r.status === "rejected");
+    if (failed) throw failed.reason;
   }
 
   async removeMemberRef(email: string): Promise<void> {
@@ -259,12 +285,14 @@ export class AppDO extends DurableObject<Env> {
   /**
    * Records what a token minted for a member discloses to the app: its `sub` (so the management
    * API can resolve it for `Bouncer-Act-Sub`) and the name it shares, if any, which org member
-   * listings then show. A token without a name leaves the last shared one in place.
+   * listings then show. The name is kept only on the membership the mint checked access against.
+   * A token without a name leaves the last shared one in place.
    */
   async recordTokenIssued(input: {
     sub: string;
     userId: string;
     email: string;
+    membershipId: string;
     sharedName: string | null;
   }): Promise<void> {
     await this.recordSubjects([{ sub: input.sub, userId: input.userId }]);
@@ -276,6 +304,7 @@ export class AppDO extends DurableObject<Env> {
         and(
           eq(schema.memberRefs.email, input.email.trim().toLowerCase()),
           eq(schema.memberRefs.userId, input.userId),
+          eq(schema.memberRefs.membershipId, input.membershipId),
         ),
       )
       .run();

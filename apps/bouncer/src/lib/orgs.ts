@@ -718,18 +718,40 @@ export interface DisclosedMemberProfile {
 }
 
 /**
- * What an org member listing may show of a member: exactly what the app's ID tokens carry. The
- * username (`preferred_username`) only while the policy requests it, the name only while the
- * policy requests it and the member shared one with this app. `disclosure` must be this member's
- * (same user), or null.
+ * Whether the app is issued tokens for a member, judged from their app membership as
+ * `evaluateAccess` judges it at every mint: admins always, approved members, and waitlisted ones
+ * while the policy lets them through (no waitlist, or `waitlist_mode: "app"`). A waitlisted member
+ * whose next sign-in would skip the waitlist counts as not yet issued.
+ */
+function receivesTokens(
+  policy: AppPolicy,
+  disclosure: Pick<MemberDisclosure, "email" | "status">,
+): boolean {
+  if (isAppAdmin(policy, disclosure.email)) return true;
+  switch (disclosure.status) {
+    case "approved":
+      return true;
+    case "waitlisted":
+      return !policy.waitlist || policy.waitlistMode === "app";
+    default:
+      return false;
+  }
+}
+
+/**
+ * What an org member listing may show of a member: exactly what the app's ID tokens for them
+ * carry. Nothing unless the app is issued tokens for them; then the username
+ * (`preferred_username`) while the policy requests it, and the name while the policy requests it
+ * and the member shared it with this app. `disclosure` must be this member's (same user), or null.
  */
 export function discloseMemberProfile(
-  policy: Pick<AppPolicy, "requestUsername" | "requestName">,
-  disclosure: Pick<MemberDisclosure, "username" | "sharedName"> | null,
+  policy: AppPolicy,
+  disclosure: Omit<MemberDisclosure, "userId"> | null,
 ): DisclosedMemberProfile {
+  if (!disclosure || !receivesTokens(policy, disclosure)) return { username: null, name: null };
   return {
-    username: (policy.requestUsername && disclosure?.username) || null,
-    name: (policy.requestName && disclosure?.sharedName) || null,
+    username: (policy.requestUsername && disclosure.username) || null,
+    name: (policy.requestName && disclosure.sharedName) || null,
   };
 }
 
@@ -746,22 +768,23 @@ export async function serializeOrgMembers(
 ) {
   const appStub = getAppStub(ctx.app.id);
   const signedUp = members.filter((m) => m.userId);
-  const disclosures =
+  const [subs, disclosed] = await Promise.all([
+    Promise.all(
+      members.map((m) =>
+        m.userId
+          ? computePairwiseSub(ctx.signingKey.pairwiseSecret, ctx.app.clientId, m.userId)
+          : Promise.resolve(null),
+      ),
+    ),
     ctx.policy.requestUsername || ctx.policy.requestName
       ? appStub.memberDisclosures(signedUp.map((m) => m.email))
-      : Promise.resolve([]);
-  const subs = await Promise.all(
-    members.map((m) =>
-      m.userId
-        ? computePairwiseSub(ctx.signingKey.pairwiseSecret, ctx.app.clientId, m.userId)
-        : Promise.resolve(null),
-    ),
-  );
+      : Promise.resolve([]),
+  ]);
   const known = members.flatMap((m, i) => {
     const sub = subs[i];
     return m.userId && sub ? [{ sub, userId: m.userId }] : [];
   });
-  const [, disclosed] = await Promise.all([appStub.recordSubjects(known), disclosures]);
+  await appStub.recordSubjects(known);
   const byEmail = new Map(disclosed.map((d) => [d.email, d]));
 
   // Matched on the user too: an app membership under the same email but another account is not
