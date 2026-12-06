@@ -710,35 +710,44 @@ export class MembershipDO extends DurableObject<Env> {
   }
 
   /**
-   * Sets/updates a user's per-app username inside their user+app MembershipDO (`${appId}:${email}`),
+   * Claims and sets a user's per-app username inside their user+app MembershipDO (`${appId}:${email}`),
    * coordinating atomically with the username claim DO (`${appId}:uname:${username}`) so no two
-   * users can ever hold the same username on the same app.
+   * users can ever hold the same username on the same app. Once claimed, a username is immutable.
    */
   async setUsername(input: {
     appId: string;
     email: string;
     userId: string;
     username: string;
-  }): Promise<{ ok: true; username: string; previousUsername: string | null } | { ok: false; error: "username_taken" }> {
+  }): Promise<
+    | { ok: true; username: string }
+    | { ok: false; error: "username_taken" }
+    | { ok: false; error: "username_immutable"; existingUsername: string }
+  > {
     const normalized = input.username.trim().toLowerCase();
     const email = input.email.trim().toLowerCase();
     const existing = this.db.select().from(schema.membership).limit(1).get();
     const previousUsername = existing?.username ?? null;
 
-    if (previousUsername === normalized && existing?.userId === input.userId) {
-      // Ensure claim DO is synced even on idempotent repeat
-      const claimRes = await this.env.MEMBERSHIP_DO.getByName(
-        usernameClaimDoKey(input.appId, normalized),
-      ).claimUsername({
-        appId: input.appId,
-        username: normalized,
-        userId: input.userId,
-        email,
-      });
-      if (!claimRes.claimed) {
-        return { ok: false, error: "username_taken" };
+    if (previousUsername) {
+      if (previousUsername !== normalized) {
+        return { ok: false, error: "username_immutable", existingUsername: previousUsername };
       }
-      return { ok: true, username: normalized, previousUsername };
+      if (existing?.userId === input.userId) {
+        // Ensure claim DO is synced even on idempotent repeat
+        const claimRes = await this.env.MEMBERSHIP_DO.getByName(
+          usernameClaimDoKey(input.appId, normalized),
+        ).claimUsername({
+          appId: input.appId,
+          username: normalized,
+          userId: input.userId,
+          email,
+        });
+        if (!claimRes.claimed) {
+          return { ok: false, error: "username_taken" };
+        }
+        return { ok: true, username: normalized };
+      }
     }
 
     // Strongly-consistent uniqueness lock on (appId, normalizedUsername)
@@ -803,16 +812,8 @@ export class MembershipDO extends DurableObject<Env> {
       };
     }
 
-    const cleanupOps: Promise<unknown>[] = [this.syncPointers(record)];
-    if (previousUsername && previousUsername !== normalized) {
-      cleanupOps.push(
-        this.env.MEMBERSHIP_DO.getByName(
-          usernameClaimDoKey(input.appId, previousUsername),
-        ).releaseUsernameClaim(input.userId),
-      );
-    }
-    await Promise.all(cleanupOps);
+    await this.syncPointers(record);
 
-    return { ok: true, username: normalized, previousUsername };
+    return { ok: true, username: normalized };
   }
 }

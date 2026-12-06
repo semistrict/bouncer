@@ -53,6 +53,7 @@ function DevicePage() {
   const [submittedCode, setSubmittedCode] = useState(initialCode);
   const [firstName, setFirstName] = useState("");
   const [lastName, setLastName] = useState("");
+  const [editingName, setEditingName] = useState(false);
   const [username, setUsername] = useState("");
   const [dateOfBirth, setDateOfBirth] = useState("");
   const [result, setResult] = useState<
@@ -74,6 +75,17 @@ function DevicePage() {
     enabled: submittedCode.trim().length >= 4,
   });
 
+  const me = meQuery.data;
+  const ctx = codeQuery.data;
+
+  const savedFirstName = ctx?.valid ? ctx.userFirstName?.trim() || "" : "";
+  const savedLastName = ctx?.valid ? ctx.userLastName?.trim() || "" : "";
+  const hasSavedName = Boolean(savedFirstName && savedLastName);
+  const effectiveFirstName = (editingName || !hasSavedName ? firstName : savedFirstName).trim();
+  const effectiveLastName = (editingName || !hasSavedName ? lastName : savedLastName).trim();
+  const savedUsername = ctx?.valid ? ctx.userUsername?.trim() || "" : "";
+  const hasSavedUsername = Boolean(savedUsername);
+
   const decisionMutation = useMutation({
     mutationFn: (approve: boolean) =>
       approveDeviceCodeFn({
@@ -82,9 +94,13 @@ function DevicePage() {
           approve,
           // Tells Bouncer which disclosures this page showed: approval releases no more.
           ...(approve && ctx?.valid && ctx.requestName
-            ? { requested_name: true, first_name: firstName.trim(), last_name: lastName.trim() }
+            ? {
+                requested_name: true,
+                first_name: effectiveFirstName,
+                last_name: effectiveLastName,
+              }
             : {}),
-          ...(approve && ctx?.valid && ctx.requestUsername
+          ...(approve && ctx?.valid && ctx.requestUsername && !hasSavedUsername
             ? { username: username.trim() }
             : {}),
           ...(approve && ctx?.valid && ctx.minAge && !ctx.userHasDateOfBirth
@@ -105,14 +121,10 @@ function DevicePage() {
     },
   });
 
-  const me = meQuery.data;
-  const ctx = codeQuery.data;
-
   useEffect(() => {
     if (!ctx?.valid) return;
     if (ctx.userFirstName) setFirstName((prev) => prev || ctx.userFirstName || "");
     if (ctx.userLastName) setLastName((prev) => prev || ctx.userLastName || "");
-    if (ctx.userUsername) setUsername((prev) => prev || ctx.userUsername || "");
   }, [ctx]);
 
   return (
@@ -278,49 +290,116 @@ function DevicePage() {
                     </Alert>
                   ) : (
                     <>
-                      {ctx.requestName && (
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      {ctx.requestName &&
+                        (hasSavedName && !editingName ? (
+                          <div
+                            className="rounded-md border-2 border-border bg-card px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                            data-testid="device-name-summary"
+                          >
+                            <span className="inline-flex items-center gap-1.5 min-w-0">
+                              <User className="size-3.5 shrink-0 text-muted-foreground" />
+                              <span className="text-muted-foreground shrink-0">Name:</span>
+                              <span
+                                className="font-semibold text-foreground truncate"
+                                data-testid="device-name-value"
+                              >
+                                {savedFirstName} {savedLastName}
+                              </span>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setFirstName(savedFirstName);
+                                setLastName(savedLastName);
+                                setEditingName(true);
+                              }}
+                              className="text-xs font-medium underline underline-offset-2 text-muted-foreground hover:text-foreground shrink-0 cursor-pointer"
+                              data-testid="device-name-edit"
+                            >
+                              Edit
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="space-y-2" data-testid="device-name-fields">
+                            {hasSavedName && (
+                              <div className="flex justify-end">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setFirstName(savedFirstName);
+                                    setLastName(savedLastName);
+                                    setEditingName(false);
+                                  }}
+                                  className="text-xs font-medium underline underline-offset-2 text-muted-foreground hover:text-foreground cursor-pointer"
+                                  data-testid="device-name-cancel"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            )}
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                              <div className="space-y-1">
+                                <Label htmlFor="device-first-name" className="text-xs">
+                                  First name
+                                </Label>
+                                <Input
+                                  id="device-first-name"
+                                  value={firstName}
+                                  onChange={(e) => setFirstName(e.target.value)}
+                                  placeholder="Ada"
+                                  required
+                                />
+                              </div>
+                              <div className="space-y-1">
+                                <Label htmlFor="device-last-name" className="text-xs">
+                                  Last name
+                                </Label>
+                                <Input
+                                  id="device-last-name"
+                                  value={lastName}
+                                  onChange={(e) => setLastName(e.target.value)}
+                                  placeholder="Lovelace"
+                                  required
+                                />
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      {ctx.requestUsername &&
+                        (hasSavedUsername ? (
+                          <div
+                            className="rounded-md border-2 border-border bg-card px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                            data-testid="device-username-locked"
+                          >
+                            <span className="inline-flex items-center gap-1.5 min-w-0">
+                              <AtSign className="size-3.5 shrink-0 text-muted-foreground" />
+                              <span className="text-muted-foreground shrink-0">Username:</span>
+                              <span
+                                className="font-mono font-semibold text-foreground truncate"
+                                data-testid="device-username-value"
+                              >
+                                @{savedUsername}
+                              </span>
+                            </span>
+                          </div>
+                        ) : (
                           <div className="space-y-1">
-                            <Label htmlFor="device-first-name" className="text-xs">
-                              First name
+                            <Label htmlFor="device-username" className="text-xs">
+                              Username (unique to {ctx.appName})
                             </Label>
                             <Input
-                              id="device-first-name"
-                              value={firstName}
-                              onChange={(e) => setFirstName(e.target.value)}
-                              placeholder="Ada"
+                              id="device-username"
+                              value={username}
+                              onChange={(e) => setUsername(e.target.value)}
+                              placeholder="ada_lovelace"
+                              className="font-mono"
                               required
                             />
+                            <p className="text-[11px] text-muted-foreground">
+                              Cannot be changed later.
+                            </p>
                           </div>
-                          <div className="space-y-1">
-                            <Label htmlFor="device-last-name" className="text-xs">
-                              Last name
-                            </Label>
-                            <Input
-                              id="device-last-name"
-                              value={lastName}
-                              onChange={(e) => setLastName(e.target.value)}
-                              placeholder="Lovelace"
-                              required
-                            />
-                          </div>
-                        </div>
-                      )}
-                      {ctx.requestUsername && (
-                        <div className="space-y-1">
-                          <Label htmlFor="device-username" className="text-xs">
-                            Username (unique to {ctx.appName})
-                          </Label>
-                          <Input
-                            id="device-username"
-                            value={username}
-                            onChange={(e) => setUsername(e.target.value)}
-                            placeholder="ada_lovelace"
-                            className="font-mono"
-                            required
-                          />
-                        </div>
-                      )}
+                        ))}
                       {ctx.minAge && !ctx.userHasDateOfBirth && (
                         <div className="space-y-1">
                           <Label htmlFor="device-dob" className="text-xs">
@@ -349,8 +428,8 @@ function DevicePage() {
                           onClick={() => decisionMutation.mutate(true)}
                           disabled={
                             decisionMutation.isPending ||
-                            (ctx.requestName && (!firstName.trim() || !lastName.trim())) ||
-                            (ctx.requestUsername && !username.trim()) ||
+                            (ctx.requestName && (!effectiveFirstName || !effectiveLastName)) ||
+                            (ctx.requestUsername && !hasSavedUsername && !username.trim()) ||
                             (Boolean(ctx.minAge) && !ctx.userHasDateOfBirth && !dateOfBirth.trim())
                           }
                           data-testid="device-approve-button"

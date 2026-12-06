@@ -75,6 +75,7 @@ function AuthorizePage() {
   const [selectedOrgId, setSelectedOrgId] = useState<string>(search.organization_id || "");
   const [firstName, setFirstName] = useState("");
   const [lastName, setLastName] = useState("");
+  const [editingName, setEditingName] = useState(false);
   const [username, setUsername] = useState("");
   const [debouncedUsername, setDebouncedUsername] = useState("");
   const [dateOfBirth, setDateOfBirth] = useState("");
@@ -111,6 +112,14 @@ function AuthorizePage() {
 
   const ctx = contextQuery.data;
 
+  const savedFirstName = ctx?.valid ? ctx.currentUser?.firstName?.trim() || "" : "";
+  const savedLastName = ctx?.valid ? ctx.currentUser?.lastName?.trim() || "" : "";
+  const hasSavedName = Boolean(savedFirstName && savedLastName);
+  const effectiveFirstName = (editingName || !hasSavedName ? firstName : savedFirstName).trim();
+  const effectiveLastName = (editingName || !hasSavedName ? lastName : savedLastName).trim();
+  const savedUsername = ctx?.valid ? ctx.currentUser?.username?.trim() || "" : "";
+  const hasSavedUsername = Boolean(savedUsername);
+
   useEffect(() => {
     if (!ctx?.valid) return;
     if (ctx.requestedOrgId) {
@@ -123,7 +132,6 @@ function AuthorizePage() {
     if (ctx.currentUser) {
       setFirstName((prev) => prev || ctx.currentUser?.firstName || "");
       setLastName((prev) => prev || ctx.currentUser?.lastName || "");
-      setUsername((prev) => prev || ctx.currentUser?.username || "");
     }
   }, [ctx]);
 
@@ -153,6 +161,7 @@ function AuthorizePage() {
     enabled: Boolean(
       ctx?.valid &&
         ctx.client.requestUsername &&
+        !hasSavedUsername &&
         ctx.currentUser &&
         !switchAccount &&
         debouncedUsername.length > 0,
@@ -168,9 +177,13 @@ function AuthorizePage() {
           organization_id: selectedOrgId || search.organization_id,
           // Tells Bouncer which disclosures this page showed: approval releases no more.
           ...(ctx?.valid && ctx.client.requestName
-            ? { requested_name: true, first_name: firstName.trim(), last_name: lastName.trim() }
+            ? {
+                requested_name: true,
+                first_name: effectiveFirstName,
+                last_name: effectiveLastName,
+              }
             : {}),
-          ...(ctx?.valid && ctx.client.requestUsername
+          ...(ctx?.valid && ctx.client.requestUsername && !hasSavedUsername
             ? { username: username.trim() }
             : {}),
           ...(ctx?.valid && ctx.client.minAge && !ctx.currentUser?.hasDateOfBirth
@@ -198,6 +211,7 @@ function AuthorizePage() {
       setBlockedResult(null);
       setFirstName("");
       setLastName("");
+      setEditingName(false);
       setUsername("");
       setDebouncedUsername("");
       setDateOfBirth("");
@@ -606,110 +620,172 @@ function AuthorizePage() {
                     </div>
                   ) : (
                     <>
-                      {ctx.client.requestName && (
-                        <div
-                          className="rounded-md border-2 border-border bg-card p-3.5 space-y-3"
-                          data-testid="authorize-name-fields"
-                        >
-                          <div className="text-xs font-semibold flex items-center gap-1.5">
-                            <User className="size-3.5" />
-                            Name to share with {hostInfo.fullHostname}
-                          </div>
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                            <div className="space-y-1">
-                              <Label htmlFor="bouncer-first-name" className="text-xs">
-                                First name
-                              </Label>
-                              <Input
-                                id="bouncer-first-name"
-                                data-testid="authorize-first-name"
-                                value={firstName}
-                                onChange={(e) => setFirstName(e.target.value)}
-                                placeholder="Ada"
-                                autoComplete="given-name"
-                                required
-                              />
-                            </div>
-                            <div className="space-y-1">
-                              <Label htmlFor="bouncer-last-name" className="text-xs">
-                                Last name
-                              </Label>
-                              <Input
-                                id="bouncer-last-name"
-                                data-testid="authorize-last-name"
-                                value={lastName}
-                                onChange={(e) => setLastName(e.target.value)}
-                                placeholder="Lovelace"
-                                autoComplete="family-name"
-                                required
-                              />
-                            </div>
-                          </div>
-                        </div>
-                      )}
-
-                      {ctx.client.requestUsername && (
-                        <div
-                          className="rounded-md border-2 border-border bg-card p-3.5 space-y-2"
-                          data-testid="authorize-username-field"
-                        >
-                          <Label
-                            htmlFor="bouncer-username"
-                            className="text-xs font-semibold flex items-center gap-1.5"
+                      {ctx.client.requestName &&
+                        (hasSavedName && !editingName ? (
+                          <div
+                            className="rounded-md border-2 border-border bg-card px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                            data-testid="authorize-name-summary"
                           >
-                            <AtSign className="size-3.5" />
-                            Username for {hostInfo.fullHostname}
-                          </Label>
-                          <div className="relative flex items-center">
-                            <span className="pointer-events-none absolute left-3 text-sm font-mono text-muted-foreground">
-                              @
+                            <span className="inline-flex items-center gap-1.5 min-w-0">
+                              <User className="size-3.5 shrink-0 text-muted-foreground" />
+                              <span className="text-muted-foreground shrink-0">Name:</span>
+                              <span
+                                className="font-semibold text-foreground truncate"
+                                data-testid="authorize-name-value"
+                              >
+                                {savedFirstName} {savedLastName}
+                              </span>
                             </span>
-                            <Input
-                              id="bouncer-username"
-                              data-testid="authorize-username"
-                              value={username}
-                              onChange={(e) => setUsername(e.target.value)}
-                              placeholder="ada_lovelace"
-                              autoComplete="username"
-                              className="pl-7 font-mono"
-                              required
-                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setFirstName(savedFirstName);
+                                setLastName(savedLastName);
+                                setEditingName(true);
+                              }}
+                              className="text-xs font-medium underline underline-offset-2 text-muted-foreground hover:text-foreground shrink-0 cursor-pointer"
+                              data-testid="authorize-name-edit"
+                            >
+                              Edit
+                            </button>
                           </div>
-                          <div className="min-h-4 text-[11px] flex items-center gap-1.5">
-                            {!username.trim() ? (
-                              <span className="text-muted-foreground">
-                                Unique to {hostInfo.fullHostname}. 3–32 letters, numbers,{" "}
-                                <code className="font-mono">_</code>, or{" "}
-                                <code className="font-mono">-</code>.
-                              </span>
-                            ) : usernameCheckQuery.isFetching ||
-                              debouncedUsername !== username.trim() ? (
-                              <span className="text-muted-foreground inline-flex items-center gap-1">
-                                <Loader2 className="size-3 animate-spin" />
-                                Checking availability…
-                              </span>
-                            ) : usernameCheckQuery.data?.available ? (
-                              <span
-                                className="text-emerald-600 dark:text-emerald-400 inline-flex items-center gap-1 font-medium"
-                                data-testid="username-status-available"
-                              >
-                                <CheckCircle2 className="size-3 shrink-0" />
-                                {usernameCheckQuery.data.ownedByCurrentUser
-                                  ? `@${usernameCheckQuery.data.normalized} is your username for this app`
-                                  : `@${usernameCheckQuery.data.normalized} is available`}
-                              </span>
-                            ) : usernameCheckQuery.data ? (
-                              <span
-                                className="text-red-600 dark:text-red-400 inline-flex items-center gap-1 font-medium"
-                                data-testid="username-status-taken"
-                              >
-                                <XCircle className="size-3 shrink-0" />
-                                {usernameCheckQuery.data.error || "Username is unavailable"}
-                              </span>
-                            ) : null}
+                        ) : (
+                          <div
+                            className="rounded-md border-2 border-border bg-card p-3.5 space-y-3"
+                            data-testid="authorize-name-fields"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="text-xs font-semibold flex items-center gap-1.5">
+                                <User className="size-3.5" />
+                                Name to share with {hostInfo.fullHostname}
+                              </div>
+                              {hasSavedName && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setFirstName(savedFirstName);
+                                    setLastName(savedLastName);
+                                    setEditingName(false);
+                                  }}
+                                  className="text-xs font-medium underline underline-offset-2 text-muted-foreground hover:text-foreground shrink-0 cursor-pointer"
+                                  data-testid="authorize-name-cancel"
+                                >
+                                  Cancel
+                                </button>
+                              )}
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                              <div className="space-y-1">
+                                <Label htmlFor="bouncer-first-name" className="text-xs">
+                                  First name
+                                </Label>
+                                <Input
+                                  id="bouncer-first-name"
+                                  data-testid="authorize-first-name"
+                                  value={firstName}
+                                  onChange={(e) => setFirstName(e.target.value)}
+                                  placeholder="Ada"
+                                  autoComplete="given-name"
+                                  required
+                                />
+                              </div>
+                              <div className="space-y-1">
+                                <Label htmlFor="bouncer-last-name" className="text-xs">
+                                  Last name
+                                </Label>
+                                <Input
+                                  id="bouncer-last-name"
+                                  data-testid="authorize-last-name"
+                                  value={lastName}
+                                  onChange={(e) => setLastName(e.target.value)}
+                                  placeholder="Lovelace"
+                                  autoComplete="family-name"
+                                  required
+                                />
+                              </div>
+                            </div>
                           </div>
-                        </div>
-                      )}
+                        ))}
+
+                      {ctx.client.requestUsername &&
+                        (hasSavedUsername ? (
+                          <div
+                            className="rounded-md border-2 border-border bg-card px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                            data-testid="authorize-username-locked"
+                          >
+                            <span className="inline-flex items-center gap-1.5 min-w-0">
+                              <AtSign className="size-3.5 shrink-0 text-muted-foreground" />
+                              <span className="text-muted-foreground shrink-0">Username:</span>
+                              <span
+                                className="font-mono font-semibold text-foreground truncate"
+                                data-testid="authorize-username-value"
+                              >
+                                @{savedUsername}
+                              </span>
+                            </span>
+                          </div>
+                        ) : (
+                          <div
+                            className="rounded-md border-2 border-border bg-card p-3.5 space-y-2"
+                            data-testid="authorize-username-field"
+                          >
+                            <Label
+                              htmlFor="bouncer-username"
+                              className="text-xs font-semibold flex items-center gap-1.5"
+                            >
+                              <AtSign className="size-3.5" />
+                              Username for {hostInfo.fullHostname}
+                            </Label>
+                            <div className="relative flex items-center">
+                              <span className="pointer-events-none absolute left-3 text-sm font-mono text-muted-foreground">
+                                @
+                              </span>
+                              <Input
+                                id="bouncer-username"
+                                data-testid="authorize-username"
+                                value={username}
+                                onChange={(e) => setUsername(e.target.value)}
+                                placeholder="ada_lovelace"
+                                autoComplete="username"
+                                className="pl-7 font-mono"
+                                required
+                              />
+                            </div>
+                            <div className="min-h-4 text-[11px] flex items-center gap-1.5">
+                              {!username.trim() ? (
+                                <span className="text-muted-foreground">
+                                  Unique to {hostInfo.fullHostname} and cannot be changed later.
+                                  3–32 letters, numbers, <code className="font-mono">_</code>, or{" "}
+                                  <code className="font-mono">-</code>.
+                                </span>
+                              ) : usernameCheckQuery.isFetching ||
+                                debouncedUsername !== username.trim() ? (
+                                <span className="text-muted-foreground inline-flex items-center gap-1">
+                                  <Loader2 className="size-3 animate-spin" />
+                                  Checking availability…
+                                </span>
+                              ) : usernameCheckQuery.data?.available ? (
+                                <span
+                                  className="text-emerald-600 dark:text-emerald-400 inline-flex items-center gap-1 font-medium"
+                                  data-testid="username-status-available"
+                                >
+                                  <CheckCircle2 className="size-3 shrink-0" />
+                                  {usernameCheckQuery.data.ownedByCurrentUser
+                                    ? `@${usernameCheckQuery.data.normalized} is your username for this app`
+                                    : `@${usernameCheckQuery.data.normalized} is available`}
+                                </span>
+                              ) : usernameCheckQuery.data ? (
+                                <span
+                                  className="text-red-600 dark:text-red-400 inline-flex items-center gap-1 font-medium"
+                                  data-testid="username-status-taken"
+                                >
+                                  <XCircle className="size-3 shrink-0" />
+                                  {usernameCheckQuery.data.error || "Username is unavailable"}
+                                </span>
+                              ) : null}
+                            </div>
+                          </div>
+                        ))}
 
                       {ctx.client.minAge && !ctx.currentUser.hasDateOfBirth && (
                         <div
@@ -768,8 +844,9 @@ function AuthorizePage() {
                         onClick={() => approveMutation.mutate()}
                         disabled={
                           approveMutation.isPending ||
-                          (ctx.client.requestName && (!firstName.trim() || !lastName.trim())) ||
+                          (ctx.client.requestName && (!effectiveFirstName || !effectiveLastName)) ||
                           (ctx.client.requestUsername &&
+                            !hasSavedUsername &&
                             (!username.trim() ||
                               (debouncedUsername === username.trim() &&
                                 usernameCheckQuery.data !== undefined &&

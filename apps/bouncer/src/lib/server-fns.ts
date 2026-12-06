@@ -57,7 +57,11 @@ import {
   updateStaticOAuthClient,
 } from "./oauth-clients";
 import { listUserOrgsInApp, provisionAutoJoinOrgs } from "./orgs";
-import { checkUsernameAvailability, claimAndPersistAppUsername } from "./username-store";
+import {
+  checkUsernameAvailability,
+  claimAndPersistAppUsername,
+  normalizeUsername,
+} from "./username-store";
 import {
   OAuthError,
   type OidcAuthorizeRequest,
@@ -201,6 +205,30 @@ async function collectConsentedProfile(
     }
   }
   return { dob, shareName: name !== null };
+}
+
+async function ensureConsentedUsername(params: {
+  appId: string;
+  email: string;
+  userId: string;
+  submittedUsername?: string;
+}): Promise<void> {
+  const currentMem = await getMembershipStub(params.appId, params.email).get();
+  const submitted = params.submittedUsername?.trim() ?? "";
+  if (currentMem?.username) {
+    if (submitted && normalizeUsername(submitted) !== currentMem.username) {
+      throw new Error(
+        `Username cannot be changed once set for this app (your username is "@${currentMem.username}").`,
+      );
+    }
+    return;
+  }
+  await claimAndPersistAppUsername({
+    appId: params.appId,
+    email: params.email,
+    userId: params.userId,
+    username: submitted,
+  });
 }
 
 export const getMeFn = createServerFn({ method: "GET" }).handler(async () => {
@@ -707,13 +735,11 @@ export const approveAuthorizeFn = createServerFn({ method: "POST" })
     }
 
     if (policy.requestUsername) {
-      const currentMem = await getMembershipStub(client.app.id, current.user.email).get();
-      const desiredUsername = data.username?.trim() || currentMem?.username || "";
-      await claimAndPersistAppUsername({
+      await ensureConsentedUsername({
         appId: client.app.id,
         email: current.user.email,
         userId: current.user.id,
-        username: desiredUsername,
+        submittedUsername: data.username,
       });
     }
 
@@ -981,13 +1007,11 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
     }
 
     if (policy.requestUsername) {
-      const currentMem = await getMembershipStub(app.id, user.email).get();
-      const desiredUsername = data.username?.trim() || currentMem?.username || "";
-      await claimAndPersistAppUsername({
+      await ensureConsentedUsername({
         appId: app.id,
         email: user.email,
         userId: user.id,
-        username: desiredUsername,
+        submittedUsername: data.username,
       });
     }
 

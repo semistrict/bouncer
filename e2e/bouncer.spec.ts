@@ -1352,17 +1352,25 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       expect(JSON.stringify(info)).not.toContain(adultEmail);
       expect(JSON.stringify(info)).not.toContain(adultDob);
 
-      // 3) Returning to an 18+ app shows pre-verified age pill (no DOB input!) and pre-filled name
+      // 3) Returning to an 18+ app shows pre-verified age pill (no DOB input!) and read-only name summary with Edit link
       await adultPage.goto((await ageApp.client.createAuthorizationUrl()).url);
       await expect(adultPage.getByTestId("authorize-dob")).toHaveCount(0);
       await expect(adultPage.getByTestId("authorize-age-verified-pill")).toBeVisible();
+      await expect(adultPage.getByTestId("authorize-name-fields")).toHaveCount(0);
+      await expect(adultPage.getByTestId("authorize-name-summary")).toBeVisible();
+      await expect(adultPage.getByTestId("authorize-name-value")).toHaveText("Ada Lovelace");
+      await adultPage.getByTestId("authorize-name-edit").click();
       await expect(adultPage.getByTestId("authorize-first-name")).toHaveValue("Ada");
       await expect(adultPage.getByTestId("authorize-last-name")).toHaveValue("Lovelace");
+      await adultPage.getByTestId("authorize-name-cancel").click();
+      await expect(adultPage.getByTestId("authorize-name-fields")).toHaveCount(0);
+      await expect(adultPage.getByTestId("authorize-name-summary")).toBeVisible();
 
       // 4) Plain app (requestName: false, no minAge) does NOT receive name or age claims
       const plainAuth = await signInToApp(adultPage, plainApp, {
         beforeContinue: async (p) => {
           await expect(p.getByTestId("authorize-name-fields")).toHaveCount(0);
+          await expect(p.getByTestId("authorize-name-summary")).toHaveCount(0);
           await expect(p.getByTestId("authorize-dob-field")).toHaveCount(0);
         },
       });
@@ -1403,19 +1411,40 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
         "This app now asks for your first and last name. Reload the page to review the request and confirm again.",
       );
       expect(consentApp.callbacks()).toEqual([]);
-      // Reloaded, the page asks; approving it shares the names it showed
+      // Reloaded, the page shows the saved name summary; approving it shares the name it showed
       const consented = await signInToApp(adultPage, consentApp, {
         beforeContinue: async (p) => {
-          await expect(p.getByTestId("authorize-first-name")).toHaveValue("Ada");
-          await expect(p.getByTestId("authorize-last-name")).toHaveValue("Lovelace");
+          await expect(p.getByTestId("authorize-name-fields")).toHaveCount(0);
+          await expect(p.getByTestId("authorize-name-value")).toHaveText("Ada Lovelace");
         },
       });
       expect(consented.user.name).toBe("Ada Lovelace");
 
+      // 4e) Editing the saved name via the Edit link updates login tokens, /oauth/userinfo, and refresh
+      const editedAuth = await signInToApp(adultPage, ageApp, {
+        beforeContinue: async (p) => {
+          await expect(p.getByTestId("authorize-name-summary")).toBeVisible();
+          await p.getByTestId("authorize-name-edit").click();
+          await p.getByTestId("authorize-first-name").fill("Augusta");
+        },
+      });
+      expect(editedAuth.user.firstName).toBe("Augusta");
+      expect(editedAuth.user.lastName).toBe("Lovelace");
+      expect(editedAuth.user.name).toBe("Augusta Lovelace");
+
+      // Existing access token's /oauth/userinfo immediately reflects the updated name
+      const updatedInfo = await ageApp.client.getUserInfo(auth.accessToken);
+      expect(updatedInfo.given_name).toBe("Augusta");
+      expect(updatedInfo.name).toBe("Augusta Lovelace");
+
+      // Refresh also carries the updated name
+      const refreshedEdited = await ageApp.client.refresh({ refreshToken: editedAuth.refreshToken! });
+      expect(refreshedEdited.user.name).toBe("Augusta Lovelace");
+
       // 5) Raising minAge to 30 immediately rejects the 25-year-old's refresh token with access_denied
       await ageApp.rotate({ ...agePolicy, minAge: 30 });
       await expect(
-        ageApp.client.refresh({ refreshToken: auth.refreshToken! }),
+        ageApp.client.refresh({ refreshToken: refreshedEdited.refreshToken! }),
       ).rejects.toMatchObject({ code: "access_denied" });
     } finally {
       await minorCtx.close();
@@ -1478,27 +1507,31 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       const bobAuthB = await signInToApp(bobPage, appB, { beforeContinue: pickUsername("ada_01") });
       expect(bobAuthB.user.username).toBe("ada_01");
 
-      // 4) Alice renames @ada_01 -> @ada_new on App A; @ada_01 becomes available again!
+      // 4) Returning to App A shows locked username @ada_01 (no editable input; immutable once set)
       const aliceAuth2 = await signInToApp(alicePage, appA, {
         beforeContinue: async (p) => {
-          await expect(p.getByTestId("authorize-username")).toHaveValue("ada_01");
-          await pickUsername("ada_new")(p);
+          await expect(p.getByTestId("authorize-username")).toHaveCount(0);
+          await expect(p.getByTestId("authorize-username-locked")).toBeVisible();
+          await expect(p.getByTestId("authorize-username-value")).toHaveText("@ada_01");
         },
       });
-      expect(aliceAuth2.user.username).toBe("ada_new");
+      expect(aliceAuth2.user.username).toBe("ada_01");
 
-      // Refresh carries updated username seamlessly
+      // Refresh carries the locked username seamlessly
       const aliceRefreshed = await appA.client.refresh({ refreshToken: aliceAuth2.refreshToken! });
-      expect(aliceRefreshed.user.username).toBe("ada_new");
+      expect(aliceRefreshed.user.username).toBe("ada_01");
 
-      // Bob now sees @ada_01 as available on App A!
+      // Bob returning to App A also sees his locked @bob_02 (cannot change username)
       await bobPage.goto((await appA.client.createAuthorizationUrl()).url);
-      await pickUsername("ada_01")(bobPage);
+      await expect(bobPage.getByTestId("authorize-username")).toHaveCount(0);
+      await expect(bobPage.getByTestId("authorize-username-locked")).toBeVisible();
+      await expect(bobPage.getByTestId("authorize-username-value")).toHaveText("@bob_02");
 
       // 5) A plain app (requestUsername: false) does NOT receive a username...
       const plainAuth = await signInToApp(alicePage, appC, {
         beforeContinue: async (p) => {
           await expect(p.getByTestId("authorize-username-field")).toHaveCount(0);
+          await expect(p.getByTestId("authorize-username-locked")).toHaveCount(0);
         },
       });
       expect(plainAuth.user.username).toBeUndefined();

@@ -93,8 +93,9 @@ export async function checkUsernameAvailability(params: {
  * Claims and persists a unique per-app username for `(appId, userId, email)`:
  * 1. Fast edge rejection via KV cache if already taken by another user.
  * 2. Strongly-consistent atomic claim + write via the user+app MembershipDO
- *    (which locks `(appId, username)` in the claim DO so concurrent races cannot collide).
- * 3. Updates KV cache (and deletes the old username key if the user renamed).
+ *    (which locks `(appId, username)` in the claim DO so concurrent races cannot collide,
+ *    and refuses to overwrite an already-claimed username).
+ * 3. Updates the KV cache.
  */
 export async function claimAndPersistAppUsername(params: {
   appId: string;
@@ -123,6 +124,11 @@ export async function claimAndPersistAppUsername(params: {
   });
 
   if (!res.ok) {
+    if (res.error === "username_immutable") {
+      throw new Error(
+        `Username cannot be changed once set for this app (your username is "@${res.existingUsername}").`,
+      );
+    }
     // Backfill KV cache from the authoritative owner so subsequent probes hit KV
     if (kv) {
       const claim = await getUsernameClaimStub(params.appId, normalized).getUsernameClaim();
@@ -134,13 +140,7 @@ export async function claimAndPersistAppUsername(params: {
   }
 
   if (kv) {
-    const ops: Promise<unknown>[] = [
-      kv.put(key, JSON.stringify({ userId: params.userId })),
-    ];
-    if (res.previousUsername && res.previousUsername !== res.username) {
-      ops.push(kv.delete(usernameKvKey(params.appId, res.previousUsername)));
-    }
-    await Promise.all(ops);
+    await kv.put(key, JSON.stringify({ userId: params.userId }));
   }
 
   return res.username;
