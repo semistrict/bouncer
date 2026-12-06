@@ -228,6 +228,18 @@ describe("serializeOrgMembers", () => {
     expect((await list(all))["ada@example.test"]).toEqual({ username: "ada_01", name: "Ada Lovelace" });
   });
 
+  it("drops the shared name when pre-mirror code hands the email to another account", async () => {
+    // A membership on pre-mirror code links the email to a new account (no membership in the payload)
+    t.MEMBERSHIP_DO.sql(membershipDoKey(APP_ID, "ada@example.test"), "UPDATE membership SET user_id = 'u_ada2'");
+    await t.APP_DO.getByName(APP_ID).registerMemberRef({
+      email: "ada@example.test",
+      membershipKey: membershipDoKey(APP_ID, "ada@example.test"),
+      userId: "u_ada2",
+    });
+    await getOrgMembershipStub(APP_ID, ORG_ID, "ada@example.test").linkOrgUserId("u_ada2");
+    expect((await list(all))["ada@example.test"]).toEqual({ username: "ada_01", name: null });
+  });
+
   it("forgets the username and name of a member removed from the app", async () => {
     await getMembershipStub(APP_ID, "ada@example.test").remove();
     expect((await list(all))["ada@example.test"]).toEqual(blank);

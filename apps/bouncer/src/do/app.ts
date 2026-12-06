@@ -133,8 +133,19 @@ export class AppDO extends DurableObject<Env> {
   }): Promise<void> {
     const email = input.email.trim().toLowerCase();
     const { membership } = input;
+    const existing = this.db
+      .select()
+      .from(schema.memberRefs)
+      .where(eq(schema.memberRefs.email, email))
+      .get();
     if (!membership) {
-      const legacy = { membershipKey: input.membershipKey, userId: input.userId, synced: 0 };
+      const legacy = {
+        membershipKey: input.membershipKey,
+        userId: input.userId,
+        synced: 0,
+        // Unverifiable without the membership: kept only for the same account.
+        sharedName: existing?.userId === input.userId ? existing.sharedName : null,
+      };
       this.db
         .insert(schema.memberRefs)
         .values({ email, ...legacy, addedAt: Date.now() })
@@ -142,11 +153,6 @@ export class AppDO extends DurableObject<Env> {
         .run();
       return;
     }
-    const existing = this.db
-      .select()
-      .from(schema.memberRefs)
-      .where(eq(schema.memberRefs.email, email))
-      .get();
     // Mirrors can arrive out of order: keep the newest.
     if (existing?.membershipUpdatedAt != null && membership.updatedAt < existing.membershipUpdatedAt) {
       return;
@@ -221,9 +227,13 @@ export class AppDO extends DurableObject<Env> {
       const read = reads[i];
       if (read.status === "rejected") return;
       const record = read.value;
+      // As in registerMemberRef: the name stays only with the membership and account it was shared by.
+      const keepsName =
+        record !== null && row.membershipId === record.id && row.userId === record.userId;
       this.db
         .update(schema.memberRefs)
         .set({
+          sharedName: keepsName ? row.sharedName : null,
           // A ref without its membership mirrors nothing (and is not disclosed).
           userId: record?.userId ?? null,
           membershipId: record?.id ?? null,
