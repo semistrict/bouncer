@@ -46,6 +46,9 @@ describe("privacyPolicyUri", () => {
       '{"v":1,"name":"My App","privacy_policy_uri":"https://legal.vendor.example/myapp/privacy","request_name":true}',
     );
     expect(isolatedClient({ origin: ORIGIN }).policy).toEqual({ v: 1 });
+    // null means unset, as Bouncer reads it in the policy plaintext.
+    const unset = { origin: ORIGIN, privacyPolicyUri: null } as unknown as { origin: string };
+    expect(isolatedClient(unset).policy).toEqual({ v: 1 });
   });
 
   it("allows plain http only on the app's own http origin", () => {

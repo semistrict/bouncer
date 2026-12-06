@@ -1,5 +1,5 @@
 {
-  "description": "Validation of the policy field privacy_policy_uri per docs/app-protocol.md: for the app at `origin`, `input` is valid when it is an absolute https URL, or a URL on the app's own origin when that origin is plain http (a private or loopback app); never with credentials, never another scheme, never whitespace or control characters, at most `max_length` characters before and after normalization. A valid `input` is stored as `normalized` (its WHATWG URL serialization). Every implementation must accept and reject exactly these cases.",
+  "description": "Validation of the policy field privacy_policy_uri per docs/app-protocol.md: for the app at `origin`, `input` is valid when it is an absolute https URL, or a URL on the app's own origin when that origin is plain http (a private or loopback app); written with its scheme and authority (`https://host...`); never with credentials, never another scheme, never whitespace, backslashes or control characters, at most `max_length` characters before and after normalization. A valid `input` is stored as `normalized` (its WHATWG URL serialization). Every implementation must accept and reject exactly these cases.",
   "max_length": 2048,
   "cases": [
     { "origin": "https://app.example.com", "input": "https://app.example.com/privacy", "valid": true, "normalized": "https://app.example.com/privacy" },
@@ -29,6 +29,10 @@
     { "origin": "https://app.example.com", "input": "https://app.example.com/privacy policy", "valid": false, "reason": "inner whitespace" },
     { "origin": "https://app.example.com", "input": "https://app.example.com/pri\u0000vacy", "valid": false, "reason": "control character" },
     { "origin": "https://app.example.com", "input": "", "valid": false, "reason": "empty" },
-    { "origin": "https://app.example.com", "input": "privacy", "valid": false, "reason": "not a URL" }
+    { "origin": "https://app.example.com", "input": "privacy", "valid": false, "reason": "not a URL" },
+    { "origin": "https://app.example.com", "input": "https:/privacy", "valid": false, "reason": "no authority: a parser would make \"privacy\" the host" },
+    { "origin": "https://app.example.com", "input": "https:privacy", "valid": false, "reason": "no authority: a parser would make \"privacy\" the host" },
+    { "origin": "https://app.example.com", "input": "https:\\\\legal.vendor.example\\privacy", "valid": false, "reason": "backslashes a parser reads as slashes" },
+    { "origin": "https://app.example.com", "input": "https://app.example.com\\@evil.example/privacy", "valid": false, "reason": "backslash" }
   ]
 }

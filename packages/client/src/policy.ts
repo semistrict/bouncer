@@ -17,14 +17,22 @@ const encoder = new TextEncoder();
 
 /** The longest `privacyPolicyUri`, as written and as normalized. */
 const MAX_PRIVACY_POLICY_URI_LENGTH = 2048;
-/** Whitespace or a control character: a URL parser would drop or encode it silently. */
-const WHITESPACE_OR_CONTROL = /[\s\u0000-\u001f\u007f-\u009f]/;
+/**
+ * Whitespace, a backslash or a control character: a URL parser would drop, encode or (a backslash)
+ * read it as a slash silently.
+ */
+const WHITESPACE_OR_CONTROL = /[\s\\\u0000-\u001f\u007f-\u009f]/;
+/**
+ * Written with its scheme and authority (`https://host`): a URL parser would otherwise read
+ * `https:/privacy` or `https:privacy` as the host `privacy`.
+ */
+const HTTP_URL_PREFIX = /^https?:\/\//i;
 
 /**
  * Validates `privacyPolicyUri` for the app at `origin` exactly as Bouncer does, and returns it
  * normalized (its WHATWG URL serialization): any absolute `https` URL, or one on the app's own
  * origin when that is plain `http` (a private or loopback app); never credentials, another scheme,
- * whitespace, or more than 2048 characters. Test vector: docs/testdata/privacy-policy-uri-v1.json.
+ * whitespace, backslashes, or more than 2048 characters. Test vector: docs/testdata/privacy-policy-uri-v1.json.
  */
 export function normalizePrivacyPolicyUri(input: unknown, origin: string): string {
   const invalid = (rule: string) => new BouncerError("invalid_config", `privacyPolicyUri must ${rule}`);
@@ -32,12 +40,15 @@ export function normalizePrivacyPolicyUri(input: unknown, origin: string): strin
   if (input.length > MAX_PRIVACY_POLICY_URI_LENGTH) {
     throw invalid(`be at most ${MAX_PRIVACY_POLICY_URI_LENGTH} characters`);
   }
-  if (WHITESPACE_OR_CONTROL.test(input)) throw invalid("not contain whitespace or control characters");
+  if (WHITESPACE_OR_CONTROL.test(input)) {
+    throw invalid("not contain whitespace, backslashes or control characters");
+  }
   let url: URL;
   try {
+    if (!HTTP_URL_PREFIX.test(input)) throw new TypeError("no https:// prefix");
     url = new URL(input);
   } catch {
-    throw invalid("be an absolute https:// URL");
+    throw invalid("be an absolute URL starting with https://");
   }
   const ownHttpOrigin = url.protocol === "http:" && url.origin === origin;
   if (url.protocol !== "https:" && !ownHttpOrigin) {
@@ -66,7 +77,8 @@ export function policyFromConfig(config: BouncerClientConfig, origin: string): B
   }
   const policy: BouncerPolicy = { v: 1 };
   if (config.name) policy.name = config.name;
-  if (config.privacyPolicyUri !== undefined) {
+  // null means unset, as in the policy plaintext Bouncer reads.
+  if (config.privacyPolicyUri !== undefined && config.privacyPolicyUri !== null) {
     policy.privacy_policy_uri = normalizePrivacyPolicyUri(config.privacyPolicyUri, origin);
   }
   if (config.waitlist) policy.waitlist = true;

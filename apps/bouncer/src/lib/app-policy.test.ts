@@ -110,6 +110,9 @@ describe("app policy (v1)", () => {
       '"access_token_format" must be "opaque" or "jwt"',
     );
     expect(() => parse({ v: 1, privacy_policy_uri: "javascript:alert(1)" })).toThrow(
+      '"privacy_policy_uri" must be an absolute URL starting with https://',
+    );
+    expect(() => parse({ v: 1, privacy_policy_uri: "http://app.example.com/privacy" })).toThrow(
       '"privacy_policy_uri" must be an https:// URL (or on the app\'s own http:// origin)',
     );
     expect(() => parse({ v: 1, privacy_policy_uri: 42 })).toThrow(

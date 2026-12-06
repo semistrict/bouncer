@@ -129,8 +129,9 @@ approves (and before they sign in to Bouncer), opening in a new tab with `rel="n
 The value is valid when it is:
 
 - an absolute `https://` URL on **any** host, or a URL on the app's **own** origin when that origin
-  is plain `http://` (a private app, or a loopback app in development mode);
-- without credentials (`https://user@…`), whitespace or control characters;
+  is plain `http://` (a private app, or a loopback app in development mode), written with its
+  scheme and authority (`https://host/…`: `https:/privacy` is not read as the host `privacy`);
+- without credentials (`https://user@…`), whitespace, backslashes or control characters;
 - at most 2048 characters, as written and once normalized.
 
 Anything else (`http://` elsewhere, `javascript:`, `data:`, relative URLs, other schemes) is a policy

@@ -97,8 +97,16 @@ function optionalStringArray(obj: Record<string, unknown>, key: string, max: num
  * to Bouncer, and these messages reach whoever tries to sign in to the app.
  */
 
-/** Whitespace or a control character: a URL parser would drop or encode it silently. */
-const WHITESPACE_OR_CONTROL = /[\s\u0000-\u001f\u007f-\u009f]/;
+/**
+ * Whitespace, a backslash or a control character: a URL parser would drop, encode or (a backslash)
+ * read it as a slash silently.
+ */
+const WHITESPACE_OR_CONTROL = /[\s\\\u0000-\u001f\u007f-\u009f]/;
+/**
+ * Written with its scheme and authority (`https://host`): a URL parser would otherwise read
+ * `https:/privacy` or `https:privacy` as the host `privacy`.
+ */
+const HTTP_URL_PREFIX = /^https?:\/\//i;
 
 /**
  * Validates the privacy policy link of the app at `appOrigin` and returns it normalized (its
@@ -106,7 +114,7 @@ const WHITESPACE_OR_CONTROL = /[\s\u0000-\u001f\u007f-\u009f]/;
  * URL is accepted, not only the app's own: apps host policies on docs sites and with legal vendors,
  * and the link reaches Bouncer only from the app itself. Plain `http` only on the app's own origin
  * when that is `http` (a private or loopback app). Never credentials, another scheme, whitespace,
- * or more than 2048 characters. Test vector: docs/testdata/privacy-policy-uri-v1.json.
+ * backslashes, or more than 2048 characters. Test vector: docs/testdata/privacy-policy-uri-v1.json.
  */
 export function parsePrivacyPolicyUri(raw: unknown, appOrigin: string): string {
   const invalid = (rule: string) => new AppPolicyError(`"privacy_policy_uri" must ${rule}`);
@@ -114,12 +122,15 @@ export function parsePrivacyPolicyUri(raw: unknown, appOrigin: string): string {
   if (raw.length > MAX_PRIVACY_POLICY_URI_LENGTH) {
     throw invalid(`be at most ${MAX_PRIVACY_POLICY_URI_LENGTH} characters`);
   }
-  if (WHITESPACE_OR_CONTROL.test(raw)) throw invalid("not contain whitespace or control characters");
+  if (WHITESPACE_OR_CONTROL.test(raw)) {
+    throw invalid("not contain whitespace, backslashes or control characters");
+  }
   let url: URL;
   try {
+    if (!HTTP_URL_PREFIX.test(raw)) throw new TypeError("no https:// prefix");
     url = new URL(raw);
   } catch {
-    throw invalid("be an absolute https:// URL");
+    throw invalid("be an absolute URL starting with https://");
   }
   const ownHttpOrigin = url.protocol === "http:" && url.origin === appOrigin;
   if (url.protocol !== "https:" && !ownHttpOrigin) {
