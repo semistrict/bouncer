@@ -42,6 +42,16 @@ export type TokenDevicePoll =
   | { status: "pending"; interval: number; slowDown: boolean }
   | { status: "approved"; session: TokenSession };
 
+// What a token-mode client needs from the package, so it can import `@bouncer/client/token` alone.
+export {
+  BouncerError,
+  type BouncerUser,
+  type DevicePollResponse,
+  type DeviceStartResponse,
+  type TokenLogoutResponse,
+  type TokenSessionResponse,
+} from "./types.js";
+
 function toSession(body: TokenSessionResponse): TokenSession {
   return { user: body.user, token: body.session, refreshAt: body.refresh_at };
 }

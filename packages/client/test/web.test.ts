@@ -845,6 +845,11 @@ describe("token-mode client", () => {
     expect(await poll.json()).toMatchObject({ status: "error", error: "invalid_token" });
   });
 
+  it("exports BouncerError from the token entry point, the same class the client throws", async () => {
+    const token = await import("../src/token-client.js");
+    expect(token.BouncerError).toBe(BouncerError);
+  });
+
   it("refuses a basePath without a leading slash, an empty token, and never sends cookies", async () => {
     expect(() => new BouncerTokenClient({ appOrigin: ORIGIN, basePath: "auth" })).toThrow(
       'basePath must start with "/", got "auth"',
