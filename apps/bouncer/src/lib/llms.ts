@@ -68,7 +68,7 @@ export function buildLlmsTxt(issuer: string): string {
    - Done when: the server reads the seed from its secrets and passes it as \`originKey\` / \`OriginKey\` / \`origin_key\`.
 3. **Declare the policy in client options** (all optional; sealed into \`bouncer.json\`):
    - Privacy policy (recommended for every app): publish one and set \`privacyPolicyUri: "https://myapp.com/privacy"\` (any absolute https URL, e.g. on a docs site or with a legal vendor; a private app may also use its own http origin). Bouncer links it as "Privacy Policy" on the sign-in and device approval screens before the user approves.
-   - Open access: nothing to set. Invite-only: \`waitlist: true\`, \`admins: ["owner@example.com"]\`, optional \`allowedDomains\`, \`waitlistMode: "bouncer" | "app"\` (\`"app"\` returns queued users with \`user.waitlisted === true\`).
+   - Open access: nothing to set. Invite-only: \`waitlist: true\`, \`admins: ["owner@example.com"]\`, \`waitlistMode: "bouncer" | "app"\` (\`"app"\` returns queued users with \`user.waitlisted === true\`).
    - Organizations and RBAC: \`orgs: true\`, \`roles: { editor: ["posts:write"] }\`, \`defaultRole\`, \`multipleRoles\`, \`autoDomainOrgs\` (default true with orgs: an organization per work email domain; \`false\` opts out).
    - Profile: \`requestName\`, \`requestUsername\`, \`minAge\` (1-120, private date-of-birth check).
    - Resource servers (MCP): \`accessTokenFormat: "jwt"\` opts out of opaque access tokens. CLIs: \`nativeClients: true\`. Long sessions: \`offlineAccess: true\` (rotating 30-day refresh tokens).
@@ -115,7 +115,8 @@ export function buildLlmsTxt(issuer: string): string {
 
 - \`client_id\` is an exact https origin, or a private app's \`urn:bouncer:private:...\` derived from its origin and key; there is no client secret. The origin key's seed is the app's only secret.
 - Bouncer reads an app's policy only from that app's own \`bouncer.json\`, cached for its \`Cache-Control: max-age\` (60-3600 s; the SDKs send 300). Policy changes take effect within that time; no tokens break.
-- The policy is sealed to Bouncer's ML-KEM-768 key and bound to the origin; only Bouncer can read \`admins\` and \`allowed_domains\`.
+- The policy is sealed to Bouncer's ML-KEM-768 key and bound to the origin; only Bouncer can read it (\`admins\` included).
+- Past an invite-only app's waitlist without an admin's approval, only two ways: being one of its \`admins\`, or being on Bouncer's global waitlist bypass (emails and domains the superadmin keeps, for every app). Apps have no allowlist of their own: a policy still carrying the retired \`allowed_domains\` works, and Bouncer ignores the field.
 - Web apps sign one client assertion per token request (never per API call). App tokens last 10 minutes and only while the signing key is still published, so removing a key from \`bouncer.json\` revokes its tokens.
 - Native clients need \`native_clients: true\`, use the app's origin as \`client_id\`, hold no secret, and receive tokens with \`"client_auth": "none"\`. Their device login can certify the device's public keys (\`device_cert\`, see Device certificates).
 - \`/oauth/device_authorization\`, \`/oauth/token\`, \`/oauth/revoke\` and the discovery documents answer CORS for any origin, never with credentials (they read no cookies).
@@ -161,7 +162,6 @@ const bouncer = new BouncerClient({
   privacyPolicyUri: "https://myapp.com/privacy", // recommended: linked on Bouncer's consent screens
   waitlist: true,                    // optional: require admin approval
   admins: ["alice@example.com"],     // optional: sealed; only Bouncer can read it
-  allowedDomains: ["acme.com"],      // optional: these email domains skip the waitlist as "member"
   waitlistMode: "bouncer",           // optional: "bouncer" (hosted queue) or "app" (user.waitlisted: true)
   requestName: true,                 // optional: first & last name (email is still never shared)
   requestUsername: true,             // optional: per-app unique username (preferred_username)

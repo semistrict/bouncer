@@ -1,4 +1,4 @@
-import { type APIRequestContext, type APIResponse, type Page, expect } from "@playwright/test";
+import { type APIRequestContext, type APIResponse, type Browser, type Page, expect } from "@playwright/test";
 import jsQR from "jsqr";
 import { PNG } from "pngjs";
 import { BASE } from "../base-url";
@@ -150,4 +150,37 @@ export function devServerFnExport(url: string): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Lists `entries` (lowercase emails or domains) on Bouncer's global waitlist bypass, its only
+ * allowlist, as the superadmin in a browser context of its own. Returns a function that removes
+ * them again and closes that context. Signing in clears the outbox: call it before waiting on mail.
+ */
+export async function bypassWaitlist(
+  browser: Browser,
+  request: APIRequestContext,
+  entries: string[],
+): Promise<() => Promise<void>> {
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await signInWithMagicLink(page, request, SUPERADMIN);
+  await page.goto(`${BASE}/`);
+  await page.getByTestId("tab-superadmin").click();
+  const card = page.getByTestId("waitlist-bypass-card");
+  for (const entry of entries) {
+    await card.getByTestId("waitlist-bypass-entry-input").fill(entry);
+    await card.getByTestId("waitlist-bypass-add-button").click();
+    await expect(card.getByTestId(`waitlist-bypass-row-${entry}`)).toBeVisible();
+  }
+  return async () => {
+    try {
+      for (const entry of entries) {
+        await card.getByTestId(`waitlist-bypass-remove-${entry}`).click();
+        await expect(card.getByTestId(`waitlist-bypass-row-${entry}`)).toHaveCount(0);
+      }
+    } finally {
+      await context.close();
+    }
+  };
 }

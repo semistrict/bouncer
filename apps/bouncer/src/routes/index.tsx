@@ -9,7 +9,6 @@ import {
   Users,
 } from "lucide-react";
 import { useState } from "react";
-import { AppAllowlistsCard } from "@/components/AppAllowlistsCard";
 import { AppHeader } from "@/components/AppHeader";
 import { BouncerLogo } from "@/components/BouncerLogo";
 import { DevicesCard } from "@/components/DevicesCard";
@@ -468,7 +467,6 @@ function DashboardView({
               </div>
 
               <WaitlistBypassCard />
-              <AppAllowlistsCard />
             </TabsContent>
           )}
         </Tabs>

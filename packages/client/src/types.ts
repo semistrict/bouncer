@@ -259,7 +259,6 @@ export interface BouncerPolicy {
   waitlist?: boolean;
   waitlist_mode?: WaitlistMode;
   admins?: string[];
-  allowed_domains?: string[];
   orgs?: boolean;
   auto_domain_orgs?: boolean;
   default_role?: string;
@@ -708,8 +707,6 @@ export interface BouncerClientConfig {
    * manage the waitlist in Bouncer. Only Bouncer can read them: the policy is sealed to it.
    */
   admins?: string[];
-  /** Email domains (e.g. `["acme.com"]`, at most 50) that skip the waitlist as `"member"`. */
-  allowedDomains?: string[];
   /** Enable multi-tenant Organizations, org picker on `/authorize`, and org JWT claims. */
   orgs?: boolean;
   /**

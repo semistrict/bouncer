@@ -56,9 +56,10 @@ it. The age needs no check here: approval at sign-in already required it (`appro
 `minAge` before access), and every token issuance requires it again (`mintTokens`), so a membership
 of someone under age grants them nothing.
 
-**Approved invitees who never signed in.** An app admin who approves an address on the console
-(`inviteMemberFn`) links it to the person's Bouncer account if they have one, so an approved, linked
-app membership does not prove the person has used this app. Such a person is backfilled like the
+**Approved invitees who never signed in.** An app admin who pre-approved an address on the
+console (`inviteMemberFn`, since removed: the global waitlist bypass is the only allowlist) linked it
+to the person's Bouncer account if they had one, so an approved, linked app membership does not
+prove the person has used this app. Such a person is backfilled like the
 others: the app's own admin approved them by address, the org membership exposes only their pairwise
 `sub` (no name, username or email: those need the consent of a sign-in), and their first sign-in
 would make the same grant. Bouncer has no record that tells "signed in" from "approved by an admin"

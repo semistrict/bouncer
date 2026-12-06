@@ -11,7 +11,7 @@ import {
   type ManifestOutcome,
   ManifestStore,
 } from "./app-manifest-store";
-import { DEFAULT_APP_POLICY, parseAppPolicy } from "./app-policy";
+import { DEFAULT_APP_POLICY, parseAppPolicy, retiredPolicyFields } from "./app-policy";
 import { background } from "./background";
 import { sha256Base64Url } from "./crypto";
 import { getAppStub, getEnv, getRegistryStub, isDevMode } from "./db";
@@ -103,7 +103,13 @@ async function openManifest(doc: AppManifestDocument): Promise<ManifestOutcome> 
     return { ok: false, error: `${where}: policy cannot be decrypted for this ${forWhat}` };
   }
   try {
-    const policy = parseAppPolicy(JSON.parse(plaintext), doc.origin);
+    const raw: unknown = JSON.parse(plaintext);
+    const policy = parseAppPolicy(raw, doc.origin);
+    const retired = retiredPolicyFields(raw);
+    if (retired.length > 0) {
+      // Names the fields only: their values are sealed to Bouncer.
+      console.warn(`${where}: policy sets ${retired.map((f) => `"${f}"`).join(", ")}, which Bouncer no longer reads`);
+    }
     return { ok: true, manifest: { ...base, policy } };
   } catch (err) {
     // AppPolicyError messages name the field and rule, never the sealed value.

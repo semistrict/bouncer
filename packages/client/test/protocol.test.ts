@@ -68,7 +68,6 @@ describe("policy-seal-v1 fixture", () => {
       waitlist: true,
       waitlistMode: "bouncer",
       admins: ["owner@example.com"],
-      allowedDomains: ["example.com"],
       defaultRole: "member",
       roles: { editor: ["docs:write"] },
       nativeClients: true,

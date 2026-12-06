@@ -95,7 +95,6 @@ describe("policy sealing (ML-KEM-768 + HKDF-SHA256 + AES-256-GCM)", () => {
       waitlist: true,
       waitlistMode: "bouncer",
       admins: ["owner@example.com"],
-      allowedDomains: ["example.com"],
       orgs: false,
       autoDomainOrgs: false,
       defaultRole: "member",

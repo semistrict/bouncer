@@ -6,9 +6,9 @@ import {
   DEFAULT_APP_POLICY,
   MAX_PRIVACY_POLICY_URI_LENGTH,
   isPolicyAdmin,
-  isPolicyDomainAllowed,
   parseAppPolicy,
   parsePrivacyPolicyUri,
+  retiredPolicyFields,
 } from "./app-policy";
 
 /** docs/testdata/privacy-policy-uri-v1.json: what every implementation must accept and reject. */
@@ -34,7 +34,7 @@ describe("app policy (v1)", () => {
     expect(parse({ v: 1 })).toEqual(DEFAULT_APP_POLICY);
   });
 
-  it("normalizes admins, domains, roles and flags", () => {
+  it("normalizes admins, roles and flags", () => {
     expect(
       parse({
         v: 1,
@@ -42,7 +42,6 @@ describe("app policy (v1)", () => {
         waitlist: true,
         waitlist_mode: "app",
         admins: ["Owner@Example.com", "owner@example.com", "b@example.com"],
-        allowed_domains: ["@Example.com", "acme.io"],
         orgs: true,
         auto_domain_orgs: true,
         default_role: "Viewer",
@@ -60,7 +59,6 @@ describe("app policy (v1)", () => {
       waitlist: true,
       waitlistMode: "app",
       admins: ["b@example.com", "owner@example.com"],
-      allowedDomains: ["acme.io", "example.com"],
       orgs: true,
       autoDomainOrgs: true,
       defaultRole: "viewer",
@@ -86,9 +84,6 @@ describe("app policy (v1)", () => {
     expect(() => parse({ v: 2 })).toThrow('Unsupported policy version (expected "v": 1)');
     expect(() => parse({ v: 1, admins: ["ok@example.com", "secret-typo"] })).toThrow(
       '"admins" entry 2 is not a valid email address',
-    );
-    expect(() => parse({ v: 1, allowed_domains: ["com"] })).toThrow(
-      '"allowed_domains" entry 1 is not a registrable domain (e.g. "example.com")',
     );
     expect(() => parse({ v: 1, waitlist: "yes" })).toThrow('"waitlist" must be a boolean');
     expect(() => parse({ v: 1, min_age: 200 })).toThrow(
@@ -124,7 +119,6 @@ describe("app policy (v1)", () => {
     const secrets = ["ceo-private@stealth.example", "stealth-customer", "Top Secret", "Roles!"];
     const attempts: unknown[] = [
       { v: 1, admins: [secrets[0], secrets[1]] },
-      { v: 1, allowed_domains: [secrets[1]] },
       { v: 1, default_role: secrets[2] },
       { v: 1, roles: { [secrets[3]]: ["x"] } },
       { v: 1, roles: { editor: [secrets[3]] } },
@@ -143,16 +137,20 @@ describe("app policy (v1)", () => {
     }
   });
 
-  it("matches admins and allowed domains case-insensitively", () => {
-    const policy = parse({
-      v: 1,
-      admins: ["owner@example.com"],
-      allowed_domains: ["acme.io"],
-    });
+  it("matches admins case-insensitively", () => {
+    const policy = parse({ v: 1, admins: ["owner@example.com"] });
     expect(isPolicyAdmin(policy, "OWNER@example.com")).toBe(true);
     expect(isPolicyAdmin(policy, "other@example.com")).toBe(false);
-    expect(isPolicyDomainAllowed(policy, "dev@ACME.io")).toBe(true);
-    expect(isPolicyDomainAllowed(policy, "dev@sub.acme.io")).toBe(false);
+  });
+
+  it("ignores the retired allowed_domains, valid or not, and names it as retired", () => {
+    // Older SDKs still publish it: the app keeps working, and the field grants nothing.
+    for (const allowed_domains of [["acme.io"], ["com"], "acme.io", 42]) {
+      const raw = { v: 1, waitlist: true, allowed_domains };
+      expect(parse(raw)).toEqual({ ...DEFAULT_APP_POLICY, waitlist: true });
+      expect(retiredPolicyFields(raw)).toEqual(["allowed_domains"]);
+    }
+    expect(retiredPolicyFields({ v: 1, waitlist: true })).toEqual([]);
   });
 });
 

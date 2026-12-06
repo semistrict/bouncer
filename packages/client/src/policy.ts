@@ -85,7 +85,6 @@ export function policyFromConfig(config: BouncerClientConfig, origin: string): B
   if (config.waitlist) policy.waitlist = true;
   if (config.waitlistMode === "app") policy.waitlist_mode = "app";
   if (config.admins?.length) policy.admins = [...config.admins];
-  if (config.allowedDomains?.length) policy.allowed_domains = [...config.allowedDomains];
   if (config.orgs) policy.orgs = true;
   // On by default with orgs: sent explicitly, since a policy without it means off.
   if (config.orgs && config.autoDomainOrgs !== false) policy.auto_domain_orgs = true;

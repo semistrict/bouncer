@@ -499,24 +499,6 @@ export class RegistryDO extends DurableObject<Env> {
     return this.listWaitlistBypass();
   }
 
-  /**
-   * Adds each normalized entry not listed yet, leaving those already listed (and their notes)
-   * alone; returns how many it added.
-   */
-  async addMissingWaitlistBypass(inputs: WaitlistBypassRecord[]): Promise<number> {
-    let added = 0;
-    for (const input of inputs) {
-      const inserted = this.db
-        .insert(schema.waitlistBypass)
-        .values(input)
-        .onConflictDoNothing({ target: schema.waitlistBypass.entry })
-        .returning({ entry: schema.waitlistBypass.entry })
-        .all();
-      added += inserted.length;
-    }
-    return added;
-  }
-
   /** Removes an entry; returns the whole list. */
   async removeWaitlistBypass(entry: string): Promise<WaitlistBypassRecord[]> {
     this.db.delete(schema.waitlistBypass).where(eq(schema.waitlistBypass.entry, entry)).run();

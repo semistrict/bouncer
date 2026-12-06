@@ -40,7 +40,8 @@ export const POLICY_FIELDS: PolicyField[] = [
     option: "waitlist",
     type: "boolean",
     defaultValue: "false",
-    description: "Invite-only access: new users wait for an admin to approve them.",
+    description:
+      "Invite-only access: new users wait for an admin to approve them, unless Bouncer's superadmin lists them on its global waitlist bypass (the only allowlist, for every app).",
   },
   {
     field: "waitlist_mode",
@@ -57,14 +58,6 @@ export const POLICY_FIELDS: PolicyField[] = [
     defaultValue: "[]",
     description:
       "Emails (at most 50) that get role admin, skip the waitlist, and manage it on Bouncer. Private: only Bouncer can decrypt the sealed policy.",
-  },
-  {
-    field: "allowed_domains",
-    option: "allowedDomains",
-    type: "string[]",
-    defaultValue: "[]",
-    description:
-      'Email domains (at most 50, e.g. "acme.com") whose users skip the waitlist as member. An explicit denial still wins.',
   },
   {
     field: "orgs",
@@ -337,7 +330,6 @@ export const POLICY_PLAINTEXT_EXAMPLE = `{
   "waitlist": true,
   "waitlist_mode": "bouncer",
   "admins": ["owner@example.com"],
-  "allowed_domains": ["example.com"],
   "orgs": true,
   "default_role": "member",
   "multiple_roles": false,

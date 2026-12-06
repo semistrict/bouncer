@@ -18,6 +18,7 @@ import {
   BASE,
   RATE_LIMIT_BUDGETS,
   SUPERADMIN,
+  bypassWaitlist,
   clearOutbox,
   devServerFnExport,
   expectRateLimited,
@@ -961,7 +962,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     }
   });
 
-  test("12. Waitlist allowedDomains auto-bypass AND waitlistMode: 'app' passthrough vs 'bouncer' hosted queue", async ({
+  test("12. Waitlist modes: a bypassed domain skips both, 'app' passes queued users through with waitlisted: true, 'bouncer' holds them on its page, and an admin's denial wins", async ({
     browser,
     request,
     local,
@@ -975,16 +976,15 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     const appModeApp = await local.app({
       waitlist: true,
       admins: [adminEmail],
-      allowedDomains: [fastDomain],
       waitlistMode: "app",
       offlineAccess: true,
     });
     const hostedModeApp = await local.app({
       waitlist: true,
       admins: [adminEmail],
-      allowedDomains: [fastDomain],
       waitlistMode: "bouncer",
     });
+    const removeBypass = await bypassWaitlist(browser, request, [fastDomain]);
 
     const adminCtx = await browser.newContext();
     const vipCtx = await browser.newContext();
@@ -1045,11 +1045,13 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       expect(adminAuth.user.role).toBe("admin");
       await openConsoleApp(adminPage, appModeApp.origin);
 
+      // No per-app allowlist: the console approves people who asked, nobody in advance.
       await expect(adminPage.getByTestId(`member-row-${queuedEmail}`)).toBeVisible();
+      await expect(adminPage.getByTestId("invite-email-input")).toHaveCount(0);
       await adminPage.getByTestId(`approve-member-${queuedEmail}`).click();
       await expect(adminPage.getByTestId(`member-status-${queuedEmail}`)).toHaveText("approved");
 
-      // Explicitly deny the VIP domain user -> explicit admin denial must override allowedDomains!
+      // Explicitly deny the VIP domain user -> explicit admin denial must override the bypass!
       await expect(adminPage.getByTestId(`member-row-${vipEmail}`)).toBeVisible();
       await adminPage.getByTestId(`deny-member-${vipEmail}`).click();
       await expect(adminPage.getByTestId(`member-status-${vipEmail}`)).toHaveText("denied");
@@ -1062,7 +1064,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       const approvedInfo = await appModeApp.client.getUserInfo(nowApproved.accessToken);
       expect(approvedInfo.waitlisted).toBe(false);
 
-      // 6) Explicitly denied VIP user is blocked on refresh with access_denied despite matching allowedDomains
+      // 6) Explicitly denied VIP user is blocked on refresh with access_denied despite the bypass
       await expect(
         appModeApp.client.refresh({ refreshToken: vipAuth.refreshToken! }),
       ).rejects.toMatchObject({ code: "access_denied" });
@@ -1070,6 +1072,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       await adminCtx.close();
       await vipCtx.close();
       await queuedCtx.close();
+      await removeBypass();
     }
   });
 
@@ -2261,7 +2264,6 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       waitlist: true,
       waitlistMode: "app" as const,
       admins: [adminEmail],
-      allowedDomains: [crewDomain],
       orgs: true,
       // Org features other than auto domain orgs (covered in their own test).
       autoDomainOrgs: false,
@@ -2324,6 +2326,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       body: { object: "list", data: [] },
     });
 
+    const removeBypass = await bypassWaitlist(browser, request, [crewDomain]);
     const adminCtx = await browser.newContext();
     const memberCtx = await browser.newContext();
     const queuedCtx = await browser.newContext();
@@ -2435,6 +2438,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       await adminCtx.close();
       await memberCtx.close();
       await queuedCtx.close();
+      await removeBypass();
     }
   });
 
@@ -2815,7 +2819,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     const queuedEmail = `queued-${ts}@public.test`;
     const adminEmail = `bypass-admin-${ts}@founder.test`;
 
-    // Two unrelated invite-only apps, neither of which lists anyone in allowed_domains.
+    // Two unrelated invite-only apps.
     const first = await local.app({
       waitlist: true,
       waitlistMode: "app",

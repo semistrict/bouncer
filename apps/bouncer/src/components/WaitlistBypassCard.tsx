@@ -21,7 +21,7 @@ import {
 import { formatRelativeTime } from "@/lib/utils";
 import { waitlistBypassKind } from "@/lib/waitlist-bypass-core";
 
-export const WAITLIST_BYPASS_QUERY_KEY = ["waitlist-bypass"];
+const WAITLIST_BYPASS_QUERY_KEY = ["waitlist-bypass"];
 
 /** Superadmin console: emails and domains that skip the waitlist of every app. */
 export function WaitlistBypassCard() {
@@ -60,10 +60,9 @@ export function WaitlistBypassCard() {
       <CardHeader>
         <CardTitle>Global waitlist bypass ({countOf(listQuery, entries.length)})</CardTitle>
         <CardDescription>
-          These emails and email domains skip the waitlist of every app on Bouncer, as
-          if each app listed them in <code className="font-mono">allowed_domains</code>. An app
-          admin&apos;s explicit denial still wins, and removing an entry keeps users it already let
-          in.
+          These emails and email domains skip the waitlist of every app on Bouncer: it is
+          Bouncer&apos;s only allowlist. An app admin&apos;s explicit denial still wins, and removing
+          an entry keeps users it already let in.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">

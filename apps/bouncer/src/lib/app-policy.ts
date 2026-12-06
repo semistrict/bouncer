@@ -1,6 +1,6 @@
 import type { AccessTokenFormat } from "@/do";
 import { validateMinAge } from "./age";
-import { emailDomain, isValidEmail, normalizeEmail, normalizeEmailDomain } from "./email-address";
+import { isValidEmail, normalizeEmail } from "./email-address";
 import { canonicalizeRolesMap, normalizeRoleSlug } from "./policy";
 
 /**
@@ -14,8 +14,6 @@ export interface AppPolicy {
   waitlistMode: "bouncer" | "app";
   /** Lowercased admin emails. */
   admins: string[];
-  /** Lowercased email domains that skip the waitlist. */
-  allowedDomains: string[];
   orgs: boolean;
   /**
    * With `orgs`: each work email domain gets its own organization, whose first user is its admin
@@ -44,7 +42,6 @@ export const DEFAULT_APP_POLICY: AppPolicy = Object.freeze({
   waitlist: false,
   waitlistMode: "bouncer",
   admins: [],
-  allowedDomains: [],
   orgs: false,
   autoDomainOrgs: false,
   defaultRole: "member",
@@ -59,7 +56,6 @@ export const DEFAULT_APP_POLICY: AppPolicy = Object.freeze({
 }) as AppPolicy;
 
 const MAX_ADMINS = 50;
-const MAX_ALLOWED_DOMAINS = 50;
 const MAX_NAME_LENGTH = 80;
 /** The longest `privacy_policy_uri`, as written and as normalized. */
 export const MAX_PRIVACY_POLICY_URI_LENGTH = 2048;
@@ -145,8 +141,23 @@ export function parsePrivacyPolicyUri(raw: unknown, appOrigin: string): string {
 }
 
 /**
+ * Fields Bouncer no longer reads. A policy may still carry one (published by an older SDK): it is
+ * ignored, never an error, so the app keeps working until it republishes.
+ * `allowed_domains`: the superadmin's global waitlist bypass (`waitlist-bypass.ts`) is the only
+ * allowlist.
+ */
+const RETIRED_POLICY_FIELDS = ["allowed_domains"] as const;
+
+/** The retired fields (see {@link RETIRED_POLICY_FIELDS}) a decrypted policy object carries. */
+export function retiredPolicyFields(raw: unknown): string[] {
+  if (!raw || typeof raw !== "object") return [];
+  return RETIRED_POLICY_FIELDS.filter((field) => field in raw);
+}
+
+/**
  * Validates and normalizes a decrypted v1 policy object of the app at `appOrigin` (a public app's
- * origin, or the origin a private app registered).
+ * origin, or the origin a private app registered). Fields it does not know, retired ones included,
+ * are ignored.
  */
 export function parseAppPolicy(raw: unknown, appOrigin: string): AppPolicy {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -184,17 +195,6 @@ export function parseAppPolicy(raw: unknown, appOrigin: string): AppPolicy {
       throw new AppPolicyError(`"admins" entry ${index + 1} is not a valid email address`);
     }
     admins.add(email);
-  }
-
-  const allowedDomains = new Set<string>();
-  for (const [index, item] of optionalStringArray(obj, "allowed_domains", MAX_ALLOWED_DOMAINS).entries()) {
-    const domain = normalizeEmailDomain(item);
-    if (!domain) {
-      throw new AppPolicyError(
-        `"allowed_domains" entry ${index + 1} is not a registrable domain (e.g. "example.com")`,
-      );
-    }
-    allowedDomains.add(domain);
   }
 
   let defaultRole = "member";
@@ -263,7 +263,6 @@ export function parseAppPolicy(raw: unknown, appOrigin: string): AppPolicy {
     waitlist: optionalBoolean(obj, "waitlist"),
     waitlistMode,
     admins: Array.from(admins).sort(),
-    allowedDomains: Array.from(allowedDomains).sort(),
     orgs,
     autoDomainOrgs,
     defaultRole,
@@ -281,10 +280,4 @@ export function parseAppPolicy(raw: unknown, appOrigin: string): AppPolicy {
 /** True when the policy lists `email` as an admin. */
 export function isPolicyAdmin(policy: AppPolicy, email: string): boolean {
   return policy.admins.includes(normalizeEmail(email));
-}
-
-/** True when `email`'s domain is one of the policy's allowed domains. */
-export function isPolicyDomainAllowed(policy: AppPolicy, email: string): boolean {
-  const domain = emailDomain(email);
-  return Boolean(domain) && policy.allowedDomains.includes(domain);
 }

@@ -2,7 +2,8 @@ import { emailDomain, isValidEmail, normalizeEmail, normalizeEmailDomain } from 
 
 /**
  * Bouncer's global waitlist bypass: entries the superadmin lists so that their users skip the
- * waitlist of every app on Bouncer, like an app's own `allowed_domains`. Each entry is either
+ * waitlist of every app on Bouncer. It is Bouncer's only allowlist (apps' policies once had
+ * `allowed_domains`, now retired). Each entry is either
  * an email address (`alice@example.com`, that address only) or an email domain (`acme.com`,
  * every address at exactly that domain, not its subdomains).
  */

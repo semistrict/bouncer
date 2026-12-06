@@ -88,7 +88,6 @@ rotation; SDKs should re-seal when the JWKS `enc` key changes.
   "waitlist": false,
   "waitlist_mode": "bouncer",
   "admins": ["owner@example.com"],
-  "allowed_domains": ["example.com"],
   "orgs": false,
   "auto_domain_orgs": false,
   "default_role": "member",
@@ -112,13 +111,19 @@ error naming the field and rule, never its value).
 | `privacy_policy_uri` | The app's privacy policy, linked on the consent screens (see [Privacy policy](#privacy-policy)). Recommended. |
 | `waitlist`, `waitlist_mode` | Invite-only access. `"bouncer"` shows Bouncer's waitlist page; `"app"` returns the user to the app with `waitlisted: true`. |
 | `admins` | Emails that get role `admin` and can manage the app's waitlist on Bouncer (≤ 50). |
-| `allowed_domains` | Email domains that skip the waitlist (≤ 50). |
 | `orgs`, `default_role`, `multiple_roles`, `roles` | Organizations and RBAC. |
 | `auto_domain_orgs` | With `orgs: true`: an organization per work email domain (see [Organizations per work email domain](#organizations-per-work-email-domain)). Off when absent; `@bouncer/client` ≥ 0.9.0 sends `true` whenever `orgs` is on unless the app sets `autoDomainOrgs: false`. `true` without `orgs: true` is a policy error. |
 | `request_name`, `request_username` | Ask the user to share a name / pick a username. |
 | `min_age` | Minimum age (1–120); Bouncer asks for date of birth privately. |
 | `native_clients` | Allow public native clients (see below) for this origin. |
 | `access_token_format` | `"opaque"` (default) or `"jwt"`: the format of access tokens minted for this origin's RFC 8707 resources and its agents (see below). |
+
+**Skipping the waitlist.** Apart from its `admins`, nobody skips an invite-only app's waitlist
+without an admin's approval, except people on Bouncer's **global waitlist bypass**: emails and
+email domains the superadmin keeps in the console, for every app at once. It is Bouncer's only
+allowlist; an app admin's explicit denial still wins. The retired field `allowed_domains` (a
+per-app list of domains, sent by `@bouncer/client` before 0.12.0) is ignored: a policy carrying it
+stays valid, and it grants nothing.
 
 ### Privacy policy
 

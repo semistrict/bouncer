@@ -9,6 +9,7 @@ import {
 import {
   BASE,
   SUPERADMIN,
+  bypassWaitlist,
   clearOutbox,
   openConsoleApp,
   signInWithMagicLink,
@@ -285,39 +286,44 @@ test.describe("Auto domain orgs", () => {
     const app = await local.app({
       name: "Invite Only",
       waitlist: true,
-      allowedDomains: [domain],
       orgs: true,
       offlineAccess: true,
     });
 
-    // The founder's domain skips the waitlist: they get the org and its admin role.
-    const alice = await userPage(browser, request, `alice-${ts}@${domain}`);
-    const aliceAuth = await signInToApp(alice, app);
-    expect(aliceAuth.claims).toMatchObject({ org_name: "Team", role: "admin" });
+    const removeBypass = await bypassWaitlist(browser, request, [domain]);
+    try {
+      // The founder's domain is on the global waitlist bypass: they skip the waitlist, and get
+      // the org and its admin role.
+      const alice = await userPage(browser, request, `alice-${ts}@${domain}`);
+      const aliceAuth = await signInToApp(alice, app);
+      expect(aliceAuth.claims).toMatchObject({ org_name: "Team", role: "admin" });
 
-    // A waitlisted user of another work domain is refused: no org is created for them.
-    const queued = await userPage(browser, request, `queued-${ts}@queued-${ts}.test`);
-    await queued.goto((await app.client.createAuthorizationUrl()).url);
-    await queued.getByTestId("authorize-continue-button").click();
-    await expect(queued.getByTestId("authorize-waitlisted")).toBeVisible();
-    expect((await app.client.listOrgs()).map((o) => o.organization.id)).toEqual([aliceAuth.user.orgId]);
+      // A waitlisted user of another work domain is refused: no org is created for them.
+      const queued = await userPage(browser, request, `queued-${ts}@queued-${ts}.test`);
+      await queued.goto((await app.client.createAuthorizationUrl()).url);
+      await queued.getByTestId("authorize-continue-button").click();
+      await expect(queued.getByTestId("authorize-waitlisted")).toBeVisible();
+      expect((await app.client.listOrgs()).map((o) => o.organization.id)).toEqual([aliceAuth.user.orgId]);
 
-    // Alice invites someone from outside: they join her org, and still wait for the app.
-    const inviteeEmail = `invitee-${ts}@elsewhere-${ts}.test`;
-    await clearOutbox(request);
-    const invitation = await app.client.createOrgInvitation(
-      aliceAuth.user.orgId!,
-      { email: inviteeEmail },
-      { actSub: aliceAuth.user.sub },
-    );
-    await waitForEmail(request, inviteeEmail, (m) => m.meta?.type === "org_invitation");
-    const invitee = await userPage(browser, request, inviteeEmail);
-    await invitee.goto(invitation.accept_invitation_url!);
-    await invitee.getByTestId("accept-invitation-button").click();
-    await expect(invitee.getByTestId("invite-accepted-card")).toBeVisible();
-    await invitee.goto((await app.client.createAuthorizationUrl()).url);
-    await invitee.getByTestId("authorize-continue-button").click();
-    await expect(invitee.getByTestId("authorize-waitlisted")).toBeVisible();
+      // Alice invites someone from outside: they join her org, and still wait for the app.
+      const inviteeEmail = `invitee-${ts}@elsewhere-${ts}.test`;
+      await clearOutbox(request);
+      const invitation = await app.client.createOrgInvitation(
+        aliceAuth.user.orgId!,
+        { email: inviteeEmail },
+        { actSub: aliceAuth.user.sub },
+      );
+      await waitForEmail(request, inviteeEmail, (m) => m.meta?.type === "org_invitation");
+      const invitee = await userPage(browser, request, inviteeEmail);
+      await invitee.goto(invitation.accept_invitation_url!);
+      await invitee.getByTestId("accept-invitation-button").click();
+      await expect(invitee.getByTestId("invite-accepted-card")).toBeVisible();
+      await invitee.goto((await app.client.createAuthorizationUrl()).url);
+      await invitee.getByTestId("authorize-continue-button").click();
+      await expect(invitee.getByTestId("authorize-waitlisted")).toBeVisible();
+    } finally {
+      await removeBypass();
+    }
 
     // An underage user of an open app with orgs is refused, and gets no org either.
     const ageApp = await local.app({ name: "Adults", orgs: true, minAge: 18 });

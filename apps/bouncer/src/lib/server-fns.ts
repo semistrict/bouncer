@@ -49,7 +49,6 @@ import {
   type AccessResult,
   SELF_APP_POLICY,
   appDisplayName,
-  bypassesWaitlist,
   loadAppDisplayName,
   evaluateAccess,
   getAppPolicy,
@@ -75,8 +74,12 @@ import {
   claimAndPersistAppUsername,
   normalizeUsername,
 } from "./username-store";
-import { addWaitlistBypass, listWaitlistBypass, removeWaitlistBypass } from "./waitlist-bypass";
-import { listAppAllowlists, moveAppAllowlist } from "./app-allowlist-migration";
+import {
+  addWaitlistBypass,
+  isOnWaitlistBypass,
+  listWaitlistBypass,
+  removeWaitlistBypass,
+} from "./waitlist-bypass";
 import {
   OAuthError,
   type OidcAuthorizeRequest,
@@ -169,7 +172,6 @@ async function findManagedAppsForUser(user: AuthUser): Promise<
   );
 }
 
-/** The cancel redirect for a user blocked by the app's waitlist or a denial. */
 /**
  * Whether a consent page should preview the orgs a user would get: a prediction of the access
  * decision approval makes (waitlist, admins, bypass, approval). Only for display; approval
@@ -183,11 +185,12 @@ async function mayJoinOrgs(
   return (
     !policy.waitlist ||
     isAppAdmin(policy, user.email) ||
-    (await bypassesWaitlist(policy, user.email)) ||
+    (await isOnWaitlistBypass(user.email)) ||
     (await getMembershipStub(app.id, user.email).get())?.status === "approved"
   );
 }
 
+/** The cancel redirect for a user blocked by the app's waitlist or a denial. */
 function blockedRedirect(
   access: AccessResult,
   redirectUri: string,
@@ -1387,44 +1390,6 @@ export const disablePrivateAppFn = createServerFn({ method: "POST" })
     return { ok: true };
   });
 
-export const inviteMemberFn = createServerFn({ method: "POST" })
-  .validator(
-    z.object({
-      appId: z.string().min(1),
-      email: z.string().min(3),
-      note: z.string().trim().max(200).optional(),
-      notifyEmail: z.boolean().default(true),
-    }),
-  )
-  .handler(async ({ data }) => {
-    const { app, policy, request } = await requireAppAdmin(data.appId);
-    const email = normalizeEmail(data.email);
-    if (!isValidEmail(email)) {
-      throw new Error("Please enter a valid email address.");
-    }
-
-    const existingUser = await getRegistryStub().findUserByEmail(email);
-    if (data.notifyEmail) await enforcePrivateAppEmailBudget(request, app);
-
-    await getMembershipStub(app.id, email).inviteOrApprove({
-      appId: app.id,
-      email,
-      userId: existingUser?.id ?? null,
-      note: data.note,
-    });
-
-    if (data.notifyEmail) {
-      await sendWaitlistApprovedEmail({
-        to: email,
-        appName: appDisplayName(app, policy),
-        appUrl: app.origin,
-        bouncerUrl: getIssuer(request),
-      });
-    }
-
-    return { ok: true, email };
-  });
-
 export const setMemberStatusFn = createServerFn({ method: "POST" })
   .validator(
     z.object({
@@ -1582,17 +1547,4 @@ export const removeWaitlistBypassFn = createServerFn({ method: "POST" })
   .handler(async ({ data }) => {
     await requireSuperadmin();
     return { entries: await removeWaitlistBypass(data.entry) };
-  });
-
-/** Apps whose live policy still lists `allowed_domains`, to move onto the global list (transitional). */
-export const listAppAllowlistsFn = createServerFn({ method: "GET" }).handler(async () => {
-  await requireSuperadmin();
-  return listAppAllowlists();
-});
-
-export const moveAppAllowlistFn = createServerFn({ method: "POST" })
-  .validator(z.object({ appId: z.string().min(1), domains: z.array(z.string().max(253)).max(50) }))
-  .handler(async ({ data }) => {
-    const { user } = await requireSuperadmin();
-    return { added: await moveAppAllowlist(data.appId, data.domains, user.email) };
   });

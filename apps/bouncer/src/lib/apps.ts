@@ -1,11 +1,6 @@
 import type { AppRecord, MembershipStatus } from "@/do";
 import { loadAppManifest, loadOptionalAppManifest, tryLoadAppManifest } from "./app-manifest";
-import {
-  type AppPolicy,
-  DEFAULT_APP_POLICY,
-  isPolicyAdmin,
-  isPolicyDomainAllowed,
-} from "./app-policy";
+import { type AppPolicy, DEFAULT_APP_POLICY, isPolicyAdmin } from "./app-policy";
 import { background } from "./background";
 import { sha256Base64Url } from "./crypto";
 import {
@@ -173,15 +168,6 @@ export function isAppAdmin(policy: AppPolicy, email: string): boolean {
   return isSuperadminEmail(email) || isPolicyAdmin(policy, email);
 }
 
-/**
- * Whether `email` skips `policy`'s waitlist without an admin's approval: its domain is one of the
- * policy's `allowed_domains`, or the email or its domain is on Bouncer's global waitlist bypass
- * list. An admin's explicit denial still wins (MembershipDO).
- */
-export async function bypassesWaitlist(policy: AppPolicy, email: string): Promise<boolean> {
-  return isPolicyDomainAllowed(policy, email) || (await isOnWaitlistBypass(email));
-}
-
 export interface AccessResult {
   allowed: boolean;
   status: MembershipStatus;
@@ -209,7 +195,8 @@ export async function evaluateAccess(
     userId: user.id,
     accessMode: policy.waitlist ? "waitlist" : "open",
     isAppAdmin: isAdmin,
-    bypassesWaitlist: policy.waitlist && !isAdmin && (await bypassesWaitlist(policy, user.email)),
+    // The global waitlist bypass is the only allowlist; an admin's explicit denial still wins.
+    bypassesWaitlist: policy.waitlist && !isAdmin && (await isOnWaitlistBypass(user.email)),
   });
   return {
     allowed: decision.allowed,

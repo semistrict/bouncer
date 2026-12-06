@@ -10,7 +10,6 @@ import {
   Plus,
   RefreshCw,
   Trash2,
-  UserPlus,
   XCircle,
 } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -40,7 +39,6 @@ import {
   disablePrivateAppFn,
   getAppDetailFn,
   getMeFn,
-  inviteMemberFn,
   removeMemberFn,
   rotateAppOAuthClientSecretFn,
   setMemberStatusFn,
@@ -67,8 +65,6 @@ function AppDetailPage() {
     queryFn: () => getAppDetailFn({ data: { appId } }),
   });
 
-  const [inviteEmail, setInviteEmail] = useState("");
-  const [inviteNotify, setInviteNotify] = useState(true);
   const [statusFilter, setStatusFilter] = useState<"all" | "waitlisted" | "approved" | "denied">(
     "all",
   );
@@ -103,22 +99,6 @@ function AppDetailPage() {
       setAllowRememberMe(app.allowRememberMe);
     }
   }, [app]);
-
-  const inviteMutation = useMutation({
-    mutationFn: () =>
-      inviteMemberFn({
-        data: {
-          appId,
-          email: inviteEmail,
-          notifyEmail: inviteNotify,
-        },
-      }),
-    onSuccess: async () => {
-      setInviteEmail("");
-      await queryClient.invalidateQueries({ queryKey: ["app-detail", appId] });
-      await queryClient.invalidateQueries({ queryKey: ["apps"] });
-    },
-  });
 
   const statusMutation = useMutation({
     mutationFn: (vars: {
@@ -376,68 +356,12 @@ function AppDetailPage() {
 
           <TabsContent value="members" className="space-y-4">
             <Card>
-              <CardHeader className="pb-4">
-                <CardTitle className="text-base">Pre-approve email</CardTitle>
-                <CardDescription>
-                  Pre-approved users skip the waitlist and sign in right away.
-                </CardDescription>
-              </CardHeader>
-              <CardContent>
-                <form
-                  className="space-y-3"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    inviteMutation.mutate();
-                  }}
-                >
-                  <div className="flex flex-col sm:flex-row gap-2.5">
-                    <Input
-                      type="email"
-                      placeholder="friend@example.com"
-                      value={inviteEmail}
-                      onChange={(e) => setInviteEmail(e.target.value)}
-                      data-testid="invite-email-input"
-                      required
-                    />
-                    <Button
-                      type="submit"
-                      disabled={inviteMutation.isPending}
-                      data-testid="invite-email-submit"
-                    >
-                      <UserPlus className="size-4" />
-                      {inviteMutation.isPending ? "Approving…" : "Approve Email"}
-                    </Button>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <Checkbox
-                      id="invite-notify"
-                      checked={inviteNotify}
-                      onCheckedChange={(v) => setInviteNotify(v === true)}
-                    />
-                    <Label
-                      htmlFor="invite-notify"
-                      className="text-xs text-muted-foreground cursor-pointer"
-                    >
-                      Send approval email notification
-                    </Label>
-                  </div>
-                  {inviteMutation.error && (
-                    <Alert variant="destructive">
-                      {inviteMutation.error instanceof Error
-                        ? inviteMutation.error.message
-                        : "Failed to approve email"}
-                    </Alert>
-                  )}
-                </form>
-              </CardContent>
-            </Card>
-
-            <Card>
               <CardHeader className="pb-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 space-y-0">
                 <div>
                   <CardTitle className="text-base">People ({members.length})</CardTitle>
                   <CardDescription>
-                    Approve waitlisted users or revoke access anytime.
+                    Approve waitlisted users or revoke access anytime. To let people in without
+                    waiting, Bouncer&apos;s superadmin adds them to the global waitlist bypass.
                   </CardDescription>
                 </div>
                 <div className="flex flex-wrap gap-1.5">

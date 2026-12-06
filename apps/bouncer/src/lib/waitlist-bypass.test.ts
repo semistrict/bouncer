@@ -1,10 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { type TestEnv, installTestEnv } from "@/do/testing/harness";
-import { DEFAULT_APP_POLICY, type AppPolicy } from "./app-policy";
+import { DEFAULT_APP_POLICY, type AppPolicy, parseAppPolicy } from "./app-policy";
 import { evaluateAccess, getAppForOrigin } from "./apps";
 import { getMembershipStub } from "./db";
 import {
-  addMissingWaitlistBypass,
   addWaitlistBypass,
   clearWaitlistBypassIsolateCache,
   isOnWaitlistBypass,
@@ -71,6 +70,15 @@ describe("global waitlist bypass", () => {
     ]);
   });
 
+  it("is the only allowlist: a policy's retired allowed_domains lets nobody in", async () => {
+    const policy = parseAppPolicy({ v: 1, waitlist: true, allowed_domains: ["acme.com"] }, ORIGIN);
+    expect(await access("dev@acme.com", policy)).toMatchObject({ allowed: false, status: "waitlisted" });
+
+    await addWaitlistBypass({ entry: "acme.com", createdBy: SUPERADMIN });
+
+    expect(await access("dev@acme.com", policy)).toMatchObject({ allowed: true, status: "approved" });
+  });
+
   it("approves a user already waitlisted once their domain is listed, but never one an admin denied", async () => {
     expect(await access("early@acme.com")).toMatchObject({ status: "waitlisted" });
     expect(await access("denied@acme.com")).toMatchObject({ status: "waitlisted" });
@@ -119,29 +127,6 @@ describe("global waitlist bypass", () => {
 
     expect(await access("anyone@example.com", DEFAULT_APP_POLICY)).toMatchObject({ status: "approved" });
     expect(kvGet).not.toHaveBeenCalledWith("waitlist-bypass:v1", expect.anything());
-  });
-
-  it("adds only missing entries, keeping listed ones and their notes, and serves them at once", async () => {
-    await addWaitlistBypass({ entry: "acme.com", note: "by hand", createdBy: SUPERADMIN });
-    expect(await isOnWaitlistBypass("dev@beta.io")).toBe(false); // cached without beta.io
-
-    const added = await addMissingWaitlistBypass({
-      entries: ["acme.com", "beta.io"],
-      note: "From App's allowed_domains",
-      createdBy: "other@example.com",
-    });
-
-    expect(added).toBe(1);
-    expect(await isOnWaitlistBypass("dev@beta.io")).toBe(true);
-    expect(await listWaitlistBypass()).toEqual([
-      { entry: "acme.com", note: "by hand", createdBy: SUPERADMIN, createdAt: expect.any(Number) },
-      {
-        entry: "beta.io",
-        note: "From App's allowed_domains",
-        createdBy: "other@example.com",
-        createdAt: expect.any(Number),
-      },
-    ]);
   });
 
   it("refuses entries that are neither an email nor a registrable domain", async () => {
