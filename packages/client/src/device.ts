@@ -41,7 +41,7 @@ const DEVICE_PROOF_LIFETIME_SEC = 60;
 const DEVICE_KEYS_MAX_BYTES = 12 * 1024;
 const MAX_DEPTH = 8;
 const DEVICE_ID_PATTERN = /^dev_[A-Za-z0-9_-]{28}$/;
-const PRINTABLE_ASCII = /^[\x21-\x7e]+$/;
+const PRINTABLE_ASCII = /^[\x20-\x7e]+$/;
 const LONE_SURROGATE = /\p{Surrogate}/u;
 const SIG_KEY_LENGTHS: Record<DeviceSigAlg, number> = { "ML-DSA-65": 1952, "ML-DSA-87": 2592 };
 
@@ -91,11 +91,11 @@ export function canonicalizeDeviceKeys(keys: DeviceKeys): string {
   if (!sig || typeof sig !== "object") invalidKeys('device keys "sig" must be { alg, pub }');
   const { alg, pub } = sig as { alg?: unknown; pub?: unknown };
   if (alg !== "ML-DSA-65" && alg !== "ML-DSA-87") invalidKeys('device keys "sig.alg" must be ML-DSA-65 or ML-DSA-87');
+  // Canonical unpadded base64url, as Bouncer checks it: re-encoding gives the same text.
   let pubLen = -1;
-  try {
-    pubLen = typeof pub === "string" && /^[A-Za-z0-9_-]+$/.test(pub) ? base64UrlDecode(pub).length : -1;
-  } catch {
-    // reported below
+  if (typeof pub === "string" && /^[A-Za-z0-9_-]+$/.test(pub) && pub.length % 4 !== 1) {
+    const bytes = base64UrlDecode(pub);
+    if (base64UrlEncode(bytes) === pub) pubLen = bytes.length;
   }
   if (pubLen !== SIG_KEY_LENGTHS[alg]) {
     invalidKeys(`device keys "sig.pub" must be a base64url ${alg} public key (${SIG_KEY_LENGTHS[alg]} bytes)`);

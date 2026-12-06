@@ -59,7 +59,8 @@ function DevicePage() {
   const [editingName, setEditingName] = useState(false);
   const [username, setUsername] = useState("");
   const [dateOfBirth, setDateOfBirth] = useState("");
-  const [fingerprintConfirmed, setFingerprintConfirmed] = useState(false);
+  // Which code and keys the user confirmed: a confirmation never carries over to another code.
+  const [confirmedKeys, setConfirmedKeys] = useState<string | null>(null);
   const [result, setResult] = useState<
     | { status: "approved"; appName: string }
     | { status: "waitlisted"; appName: string }
@@ -81,6 +82,8 @@ function DevicePage() {
 
   const me = meQuery.data;
   const ctx = codeQuery.data;
+  const shownKeys = ctx?.valid && ctx.deviceFingerprint ? `${ctx.userCode} ${ctx.deviceFingerprint}` : null;
+  const fingerprintConfirmed = shownKeys !== null && confirmedKeys === shownKeys;
 
   const savedFirstName = ctx?.valid ? ctx.userFirstName?.trim() || "" : "";
   const savedLastName = ctx?.valid ? ctx.userLastName?.trim() || "" : "";
@@ -214,6 +217,17 @@ function DevicePage() {
                   Continue
                 </Button>
               </form>
+            </CardContent>
+          </Card>
+        ) : codeQuery.isError ? (
+          <Card data-testid="device-lookup-error">
+            <CardContent className="space-y-3 py-6">
+              <Alert variant="destructive">
+                {codeQuery.error instanceof Error ? codeQuery.error.message : "Could not check this code."}
+              </Alert>
+              <Button variant="outline" className="w-full" onClick={() => codeQuery.refetch()}>
+                Try again
+              </Button>
             </CardContent>
           </Card>
         ) : codeQuery.isPending || meQuery.isPending ? (
@@ -453,7 +467,7 @@ function DevicePage() {
                             id="device-fingerprint-confirm"
                             data-testid="device-fingerprint-confirm"
                             checked={fingerprintConfirmed}
-                            onCheckedChange={(v) => setFingerprintConfirmed(v === true)}
+                            onCheckedChange={(v) => setConfirmedKeys(v === true ? shownKeys : null)}
                             className="mt-0.5"
                           />
                           <span>

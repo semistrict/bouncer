@@ -514,14 +514,23 @@ export class UserDO extends DurableObject<Env> {
       .limit(1)
       .get();
     if (revoked) return false;
-    if (
-      input.device &&
-      options.deviceEnrolledAt !== undefined &&
-      this.removedSince(input.appId, input.device.deviceId, options.deviceEnrolledAt)
-    ) {
-      return false;
+    const now = Date.now();
+    this.pruneDeadDevices(now);
+    // A family's device is written once, by its first token; a rotation finds it or is refused
+    // (its family was pruned or revoked meanwhile, and a removed device must not come back).
+    const newFamily = input.familyId === input.tokenHash;
+    if (input.device) {
+      if (newFamily) {
+        if (
+          options.deviceEnrolledAt !== undefined &&
+          this.removedSince(input.appId, input.device.deviceId, options.deviceEnrolledAt)
+        ) {
+          return false;
+        }
+      } else if (!this.familyDevice(input.familyId)) {
+        return false;
+      }
     }
-    this.pruneDeadDevices(Date.now());
     this.db
       .insert(schema.refreshTokens)
       .values({
@@ -541,8 +550,7 @@ export class UserDO extends DurableObject<Env> {
         createdAt: input.createdAt,
       })
       .run();
-    if (input.device) {
-      // Written once, with the family's first token; every rotation only marks it refreshed.
+    if (input.device && newFamily) {
       this.db
         .insert(schema.refreshDevices)
         .values({
@@ -552,13 +560,15 @@ export class UserDO extends DurableObject<Env> {
           appId: input.appId,
           deviceName: input.device.deviceName,
           deviceKeys: input.device.deviceKeys,
-          createdAt: input.createdAt,
-          lastRefreshedAt: input.createdAt,
+          createdAt: now,
+          lastRefreshedAt: now,
         })
-        .onConflictDoUpdate({
-          target: schema.refreshDevices.familyId,
-          set: { lastRefreshedAt: input.createdAt },
-        })
+        .run();
+    } else if (input.device) {
+      this.db
+        .update(schema.refreshDevices)
+        .set({ lastRefreshedAt: now })
+        .where(eq(schema.refreshDevices.familyId, input.familyId))
         .run();
     }
     return true;

@@ -116,9 +116,12 @@ test.describe("Device certificates", () => {
     expect(
       await postForm(request, "/oauth/device_authorization", { ...base, device_proof: otherKeysProof }),
     ).toMatchObject({ status: 400, body: { error: "invalid_request" } });
-    expect(
-      await postForm(request, "/oauth/device_authorization", { ...base, scope: "openid", device_proof: proof }),
-    ).toMatchObject({ status: 400, body: { error: "invalid_scope" } });
+    for (const scope of ["openid", "offline_access"]) {
+      expect(
+        await postForm(request, "/oauth/device_authorization", { ...base, scope, device_proof: proof }),
+        scope,
+      ).toMatchObject({ status: 400, body: { error: "invalid_scope" } });
+    }
     const first = await postForm(request, "/oauth/device_authorization", { ...base, device_proof: proof });
     expect(first.status).toBe(200);
     expect(first.body.device_fingerprint).toBe(await deviceKeysFingerprint(laptop.keys));
@@ -243,7 +246,7 @@ test.describe("Device certificates", () => {
     });
   });
 
-  test("Keys are refused for registered clients, and a confidential device client must authenticate to redeem", async ({
+  test("Keys are refused for registered clients, and a confidential device client authenticates to start and redeem", async ({
     page,
     request,
     local,
@@ -260,14 +263,35 @@ test.describe("Device certificates", () => {
     expect(
       await postForm(request, "/oauth/device_authorization", {
         client_id: tv.client_id,
+        client_secret: tv.client_secret!,
         device_keys: JSON.stringify(device.keys),
         device_proof: proof,
       }),
-    ).toMatchObject({ status: 400, body: { error: "invalid_request" } });
+    ).toMatchObject({
+      status: 400,
+      body: {
+        error: "invalid_request",
+        error_description: "device_keys is only for native clients of an app (client_id an app with native_clients)",
+      },
+    });
 
-    const start = await postForm(request, "/oauth/device_authorization", { client_id: tv.client_id });
-    expect(start.status).toBe(200);
-    const deviceCode = start.body.device_code as string;
+    // RFC 8628 §3.1: a confidential client authenticates to start, as to redeem.
+    expect(await postForm(request, "/oauth/device_authorization", { client_id: tv.client_id })).toMatchObject({
+      status: 401,
+      body: { error: "invalid_client" },
+    });
+    const basic = `Basic ${btoa(`${encodeURIComponent(tv.client_id)}:${encodeURIComponent(tv.client_secret!)}`)}`;
+    const startRes = await request.post(`${BASE}/oauth/device_authorization`, {
+      headers: { Authorization: basic },
+      form: {},
+    });
+    expect(startRes.status()).toBe(200);
+    const deviceCode = ((await startRes.json()) as { device_code: string }).device_code;
+    // A public poll must name its client.
+    expect(await postForm(request, "/oauth/token", { grant_type: DEVICE_GRANT, device_code: deviceCode })).toMatchObject({
+      status: 400,
+      body: { error: "invalid_request", error_description: "Missing client_id" },
+    });
     // Without its secret the client learns nothing about the code...
     expect(
       await postForm(request, "/oauth/token", { grant_type: DEVICE_GRANT, device_code: deviceCode, client_id: tv.client_id }),

@@ -1,5 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { readBodyWithLimit } from "@/lib/app-manifest-core";
+import { OAuthClientError, extractClientAuth } from "@/lib/oauth-clients";
 import {
   CORS_HEADERS,
   OAuthError,
@@ -52,13 +53,14 @@ export const Route = createFileRoute("/oauth/device_authorization")({
         try {
           await enforceIpRateLimit(request, RATE_LIMITS.oauthDeviceIp);
           const body = await parseBody(request);
-          if (!body.client_id) {
+          const clientAuth = extractClientAuth(request, body);
+          if (!clientAuth.clientId) {
             throw new OAuthError("invalid_request", "Missing client_id");
           }
-          await enforceOriginRateLimit(request, RATE_LIMITS.originDevice, body.client_id);
+          await enforceOriginRateLimit(request, RATE_LIMITS.originDevice, clientAuth.clientId);
           const result = await startDeviceAuthorization({
             request,
-            clientId: body.client_id,
+            clientAuth,
             scope: body.scope ?? "openid offline_access",
             resource: body.resource ?? null,
             organizationId: body.organization_id ?? null,
@@ -73,6 +75,12 @@ export const Route = createFileRoute("/oauth/device_authorization")({
           }
           if (err instanceof OAuthError) {
             return jsonResponse(err.body(), { status: err.status, headers: CORS_HEADERS },
+            );
+          }
+          if (err instanceof OAuthClientError) {
+            return jsonResponse(
+              { error: err.errorCode, error_description: err.errorDescription },
+              { status: err.status, headers: CORS_HEADERS },
             );
           }
           return jsonResponse(

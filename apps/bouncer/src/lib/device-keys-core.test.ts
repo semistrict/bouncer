@@ -88,7 +88,6 @@ describe("device keys", () => {
       '{"a": 1.0}',
       '{"a": 1e3}',
       '{"a": 01}',
-      '{"a": -0}',
       '{"a": 9007199254740992}',
       '{"a": NaN}',
       '{"a": "\u0001"}',
@@ -99,6 +98,10 @@ describe("device keys", () => {
     ]) {
       expect(() => parseStrictJson(text), text).toThrow(DeviceKeysError);
     }
+    // -0 is an integer lexeme, canonicalized as 0.
+    const negZero = parseStrictJson('{"a": -0}') as { a: number };
+    expect(Object.is(negZero.a, 0)).toBe(true);
+    expect(canonicalizeJson(negZero)).toBe('{"a":0}');
     // A "__proto__" member is an ordinary member.
     const parsed = parseStrictJson('{"__proto__": {"x": 1}}') as Record<string, unknown>;
     expect(Object.getPrototypeOf(parsed)).toBe(Object.prototype);
@@ -114,7 +117,8 @@ describe("device keys", () => {
     const bad = async (patch: Record<string, unknown>) =>
       expect(parseDeviceKeys({ ...keys, ...patch })).rejects.toThrow(DeviceKeysError);
     await bad({ suite: "" });
-    await bad({ suite: "has space" });
+    await bad({ suite: "tab\there" });
+    expect((await parseDeviceKeys({ ...keys, suite: "Suite A" })).keys.suite).toBe("Suite A");
     await bad({ key_id: undefined });
     await bad({ sig: undefined });
     await bad({ sig: { ...sig, alg: "Ed25519" } });

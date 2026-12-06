@@ -215,7 +215,7 @@ function DashboardView({
               ))}
             </CardContent>
           </Card>
-          <DevicesCard />
+          <DevicesCard userId={me.user.id} />
         </main>
       </div>
     );
@@ -398,7 +398,7 @@ function DashboardView({
                 ))}
               </CardContent>
             </Card>
-            <DevicesCard />
+            <DevicesCard userId={me.user.id} />
           </TabsContent>
 
           {me.user.isSuperadmin && (

@@ -54,7 +54,12 @@ describe("device keys", () => {
   });
 
   it("validates like Bouncer before anything is sent", () => {
-    expect(() => canonicalizeDeviceKeys({ ...KEYS, suite: "has space" })).toThrow(BouncerError);
+    expect(() => canonicalizeDeviceKeys({ ...KEYS, suite: "tab\there" })).toThrow(BouncerError);
+    expect(() => canonicalizeDeviceKeys({ ...KEYS, suite: "Suite A" })).not.toThrow();
+    // Only the canonical spelling of the key: the last character's unused bits must be zero.
+    const sig65 = { alg: "ML-DSA-65" as const, pub: `${"A".repeat(2602)}B` };
+    expect(() => canonicalizeDeviceKeys({ ...KEYS, sig: sig65 })).toThrow(/sig.pub/);
+    expect(() => canonicalizeDeviceKeys({ ...KEYS, sig: { ...sig65, pub: "A".repeat(2603) } })).not.toThrow();
     expect(() => canonicalizeDeviceKeys({ ...KEYS, sig: { alg: "ML-DSA-65", pub: KEYS.sig.pub } })).toThrow(/ML-DSA-65/);
     expect(() => canonicalizeDeviceKeys({ ...KEYS, n: 1.5 })).toThrow(/safe integers/);
   });
@@ -187,7 +192,7 @@ async function keyedBouncer(tokenOverride?: FakeRoute) {
     "POST /oauth/revoke": () => json({ revoked: true }),
   });
   const recordingFetch: typeof fetch = (input, init) => {
-    if (init?.method === "POST") credentials.push(init.credentials);
+    credentials.push(init?.credentials);
     return fetchImpl(input, init);
   };
   return { ...iss, fetchImpl: recordingFetch, requests, credentials };
@@ -233,7 +238,9 @@ describe("BouncerDeviceClient", () => {
     const refreshed = await client.refresh({ refreshToken: auth.refreshToken!, deviceKeys: KEYS });
     expect(refreshed.device?.deviceId).toBe(DEVICE_ID);
     await client.revoke(refreshed.refreshToken!);
-    expect(b.credentials.length).toBeGreaterThanOrEqual(5);
+    // Every call, JWKS included.
+    expect(b.requests.some((r) => r.method === "GET")).toBe(true);
+    expect(b.credentials.length).toBeGreaterThanOrEqual(6);
     expect(new Set(b.credentials)).toEqual(new Set(["omit"]));
   });
 

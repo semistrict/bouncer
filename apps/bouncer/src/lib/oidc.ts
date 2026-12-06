@@ -1577,7 +1577,8 @@ async function parseDeviceEnrollment(params: {
   clientId: string;
   appClient: boolean;
   resource: string | null;
-  scope: string;
+  /** The scope as requested (before normalization adds openid). */
+  requestedScope: string;
   deviceKeys: string | null;
   deviceProof: string | null;
 }): Promise<{ keys: ParsedDeviceKeys; proofJti: string } | null> {
@@ -1596,7 +1597,7 @@ async function parseDeviceEnrollment(params: {
   if (params.resource) {
     throw new OAuthError("invalid_request", "device_keys cannot be combined with resource");
   }
-  const scopes = new Set(params.scope.split(/\s+/));
+  const scopes = new Set(params.requestedScope.split(/\s+/));
   if (!scopes.has("openid") || !scopes.has("offline_access")) {
     throw new OAuthError("invalid_scope", "device_keys requires the scope openid offline_access");
   }
@@ -1619,7 +1620,8 @@ async function parseDeviceEnrollment(params: {
 
 export async function startDeviceAuthorization(params: {
   request: Request;
-  clientId: string;
+  /** The client and how it authenticated (RFC 8628 §3.1: as at the token endpoint). */
+  clientAuth: ExtractedClientAuth;
   scope?: string | null;
   resource?: string | null;
   organizationId?: string | null;
@@ -1648,7 +1650,10 @@ export async function startDeviceAuthorization(params: {
   let app: AppRecord;
   let clientId: string;
   let orgId: string | null;
-  const requestedClientId = params.clientId.trim();
+  if (!params.clientAuth.clientId) {
+    throw new OAuthError("invalid_request", "Missing client_id");
+  }
+  const requestedClientId = params.clientAuth.clientId;
   if (isAppClientId(requestedClientId)) {
     // Device login is a public native client of the app; the app must opt in.
     const own = await loadClientApp(requestedClientId, "invalid_client");
@@ -1667,6 +1672,11 @@ export async function startDeviceAuthorization(params: {
         : own.app;
   } else {
     const registered = await requireDeviceClient(requestedClientId);
+    try {
+      await authenticateRegisteredClient(registered, params.clientAuth);
+    } catch (err) {
+      toOAuthClientError(err);
+    }
     if (resource && !resourceMatchesAllowed(resource, registered.allowedResources)) {
       throw new OAuthError("invalid_target", "Requested resource is not permitted for this client");
     }
@@ -1691,7 +1701,7 @@ export async function startDeviceAuthorization(params: {
     clientId,
     appClient: isAppClientId(requestedClientId),
     resource,
-    scope,
+    requestedScope: params.scope || "openid offline_access",
     deviceKeys: params.deviceKeys ?? null,
     deviceProof: params.deviceProof ?? null,
   });
@@ -1746,7 +1756,11 @@ export async function exchangeDeviceCode(params: {
   if (!row) {
     throw new OAuthError("invalid_grant", "Unknown device_code");
   }
-  if (params.clientAuth.clientId && params.clientAuth.clientId !== row.clientId) {
+  // RFC 8628 §3.4: a public client names itself; an authenticated one does so by authenticating.
+  if (!params.clientAuth.clientId) {
+    throw new OAuthError("invalid_request", "Missing client_id");
+  }
+  if (params.clientAuth.clientId !== row.clientId) {
     throw new OAuthError("invalid_grant", "client_id does not match device_code");
   }
   // A registered client authenticates as its registration requires (a confidential one with its

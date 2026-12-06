@@ -53,7 +53,7 @@ const SIG_ALGS = {
   "ML-DSA-87": { dsa: ml_dsa87, publicKeyLen: 2592, signatureLen: 4627 },
 } as const;
 
-const PRINTABLE_ASCII = /^[\x21-\x7e]+$/;
+const PRINTABLE_ASCII = /^[\x20-\x7e]+$/;
 const BASE64URL = /^[A-Za-z0-9_-]*$/;
 // In `u` mode a valid surrogate pair is one code point, so this matches only lone surrogates.
 const LONE_SURROGATE = /\p{Surrogate}/u;
@@ -266,8 +266,9 @@ export function parseStrictJson(text: string): unknown {
       fail("numbers must be integers without fraction or exponent");
     }
     const value = Number(match[0]);
-    if (!Number.isSafeInteger(value) || Object.is(value, -0)) fail("integer out of the safe range");
-    return value;
+    if (!Number.isSafeInteger(value)) fail("integer out of the safe range");
+    // -0 is an integer lexeme; it canonicalizes (and is certified) as 0.
+    return value === 0 ? 0 : value;
   };
   const value = parseValue(0);
   skipWhitespace();

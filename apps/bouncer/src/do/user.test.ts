@@ -165,6 +165,18 @@ describe("UserDO certified devices", () => {
     expect(await user.listDevices()).toEqual([]);
   });
 
+  it("never lets a rotation write a device its family no longer has", async () => {
+    await user.createRefreshToken(keyed("rt_1", "rt_1", NOW + 1000));
+    const inFlight = await user.getRefreshToken("rt_1");
+    expect(inFlight?.device).toEqual(DEVICE);
+    // The family expires and another write prunes its device...
+    vi.setSystemTime(NOW + 2000);
+    await user.createRefreshToken(token("rt_9", "rt_9"));
+    // ...so the in-flight rotation's successor, carrying the old binding, is refused.
+    expect(await user.createRefreshToken({ ...keyed("rt_2", "rt_1"), expiresAt: NOW + 3_600_000 })).toBe(false);
+    expect(await user.listDevices()).toEqual([]);
+  });
+
   it("removes a device across all its families, and refuses approvals from before the removal", async () => {
     await user.createRefreshToken(keyed("rt_1", "rt_1"));
     await user.createRefreshToken(keyed("rt_5", "rt_5"));

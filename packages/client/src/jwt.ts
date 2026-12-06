@@ -316,7 +316,8 @@ export async function fetchJwks(jwksUri: string, options: FetchJwksOptions = {})
     return cached.doc;
   }
   const fetchImpl = options.fetch ?? globalThis.fetch;
-  const res = await fetchImpl(jwksUri, { headers: { Accept: "application/json" } });
+  // Public keys: never with ambient credentials (cookies), whatever the page's origin.
+  const res = await fetchImpl(jwksUri, { credentials: "omit", headers: { Accept: "application/json" } });
   if (!res.ok) {
     throw new BouncerError("jwks_failed", `Failed to fetch JWKS (${res.status})`, res.status);
   }

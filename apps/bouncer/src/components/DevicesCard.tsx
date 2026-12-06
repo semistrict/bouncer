@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { KeyRound, Trash2 } from "lucide-react";
+import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -11,16 +12,30 @@ import { formatRelativeTime } from "@/lib/utils";
  * (docs/app-protocol.md, "Device certificates"). It is the one view of them an app's relay cannot
  * filter, and Remove works without holding any of the device's tokens.
  */
-export function DevicesCard() {
+export function DevicesCard({ userId }: { userId: string }) {
   const queryClient = useQueryClient();
-  const devicesQuery = useQuery({ queryKey: ["my-devices"], queryFn: () => listMyDevicesFn() });
+  // Keyed by account: another user signing in on this browser never sees this list.
+  const queryKey = ["my-devices", userId];
+  const devicesQuery = useQuery({ queryKey, queryFn: () => listMyDevicesFn() });
   const removeMutation = useMutation({
     mutationFn: (d: { appId: string; deviceId: string }) => removeMyDeviceFn({ data: d }),
     onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: ["my-devices"] });
+      await queryClient.invalidateQueries({ queryKey });
     },
   });
   const devices = devicesQuery.data ?? [];
+  if (devicesQuery.isError) {
+    return (
+      <Card data-testid="my-devices-error">
+        <CardContent className="space-y-3 py-4">
+          <Alert variant="destructive">Your certified devices could not be loaded.</Alert>
+          <Button variant="outline" size="sm" onClick={() => devicesQuery.refetch()}>
+            Try again
+          </Button>
+        </CardContent>
+      </Card>
+    );
+  }
   if (devices.length === 0) return null;
 
   return (
@@ -37,6 +52,11 @@ export function DevicesCard() {
         </CardDescription>
       </CardHeader>
       <CardContent className="divide-y">
+        {removeMutation.isError && (
+          <Alert variant="destructive" className="mb-3" data-testid="my-device-remove-error">
+            The device was not removed and can still renew its certificate. Try again.
+          </Alert>
+        )}
         {devices.map((d) => (
           <div
             key={`${d.appId} ${d.deviceId}`}
