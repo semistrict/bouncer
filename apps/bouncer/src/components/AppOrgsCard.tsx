@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw, SearchCheck } from "lucide-react";
 import { useState } from "react";
 import { Alert } from "@/components/ui/alert";
-import { QueryStatus, countOf } from "@/components/QueryStatus";
+import { QueryStatus, countOf, hasData } from "@/components/QueryStatus";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -42,7 +42,7 @@ export function AppOrgsCard({ appId, viewerId }: { appId: string; viewerId: stri
       </CardHeader>
       <CardContent className="divide-y">
         <QueryStatus query={orgsQuery} what="organizations" testId="app-orgs" />
-        {orgsQuery.isSuccess && orgs.length === 0 && (
+        {hasData(orgsQuery) && orgs.length === 0 && (
           <p className="text-sm text-muted-foreground">No organizations yet.</p>
         )}
         {orgs.map((org) => (

@@ -42,6 +42,9 @@ import {
   getMeFn,
 } from "@/lib/server-fns";
 
+/** The shortest input looked up as a device code (codes look like ABCD-1234). */
+const MIN_USER_CODE_LENGTH = 4;
+
 const deviceSearchSchema = z.object({
   code: z.string().optional().default(""),
 });
@@ -78,10 +81,12 @@ function DevicePage() {
     queryFn: () => getMeFn(),
   });
 
+  // A code too short to be one is never looked up: the form stays, saying so.
+  const lookupable = submittedCode.trim().length >= MIN_USER_CODE_LENGTH;
   const codeQuery = useQuery({
     queryKey: ["device-context", submittedCode],
     queryFn: () => getDeviceCodeContextFn({ data: { userCode: submittedCode } }),
-    enabled: submittedCode.trim().length >= 4,
+    enabled: lookupable,
   });
 
   const me = meQuery.data;
@@ -190,7 +195,7 @@ function DevicePage() {
               </CardDescription>
             </CardHeader>
           </Card>
-        ) : !submittedCode || (ctx && !ctx.valid) ? (
+        ) : !lookupable || (ctx && !ctx.valid) ? (
           <Card className="brutal-card-accent" data-testid="device-code-form">
             <CardHeader>
               <CardTitle className="flex items-center gap-2">
@@ -221,6 +226,11 @@ function DevicePage() {
                     required
                   />
                 </div>
+                {submittedCode && !lookupable && (
+                  <Alert variant="destructive" data-testid="device-code-too-short">
+                    Enter the full code shown in your terminal.
+                  </Alert>
+                )}
                 {ctx && !ctx.valid && <Alert variant="destructive">{ctx.error}</Alert>}
                 <Button type="submit" className="w-full" data-testid="device-code-continue">
                   Continue

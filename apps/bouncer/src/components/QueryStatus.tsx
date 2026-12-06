@@ -2,14 +2,23 @@ import type { UseQueryResult } from "@tanstack/react-query";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 
-/** A list's count for its title: "…" until `query` has loaded, so a loading list never reads as empty. */
-export function countOf(query: Pick<UseQueryResult, "isSuccess">, count: number): string {
-  return query.isSuccess ? String(count) : "…";
+/**
+ * Whether `query` has data to show: once loaded, a failed refetch keeps it (QueryStatus shows the
+ * error beside it). Only then may a list show its rows, count or empty state.
+ */
+export function hasData(query: Pick<UseQueryResult, "data">): boolean {
+  return query.data !== undefined;
+}
+
+/** A list's count for its title: "…" until `query` has data, so a loading list never reads as empty. */
+export function countOf(query: Pick<UseQueryResult, "data">, count: number): string {
+  return hasData(query) ? String(count) : "…";
 }
 
 /**
- * What a list shows before it has its data: a loading line, or the error with a retry. Renders
- * nothing once `query` has loaded; only then may the caller show its rows or its empty state.
+ * A list's status line: loading until it first has data, and any failed load (first or refetch)
+ * with a retry. Renders nothing otherwise; the caller shows rows or its empty state only while
+ * `hasData(query)`.
  * `what` names the list in lower case ("organizations").
  */
 export function QueryStatus({

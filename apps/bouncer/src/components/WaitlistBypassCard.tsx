@@ -12,7 +12,7 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import { QueryStatus, countOf } from "@/components/QueryStatus";
+import { QueryStatus, countOf, hasData } from "@/components/QueryStatus";
 import {
   addWaitlistBypassFn,
   listWaitlistBypassFn,
@@ -32,14 +32,16 @@ export function WaitlistBypassCard() {
   const listQuery = useQuery({ queryKey: WAITLIST_BYPASS_QUERY_KEY, queryFn: () => listWaitlistBypassFn() });
   const entries = listQuery.data?.entries ?? [];
 
-  const onListChanged = (data: Awaited<ReturnType<typeof listWaitlistBypassFn>>) => {
+  const onListChanged = async (data: Awaited<ReturnType<typeof listWaitlistBypassFn>>) => {
+    // A list fetch still in flight read the list before this change: it must not land after it.
+    await queryClient.cancelQueries({ queryKey: WAITLIST_BYPASS_QUERY_KEY });
     queryClient.setQueryData(WAITLIST_BYPASS_QUERY_KEY, data);
   };
 
   const addMutation = useMutation({
     mutationFn: () => addWaitlistBypassFn({ data: { entry, note: note || undefined } }),
-    onSuccess: (data) => {
-      onListChanged(data);
+    onSuccess: async (data) => {
+      await onListChanged(data);
       setEntry("");
       setNote("");
     },
@@ -101,7 +103,7 @@ export function WaitlistBypassCard() {
         )}
 
         <QueryStatus query={listQuery} what="waitlist bypass list" testId="waitlist-bypass-list" />
-        {listQuery.isSuccess && entries.length === 0 ? (
+        {hasData(listQuery) && entries.length === 0 ? (
           <p className="text-sm text-muted-foreground" data-testid="waitlist-bypass-empty">
             No entries yet.
           </p>

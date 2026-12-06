@@ -445,7 +445,13 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     expect(device.user_code).toMatch(/^[A-Z0-9]{4}-[A-Z0-9]{4}$/);
     const pollPromise = cli.pollDeviceLogin({ deviceCode: device.device_code, intervalSec: 1 });
 
-    await page.goto(device.verification_uri_complete);
+    // Typed in by hand: a code too short to be one keeps the form, saying so, and is never looked up
+    await page.goto(device.verification_uri);
+    await page.getByTestId("device-code-input").fill("AB");
+    await page.getByTestId("device-code-continue").click();
+    await expect(page.getByTestId("device-code-too-short")).toBeVisible();
+    await page.getByTestId("device-code-input").fill(device.user_code);
+    await page.getByTestId("device-code-continue").click();
     await expect(page.getByTestId("device-approve-card")).toBeVisible();
     // The heading names the app by its policy name, like the approved screen does
     await expect(page.getByRole("heading", { name: "Authorize CLI Demo" })).toBeVisible();
@@ -2845,11 +2851,10 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     await page.goto(`${BASE}/`);
     await page.getByTestId("tab-superadmin").click();
     const card = page.getByTestId("waitlist-bypass-card");
-    await expect(card).toBeVisible();
+    await expect.poll(() => heldRequests).toBeGreaterThan(0);
     await expect(card.getByTestId("waitlist-bypass-list-loading")).toBeVisible();
     await expect(card).toContainText("Global waitlist bypass (…)");
     await expect(card.getByTestId("waitlist-bypass-empty")).toHaveCount(0);
-    expect(heldRequests).toBeGreaterThan(0);
     releaseList();
     await expect(card.getByTestId("waitlist-bypass-list-loading")).toHaveCount(0);
     await expect(card).not.toContainText("(…)");

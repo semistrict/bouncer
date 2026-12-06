@@ -16,6 +16,7 @@ import {
 import { useEffect, useState } from "react";
 import { AppHeader } from "@/components/AppHeader";
 import { AppOrgsCard } from "@/components/AppOrgsCard";
+import { QueryStatus } from "@/components/QueryStatus";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -546,7 +547,11 @@ function AppDetailPage() {
           </TabsContent>
 
           <TabsContent value="orgs" className="space-y-4">
-            {meQuery.data?.user && <AppOrgsCard appId={appId} viewerId={meQuery.data.user.id} />}
+            {meQuery.data?.user ? (
+              <AppOrgsCard appId={appId} viewerId={meQuery.data.user.id} />
+            ) : (
+              <QueryStatus query={meQuery} what="your account" testId="app-orgs-viewer" />
+            )}
           </TabsContent>
 
           <TabsContent value="clients" className="space-y-4">

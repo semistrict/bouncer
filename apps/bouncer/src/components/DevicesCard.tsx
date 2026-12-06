@@ -4,6 +4,7 @@ import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { QueryStatus } from "@/components/QueryStatus";
 import { listMyDevicesFn, removeMyDeviceFn } from "@/lib/server-fns";
 import { formatRelativeTime } from "@/lib/utils";
 
@@ -36,6 +37,8 @@ export function DevicesCard({ userId }: { userId: string }) {
       </Card>
     );
   }
+  // Hidden only once the list is known to be empty, never while it loads.
+  if (devicesQuery.isPending) return <QueryStatus query={devicesQuery} what="your devices" testId="my-devices" />;
   if (devices.length === 0) return null;
 
   return (

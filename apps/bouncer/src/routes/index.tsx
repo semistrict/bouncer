@@ -17,7 +17,7 @@ import { HomeLandingOverview } from "@/components/DocsContent";
 import { MagicLoginCard } from "@/components/MagicLoginCard";
 import { WaitlistBypassCard } from "@/components/WaitlistBypassCard";
 import { Alert } from "@/components/ui/alert";
-import { QueryStatus, countOf } from "@/components/QueryStatus";
+import { QueryStatus, countOf, hasData } from "@/components/QueryStatus";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -272,7 +272,7 @@ function DashboardView({
             </Alert>
 
             <QueryStatus query={appsQuery} what="apps" testId="apps" />
-            {!appsQuery.isSuccess ? null : apps.length === 0 ? (
+            {!hasData(appsQuery) ? null : apps.length === 0 ? (
               <Card>
                 <CardContent className="py-12 text-center space-y-3">
                   <KeyRound className="size-8 mx-auto text-muted-foreground" />
