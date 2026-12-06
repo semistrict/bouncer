@@ -331,46 +331,61 @@ export async function previewUserOrgs(
     kind: "member",
   }));
 
-  // The orgs approving would join (or finish creating): each candidate's membership is read where
-  // it lives, not from the user's pointers, which an interrupted write may have left out.
+  // The orgs approving would join (or create): each candidate's membership is read where it lives,
+  // not from the user's pointers, which an interrupted write may have left out.
   const listed = new Set(entries.map((e) => e.id));
-  const candidates = new Set(matchingOrgs.map((ref) => ref.orgId));
+  const joinable = new Set(matchingOrgs.map((ref) => ref.orgId));
+  const candidates = new Set(joinable);
   if (claim) candidates.add(claim.orgId);
   const found = await Promise.all(
     [...candidates]
       .filter((orgId) => !listed.has(orgId))
       .map(async (orgId) => {
-        const [org, membership] = await Promise.all([
-          getOrgStub(orgId).getConfig(),
+        const orgStub = getOrgStub(orgId);
+        const [org, deleted, membership] = await Promise.all([
+          orgStub.getConfig(),
+          orgStub.deletedOrg(),
           getOrgMembershipStub(app.id, orgId, user.email).getOrgMembership(),
         ]);
-        return { orgId, org, membership };
+        return { orgId, org: org?.appId === app.id ? org : null, deleted: deleted !== null, membership };
       }),
   );
-  for (const { orgId, org, membership } of found) {
-    const founder = claim?.orgId === orgId && claim.creatorUserId === user.id;
-    if (membership) {
+  /** The auto domain org approving will create: this user is its founder. */
+  const creates = (): PickerOrg => ({
+    id: AUTO_DOMAIN_ORG_CHOICE,
+    name: AUTO_DOMAIN_ORG_NAME,
+    roles: ["admin"],
+    ownDomain: autoDomain,
+    kind: "creates",
+  });
+  for (const { orgId, org, deleted, membership } of found) {
+    const isClaim = claim?.orgId === orgId;
+    // The founder grant a completion still owes this user (made even if auto-join is off).
+    const owedFounder = isClaim && !claim.completed && claim.creatorUserId === user.id;
+    if (isClaim && deleted) {
+      // Deleted, its cleanup interrupted: approving releases the claim and creates a new org.
+      entries.push(creates());
+    } else if (!org) {
+      if (isClaim && !deleted) {
+        // A first sign-in did not get to create it: approving finishes it, for its founder.
+        entries.push(
+          owedFounder
+            ? creates()
+            : { ...creates(), roles: [policy.defaultRole], kind: "joins" },
+        );
+      }
+    } else if (membership) {
       // Inactive and pending memberships are never reactivated.
-      if (membership.status === "active" && org?.appId === app.id) {
+      if (membership.status === "active") {
         entries.push({ id: orgId, name: org.name, roles: [...membership.roles], ownDomain: ownDomainOf(org), kind: "member" });
       }
-    } else if (org) {
-      if (org.appId !== app.id) continue;
+    } else if (owedFounder || joinable.has(orgId)) {
       entries.push({
         id: orgId,
         name: org.name,
-        roles: founder ? ["admin"] : [policy.defaultRole],
+        roles: owedFounder ? ["admin"] : [policy.defaultRole],
         ownDomain: ownDomainOf(org),
         kind: "joins",
-      });
-    } else if (claim?.orgId === orgId && autoDomain) {
-      // A claim whose org a first sign-in did not get to create: approving finishes it.
-      entries.push({
-        id: AUTO_DOMAIN_ORG_CHOICE,
-        name: AUTO_DOMAIN_ORG_NAME,
-        roles: founder ? ["admin"] : [policy.defaultRole],
-        ownDomain: autoDomain,
-        kind: founder ? "creates" : "joins",
       });
     }
   }

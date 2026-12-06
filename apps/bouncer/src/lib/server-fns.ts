@@ -923,9 +923,7 @@ export const getDeviceCodeContextFn = createServerFn({ method: "POST" })
       getAppStub(row.appId).getConfig(),
       getSessionFromRequest(getRequest()),
     ]);
-    // Pending, or reserved by this user's own approval that did not finish (they may approve again).
-    const resumable = row.status === "approving" && row.userId === current?.user.id;
-    if (row.status !== "pending" && !resumable) {
+    if (row.status !== "pending") {
       return { valid: false as const, error: "This device code has already been used." };
     }
     if (!app) {
@@ -1019,18 +1017,14 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
     const normalized = normalizeUserCode(data.userCode);
 
     const row = await registry.getDeviceCodeByUserCode(normalized);
-    // A code this user's own earlier approval reserved and did not finish (the request died) is
-    // theirs to decide again.
-    const resumed = row?.status === "approving" && row.userId === user.id;
-    if (!row || row.expiresAt <= Date.now() || (row.status !== "pending" && !resumed)) {
+    if (!row || row.expiresAt <= Date.now() || row.status !== "pending") {
       throw new Error("Device code is invalid, expired, or already used.");
     }
-    const current: "pending" | "approving" = resumed ? "approving" : "pending";
     /** Moves the code on; another tab may have decided it first. */
     const decide = async (
       toStatus: "approving" | "approved" | "denied" | "waitlisted",
       extra: { authTime?: number; shareName?: boolean; orgId?: string | null } = {},
-      fromStatus: "pending" | "approving" = current,
+      fromStatus: "pending" | "approving" = "pending",
     ) => {
       const moved = await registry.updateDeviceCodeStatus({
         deviceCodeHash: row.deviceCodeHash,
@@ -1087,9 +1081,11 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
           })
         : null;
 
-    // Claim the decision before granting anything (a username, orgs): a denial in another tab
-    // then loses, rather than racing grants it would leave behind. Released if anything fails.
-    if (current === "pending") await decide("approving");
+    // Claim the decision before granting anything (a username, orgs): only this request can then
+    // decide the code, so a denial in another tab loses rather than racing grants it would leave
+    // behind. Released if anything fails here; if the request itself dies, the code stays reserved
+    // until it expires (10 minutes) and the device starts its login again.
+    await decide("approving");
     try {
       if (policy.requestUsername) {
         await ensureConsentedUsername({

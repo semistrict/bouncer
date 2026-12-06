@@ -299,6 +299,14 @@ describe("auto domain orgs: interrupted and racing work", () => {
       "INSERT INTO org_meta (key, value) VALUES ('deleted_at', ?)",
       JSON.stringify({ org: { id: first.domainOrgId, appId: APP_ID }, at: Date.now() }),
     );
+    // The picker says what approving does: a new org, with Bob as its admin (Alice's old
+    // membership row, which the cleanup never reached, does not hide it).
+    const preview = [
+      { id: AUTO_DOMAIN_ORG_CHOICE, name: "Team", roles: ["admin"], ownDomain: "langchain.dev", kind: "creates" },
+    ];
+    expect(await previewUserOrgs(APP, POLICY, bob)).toEqual(preview);
+    expect(await previewUserOrgs(APP, POLICY, alice)).toEqual(preview);
+
     const second = await provisionUserOrgs(APP, POLICY, bob);
     expect(second.domainOrgId).not.toBe(first.domainOrgId);
     expect(await membership(second.domainOrgId!, bob.email)).toMatchObject({ roles: ["admin"] });
@@ -395,6 +403,24 @@ describe("auto domain orgs: preview and selection", () => {
     expect(await selectOrg({ user: bob, requestedOrgId: null, choice: AUTO_DOMAIN_ORG_CHOICE })).toBe(
       "org_interrupted",
     );
+  });
+
+  it("offers an auto org whose admin turned auto-join off to nobody new, but still to the founder it owes", async () => {
+    const { domainOrgId } = await provisionUserOrgs(APP, POLICY, alice);
+    await t.ORG_DO.getByName(domainOrgId!).updateConfig({ autoJoinDomains: false });
+    expect(await previewUserOrgs(APP, POLICY, bob)).toEqual([]);
+    expect(await selectOrg({ user: bob, requestedOrgId: null, choice: null })).toBeNull();
+    expect(await membership(domainOrgId!, bob.email)).toBeNull();
+
+    // An unfinished claim still owes its founder the admin grant.
+    await t.MEMBERSHIP_DO.getByName(orgMembershipDoKey(APP_ID, domainOrgId!, alice.email)).removeOrgMembership();
+    t.MEMBERSHIP_DO.sql(orgMembershipDoKey(APP_ID, domainOrgId!, alice.email), "DELETE FROM membership_grants");
+    t.APP_DO.sql(APP_ID, "UPDATE domain_orgs SET completed_at = NULL");
+    expect(await previewUserOrgs(APP, POLICY, alice)).toEqual([
+      { id: domainOrgId, name: "Team", roles: ["admin"], ownDomain: "langchain.dev", kind: "joins" },
+    ]);
+    expect(await selectOrg({ user: alice, requestedOrgId: null, choice: null })).toBe(domainOrgId);
+    expect(await membership(domainOrgId!, alice.email)).toMatchObject({ roles: ["admin"] });
   });
 
   it("previews an inactive membership as nothing to join, even when the user's pointer to it is lost", async () => {

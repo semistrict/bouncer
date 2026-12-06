@@ -406,12 +406,14 @@ export class AppDO extends DurableObject<Env> {
    * for it), or neither.
    */
   async describeDomain(domain: string): Promise<{
-    claim: { orgId: string; creatorUserId: string } | null;
+    claim: { orgId: string; creatorUserId: string; completed: boolean } | null;
     listedByAppOrg: boolean;
   }> {
     const claim = this.domainOrgClaim(domain);
     return {
-      claim: claim ? { orgId: claim.orgId, creatorUserId: claim.creatorUserId } : null,
+      claim: claim
+        ? { orgId: claim.orgId, creatorUserId: claim.creatorUserId, completed: claim.completedAt !== null }
+        : null,
       listedByAppOrg: !claim && this.orgRefRecords().some((o) => o.domains.includes(domain)),
     };
   }

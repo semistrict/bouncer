@@ -1,6 +1,6 @@
 # Organizations per work email domain (design)
 
-Status: proposed; revised after design reviews #788 and #789. Requested by Flamingo (for Ramon): every
+Status: implemented (`@bouncer/client` 0.9.0); revised after design reviews #788 and #789 and implementation reviews #791 and #794. Requested by Flamingo (for Ramon): every
 company that signs in to an app gets its own organization automatically, the first person from the
 company is its admin, and CLI and MCP logins (device flow) land in that organization just as
 browser sign-ins do. The normative spec will be docs/app-protocol.md; this note keeps the reasoning.
@@ -124,7 +124,10 @@ write. This also closes today's read-then-upsert window in `provisionAutoJoinOrg
 On `/device`, approval first moves the code from `pending` to `approving` (atomic, in RegistryDO),
 then grants (username, orgs), then moves it to `approved` with the org; a failure moves it back to
 `pending`. A denial in another tab therefore either wins before anything is granted or is refused
-("already decided"); the CLI polling meanwhile sees `authorization_pending`. (`/authorize` has no
+("already decided"); the CLI polling meanwhile sees `authorization_pending`. Only the request that
+reserved a code decides it: a reservation whose request died is not resumed (that would let a
+second tab decide while the first still grants); the code stays reserved until it expires (10
+minutes) and the device starts its login again. (`/authorize` has no
 shared decision to race: a denial there only redirects.)
 
 ### Deletion
