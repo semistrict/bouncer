@@ -82,7 +82,8 @@ export function AppAllowlistsCard() {
               >
                 <div className="min-w-0 space-y-0.5">
                   <div className="font-medium truncate">{app.name}</div>
-                  <div className="font-mono text-xs text-muted-foreground truncate">
+                  {/* Every domain in full: the superadmin approves exactly these. */}
+                  <div className="font-mono text-xs text-muted-foreground break-all">
                     {app.domains.join(", ")}
                   </div>
                   <div className="text-xs text-muted-foreground">
