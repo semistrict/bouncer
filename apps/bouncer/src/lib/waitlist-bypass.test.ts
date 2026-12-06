@@ -4,6 +4,7 @@ import { DEFAULT_APP_POLICY, type AppPolicy } from "./app-policy";
 import { evaluateAccess, getAppForOrigin } from "./apps";
 import { getMembershipStub } from "./db";
 import {
+  addMissingWaitlistBypass,
   addWaitlistBypass,
   clearWaitlistBypassIsolateCache,
   isOnWaitlistBypass,
@@ -118,6 +119,29 @@ describe("global waitlist bypass", () => {
 
     expect(await access("anyone@example.com", DEFAULT_APP_POLICY)).toMatchObject({ status: "approved" });
     expect(kvGet).not.toHaveBeenCalledWith("waitlist-bypass:v1", expect.anything());
+  });
+
+  it("adds only missing entries, keeping listed ones and their notes, and serves them at once", async () => {
+    await addWaitlistBypass({ entry: "acme.com", note: "by hand", createdBy: SUPERADMIN });
+    expect(await isOnWaitlistBypass("dev@beta.io")).toBe(false); // cached without beta.io
+
+    const added = await addMissingWaitlistBypass({
+      entries: ["acme.com", "beta.io"],
+      note: "From App's allowed_domains",
+      createdBy: "other@example.com",
+    });
+
+    expect(added).toBe(1);
+    expect(await isOnWaitlistBypass("dev@beta.io")).toBe(true);
+    expect(await listWaitlistBypass()).toEqual([
+      { entry: "acme.com", note: "by hand", createdBy: SUPERADMIN, createdAt: expect.any(Number) },
+      {
+        entry: "beta.io",
+        note: "From App's allowed_domains",
+        createdBy: "other@example.com",
+        createdAt: expect.any(Number),
+      },
+    ]);
   });
 
   it("refuses entries that are neither an email nor a registrable domain", async () => {

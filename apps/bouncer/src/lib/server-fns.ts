@@ -1591,8 +1591,8 @@ export const listAppAllowlistsFn = createServerFn({ method: "GET" }).handler(asy
 });
 
 export const moveAppAllowlistFn = createServerFn({ method: "POST" })
-  .validator(z.object({ appId: z.string().min(1) }))
+  .validator(z.object({ appId: z.string().min(1), domains: z.array(z.string().max(253)).max(50) }))
   .handler(async ({ data }) => {
     const { user } = await requireSuperadmin();
-    return { added: await moveAppAllowlist(data.appId, user.email) };
+    return { added: await moveAppAllowlist(data.appId, data.domains, user.email) };
   });

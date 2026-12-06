@@ -1,7 +1,7 @@
 import { loadOptionalAppManifest } from "./app-manifest";
 import { UNBOUND_CLIENTS_ORIGIN, appDisplayName, getAppPolicy } from "./apps";
 import { BOUNCER_SELF_APP_ID, getAppStub, getRegistryStub } from "./db";
-import { addWaitlistBypass, listWaitlistBypass } from "./waitlist-bypass";
+import { addMissingWaitlistBypass } from "./waitlist-bypass";
 
 /**
  * Moving apps' `allowed_domains` onto the global waitlist bypass (`waitlist-bypass.ts`).
@@ -59,20 +59,24 @@ export async function listAppAllowlists(): Promise<AppAllowlists> {
 }
 
 /**
- * Adds the domains `appId`'s live policy lists in `allowed_domains` to the global list, leaving
- * entries already there (and their notes) as they are. Returns how many it added.
+ * Adds to the global list those of `shown` (the domains the superadmin was shown for `appId`) that
+ * its live policy still lists in `allowed_domains`: never a domain the superadmin did not see,
+ * should the policy have changed since. Entries already listed keep their notes. Returns how many
+ * it added.
  */
-export async function moveAppAllowlist(appId: string, createdBy: string): Promise<number> {
+export async function moveAppAllowlist(
+  appId: string,
+  shown: readonly string[],
+  createdBy: string,
+): Promise<number> {
   const app = await getAppStub(appId).getConfig();
   if (!app) throw new Error("App not found");
   const policy = await getAppPolicy(app);
-  const listed = new Set((await listWaitlistBypass()).map((e) => e.entry));
-  const note = `From ${appDisplayName(app, policy)}'s allowed_domains`;
-  let added = 0;
-  for (const domain of policy.allowedDomains) {
-    if (listed.has(domain)) continue;
-    await addWaitlistBypass({ entry: domain, note, createdBy });
-    added++;
-  }
-  return added;
+  const entries = policy.allowedDomains.filter((d) => shown.includes(d));
+  if (entries.length === 0) return 0;
+  return addMissingWaitlistBypass({
+    entries,
+    note: `From ${appDisplayName(app, policy)}'s allowed_domains`,
+    createdBy,
+  });
 }

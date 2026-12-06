@@ -80,6 +80,25 @@ export async function addWaitlistBypass(input: {
   return records;
 }
 
+/**
+ * Adds each of `entries` (already normalized) not listed yet, in one RegistryDO call so an entry
+ * listed meanwhile keeps its note; returns how many it added.
+ */
+export async function addMissingWaitlistBypass(input: {
+  entries: string[];
+  note: string;
+  createdBy: string;
+}): Promise<number> {
+  const note = input.note.trim().slice(0, MAX_NOTE_LENGTH);
+  const createdAt = Date.now();
+  const registry = getRegistryStub();
+  const added = await registry.addMissingWaitlistBypass(
+    input.entries.map((entry) => ({ entry, note, createdBy: input.createdBy, createdAt })),
+  );
+  await cacheEntries(await registry.listWaitlistBypass());
+  return added;
+}
+
 /** Removes an entry. Users it already let in stay approved, as with an app's `allowed_domains`. */
 export async function removeWaitlistBypass(entry: string): Promise<WaitlistBypassRecord[]> {
   const records = await getRegistryStub().removeWaitlistBypass(entry);

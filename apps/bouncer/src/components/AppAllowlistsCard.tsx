@@ -35,8 +35,13 @@ export function AppAllowlistsCard() {
   const unreadable = listQuery.data?.unreadable ?? [];
 
   const moveMutation = useMutation({
-    mutationFn: (appId: string) => moveAppAllowlistFn({ data: { appId } }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: WAITLIST_BYPASS_QUERY_KEY }),
+    // Sends the domains on screen: the server adds only those, should the policy have changed.
+    mutationFn: (app: { appId: string; domains: string[] }) => moveAppAllowlistFn({ data: app }),
+    onSettled: () =>
+      Promise.all([
+        queryClient.invalidateQueries({ queryKey: QUERY_KEY }),
+        queryClient.invalidateQueries({ queryKey: WAITLIST_BYPASS_QUERY_KEY }),
+      ]),
   });
 
   return (
@@ -89,7 +94,7 @@ export function AppAllowlistsCard() {
                 <Button
                   variant="outline"
                   size="sm"
-                  onClick={() => moveMutation.mutate(app.appId)}
+                  onClick={() => moveMutation.mutate({ appId: app.appId, domains: app.domains })}
                   disabled={!bypassQuery.isSuccess || app.missing.length === 0 || moveMutation.isPending}
                   data-testid={`app-allowlist-move-${app.clientId}`}
                 >
