@@ -109,7 +109,6 @@ export async function ensureBouncerSelfApp(issuer: string): Promise<AppRecord> {
     appId: BOUNCER_SELF_APP_ID,
     email: superadmin.email,
     userId: superadmin.id,
-    role: "admin",
     note: "Superadmin",
   });
 

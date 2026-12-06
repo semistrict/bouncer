@@ -187,8 +187,7 @@ function DocsOrgsPage() {
           (TypeScript), <C>bouncer.ActingUser(sub)</C> (Go), <C>management(Some(&sub))</C> (Rust).
         </p>
         <p>
-          Users listed in your policy&apos;s <C>admins</C> (and users you made app admins on
-          Bouncer) act with app-level rights. A{" "}
+          Users listed in your policy&apos;s <C>admins</C> act with app-level rights. A{" "}
           <C>sub</C> Bouncer never issued to your app is rejected with{" "}
           <C>403 invalid_act_sub</C>; a waitlisted or denied user with <C>403 forbidden</C>.
         </p>

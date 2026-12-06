@@ -1,6 +1,8 @@
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 import { describe, expect, it } from "vitest";
 import {
+  assertionAcceptanceEndMs,
+  isWithinAcceptance,
   parseClientAssertion,
   validateClientAssertionClaims,
   verifyClientAssertionSignature,
@@ -32,7 +34,7 @@ describe("RFC 7523 client assertions (ML-DSA-65)", () => {
     validateClientAssertionClaims(parsed.claims, {
       clientId: ORIGIN,
       audience: AUDIENCE,
-      nowSec: NOW + 10,
+      nowMs: (NOW + 10) * 1000,
     });
     expect(verifyClientAssertionSignature(parsed, publicKey)).toBe(true);
   });
@@ -60,7 +62,7 @@ describe("RFC 7523 client assertions (ML-DSA-65)", () => {
       validateClientAssertionClaims(parseClientAssertion(sign(goodHeader, payload)).claims, {
         clientId: ORIGIN,
         audience: AUDIENCE,
-        nowSec,
+        nowMs: nowSec * 1000,
       });
 
     expect(() => check({ ...goodPayload, iss: "https://evil.example.com" })).toThrow(
@@ -75,5 +77,26 @@ describe("RFC 7523 client assertions (ML-DSA-65)", () => {
     expect(() => check(goodPayload, NOW + 200)).toThrow("client_assertion has expired");
     expect(() => check(goodPayload, NOW - 200)).toThrow("client_assertion was issued in the future");
     check({ ...goodPayload, aud: [AUDIENCE, "https://other"] });
+  });
+
+  it("accepts an assertion until exp plus the 30 s skew, exclusive", () => {
+    const claims = parseClientAssertion(sign(goodHeader, goodPayload)).claims;
+    const end = assertionAcceptanceEndMs(claims.exp);
+    expect(end).toBe((NOW + 90) * 1000);
+    const check = (nowMs: number) =>
+      validateClientAssertionClaims(claims, { clientId: ORIGIN, audience: AUDIENCE, nowMs });
+
+    expect(isWithinAcceptance(end, end - 1)).toBe(true);
+    expect(isWithinAcceptance(end, end)).toBe(false);
+    expect(() => check(end - 1)).not.toThrow();
+    expect(() => check(end)).toThrow("client_assertion has expired");
+  });
+
+  it("refuses an iat more than 30 s ahead, to the millisecond", () => {
+    const claims = parseClientAssertion(sign(goodHeader, goodPayload)).claims;
+    const check = (nowMs: number) =>
+      validateClientAssertionClaims(claims, { clientId: ORIGIN, audience: AUDIENCE, nowMs });
+    expect(() => check((NOW - 30) * 1000)).not.toThrow();
+    expect(() => check((NOW - 30) * 1000 - 1)).toThrow("client_assertion was issued in the future");
   });
 });

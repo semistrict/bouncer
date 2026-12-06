@@ -2,8 +2,8 @@ import type { AppRecord } from "@/do";
 import { type AppManifest, findAppKey } from "./app-manifest";
 import { getAppForOrigin } from "./apps";
 import {
-  CLIENT_ASSERTION_CLOCK_SKEW_SEC,
   ClientAssertionError,
+  assertionAcceptanceEndMs,
   parseClientAssertion,
   validateClientAssertionClaims,
   verifyClientAssertionSignature,
@@ -43,7 +43,7 @@ export async function authenticateOriginClient(params: {
     validateClientAssertionClaims(parsed.claims, {
       clientId: params.origin,
       audience: `${params.issuer}/oauth/token`,
-      nowSec: Math.floor(Date.now() / 1000),
+      nowMs: Date.now(),
     });
     const found = await findAppKey(params.origin, parsed.kid);
     if (!found) {
@@ -56,11 +56,14 @@ export async function authenticateOriginClient(params: {
     }
     // The manifest is valid, so provisioning the app here is safe.
     const app = await getAppForOrigin(params.origin);
-    const fresh = await getAppStub(app.id).consumeAssertionJti(
+    const use = await getAppStub(app.id).consumeAssertionJti(
       await sha256Base64Url(parsed.claims.jti),
-      (parsed.claims.exp + CLIENT_ASSERTION_CLOCK_SKEW_SEC) * 1000,
+      assertionAcceptanceEndMs(parsed.claims.exp),
     );
-    if (!fresh) {
+    if (use === "expired") {
+      throw new ClientAssertionError("client_assertion has expired");
+    }
+    if (use === "replayed") {
       throw new ClientAssertionError(
         "client_assertion has already been used (sign a fresh assertion with a new jti per request)",
       );

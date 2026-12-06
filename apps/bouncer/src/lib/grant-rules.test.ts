@@ -1,7 +1,23 @@
 import { describe, expect, it } from "vitest";
-import { mayIssueIdToken, parseActSubHeader, resolveRequestedOrg } from "./grant-rules";
+import {
+  grantManifestRequirement,
+  mayIssueIdToken,
+  parseActSubHeader,
+  resolveRequestedOrg,
+} from "./grant-rules";
 
 describe("grant rules", () => {
+  it("lets only a CIMD client's own-origin grant go without a bouncer.json", () => {
+    const cimd = "https://tool.example.com/oauth/client.json";
+    expect(grantManifestRequirement(cimd, "https://tool.example.com", null)).toBe("optional");
+    expect(grantManifestRequirement(cimd, "https://tool.example.com", "https://tool.example.com/mcp")).toBe(
+      "required",
+    );
+    expect(grantManifestRequirement(cimd, "https://app.example.com", null)).toBe("required");
+    expect(grantManifestRequirement("https://app.example.com", "https://app.example.com", null)).toBe("required");
+    expect(grantManifestRequirement("cli_123", "https://app.example.com", null)).toBe("required");
+  });
+
   it("issues an ID token only for claims from the client's own tenant", () => {
     expect(mayIssueIdToken("https://app.example.com", null)).toBe(true);
     expect(mayIssueIdToken("https://app.example.com", "https://app.example.com/mcp")).toBe(true);

@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { and, desc, eq, gt, isNull, or } from "drizzle-orm";
+import { and, desc, eq, gt, isNotNull, isNull, or } from "drizzle-orm";
 import { type DrizzleSqliteDODatabase, drizzle } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import { decideRefreshRotation } from "@/lib/refresh-rotation";
@@ -229,7 +229,6 @@ export class UserDO extends DurableObject<Env> {
           email: r.email,
           userId: r.userId,
           status: r.status,
-          role: r.role,
           note: r.note,
           createdAt: r.createdAt,
           updatedAt: r.updatedAt,
@@ -405,7 +404,20 @@ export class UserDO extends DurableObject<Env> {
     return true;
   }
 
-  async createRefreshToken(input: Omit<RefreshTokenRecord, "rotatedAt">): Promise<void> {
+  /**
+   * Stores a refresh token unless its family was revoked (by sign-out, `/oauth/revoke` or reuse
+   * detection), checked in this same call so a revocation racing a rotation always wins: either
+   * it lands first and the successor is refused, or it lands after and covers the successor.
+   * Returns false when refused.
+   */
+  async createRefreshToken(input: Omit<RefreshTokenRecord, "rotatedAt">): Promise<boolean> {
+    const revoked = this.db
+      .select({ tokenHash: schema.refreshTokens.tokenHash })
+      .from(schema.refreshTokens)
+      .where(and(this.inRefreshFamily(input.familyId), isNotNull(schema.refreshTokens.revokedAt)))
+      .limit(1)
+      .get();
+    if (revoked) return false;
     this.db
       .insert(schema.refreshTokens)
       .values({
@@ -425,6 +437,7 @@ export class UserDO extends DurableObject<Env> {
         createdAt: input.createdAt,
       })
       .run();
+    return true;
   }
 
   /**
@@ -503,15 +516,15 @@ export class UserDO extends DurableObject<Env> {
     this.db
       .update(schema.refreshTokens)
       .set({ revokedAt: now })
-      .where(
-        and(
-          or(
-            eq(schema.refreshTokens.familyId, familyId),
-            eq(schema.refreshTokens.tokenHash, familyId),
-          ),
-          isNull(schema.refreshTokens.revokedAt),
-        ),
-      )
+      .where(and(this.inRefreshFamily(familyId), isNull(schema.refreshTokens.revokedAt)))
       .run();
+  }
+
+  /** Every token of a family: its descendants, and its first token (whose own hash is the id). */
+  private inRefreshFamily(familyId: string) {
+    return or(
+      eq(schema.refreshTokens.familyId, familyId),
+      eq(schema.refreshTokens.tokenHash, familyId),
+    );
   }
 }

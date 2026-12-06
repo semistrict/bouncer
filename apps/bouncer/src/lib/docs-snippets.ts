@@ -527,7 +527,7 @@ grant_type=authorization_code&code=...&redirect_uri=http://127.0.0.1:54321/callb
 
 # Device flow (RFC 8628)
 POST ${base}/oauth/device_authorization
-client_id=https://myapp.com&scope=openid offline_access
+client_id=https://myapp.com&scope=openid offline_access   # optional: &organization_id=org_...
 -> { "device_code", "user_code": "ABCD-2345", "verification_uri": "${base}/device",
      "verification_uri_complete", "expires_in": 600, "interval": 2 }
 POST ${base}/oauth/token     # every interval seconds

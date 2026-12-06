@@ -31,6 +31,21 @@ export interface ParsedClientAssertion {
   signature: Uint8Array;
 }
 
+/**
+ * The instant (Unix ms) from which an assertion is no longer accepted: its `exp` plus the clock
+ * skew. The window is exclusive, and the same boundary governs validation, the replay record's
+ * lifetime and its cleanup, so a replay record is only ever dropped once its assertion would be
+ * refused anyway.
+ */
+export function assertionAcceptanceEndMs(exp: number): number {
+  return (exp + CLIENT_ASSERTION_CLOCK_SKEW_SEC) * 1000;
+}
+
+/** Whether an assertion whose acceptance ends at `endMs` is still accepted at `nowMs`. */
+export function isWithinAcceptance(endMs: number, nowMs: number): boolean {
+  return nowMs < endMs;
+}
+
 export class ClientAssertionError extends Error {
   constructor(message: string) {
     super(message);
@@ -100,11 +115,12 @@ export function parseClientAssertion(jws: string): ParsedClientAssertion {
 
 /**
  * Checks `iss == sub == clientId`, that `aud` names the token endpoint, and the lifetime
- * (`exp - iat` ≤ 120 s, not expired, not issued in the future; 30 s clock skew).
+ * (`exp - iat` ≤ 120 s, within {@link assertionAcceptanceEndMs}, not issued in the future;
+ * 30 s clock skew).
  */
 export function validateClientAssertionClaims(
   claims: ClientAssertionClaims,
-  expected: { clientId: string; audience: string; nowSec: number },
+  expected: { clientId: string; audience: string; nowMs: number },
 ): void {
   if (claims.iss !== expected.clientId || claims.sub !== expected.clientId) {
     throw new ClientAssertionError("client_assertion iss and sub must both equal client_id");
@@ -118,10 +134,10 @@ export function validateClientAssertionClaims(
       `client_assertion lifetime (exp - iat) must be 1–${CLIENT_ASSERTION_MAX_LIFETIME_SEC} seconds`,
     );
   }
-  if (claims.exp + CLIENT_ASSERTION_CLOCK_SKEW_SEC < expected.nowSec) {
+  if (!isWithinAcceptance(assertionAcceptanceEndMs(claims.exp), expected.nowMs)) {
     throw new ClientAssertionError("client_assertion has expired");
   }
-  if (claims.iat - CLIENT_ASSERTION_CLOCK_SKEW_SEC > expected.nowSec) {
+  if ((claims.iat - CLIENT_ASSERTION_CLOCK_SKEW_SEC) * 1000 > expected.nowMs) {
     throw new ClientAssertionError("client_assertion was issued in the future");
   }
 }

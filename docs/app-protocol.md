@@ -174,8 +174,8 @@ There is no `http://127.0.0.1` client identity.
 origin), `app_role`, `role`, `roles`, `permissions`, optional `org_id`/`org_name`, `waitlisted`,
 and the profile claims the policy asked for.
 
-`app_role` is the user's role in the app itself, `"admin"` (the policy's `admins`, approved app
-admins) or `"member"`, and never depends on `org_id`. `role`/`roles`/`permissions` are the org
+`app_role` is the user's role in the app itself, `"admin"` (exactly the policy's `admins`, plus
+Bouncer's superadmin) or `"member"`, and never depends on `org_id`. `role`/`roles`/`permissions` are the org
 role whenever `org_id` is present, so anyone who creates an organization is `role: "admin"` in
 it. Decide app-wide admin rights from `app_role` only; the SDKs' `isAdmin` does. `at+jwt` access
 tokens and `/oauth/userinfo` carry `app_role` too. There are no `config_id`, `policy_hash` or `admin_hash`

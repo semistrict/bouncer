@@ -17,5 +17,5 @@
     "types": ["vite/client"],
     "allowImportingTsExtensions": true
   },
-  "include": ["src", "scripts", "vite.config.ts", "worker-configuration.d.ts"]
+  "include": ["src", "scripts", "vite.config.ts", "raw-sql-plugin.ts", "worker-configuration.d.ts"]
 }

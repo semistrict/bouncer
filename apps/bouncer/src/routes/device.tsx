@@ -80,8 +80,9 @@ function DevicePage() {
         data: {
           userCode: submittedCode,
           approve,
+          // Tells Bouncer which disclosures this page showed: approval releases no more.
           ...(approve && ctx?.valid && ctx.requestName
-            ? { first_name: firstName.trim(), last_name: lastName.trim() }
+            ? { requested_name: true, first_name: firstName.trim(), last_name: lastName.trim() }
             : {}),
           ...(approve && ctx?.valid && ctx.requestUsername
             ? { username: username.trim() }
@@ -336,7 +337,7 @@ function DevicePage() {
                         </div>
                       )}
                       {decisionMutation.error && (
-                        <Alert variant="destructive">
+                        <Alert variant="destructive" data-testid="device-error">
                           {decisionMutation.error instanceof Error
                             ? decisionMutation.error.message
                             : "Failed to authorize device"}

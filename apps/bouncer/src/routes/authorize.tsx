@@ -166,8 +166,9 @@ function AuthorizePage() {
         data: {
           ...search,
           organization_id: selectedOrgId || search.organization_id,
+          // Tells Bouncer which disclosures this page showed: approval releases no more.
           ...(ctx?.valid && ctx.client.requestName
-            ? { first_name: firstName.trim(), last_name: lastName.trim() }
+            ? { requested_name: true, first_name: firstName.trim(), last_name: lastName.trim() }
             : {}),
           ...(ctx?.valid && ctx.client.requestUsername
             ? { username: username.trim() }
@@ -754,7 +755,7 @@ function AuthorizePage() {
                         )}
 
                       {approveMutation.error && (
-                        <Alert variant="destructive">
+                        <Alert variant="destructive" data-testid="authorize-error">
                           {approveMutation.error instanceof Error
                             ? approveMutation.error.message
                             : "Authorization failed"}

@@ -10,7 +10,6 @@ import {
 import { sha256Base64Url } from "./crypto";
 import {
   BOUNCER_SELF_APP_ID,
-  getAppStub,
   getEnv,
   getMembershipStub,
   getRegistryStub,
@@ -54,45 +53,53 @@ function background(work: Promise<unknown>): void {
   }
 }
 
+/** The app for `origin` from the isolate cache or KV, without asking the registry. */
+async function cachedAppForOrigin(origin: string): Promise<AppRecord | null> {
+  const cached = appsByOrigin.get(origin);
+  if (cached.hit) return cached.value;
+  try {
+    const app = (await getEnv().CONFIG_KV.get(await appKvKey(origin), { type: "json" })) as AppRecord | null;
+    if (app && app.origin === origin) {
+      appsByOrigin.set(origin, app, Date.now() + APP_ISOLATE_TTL_MS);
+      return app;
+    }
+  } catch {
+    // KV unavailable: the caller asks the registry.
+  }
+  return null;
+}
+
 /**
  * The app for `origin`, cached in the isolate and KV. Created on first sight, so callers must
  * first have validated the origin (a usable manifest, a verified client metadata document, or
  * one of Bouncer's built-in apps): unvalidated origins must never provision apps.
  */
 export async function getAppForOrigin(origin: string): Promise<AppRecord> {
-  const cached = appsByOrigin.get(origin);
-  if (cached.hit) return cached.value;
-
-  const kv = getEnv().CONFIG_KV;
+  const cached = await cachedAppForOrigin(origin);
+  if (cached) return cached;
+  const app = await getRegistryStub().ensureAppForOrigin({
+    origin,
+    name: new URL(origin).hostname,
+    ownerEmail: getSuperadminEmail(),
+  });
   const key = await appKvKey(origin);
-  let app: AppRecord | null = null;
-  try {
-    app = (await kv.get(key, { type: "json" })) as AppRecord | null;
-  } catch {
-    app = null; // KV unavailable: ask the registry.
-  }
-  if (!app || app.origin !== origin) {
-    app = await getRegistryStub().ensureAppForOrigin({
-      origin,
-      name: new URL(origin).hostname,
-      ownerEmail: getSuperadminEmail(),
-    });
-    background(
-      kv.put(key, JSON.stringify(app), { expirationTtl: APP_KV_TTL_SEC }).catch(() => {}),
-    );
-  }
+  background(
+    getEnv().CONFIG_KV.put(key, JSON.stringify(app), { expirationTtl: APP_KV_TTL_SEC }).catch(() => {}),
+  );
   appsByOrigin.set(origin, app, Date.now() + APP_ISOLATE_TTL_MS);
   return app;
 }
 
 /**
- * Whether `app` is still its origin's one app. Grants (codes, refresh tokens) issued to a
- * legacy per-policy app of the same origin are no longer redeemable once another row became
- * canonical: they would carry that row's roles and memberships.
+ * Whether `app` is its origin's one app. Grants and clients bound to a legacy per-policy row of
+ * the same origin are not: they would carry that row's roles and memberships. Never provisions
+ * an app (the origin's manifest was not checked here).
  */
 export async function isCanonicalApp(app: AppRecord): Promise<boolean> {
   if (app.id === BOUNCER_SELF_APP_ID) return true;
-  return (await getAppForOrigin(app.origin)).id === app.id;
+  const cached = await cachedAppForOrigin(app.origin);
+  if (cached) return cached.id === app.id;
+  return (await getRegistryStub().getCanonicalAppId(app.origin)) === app.id;
 }
 
 /** Drops cached copies of `app` after it changes. */
@@ -141,10 +148,19 @@ export async function loadAppDisplayName(app: AppRecord): Promise<string> {
   return appDisplayName(app, await getAppPolicyOrDefault(app));
 }
 
+/**
+ * Whether `email` administers an app under `policy`: Bouncer's superadmin or one of the policy's
+ * `admins`, and nobody else. App-wide rights (the `app_role` claim, the console, app-level
+ * management API calls) all follow this one rule.
+ */
+export function isAppAdmin(policy: AppPolicy, email: string): boolean {
+  return isSuperadminEmail(email) || isPolicyAdmin(policy, email);
+}
+
 export interface AccessResult {
   allowed: boolean;
   status: MembershipStatus;
-  /** `admin` for superadmins, policy admins and approved admin members; else `member`. */
+  /** The user's app role: `admin` exactly when {@link isAppAdmin}. */
   role: "admin" | "member";
   /** Waitlisted, but the policy returns waitlisted users to the app (`waitlist_mode: "app"`). */
   passthroughWaitlisted: boolean;
@@ -159,29 +175,19 @@ export async function evaluateAccess(
   policy: AppPolicy,
   user: { id: string; email: string },
 ): Promise<AccessResult> {
-  const isAdmin = isSuperadminEmail(user.email) || isPolicyAdmin(policy, user.email);
+  const isAdmin = isAppAdmin(policy, user.email);
   const decision = await getMembershipStub(app.id, user.email).evaluateAccess({
     appId: app.id,
     email: user.email,
     userId: user.id,
     accessMode: policy.waitlist ? "waitlist" : "open",
-    isPolicyAdmin: isAdmin,
+    isAppAdmin: isAdmin,
     isDomainAllowed: isPolicyDomainAllowed(policy, user.email),
   });
   return {
     allowed: decision.allowed,
     status: decision.status,
-    role: isAdmin ? "admin" : decision.role,
+    role: isAdmin ? "admin" : "member",
     passthroughWaitlisted: decision.status === "waitlisted" && policy.waitlistMode === "app",
   };
-}
-
-/** Whether `user` administers `app`: superadmin, a policy admin, or an approved admin member. */
-export async function canManageApp(
-  app: AppRecord,
-  policy: AppPolicy,
-  user: { email: string; isSuperadmin: boolean },
-): Promise<boolean> {
-  if (user.isSuperadmin || isPolicyAdmin(policy, user.email)) return true;
-  return (await getAppStub(app.id).getExplicitMemberRole(user.email)) === "admin";
 }

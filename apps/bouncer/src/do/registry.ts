@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { type SQL, and, asc, desc, eq, gt, isNull, lte, ne, notInArray } from "drizzle-orm";
+import { type SQL, and, desc, eq, gt, isNull, lte, ne, notInArray } from "drizzle-orm";
 import { type DrizzleSqliteDODatabase, drizzle } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import {
@@ -595,34 +595,19 @@ export class RegistryDO extends DurableObject<Env> {
   }
 
   /**
-   * The one app for `origin`. Origins created before policies moved to bouncer.json may have
-   * several legacy per-policy rows; the first time such an origin is seen, its oldest row is
-   * promoted to canonical (`policy_hash = ""`) once and for all, so the choice never changes.
-   * Grants bound to the other rows are refused at redemption (see `requireCanonicalApp`).
+   * The one app for `origin`: its row with `policy_hash = ""`. Rows from before policies moved to
+   * bouncer.json (one per inline policy) are never adopted: nothing proves which of them the app
+   * really used, so an origin without a canonical row gets a fresh app, and grants bound to the
+   * old rows are refused at redemption (`requireCanonicalApp` in lib/oidc.ts).
    */
   private findCanonicalApp(origin: string): AppRecord | null {
-    const canonical = this.db
+    const row = this.db
       .select()
       .from(schema.appsIndex)
       .where(and(eq(schema.appsIndex.origin, origin), eq(schema.appsIndex.policyHash, "")))
       .limit(1)
       .get();
-    if (canonical) return toAppRecord(canonical);
-
-    const oldest = this.db
-      .select()
-      .from(schema.appsIndex)
-      .where(eq(schema.appsIndex.origin, origin))
-      .orderBy(asc(schema.appsIndex.createdAt), asc(schema.appsIndex.id))
-      .limit(1)
-      .get();
-    if (!oldest) return null;
-    this.db
-      .update(schema.appsIndex)
-      .set({ policyHash: "" })
-      .where(eq(schema.appsIndex.id, oldest.id))
-      .run();
-    return toAppRecord({ ...oldest, policyHash: "" });
+    return row ? toAppRecord(row) : null;
   }
 
   /** The canonical app id for `origin`, if any app exists for it (never creates one). */

@@ -29,8 +29,8 @@ export const appsIndex = sqliteTable(
   {
     id: text("id").primaryKey(),
     origin: text("origin").notNull(),
-    // Legacy per-policy bucket marker: apps created before policies moved to bouncer.json may
-    // have several rows per origin. New rows always use "" (one app per origin).
+    // "" marks an origin's one (canonical) app. Rows from before policies moved to bouncer.json
+    // carry their inline policy's hash; they are kept, unreferenced, and never become canonical.
     policyHash: text("policy_hash").notNull().default(""),
     name: text("name").notNull(),
     allowRememberMe: integer("allow_remember_me").notNull().default(1),

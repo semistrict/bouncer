@@ -2,15 +2,14 @@ import { DurableObject } from "cloudflare:workers";
 import { eq, lte } from "drizzle-orm";
 import { type DrizzleSqliteDODatabase, drizzle } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
+import { isWithinAcceptance } from "@/lib/client-assertion-core";
 import migrations from "./migrations/app/migrations.js";
 import * as schema from "./schema/app";
 import {
   type AppRecord,
   type MembershipRecord,
-  type MembershipRole,
   type MembershipStatus,
   REGISTRY_DO_NAME,
-  membershipDoKey,
 } from "./types";
 
 function toAppRecord(row: typeof schema.appConfig.$inferSelect): AppRecord {
@@ -152,7 +151,6 @@ export class AppDO extends DurableObject<Env> {
           email: r.email,
           userId: r.userId,
           status: r.status,
-          role: r.role,
           note: r.note,
           createdAt: r.createdAt,
           updatedAt: r.updatedAt,
@@ -176,15 +174,6 @@ export class AppDO extends DurableObject<Env> {
       else if (m.status === "approved") approvedCount++;
     }
     return { waitlistCount, approvedCount };
-  }
-
-  /** The membership-granted role: `admin` only for an approved member with the admin role. */
-  async getExplicitMemberRole(email: string): Promise<MembershipRole> {
-    const cfg = await this.getConfig();
-    if (!cfg) return "member";
-    const key = membershipDoKey(cfg.id, email);
-    const mem = await this.env.MEMBERSHIP_DO.getByName(key).get();
-    return mem?.status === "approved" && mem.role === "admin" ? "admin" : "member";
   }
 
   async findMemberById(memberId: string): Promise<MembershipRecord | null> {
@@ -245,20 +234,26 @@ export class AppDO extends DurableObject<Env> {
   // --- Single-use client assertions ---
 
   /**
-   * Records a client assertion's `jti` (hashed) until `expiresAt`. Returns false when it was
-   * already used. Expired entries are purged on the way.
+   * Uses up a client assertion: records its `jti` (hashed) until `acceptanceEndMs` (see
+   * `assertionAcceptanceEndMs`), refusing one already used or, judged by this object's clock in
+   * this same call, one past its acceptance window. Records whose window has ended are purged on
+   * the way: their assertions are refused as expired from that instant on.
    */
-  async consumeAssertionJti(jtiHash: string, expiresAt: number): Promise<boolean> {
+  async consumeAssertionJti(
+    jtiHash: string,
+    acceptanceEndMs: number,
+  ): Promise<"fresh" | "replayed" | "expired"> {
     const now = Date.now();
+    if (!isWithinAcceptance(acceptanceEndMs, now)) return "expired";
     this.db.delete(schema.assertionJtis).where(lte(schema.assertionJtis.expiresAt, now)).run();
     const seen = this.db
       .select({ jtiHash: schema.assertionJtis.jtiHash })
       .from(schema.assertionJtis)
       .where(eq(schema.assertionJtis.jtiHash, jtiHash))
       .get();
-    if (seen) return false;
-    this.db.insert(schema.assertionJtis).values({ jtiHash, expiresAt }).run();
-    return true;
+    if (seen) return "replayed";
+    this.db.insert(schema.assertionJtis).values({ jtiHash, expiresAt: acceptanceEndMs }).run();
+    return "fresh";
   }
 
   // --- Organization Pointer Refs ---

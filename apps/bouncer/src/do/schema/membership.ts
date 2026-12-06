@@ -3,7 +3,8 @@ import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 /**
  * Single authoritative row inside MembershipDO (keyed by `${appId}:${email}`).
  * Both AppDO.memberRefs and UserDO.appRefs point to this DO so all status, role,
- * and note transitions are strictly atomic.
+ * and note transitions are strictly atomic. Roles belong to org memberships only: an app-level
+ * row's role columns are unused (app admins come from the policy, see `isAppAdmin`).
  */
 export const membership = sqliteTable("membership", {
   id: text("id").primaryKey(),
@@ -12,7 +13,7 @@ export const membership = sqliteTable("membership", {
   email: text("email").notNull(),
   userId: text("user_id"),
   status: text("status").notNull().default("waitlisted"), // app: 'approved'|'waitlisted'|'denied'; org: 'active'|'pending'|'inactive'
-  role: text("role").notNull().default("member"), // primary role slug
+  role: text("role").notNull().default("member"), // org membership: primary role slug
   rolesJson: text("roles_json").notNull().default("[]"), // all assigned role slugs (single or multi-role mode)
   customAttributesJson: text("custom_attributes_json").notNull().default("{}"),
   note: text("note"),

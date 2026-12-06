@@ -11,7 +11,7 @@ import { AppManifestError } from "./app-manifest";
 import type { AppPolicy } from "./app-policy";
 import { AppTokenKeyRevokedError, authenticateAppToken } from "./app-token";
 import { AppTokenError } from "./app-token-core";
-import { canManageApp, evaluateAccess, getAppPolicy } from "./apps";
+import { evaluateAccess, getAppPolicy, isAppAdmin } from "./apps";
 import { meetsMinAge } from "./age";
 import { computePairwiseSub } from "./crypto";
 import { parseActSubHeader } from "./grant-rules";
@@ -21,7 +21,6 @@ import {
   getOrgMembershipStub,
   getOrgStub,
   getUserStub,
-  isSuperadminEmail,
 } from "./db";
 import { getSigningKey } from "./issuer-keys";
 import {
@@ -192,11 +191,7 @@ export async function authenticateApiRequest(request: Request): Promise<ApiAuthC
       403,
     );
   }
-  const isAppAdmin = await canManageApp(app, policy, {
-    email: user.email,
-    isSuperadmin: isSuperadminEmail(user.email),
-  });
-  return { app, policy, signingKey, user, isAppAdmin };
+  return { app, policy, signingKey, user, isAppAdmin: isAppAdmin(policy, user.email) };
 }
 
 /**

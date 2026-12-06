@@ -51,7 +51,7 @@ export interface BouncerIdTokenClaims {
   nonce?: string;
   /**
    * The user's role in the app itself, independent of any organization: `"admin"` for the
-   * policy's admins (and approved app admins), else `"member"`. Use this, not `role`, to decide
+   * policy's admins (and Bouncer's superadmin), else `"member"`. Use this, not `role`, to decide
    * app-wide admin rights: `role` is the org role whenever `org_id` is present.
    */
   app_role?: "admin" | "member";
@@ -105,7 +105,7 @@ export interface BouncerAccessTokenClaims {
   actor_type: "user" | "agent";
   /**
    * The user's role in the app itself, independent of any organization: `"admin"` for the
-   * policy's admins (and approved app admins), else `"member"`. Use this, not `role`, to decide
+   * policy's admins (and Bouncer's superadmin), else `"member"`. Use this, not `role`, to decide
    * app-wide admin rights: `role` is the org role whenever `org_id` is present.
    */
   app_role?: "admin" | "member";

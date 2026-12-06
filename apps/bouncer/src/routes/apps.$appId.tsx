@@ -107,7 +107,6 @@ function AppDetailPage() {
         data: {
           appId,
           email: inviteEmail,
-          role: "member",
           notifyEmail: inviteNotify,
         },
       }),
@@ -457,7 +456,7 @@ function AppDetailPage() {
                           >
                             {member.status}
                           </Badge>
-                          {member.role === "admin" && <Badge variant="outline">admin</Badge>}
+                          {member.isAdmin && <Badge variant="outline">admin</Badge>}
                         </div>
                         <div className="text-xs text-muted-foreground">
                           Updated {formatRelativeTime(member.updatedAt)}

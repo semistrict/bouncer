@@ -59,7 +59,6 @@ export interface UserProfileRecord {
 }
 
 export type MembershipStatus = "approved" | "waitlisted" | "denied";
-export type MembershipRole = "admin" | "member";
 
 export type OrgMembershipStatus = "active" | "pending" | "inactive";
 
@@ -70,7 +69,6 @@ export interface MembershipRecord {
   email: string;
   userId: string | null;
   status: MembershipStatus;
-  role: MembershipRole;
   note: string | null;
   username?: string | null;
   createdAt: number;
@@ -133,7 +131,6 @@ export interface OrgInvitationRecord {
 export interface AccessDecision {
   allowed: boolean;
   status: MembershipStatus;
-  role: MembershipRole;
   membership: MembershipRecord;
 }
 

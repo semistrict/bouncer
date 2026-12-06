@@ -1,11 +1,8 @@
 import { createServerFn } from "@tanstack/react-start";
 import { getRequest, setResponseHeader } from "@tanstack/react-start/server";
 import { z } from "zod";
-import {
-  meetsMinAge,
-  normalizePersonNamePart,
-  validateDateOfBirth,
-} from "./age";
+import { meetsMinAge, validateDateOfBirth } from "./age";
+import { type ConsentForm, consentedName } from "./consent";
 import {
   type AuthUser,
   approveLoginTransferByToken,
@@ -46,17 +43,17 @@ import {
 } from "./db";
 import { sha256Base64Url } from "./crypto";
 import { AppManifestError } from "./app-manifest";
-import { type AppPolicy, isPolicyAdmin, isPolicyDomainAllowed } from "./app-policy";
+import { type AppPolicy, isPolicyDomainAllowed } from "./app-policy";
 import {
   type AccessResult,
   SELF_APP_POLICY,
   appDisplayName,
   loadAppDisplayName,
-  canManageApp,
   evaluateAccess,
   getAppPolicy,
   getAppPolicyOrDefault,
   invalidateAppCache,
+  isAppAdmin,
 } from "./apps";
 import type { AppRecord } from "@/do";
 import { sendWaitlistApprovedEmail } from "./email";
@@ -94,15 +91,15 @@ async function requireAppAdmin(appId: string) {
     throw new Error("App not found");
   }
   const policy = await getAppPolicyOrDefault(app);
-  if (!(await canManageApp(app, policy, auth.user))) {
+  if (!isAppAdmin(policy, auth.user.email)) {
     throw new Error("Forbidden: only an admin of this app or superadmin can manage it");
   }
   return { ...auth, app, policy };
 }
 
 /**
- * Apps the signed-in user administers: every app for the superadmin; otherwise the apps
- * they belong to where they are an approved admin member or listed in the policy's admins.
+ * Apps the signed-in user administers: every app for the superadmin; otherwise the apps they
+ * belong to whose policy lists them in `admins`.
  */
 async function findManagedAppsForUser(user: AuthUser): Promise<
   Array<
@@ -123,9 +120,8 @@ async function findManagedAppsForUser(user: AuthUser): Promise<
         .map(async (m): Promise<AppRecord | null> => {
           const app = await getAppStub(m.appId).getConfig();
           if (!app) return null;
-          if (m.role === "admin") return app;
           const policy = await getAppPolicyOrDefault(app);
-          return isPolicyAdmin(policy, user.email) ? app : null;
+          return isAppAdmin(policy, user.email) ? app : null;
         }),
     );
     managed = candidates.filter((app): app is AppRecord => app !== null);
@@ -173,27 +169,25 @@ function blockedRedirect(
 }
 
 /**
- * Collects the profile details an app's policy asks for (name, date of birth) from the
- * consent form, saving them on the user's profile. Returns the effective date of birth.
+ * Collects what an app's policy asks for (name, date of birth) from the consent form, saving it
+ * on the user's profile. Returns the effective date of birth and whether the user agreed to share
+ * their name, which only the disclosures the page showed can establish (lib/consent.ts).
  */
-async function collectProfileForPolicy(
+async function collectConsentedProfile(
   user: AuthUser,
   policy: AppPolicy,
-  data: { first_name?: string; last_name?: string; date_of_birth?: string },
-): Promise<string | null> {
+  data: ConsentForm & { date_of_birth?: string },
+): Promise<{ dob: string | null; shareName: boolean }> {
+  const name = consentedName(policy.requestName, data);
   let firstName = user.firstName;
   let lastName = user.lastName;
   let dob = user.dateOfBirth;
   let dirty = false;
 
-  if (policy.requestName) {
-    const nextFirst = normalizePersonNamePart(data.first_name ?? firstName ?? "", "First name");
-    const nextLast = normalizePersonNamePart(data.last_name ?? lastName ?? "", "Last name");
-    if (nextFirst !== firstName || nextLast !== lastName) {
-      firstName = nextFirst;
-      lastName = nextLast;
-      dirty = true;
-    }
+  if (name && (name.firstName !== firstName || name.lastName !== lastName)) {
+    firstName = name.firstName;
+    lastName = name.lastName;
+    dirty = true;
   }
   if (policy.minAge && !dob) {
     if (!data.date_of_birth?.trim()) {
@@ -212,7 +206,7 @@ async function collectProfileForPolicy(
       dob = updated.dateOfBirth ?? dob;
     }
   }
-  return dob;
+  return { dob, shareName: name !== null };
 }
 
 export const getMeFn = createServerFn({ method: "GET" }).handler(async () => {
@@ -482,6 +476,7 @@ const authorizeInputSchema = z.object({
   max_age: z.coerce.number().int().nonnegative().optional(),
   organization_id: z.string().optional(),
   resource: z.string().optional(),
+  requested_name: z.boolean().optional(),
   first_name: z.string().optional(),
   last_name: z.string().optional(),
   username: z.string().optional(),
@@ -583,8 +578,7 @@ export const getAuthorizeContextFn = createServerFn({ method: "POST" })
     if (activeUser && (policy.orgs || Boolean(client.resource) || Boolean(effectiveRequestedOrgId))) {
       const canProvisionOrgs =
         !policy.waitlist ||
-        activeUser.isSuperadmin ||
-        isPolicyAdmin(policy, activeUser.email) ||
+        isAppAdmin(policy, activeUser.email) ||
         isPolicyDomainAllowed(policy, activeUser.email) ||
         (await getMembershipStub(client.app.id, activeUser.email).get())?.status === "approved";
       if (canProvisionOrgs) {
@@ -706,7 +700,7 @@ export const approveAuthorizeFn = createServerFn({ method: "POST" })
     const { effectiveScope } = validateAuthorizeRequest(params, client);
     const { policy } = client;
 
-    const dob = await collectProfileForPolicy(current.user, policy, data);
+    const { dob, shareName } = await collectConsentedProfile(current.user, policy, data);
     if (policy.minAge && !meetsMinAge(dob, policy.minAge)) {
       return {
         status: "age_restricted" as const,
@@ -772,6 +766,7 @@ export const approveAuthorizeFn = createServerFn({ method: "POST" })
       codeChallengeMethod: params.codeChallengeMethod!,
       authTimeSec: Math.floor(current.session.createdAt / 1000),
       rememberMe: current.session.rememberMe,
+      shareName,
     });
 
     const redirectUrl = buildRedirectUrl(params.redirectUri, {
@@ -957,6 +952,7 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
     z.object({
       userCode: z.string().min(4),
       approve: z.boolean().default(true),
+      requested_name: z.boolean().optional(),
       first_name: z.string().optional(),
       last_name: z.string().optional(),
       username: z.string().optional(),
@@ -990,7 +986,7 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
     const policy = await getAppPolicy(app);
     const appName = appDisplayName(app, policy);
 
-    const dob = await collectProfileForPolicy(user, policy, data);
+    const { dob, shareName } = await collectConsentedProfile(user, policy, data);
     if (policy.minAge && !meetsMinAge(dob, policy.minAge)) {
       await registry.updateDeviceCodeStatus({
         deviceCodeHash: row.deviceCodeHash,
@@ -1014,6 +1010,16 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
       return { status: nextStatus, appName };
     }
 
+    // A device code bound to an organization (an org-bound client, or one it asked for) needs
+    // the user's active membership there; redemption checks it again.
+    if (row.orgId && !access.passthroughWaitlisted) {
+      await provisionAutoJoinOrgs(app, policy, user);
+      const summaries = await listUserOrgsInApp(app, policy, user.id, true);
+      if (!summaries.some((s) => s.org.id === row.orgId)) {
+        throw new Error("You are not an active member of the organization this device signs in to.");
+      }
+    }
+
     if (policy.requestUsername) {
       const currentMem = await getMembershipStub(app.id, user.email).get();
       const desiredUsername = data.username?.trim() || currentMem?.username || "";
@@ -1031,8 +1037,7 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
       toStatus: "approved",
       userId: user.id,
       authTime: Math.floor(session.createdAt / 1000),
-      // Approving a device for an app that requests names means sharing them.
-      shareName: policy.requestName,
+      shareName,
     });
 
     return { status: "approved" as const, appName };
@@ -1081,7 +1086,7 @@ export const getAppDetailFn = createServerFn({ method: "GET" })
         email: m.email,
         userId: m.userId,
         status: m.status,
-        role: m.role,
+        isAdmin: isAppAdmin(policy, m.email),
         note: m.note,
         createdAt: m.createdAt,
         updatedAt: m.updatedAt,
@@ -1250,7 +1255,6 @@ export const inviteMemberFn = createServerFn({ method: "POST" })
     z.object({
       appId: z.string().min(1),
       email: z.string().min(3),
-      role: z.enum(["member", "admin"]).default("member"),
       note: z.string().trim().max(200).optional(),
       notifyEmail: z.boolean().default(true),
     }),
@@ -1268,7 +1272,6 @@ export const inviteMemberFn = createServerFn({ method: "POST" })
       appId: app.id,
       email,
       userId: existingUser?.id ?? null,
-      role: data.role,
       note: data.note,
     });
 

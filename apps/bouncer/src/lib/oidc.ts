@@ -45,7 +45,7 @@ import {
   redirectUriMatchesRegistered,
   resourceMatchesAllowed,
 } from "./oauth-clients";
-import { mayIssueIdToken, resolveRequestedOrg } from "./grant-rules";
+import { grantManifestRequirement, mayIssueIdToken, resolveRequestedOrg } from "./grant-rules";
 import { OAuthError } from "./oauth-error";
 import { resolveOrgClaimsForToken } from "./orgs";
 import { resolvePermissionsForRoles } from "./policy";
@@ -59,6 +59,18 @@ export const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 export const DEVICE_CODE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 export const DEVICE_POLL_INTERVAL_SEC = 2;
 export const ORG_ID_PATTERN = /^org_[a-zA-Z0-9_-]{8,64}$/;
+
+/** An `organization_id` request parameter: absent, or a well-formed Bouncer org id. */
+function parseOrganizationIdParam(raw: string | null | undefined): string | null {
+  const orgId = raw?.trim() || null;
+  if (orgId && !ORG_ID_PATTERN.test(orgId)) {
+    throw new OAuthError(
+      "invalid_request",
+      "Invalid organization_id format (expected a Bouncer org_... ID)",
+    );
+  }
+  return orgId;
+}
 
 export type OAuthClientKind = "origin" | "cimd" | "dynamic" | "static";
 
@@ -247,17 +259,6 @@ function clientOwnOrigin(clientId: string): string | null {
   return isCimdClientId(clientId) ? new URL(clientId).origin : null;
 }
 
-/** How a grant's app policy must be loaded: optional only for a CIMD client's own origin. */
-function grantManifestRequirement(
-  clientId: string,
-  app: AppRecord,
-  resource: string | null,
-): ManifestRequirement {
-  return !resource && isCimdClientId(clientId) && new URL(clientId).origin === app.origin
-    ? "optional"
-    : "required";
-}
-
 /** The policy of the app a grant is bound to; its bouncer.json must still be usable. */
 export async function requireAppPolicy(
   app: AppRecord,
@@ -271,21 +272,40 @@ export async function requireAppPolicy(
 }
 
 /**
- * The app a grant (code or refresh token) is bound to, still canonical for its origin. Grants
- * bound to a legacy per-policy app of an origin are refused: they would carry its roles.
+ * The app `appId`, still its origin's canonical app. Anything bound to a legacy per-policy app of
+ * an origin is refused with `stale`: it would carry that app's roles and memberships.
  */
-async function requireGrantApp(appId: string): Promise<AppRecord> {
+async function requireCanonicalApp(
+  appId: string,
+  errors: { missing: OAuthError; stale: OAuthError },
+): Promise<AppRecord> {
   const app = await getAppStub(appId).getConfig();
-  if (!app) {
-    throw new OAuthError("invalid_grant", "App no longer exists");
-  }
-  if (!(await isCanonicalApp(app))) {
-    throw new OAuthError(
+  if (!app) throw errors.missing;
+  if (!(await isCanonicalApp(app))) throw errors.stale;
+  return app;
+}
+
+/** The app a grant (code, refresh token or device code) is bound to. */
+function requireGrantApp(appId: string): Promise<AppRecord> {
+  return requireCanonicalApp(appId, {
+    missing: new OAuthError("invalid_grant", "App no longer exists"),
+    stale: new OAuthError(
       "invalid_grant",
       "This sign-in predates the app's /.well-known/bouncer.json — sign in again",
-    );
-  }
-  return app;
+    ),
+  });
+}
+
+/** The app a registered (static) client is bound to. */
+function requireClientApp(appId: string): Promise<AppRecord> {
+  return requireCanonicalApp(appId, {
+    missing: new OAuthError("invalid_client", "Associated app no longer exists", 401),
+    stale: new OAuthError(
+      "invalid_client",
+      "This client was registered before the app's /.well-known/bouncer.json — register it again",
+      401,
+    ),
+  });
 }
 
 /**
@@ -479,10 +499,7 @@ export async function resolveOidcClient(
   if (resourceOrigin) {
     target = await loadOriginApp(resourceOrigin, "invalid_target");
   } else if (registered.appId) {
-    const app = await getAppStub(registered.appId).getConfig();
-    if (!app) {
-      throw new OAuthError("invalid_client", "Associated app for this client no longer exists");
-    }
+    const app = await requireClientApp(registered.appId);
     target = { app, policy: await requireAppPolicy(app) };
   } else {
     // Dynamic client without an RFC 8707 resource: a neutral, open placeholder app.
@@ -529,12 +546,7 @@ export function validateAuthorizeRequest(
       "PKCE code_challenge with code_challenge_method=S256 is required",
     );
   }
-  if (params.organizationId && !ORG_ID_PATTERN.test(params.organizationId.trim())) {
-    throw new OAuthError(
-      "invalid_request",
-      "Invalid organization_id format (expected a Bouncer org_... ID)",
-    );
-  }
+  parseOrganizationIdParam(params.organizationId);
   const preserveExact = Boolean(
     params.resource || (client && client.clientKind !== "origin"),
   );
@@ -562,6 +574,8 @@ export async function issueAuthorizationCode(params: {
   codeChallengeMethod: string;
   authTimeSec: number;
   rememberMe: boolean;
+  /** The user agreed to share their name (`consentedName` in lib/consent.ts). */
+  shareName: boolean;
 }): Promise<string> {
   const rawCode = randomToken(32);
   const codeHash = await sha256Base64Url(rawCode);
@@ -579,8 +593,7 @@ export async function issueAuthorizationCode(params: {
     codeChallenge: params.codeChallenge,
     codeChallengeMethod: params.codeChallengeMethod,
     authTime: params.authTimeSec,
-    // Approving an app that requests names means sharing them (the consent screen asked).
-    shareName: params.client.policy.requestName,
+    shareName: params.shareName,
     rememberMe: params.rememberMe,
     expiresAt: Date.now() + AUTH_CODE_TTL_MS,
     consumedAt: null,
@@ -802,6 +815,34 @@ async function mintTokens(params: {
   }
 
   const registry = getRegistryStub();
+  const shouldIssueRefresh =
+    (params.allowRefreshToken ?? true) &&
+    (scopes.has("offline_access") || Boolean(normalizedResource && params.issueRefreshForResource));
+  let refresh: { raw: string; hash: string; expiresAt: number } | undefined;
+  if (shouldIssueRefresh) {
+    const raw = randomToken(36);
+    refresh = { raw, hash: await sha256Base64Url(raw), expiresAt: now + REFRESH_TOKEN_TTL_MS };
+    // First, and alone: the one write that can be refused, when a sign-out or reuse detection
+    // revoked the family while this rotation was minting.
+    const created = await getUserStub(user.id).createRefreshToken({
+      tokenHash: refresh.hash,
+      clientId: params.clientId,
+      appId: app.id,
+      orgId,
+      resource: normalizedResource,
+      publicClient: params.publicClient,
+      nameConsent: params.shareName,
+      authTime: params.authTime,
+      familyId: params.refreshFamilyId ?? refresh.hash,
+      scope: params.scope,
+      expiresAt: refresh.expiresAt,
+      createdAt: now,
+    });
+    if (!created) {
+      throw new OAuthError("invalid_grant", "Refresh token is invalid or expired");
+    }
+  }
+
   const writes: Promise<unknown>[] = [
     registry.createAccessToken({
       tokenHash: await sha256Base64Url(rawAccessToken),
@@ -821,35 +862,14 @@ async function mintTokens(params: {
     getAppStub(app.id).recordSubjects([{ sub, userId: user.id }]),
   ];
 
-  const shouldIssueRefresh =
-    (params.allowRefreshToken ?? true) &&
-    (scopes.has("offline_access") || Boolean(normalizedResource && params.issueRefreshForResource));
-  let rawRefreshToken: string | undefined;
-  if (shouldIssueRefresh) {
-    rawRefreshToken = randomToken(36);
-    const refreshHash = await sha256Base64Url(rawRefreshToken);
-    const refreshExpiresAt = now + REFRESH_TOKEN_TTL_MS;
+  if (refresh) {
     writes.push(
-      getUserStub(user.id).createRefreshToken({
-        tokenHash: refreshHash,
-        clientId: params.clientId,
-        appId: app.id,
-        orgId,
-        resource: normalizedResource,
-        publicClient: params.publicClient,
-        nameConsent: params.shareName,
-        authTime: params.authTime,
-        familyId: params.refreshFamilyId ?? refreshHash,
-        scope: params.scope,
-        expiresAt: refreshExpiresAt,
-        createdAt: now,
-      }),
       registry.registerRefreshTokenIndex({
-        tokenHash: refreshHash,
+        tokenHash: refresh.hash,
         userId: user.id,
         clientId: params.clientId,
         appId: app.id,
-        expiresAt: refreshExpiresAt,
+        expiresAt: refresh.expiresAt,
       }),
     );
   }
@@ -861,7 +881,7 @@ async function mintTokens(params: {
     expires_in: ACCESS_TOKEN_TTL_SEC,
     scope: params.scope,
     ...(idToken ? { id_token: idToken } : {}),
-    ...(rawRefreshToken ? { refresh_token: rawRefreshToken } : {}),
+    ...(refresh ? { refresh_token: refresh.raw } : {}),
   };
 }
 
@@ -1013,7 +1033,7 @@ export async function exchangeAuthorizationCode(params: {
   // Resolve the policy the same way authorization did, before using up the code.
   const policy = await requireAppPolicy(
     app,
-    grantManifestRequirement(codeRow.clientId, app, resource),
+    grantManifestRequirement(codeRow.clientId, app.origin, resource),
   );
 
   if (!(await registry.consumeAuthCode(codeHash))) {
@@ -1053,12 +1073,7 @@ export async function exchangeRefreshToken(params: {
   resource?: string | null;
   clientAuth: ExtractedClientAuth;
 }): Promise<TokenResponsePayload> {
-  if (params.organizationId && !ORG_ID_PATTERN.test(params.organizationId.trim())) {
-    throw new OAuthError(
-      "invalid_request",
-      "Invalid organization_id format (expected a Bouncer org_... ID)",
-    );
-  }
+  const requestedOrg = parseOrganizationIdParam(params.organizationId);
   const registry = getRegistryStub();
   const now = Date.now();
   const tokenHash = await sha256Base64Url(params.refreshToken);
@@ -1105,7 +1120,7 @@ export async function exchangeRefreshToken(params: {
     await requireNativeClientsEnabled(recordOrigin.origin);
   }
   // Org-bound clients stay in their org, whatever the refresh asks for.
-  const requestedOrgId = resolveRequestedOrg(params.organizationId, registered?.orgId);
+  const requestedOrgId = resolveRequestedOrg(requestedOrg, registered?.orgId);
 
   const [user, app] = await Promise.all([userStub.getProfile(), requireGrantApp(record.appId)]);
   if (!user) {
@@ -1118,7 +1133,7 @@ export async function exchangeRefreshToken(params: {
   });
   const policy = await requireAppPolicy(
     app,
-    grantManifestRequirement(record.clientId, app, resource),
+    grantManifestRequirement(record.clientId, app.origin, resource),
   );
   // A failed org switch must not consume the token: otherwise the client's next refresh, past
   // the rotation overlap, would look like reuse and revoke the whole session.
@@ -1228,10 +1243,8 @@ export async function exchangeClientCredentials(params: {
     throw new OAuthError("invalid_client", "Static client is not associated with an app", 401);
   }
 
-  const app = await getAppStub(client.appId).getConfig();
-  if (!app) {
-    throw new OAuthError("invalid_client", "Associated app no longer exists", 401);
-  }
+  // The origin's canonical app only: permissions and app_role come from it.
+  const app = await requireClientApp(client.appId);
   const [signingKey, policy] = await Promise.all([getSigningKey(), requireAppPolicy(app)]);
 
   let audience: string;
@@ -1375,11 +1388,26 @@ export function normalizeUserCode(input: string): string {
   return `${cleaned.slice(0, 4)}-${cleaned.slice(4)}`;
 }
 
+const DEVICE_CODE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
+
+/** A registered client still allowed to use the device grant. */
+async function requireDeviceClient(clientId: string): Promise<OAuthClientRecord> {
+  const registered = await getRegistryStub().getOAuthClient(clientId);
+  if (!registered || registered.revokedAt !== null || !registered.grantTypes.includes(DEVICE_CODE_GRANT)) {
+    throw new OAuthError(
+      "invalid_client",
+      "client_id must be an origin with native clients enabled or a registered client authorized for device_code.",
+    );
+  }
+  return registered;
+}
+
 export async function startDeviceAuthorization(params: {
   request: Request;
   clientId: string;
   scope?: string | null;
   resource?: string | null;
+  organizationId?: string | null;
 }): Promise<{
   device_code: string;
   user_code: string;
@@ -1389,9 +1417,11 @@ export async function startDeviceAuthorization(params: {
   interval: number;
 }> {
   const { resource, resourceOrigin } = parseResourceParam(params.resource);
+  const requestedOrgId = parseOrganizationIdParam(params.organizationId);
 
   let app: AppRecord;
   let clientId: string;
+  let orgId: string | null;
   const originInfo = parseOriginClientId(params.clientId);
   if (originInfo) {
     // Device login is a public native client of the origin app; the app must opt in.
@@ -1403,37 +1433,26 @@ export async function startDeviceAuthorization(params: {
       );
     }
     clientId = originInfo.origin;
+    orgId = requestedOrgId;
     app =
       resourceOrigin && resourceOrigin !== originInfo.origin
         ? (await loadOriginApp(resourceOrigin, "invalid_target")).app
         : own.app;
   } else {
-    const registered = await getRegistryStub().getOAuthClient(params.clientId.trim());
-    if (
-      !registered ||
-      registered.revokedAt !== null ||
-      !registered.grantTypes.includes("urn:ietf:params:oauth:grant-type:device_code")
-    ) {
-      throw new OAuthError(
-        "invalid_client",
-        "client_id must be an origin with native clients enabled or a registered client authorized for device_code.",
-      );
-    }
+    const registered = await requireDeviceClient(params.clientId.trim());
     if (resource && !resourceMatchesAllowed(resource, registered.allowedResources)) {
       throw new OAuthError("invalid_target", "Requested resource is not permitted for this client");
     }
     clientId = registered.clientId;
+    // An org-bound client signs users in to its organization only.
+    orgId = resolveRequestedOrg(requestedOrgId, registered.orgId);
     if (resourceOrigin) {
       app = (await loadOriginApp(resourceOrigin, "invalid_target")).app;
     } else if (registered.appId) {
-      const bound = await getAppStub(registered.appId).getConfig();
-      if (!bound) {
-        throw new OAuthError("invalid_client", "Client app not found");
-      }
-      await requireAppPolicy(bound);
-      app = bound;
+      app = await requireClientApp(registered.appId);
+      await requireAppPolicy(app);
     } else {
-      throw new OAuthError("invalid_client", "Client app not found");
+      throw new OAuthError("invalid_client", "This client is not associated with an app");
     }
   }
 
@@ -1449,7 +1468,7 @@ export async function startDeviceAuthorization(params: {
     userCode,
     clientId,
     appId: app.id,
-    orgId: null,
+    orgId,
     resource,
     scope,
     status: "pending",
@@ -1503,6 +1522,13 @@ export async function exchangeDeviceCode(params: {
     throw new OAuthError("invalid_grant", "Device code has already been used");
   }
 
+  // The client's registration as it stands now: it may have been revoked, lost the device
+  // grant, or been bound to an organization since the code was issued.
+  const deviceOrigin = parseOriginClientId(row.clientId);
+  const orgId = deviceOrigin
+    ? row.orgId
+    : resolveRequestedOrg(row.orgId, (await requireDeviceClient(row.clientId)).orgId);
+
   const consumed = await registry.updateDeviceCodeStatus({
     deviceCodeHash: hash,
     fromStatus: "approved",
@@ -1512,7 +1538,6 @@ export async function exchangeDeviceCode(params: {
     throw new OAuthError("invalid_grant", "Device code has already been used");
   }
 
-  const deviceOrigin = parseOriginClientId(row.clientId);
   if (deviceOrigin) {
     await requireNativeClientsEnabled(deviceOrigin.origin);
   }
@@ -1524,12 +1549,13 @@ export async function exchangeDeviceCode(params: {
     throw new OAuthError("invalid_grant", "Account no longer exists");
   }
 
+  // mintTokens checks the user's active membership in `orgId`.
   return mintTokens({
     request: params.request,
     clientId: row.clientId,
     app,
     policy: await requireAppPolicy(app),
-    orgId: row.orgId,
+    orgId,
     resource: row.resource ?? null,
     grantType: "device_code",
     publicClient: deviceOrigin !== null,
@@ -1573,7 +1599,11 @@ export async function resolveUserInfoFromAccessToken(
   if (!user || !app) return null;
   let policy: AppPolicy;
   try {
-    policy = await getAppPolicy(app);
+    // Resolved as redemption resolved it, from the grant's client and resource.
+    policy = await getAppPolicy(
+      app,
+      grantManifestRequirement(row.clientId, app.origin, row.resource ?? null),
+    );
   } catch (err) {
     if (err instanceof AppManifestError) return null;
     throw err;

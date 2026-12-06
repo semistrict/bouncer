@@ -1,3 +1,5 @@
+import type { ManifestRequirement } from "./apps";
+import { isCimdClientId } from "./oauth-clients-core";
 import { OAuthError } from "./oauth-error";
 
 /**
@@ -14,6 +16,21 @@ import { OAuthError } from "./oauth-error";
 export function mayIssueIdToken(clientOrigin: string | null, resource: string | null): boolean {
   if (!resource) return true;
   return clientOrigin !== null && new URL(resource).origin === clientOrigin;
+}
+
+/**
+ * How the policy of a grant's app must be loaded, at authorization, redemption, refresh and
+ * UserInfo alike: optional only for a CIMD client signing users in to its own origin (which may
+ * publish no bouncer.json); required for everything else, RFC 8707 resources included.
+ */
+export function grantManifestRequirement(
+  clientId: string,
+  appOrigin: string,
+  resource: string | null,
+): ManifestRequirement {
+  return !resource && isCimdClientId(clientId) && new URL(clientId).origin === appOrigin
+    ? "optional"
+    : "required";
 }
 
 /**

@@ -8,7 +8,6 @@ import * as schema from "./schema/membership";
 import {
   type AccessDecision,
   type MembershipRecord,
-  type MembershipRole,
   type MembershipStatus,
   type MetadataMap,
   type OrgMembershipRecord,
@@ -27,7 +26,6 @@ function toRecord(row: typeof schema.membership.$inferSelect): MembershipRecord 
     email: row.email,
     userId: row.userId,
     status: (row.status as MembershipStatus) || "waitlisted",
-    role: row.role === "admin" ? "admin" : "member",
     note: row.note,
     username: row.username ?? null,
     createdAt: row.createdAt,
@@ -120,7 +118,8 @@ export class MembershipDO extends DurableObject<Env> {
     email: string;
     userId: string;
     accessMode: "open" | "waitlist";
-    isPolicyAdmin: boolean;
+    /** App admins (`isAppAdmin` in lib/apps.ts) are always let in. */
+    isAppAdmin: boolean;
     isDomainAllowed?: boolean;
   }): Promise<AccessDecision> {
     const email = input.email.trim().toLowerCase();
@@ -130,9 +129,8 @@ export class MembershipDO extends DurableObject<Env> {
     let record: MembershipRecord;
     let allowed: boolean;
 
-    if (input.isPolicyAdmin) {
+    if (input.isAppAdmin) {
       if (existing) {
-        const preservedRole: MembershipRole = existing.role === "admin" ? "admin" : "member";
         this.db
           .update(schema.membership)
           .set({
@@ -146,7 +144,6 @@ export class MembershipDO extends DurableObject<Env> {
           ...toRecord(existing),
           userId: input.userId,
           status: "approved",
-          role: preservedRole,
           updatedAt: now,
         };
       } else {
@@ -160,9 +157,6 @@ export class MembershipDO extends DurableObject<Env> {
             email,
             userId: input.userId,
             status: "approved",
-            role: "member",
-            rolesJson: '["member"]',
-            customAttributesJson: "{}",
             note: null,
             createdAt: now,
             updatedAt: now,
@@ -175,7 +169,6 @@ export class MembershipDO extends DurableObject<Env> {
           email,
           userId: input.userId,
           status: "approved",
-          role: "member",
           note: null,
           createdAt: now,
           updatedAt: now,
@@ -184,11 +177,9 @@ export class MembershipDO extends DurableObject<Env> {
       allowed = true;
     } else if (existing) {
       let nextStatus = existing.status as MembershipStatus;
-      let nextRole: MembershipRole = existing.role === "admin" ? "admin" : "member";
 
       if (nextStatus === "denied") {
         allowed = false;
-        nextRole = "member";
       } else if (nextStatus === "approved") {
         allowed = true;
       } else if (input.accessMode === "open" || input.isDomainAllowed) {
@@ -213,7 +204,6 @@ export class MembershipDO extends DurableObject<Env> {
         ...toRecord(existing),
         userId: input.userId,
         status: nextStatus,
-        role: nextRole,
         updatedAt: now,
       };
     } else {
@@ -231,9 +221,6 @@ export class MembershipDO extends DurableObject<Env> {
           email,
           userId: input.userId,
           status,
-          role: "member",
-          rolesJson: '["member"]',
-          customAttributesJson: "{}",
           note: null,
           createdAt: now,
           updatedAt: now,
@@ -247,7 +234,6 @@ export class MembershipDO extends DurableObject<Env> {
         email,
         userId: input.userId,
         status,
-        role: "member",
         note: null,
         createdAt: now,
         updatedAt: now,
@@ -258,16 +244,15 @@ export class MembershipDO extends DurableObject<Env> {
     return {
       allowed,
       status: record.status,
-      role: record.role,
       membership: record,
     };
   }
 
+  /** Approves `email` for the app (creating the membership for a not-yet-registered invitee). */
   async inviteOrApprove(input: {
     appId: string;
     email: string;
     userId: string | null;
-    role: MembershipRole;
     note?: string | null;
   }): Promise<MembershipRecord> {
     const email = input.email.trim().toLowerCase();
@@ -282,8 +267,6 @@ export class MembershipDO extends DurableObject<Env> {
         .update(schema.membership)
         .set({
           status: "approved",
-          role: input.role,
-          rolesJson: JSON.stringify([input.role]),
           note: nextNote,
           userId: nextUserId,
           updatedAt: now,
@@ -293,7 +276,6 @@ export class MembershipDO extends DurableObject<Env> {
       record = {
         ...toRecord(existing),
         status: "approved",
-        role: input.role,
         note: nextNote,
         userId: nextUserId,
         updatedAt: now,
@@ -309,9 +291,6 @@ export class MembershipDO extends DurableObject<Env> {
           email,
           userId: input.userId,
           status: "approved",
-          role: input.role,
-          rolesJson: JSON.stringify([input.role]),
-          customAttributesJson: "{}",
           note: input.note ?? null,
           createdAt: now,
           updatedAt: now,
@@ -324,7 +303,6 @@ export class MembershipDO extends DurableObject<Env> {
         email,
         userId: input.userId,
         status: "approved",
-        role: input.role,
         note: input.note ?? null,
         createdAt: now,
         updatedAt: now,
@@ -336,9 +314,8 @@ export class MembershipDO extends DurableObject<Env> {
   }
 
   /**
-   * Lets a user into the app because they accepted an organization invitation. Org roles live on
-   * the org membership only: this never grants (or removes) the app-level admin role, and an app
-   * admin's denial stands. Returns null when the user is denied.
+   * Lets a user into the app because they accepted an organization invitation (org roles live on
+   * the org membership only). An app admin's denial stands: returns null when the user is denied.
    */
   async approveForOrgInvitation(input: {
     appId: string;
@@ -358,10 +335,7 @@ export class MembershipDO extends DurableObject<Env> {
       }
       return { ...toRecord(existing), userId: input.userId };
     }
-    return this.inviteOrApprove({
-      ...input,
-      role: existing?.role === "admin" ? "admin" : "member",
-    });
+    return this.inviteOrApprove(input);
   }
 
   async setStatus(status: MembershipStatus): Promise<{
@@ -809,9 +783,6 @@ export class MembershipDO extends DurableObject<Env> {
           email,
           userId: input.userId,
           status: "approved",
-          role: "member",
-          rolesJson: '["member"]',
-          customAttributesJson: "{}",
           note: null,
           username: normalized,
           createdAt: now,
@@ -825,7 +796,6 @@ export class MembershipDO extends DurableObject<Env> {
         email,
         userId: input.userId,
         status: "approved",
-        role: "member",
         note: null,
         username: normalized,
         createdAt: now,

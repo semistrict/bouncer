@@ -1337,6 +1337,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     // Two plain apps: each later rolls out one stricter policy.
     const plainApp = await local.app({ offlineAccess: true });
     const plainAgeApp = await local.app({ offlineAccess: true });
+    const consentApp = await local.app({ offlineAccess: true });
 
     const minorCtx = await browser.newContext();
     const adultCtx = await browser.newContext();
@@ -1434,6 +1435,28 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       await expect(
         plainAgeApp.client.refresh({ refreshToken: noDobAuth.refreshToken! }),
       ).rejects.toMatchObject({ code: "interaction_required" });
+
+      // 4d) A consent page that did not ask for names cannot approve sharing them: the app rolls
+      //     out requestName: true while the page is open, and approving it asks for a reload
+      //     instead of filling in the name the adult saved for ageApp.
+      const consentReq = await consentApp.client.createAuthorizationUrl();
+      await adultPage.goto(consentReq.url);
+      await expect(adultPage.getByTestId("authorize-card")).toBeVisible();
+      await expect(adultPage.getByTestId("authorize-name-fields")).toHaveCount(0);
+      await consentApp.rotate({ requestName: true, offlineAccess: true });
+      await adultPage.getByTestId("authorize-continue-button").click();
+      await expect(adultPage.getByTestId("authorize-error")).toHaveText(
+        "This app now asks for your first and last name. Reload the page to review the request and confirm again.",
+      );
+      expect(consentApp.callbacks()).toEqual([]);
+      // Reloaded, the page asks; approving it shares the names it showed
+      const consented = await signInToApp(adultPage, consentApp, {
+        beforeContinue: async (p) => {
+          await expect(p.getByTestId("authorize-first-name")).toHaveValue("Ada");
+          await expect(p.getByTestId("authorize-last-name")).toHaveValue("Lovelace");
+        },
+      });
+      expect(consented.user.name).toBe("Ada Lovelace");
 
       // 5) Raising minAge to 30 immediately rejects the 25-year-old's refresh token with access_denied
       await ageApp.rotate({ ...agePolicy, minAge: 30 });
@@ -1703,6 +1726,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
   });
 
   test("17. OAuth 2.1 for MCP: DCR, CIMD SSRF guard, RFC 8707 resources that publish bouncer.json, JWT access tokens, Org Picker, Static Clients API/UI & client_credentials", async ({
+    browser,
     page,
     request,
     local,
@@ -2037,6 +2061,44 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     });
     expect(newSecretAfterRotate.status).toBe(200);
 
+    // 5e. An org-bound client's device login (RFC 8628) stays in its organization
+    const deviceClient = await flamingo.client.createClient({
+      client_name: "Flamingo TV",
+      client_type: "public",
+      org_id: org1.id,
+      grant_types: [DEVICE_GRANT],
+    });
+    const otherOrgStart = await request.post(`${BASE}/oauth/device_authorization`, {
+      form: { client_id: deviceClient.client_id, organization_id: org2.id },
+    });
+    expect(otherOrgStart.status()).toBe(400);
+    expect(await otherOrgStart.json()).toEqual({
+      error: "invalid_request",
+      error_description: `This client is bound to organization ${org1.id} and cannot act in another one`,
+    });
+    const startPinnedDevice = async (): Promise<DeviceAuthorizationResponse> => {
+      const res = await request.post(`${BASE}/oauth/device_authorization`, {
+        form: { client_id: deviceClient.client_id },
+      });
+      expect(res.status()).toBe(200);
+      return (await res.json()) as DeviceAuthorizationResponse;
+    };
+    const pinnedDevice = await startPinnedDevice();
+    await page.goto(pinnedDevice.verification_uri_complete);
+    await page.getByTestId("device-approve-button").click();
+    await expect(page.getByTestId("device-approved")).toBeVisible();
+    const pinnedTokens = await postToken(request, {
+      grant_type: DEVICE_GRANT,
+      device_code: pinnedDevice.device_code,
+      client_id: deviceClient.client_id,
+    });
+    expect(pinnedTokens.status).toBe(200);
+    const pinnedClaims = await verifyIdToken((pinnedTokens.body as unknown as TokenResponse).id_token, {
+      issuer: BASE,
+      audience: deviceClient.client_id,
+    });
+    expect([pinnedClaims.org_id, pinnedClaims.org_name]).toEqual([org1.id, "Flamingo Alpha"]);
+
     // 6. Console UI `/apps/$appId` OAuth Clients tab can list, create, and delete clients
     await openConsoleApp(page, flamingo.origin);
     await page.getByTestId("app-tab-clients").click();
@@ -2056,6 +2118,27 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     // Delete via UI
     await page.getByTestId(`delete-oauth-client-${uiClientId}`).click();
     await expect(page.getByTestId(`oauth-client-row-${uiClientId}`)).not.toBeVisible();
+
+    // 7. Someone outside the org-bound client's organization cannot approve its device login
+    const outsiderCtx = await browser.newContext();
+    try {
+      const outsiderPage = await outsiderCtx.newPage();
+      await signInWithMagicLink(outsiderPage, request, `mcp-outsider-${uniq}@example.com`);
+      const outsiderDevice = await startPinnedDevice();
+      await outsiderPage.goto(outsiderDevice.verification_uri_complete);
+      await outsiderPage.getByTestId("device-approve-button").click();
+      await expect(outsiderPage.getByTestId("device-error")).toHaveText(
+        "You are not an active member of the organization this device signs in to.",
+      );
+      const stillPending = await postToken(request, {
+        grant_type: DEVICE_GRANT,
+        device_code: outsiderDevice.device_code,
+        client_id: deviceClient.client_id,
+      });
+      expect([stillPending.status, stillPending.body.error]).toEqual([400, "authorization_pending"]);
+    } finally {
+      await outsiderCtx.close();
+    }
   });
 
   test("18. App token and management API: client_credentials with a client assertion, app-wide vs Bouncer-Act-Sub permissions, invalid_act_sub, user tokens rejected, and unpublishing the key revokes the token", async ({
