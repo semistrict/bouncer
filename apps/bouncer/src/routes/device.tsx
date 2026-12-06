@@ -341,9 +341,20 @@ function DevicePage() {
                     onSelect={setSelectedOrgId}
                   />
                   {ctx.requestedOrgBlocked ? (
-                    <Alert variant="destructive" data-testid="device-org-blocked">
-                      You are not an active member of the organization this device signs in to.
-                    </Alert>
+                    <div className="space-y-3">
+                      <Alert variant="destructive" data-testid="device-org-blocked">
+                        You are not an active member of the organization this device signs in to.
+                      </Alert>
+                      <Button
+                        variant="outline"
+                        className="w-full"
+                        onClick={() => decisionMutation.mutate(false)}
+                        disabled={decisionMutation.isPending}
+                        data-testid="device-deny-button"
+                      >
+                        Deny
+                      </Button>
+                    </div>
                   ) : ctx.minAge && ctx.userHasDateOfBirth && ctx.ageRequirementMet === false ? (
                     <Alert variant="destructive">
                       {ctx.appName} requires users to be at least {ctx.minAge} years

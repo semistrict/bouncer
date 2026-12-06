@@ -317,6 +317,14 @@ A resource server without the origin key needs `accessTokenFormat: "jwt"` and ve
 - `signClientAssertion({ clientId, issuer, originKey })` signs one RFC 7523 client assertion (send it with `client_assertion_type = CLIENT_ASSERTION_TYPE`).
 - `derivePrivateClientId(origin, publicKey)` and `isPrivateClientId(id)` compute and recognize a private app's `client_id`.
 
+## Changes in 0.9.0
+
+- `autoDomainOrgs` (default `true` with `orgs: true`): an organization per work email domain. The
+  policy now carries `auto_domain_orgs: true` whenever `orgs` is on, so republishing with 0.9.0
+  turns it on; set `autoDomainOrgs: false` to keep the previous behaviour.
+- `auto_domain_org` on organizations from the management API.
+- `startDeviceLogin({ organizationId })` signs a device in to that organization.
+
 ## Changes in 0.8.0
 
 - Device certificates (above): `startDeviceLogin({ deviceName, deviceKeys, signDeviceProof })`,

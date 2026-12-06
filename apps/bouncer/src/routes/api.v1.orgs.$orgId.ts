@@ -125,8 +125,14 @@ export const Route = createFileRoute("/api/v1/orgs/$orgId")({
       DELETE: async ({ request, params }) => {
         try {
           const ctx = await authenticateApiRequest(request);
-          await requireOrgAccess(ctx, params.orgId, "org:manage");
-          await getOrgStub(params.orgId).destroy();
+          const orgStub = getOrgStub(params.orgId);
+          // A deletion whose cleanup was interrupted (the org is already gone): the app, or an app
+          // admin, deletes it again to finish the cleanup.
+          const deleted = ctx.isAppAdmin ? await orgStub.deletedOrg() : null;
+          if (deleted?.appId !== ctx.app.id) {
+            await requireOrgAccess(ctx, params.orgId, "org:manage");
+          }
+          await orgStub.destroy();
           return jsonResponse({ deleted: true, id: params.orgId }, { headers: CORS_HEADERS });
         } catch (err) {
           return handleApiError(err, CORS_HEADERS);

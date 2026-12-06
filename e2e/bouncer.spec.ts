@@ -2139,6 +2139,15 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
         client_id: deviceClient.client_id,
       });
       expect([stillPending.status, stillPending.body.error]).toEqual([400, "authorization_pending"]);
+      // They can still turn it down, which ends the device's wait.
+      await outsiderPage.getByTestId("device-deny-button").click();
+      await expect(outsiderPage.getByTestId("device-denied")).toBeVisible();
+      const denied = await postToken(request, {
+        grant_type: DEVICE_GRANT,
+        device_code: outsiderDevice.device_code,
+        client_id: deviceClient.client_id,
+      });
+      expect([denied.status, denied.body.error]).toEqual([400, "access_denied"]);
     } finally {
       await outsiderCtx.close();
     }

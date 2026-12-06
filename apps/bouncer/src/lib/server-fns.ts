@@ -68,7 +68,7 @@ import {
   createStaticOAuthClient,
   updateStaticOAuthClient,
 } from "./oauth-clients";
-import { type PickerOrg, previewUserOrgs, provisionAndSelectOrg } from "./orgs";
+import { type PickerOrg, planOrgSelection, previewUserOrgs } from "./orgs";
 import {
   checkUsernameAvailability,
   claimAndPersistAppUsername,
@@ -750,6 +750,20 @@ export const approveAuthorizeFn = createServerFn({ method: "POST" })
       };
     }
 
+    // The org is checked first and granted last: a refused choice grants nothing (no username).
+    const effectiveRequestedOrgId = resolveRequestedOrg(params.organizationId, client.pinnedOrgId);
+    const orgPlan =
+      !access.passthroughWaitlisted &&
+      (policy.orgs || Boolean(client.resource) || Boolean(effectiveRequestedOrgId))
+        ? await planOrgSelection({
+            app: client.app,
+            policy,
+            user: current.user,
+            requestedOrgId: effectiveRequestedOrgId,
+            choice: data.org_choice ?? null,
+          })
+        : null;
+
     if (policy.requestUsername) {
       await ensureConsentedUsername({
         appId: client.app.id,
@@ -758,21 +772,7 @@ export const approveAuthorizeFn = createServerFn({ method: "POST" })
         submittedUsername: data.username,
       });
     }
-
-    let selectedOrgId: string | null = null;
-    const effectiveRequestedOrgId = resolveRequestedOrg(params.organizationId, client.pinnedOrgId);
-    if (
-      !access.passthroughWaitlisted &&
-      (policy.orgs || Boolean(client.resource) || Boolean(effectiveRequestedOrgId))
-    ) {
-      selectedOrgId = await provisionAndSelectOrg({
-        app: client.app,
-        policy,
-        user: current.user,
-        requestedOrgId: effectiveRequestedOrgId,
-        choice: data.org_choice ?? null,
-      });
-    }
+    const selectedOrgId = orgPlan ? await orgPlan.commit() : null;
 
     const code = await issueAuthorizationCode({
       client,
@@ -919,14 +919,15 @@ export const getDeviceCodeContextFn = createServerFn({ method: "POST" })
         error: "This device code has expired. Start login again in your CLI.",
       };
     }
-    if (row.status !== "pending") {
-      return { valid: false as const, error: "This device code has already been used." };
-    }
-
     const [app, current] = await Promise.all([
       getAppStub(row.appId).getConfig(),
       getSessionFromRequest(getRequest()),
     ]);
+    // Pending, or reserved by this user's own approval that did not finish (they may approve again).
+    const resumable = row.status === "approving" && row.userId === current?.user.id;
+    if (row.status !== "pending" && !resumable) {
+      return { valid: false as const, error: "This device code has already been used." };
+    }
     if (!app) {
       return { valid: false as const, error: "App not found." };
     }
@@ -1018,14 +1019,18 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
     const normalized = normalizeUserCode(data.userCode);
 
     const row = await registry.getDeviceCodeByUserCode(normalized);
-    if (!row || row.expiresAt <= Date.now() || row.status !== "pending") {
+    // A code this user's own earlier approval reserved and did not finish (the request died) is
+    // theirs to decide again.
+    const resumed = row?.status === "approving" && row.userId === user.id;
+    if (!row || row.expiresAt <= Date.now() || (row.status !== "pending" && !resumed)) {
       throw new Error("Device code is invalid, expired, or already used.");
     }
+    const current: "pending" | "approving" = resumed ? "approving" : "pending";
     /** Moves the code on; another tab may have decided it first. */
     const decide = async (
       toStatus: "approving" | "approved" | "denied" | "waitlisted",
       extra: { authTime?: number; shareName?: boolean; orgId?: string | null } = {},
-      fromStatus: "pending" | "approving" = "pending",
+      fromStatus: "pending" | "approving" = current,
     ) => {
       const moved = await registry.updateDeviceCodeStatus({
         deviceCodeHash: row.deviceCodeHash,
@@ -1067,10 +1072,24 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
       return { status: nextStatus, appName };
     }
 
+    // The org is checked first (read only) and granted last: a refused choice grants nothing.
+    // A code bound to an org (an org-bound client, or one the CLI asked for) needs the user's
+    // active membership there; redemption checks it again. A waitlisted passthrough gets an
+    // org-less token, as on /authorize.
+    const orgPlan =
+      !access.passthroughWaitlisted && (policy.orgs || Boolean(row.resource) || Boolean(row.orgId))
+        ? await planOrgSelection({
+            app,
+            policy,
+            user,
+            requestedOrgId: row.orgId,
+            choice: data.org_choice ?? null,
+          })
+        : null;
+
     // Claim the decision before granting anything (a username, orgs): a denial in another tab
-    // then loses, rather than racing grants it would leave behind. Released if granting fails.
-    await decide("approving");
-    let orgId = row.orgId;
+    // then loses, rather than racing grants it would leave behind. Released if anything fails.
+    if (current === "pending") await decide("approving");
     try {
       if (policy.requestUsername) {
         await ensureConsentedUsername({
@@ -1080,24 +1099,14 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
           submittedUsername: data.username,
         });
       }
-
-      // The org the device signs in to, chosen as on /authorize: a code bound to an org (an
-      // org-bound client, or one the CLI asked for) needs the user's active membership there;
-      // redemption checks it again. A waitlisted passthrough gets an org-less token, as on
-      // /authorize.
-      if (
-        !access.passthroughWaitlisted &&
-        (policy.orgs || Boolean(row.resource) || Boolean(row.orgId))
-      ) {
-        orgId = await provisionAndSelectOrg({
-          app,
-          policy,
-          user,
-          requestedOrgId: row.orgId,
-          choice: data.org_choice ?? null,
-        });
-      }
+      const orgId = orgPlan ? await orgPlan.commit() : row.orgId;
+      await decide(
+        "approved",
+        { authTime: Math.floor(session.createdAt / 1000), shareName, orgId },
+        "approving",
+      );
     } catch (err) {
+      // Back to pending unless the approval was committed after all (only an approving code moves).
       await registry.updateDeviceCodeStatus({
         deviceCodeHash: row.deviceCodeHash,
         fromStatus: "approving",
@@ -1105,12 +1114,6 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
       });
       throw err;
     }
-
-    await decide(
-      "approved",
-      { authTime: Math.floor(session.createdAt / 1000), shareName, orgId },
-      "approving",
-    );
 
     return { status: "approved" as const, appName };
   });

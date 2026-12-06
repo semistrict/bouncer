@@ -538,6 +538,9 @@ export class MembershipDO extends DurableObject<Env> {
     if (existing) {
       const current = toOrgRecord(existing);
       if (!current) throw new Error("This membership object holds no organization membership");
+      // A one-time grant meeting an existing membership (say an admin added the founder first)
+      // counts as made: once that membership is removed, a retry must not grant it.
+      if (input.once) this.recordGrant(input.once);
       await this.syncOrgPointers(current);
       return { record: current, created: false };
     }
@@ -553,11 +556,17 @@ export class MembershipDO extends DurableObject<Env> {
       status: input.status,
       roles,
     });
-    if (input.once) {
-      this.db.insert(schema.membershipGrants).values({ key: input.once, grantedAt: Date.now() }).run();
-    }
+    if (input.once) this.recordGrant(input.once);
     await this.syncOrgPointers(record);
     return { record, created: true };
+  }
+
+  private recordGrant(key: string): void {
+    this.db
+      .insert(schema.membershipGrants)
+      .values({ key, grantedAt: Date.now() })
+      .onConflictDoNothing()
+      .run();
   }
 
   private grantMade(key: string): boolean {

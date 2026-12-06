@@ -8,7 +8,7 @@ import {
   OrgSelectionError,
   listUserOrgsInApp,
   previewUserOrgs,
-  provisionAndSelectOrg,
+  planOrgSelection,
   provisionUserOrgs,
   serializeOrg,
 } from "./orgs";
@@ -53,6 +53,11 @@ async function membership(orgId: string, email: string) {
 
 async function activeOrgIds(user: { id: string }) {
   return (await listUserOrgsInApp(APP, POLICY, user.id, true)).map((s) => s.org.id);
+}
+
+/** Checks and commits an approval's org choice (see `planOrgSelection`). */
+async function selectOrg(params: Omit<Parameters<typeof planOrgSelection>[0], "app" | "policy">) {
+  return (await planOrgSelection({ app: APP, policy: POLICY, ...params })).commit();
 }
 
 /** An org the app created through the management API. */
@@ -256,6 +261,69 @@ describe("auto domain orgs: interrupted and racing work", () => {
     expect((await provisionUserOrgs(APP, POLICY, bob)).domainOrgId).not.toBeNull();
   });
 
+  it("counts a founder grant that met an existing membership as made", async () => {
+    // An admin gave Alice a membership in the org before her completion reached the founder step.
+    t.APP_DO.sql(
+      APP_ID,
+      "INSERT INTO domain_orgs (domain, org_id, creator_user_id, creator_email, created_at, completed_at) VALUES (?, ?, ?, ?, ?, NULL)",
+      "langchain.dev",
+      "org_premember01",
+      alice.id,
+      alice.email,
+      Date.now(),
+    );
+    const alices = t.MEMBERSHIP_DO.getByName(orgMembershipDoKey(APP_ID, "org_premember01", alice.email));
+    await alices.ensureOrgMembership({
+      appId: APP_ID,
+      orgId: "org_premember01",
+      email: alice.email,
+      userId: alice.id,
+      status: "active",
+      roles: ["viewer"],
+    });
+    await provisionUserOrgs(APP, POLICY, bob);
+    expect(await alices.getOrgMembership()).toMatchObject({ roles: ["viewer"] });
+
+    await alices.removeOrgMembership();
+    t.APP_DO.sql(APP_ID, "UPDATE domain_orgs SET completed_at = NULL");
+    await provisionUserOrgs(APP, POLICY, carol);
+    expect(await alices.getOrgMembership()).toBeNull();
+  });
+
+  it("releases a claim whose org was deleted but whose cleanup never released it", async () => {
+    const first = await provisionUserOrgs(APP, POLICY, alice);
+    // The deletion dropped the org and stopped before it reached the app's indexes.
+    t.ORG_DO.sql(first.domainOrgId!, "DELETE FROM org_config");
+    t.ORG_DO.sql(
+      first.domainOrgId!,
+      "INSERT INTO org_meta (key, value) VALUES ('deleted_at', ?)",
+      JSON.stringify({ org: { id: first.domainOrgId, appId: APP_ID }, at: Date.now() }),
+    );
+    const second = await provisionUserOrgs(APP, POLICY, bob);
+    expect(second.domainOrgId).not.toBe(first.domainOrgId);
+    expect(await membership(second.domainOrgId!, bob.email)).toMatchObject({ roles: ["admin"] });
+    expect(t.APP_DO.sql(APP_ID, "SELECT org_id FROM org_refs")).toEqual([{ org_id: second.domainOrgId }]);
+  });
+
+  it("reports a deletion that lands while init registers the org, and leaves no index behind", async () => {
+    const org = t.ORG_DO.getByName("org_racedelete1");
+    const init = org.init({
+      id: "org_racedelete1",
+      appId: APP_ID,
+      name: "Team",
+      slug: "team",
+      domains: [],
+      autoJoinDomains: true,
+      autoDomain: "langchain.dev",
+      metadata: {},
+      createdAt: Date.now(),
+    });
+    await org.destroy();
+    expect(await init).toBeNull();
+    expect(t.APP_DO.sql(APP_ID, "SELECT org_id FROM org_refs")).toEqual([]);
+    expect(await t.REGISTRY.getByName("global").lookupOrgApp("org_racedelete1")).toBeNull();
+  });
+
   it("makes a deleted org unusable at once, before its cleanup finishes", async () => {
     const { domainOrgId } = await provisionUserOrgs(APP, POLICY, alice);
     const org = t.ORG_DO.getByName(domainOrgId!);
@@ -308,10 +376,40 @@ describe("auto domain orgs: preview and selection", () => {
     expect(await membership(domainOrgId!, bob.email)).toBeNull();
   });
 
+  it("previews an interrupted claim as the org approving finishes", async () => {
+    t.APP_DO.sql(
+      APP_ID,
+      "INSERT INTO domain_orgs (domain, org_id, creator_user_id, creator_email, created_at, completed_at) VALUES (?, ?, ?, ?, ?, NULL)",
+      "langchain.dev",
+      "org_interrupted",
+      alice.id,
+      alice.email,
+      Date.now(),
+    );
+    expect(await previewUserOrgs(APP, POLICY, alice)).toEqual([
+      { id: AUTO_DOMAIN_ORG_CHOICE, name: "Team", roles: ["admin"], ownDomain: "langchain.dev", kind: "creates" },
+    ]);
+    expect(await previewUserOrgs(APP, POLICY, bob)).toEqual([
+      { id: AUTO_DOMAIN_ORG_CHOICE, name: "Team", roles: ["viewer"], ownDomain: "langchain.dev", kind: "joins" },
+    ]);
+    expect(await selectOrg({ user: bob, requestedOrgId: null, choice: AUTO_DOMAIN_ORG_CHOICE })).toBe(
+      "org_interrupted",
+    );
+  });
+
+  it("previews an inactive membership as nothing to join, even when the user's pointer to it is lost", async () => {
+    const { domainOrgId } = await provisionUserOrgs(APP, POLICY, alice);
+    await provisionUserOrgs(APP, POLICY, bob);
+    await t.MEMBERSHIP_DO.getByName(orgMembershipDoKey(APP_ID, domainOrgId!, bob.email)).updateOrgMembership({
+      status: "inactive",
+    });
+    t.USER_DO.sql(bob.id, "DELETE FROM org_refs");
+    expect(await previewUserOrgs(APP, POLICY, bob)).toEqual([]);
+    expect(await selectOrg({ user: bob, requestedOrgId: null, choice: null })).toBeNull();
+  });
+
   it("selects the only org, creating it on approval", async () => {
-    const orgId = await provisionAndSelectOrg({
-      app: APP,
-      policy: POLICY,
+    const orgId = await selectOrg({
       user: alice,
       requestedOrgId: null,
       choice: null,
@@ -332,9 +430,7 @@ describe("auto domain orgs: preview and selection", () => {
     });
     // Bob previewed "create", but Alice signed in first.
     const { domainOrgId } = await provisionUserOrgs(APP, POLICY, alice);
-    const chosen = await provisionAndSelectOrg({
-      app: APP,
-      policy: POLICY,
+    const chosen = await selectOrg({
       user: bob,
       requestedOrgId: null,
       choice: AUTO_DOMAIN_ORG_CHOICE,
@@ -354,7 +450,8 @@ describe("auto domain orgs: preview and selection", () => {
       roles: ["viewer"],
     });
     await expect(
-      provisionAndSelectOrg({ app: APP, policy: POLICY, user: alice, requestedOrgId: null, choice: null }),
+      selectOrg({
+      user: alice, requestedOrgId: null, choice: null }),
     ).rejects.toThrow(new OrgSelectionError("Please choose an organization to continue."));
     expect(claims()).toHaveLength(0);
   });
@@ -362,10 +459,8 @@ describe("auto domain orgs: preview and selection", () => {
   it("refuses a requested org the user cannot reach, before granting anything", async () => {
     const elsewhere = await appOrg({ domains: [], autoJoinDomains: false });
     await expect(
-      provisionAndSelectOrg({
-        app: APP,
-        policy: POLICY,
-        user: alice,
+      selectOrg({
+      user: alice,
         requestedOrgId: elsewhere.id,
         choice: null,
       }),
@@ -375,10 +470,8 @@ describe("auto domain orgs: preview and selection", () => {
 
   it("refuses a choice that no longer resolves", async () => {
     await expect(
-      provisionAndSelectOrg({
-        app: APP,
-        policy: POLICY,
-        user: gina,
+      selectOrg({
+      user: gina,
         requestedOrgId: null,
         choice: AUTO_DOMAIN_ORG_CHOICE,
       }),

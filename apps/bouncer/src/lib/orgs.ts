@@ -241,17 +241,10 @@ export async function provisionUserOrgs(
 ): Promise<{ domainOrgId: string | null }> {
   const domain = emailDomain(user.email);
   if (!domain) return { domainOrgId: null };
-  const appStub = getAppStub(app.id);
   const autoDomain = eligibleAutoDomain(policy, user.email);
-  const domainOrg = autoDomain
-    ? await appStub.ensureDomainOrg({
-        domain: autoDomain,
-        creator: { userId: user.id, email: user.email },
-        org: { name: AUTO_DOMAIN_ORG_NAME, slug: AUTO_DOMAIN_ORG_SLUG },
-      })
-    : null;
+  const domainOrgId = autoDomain ? await ensureDomainOrg(app, autoDomain, user) : null;
 
-  const matchingOrgs = await appStub.findAutoJoinOrgs(domain, autoDomain !== null);
+  const matchingOrgs = await getAppStub(app.id).findAutoJoinOrgs(domain, autoDomain !== null);
   await Promise.all(
     matchingOrgs.map((orgRef) =>
       getOrgMembershipStub(app.id, orgRef.orgId, user.email).ensureOrgMembership({
@@ -264,7 +257,33 @@ export async function provisionUserOrgs(
       }),
     ),
   );
-  return { domainOrgId: domainOrg?.orgId ?? null };
+  return { domainOrgId };
+}
+
+/**
+ * The app's auto domain organization for `domain` (see `AppDO.ensureDomainOrg`). A claim left on a
+ * deleted org, whose cleanup was interrupted before it released the claim, is released here and the
+ * domain claimed afresh.
+ */
+async function ensureDomainOrg(
+  app: AppRecord,
+  domain: string,
+  user: { id: string; email: string },
+): Promise<string | null> {
+  const appStub = getAppStub(app.id);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const claimed = await appStub.ensureDomainOrg({
+      domain,
+      creator: { userId: user.id, email: user.email },
+      org: { name: AUTO_DOMAIN_ORG_NAME, slug: AUTO_DOMAIN_ORG_SLUG },
+    });
+    if (!claimed) return null;
+    const orgStub = getOrgStub(claimed.orgId);
+    if (await orgStub.getConfig()) return claimed.orgId;
+    await orgStub.destroy();
+    await appStub.removeOrgRef(claimed.orgId);
+  }
+  return null;
 }
 
 /** An entry of the org picker on `/authorize` and `/device`. */
@@ -284,7 +303,8 @@ export interface PickerOrg {
 
 /**
  * The orgs a sign-in would end up with, read only, for the picker: the user's active orgs, the
- * orgs approving would join automatically, and the auto domain organization approving would create.
+ * orgs approving would join automatically, and the auto domain organization approving would create
+ * (or finish creating, after an interrupted first sign-in).
  */
 export async function previewUserOrgs(
   app: AppRecord,
@@ -295,41 +315,67 @@ export async function previewUserOrgs(
   const autoDomain = eligibleAutoDomain(policy, user.email);
   const appStub = getAppStub(app.id);
   const [memberships, matchingOrgs, domainState] = await Promise.all([
-    listUserOrgsInApp(app, policy, user.id, false),
+    listUserOrgsInApp(app, policy, user.id, true),
     domain ? appStub.findAutoJoinOrgs(domain, autoDomain !== null) : Promise.resolve([]),
     autoDomain ? appStub.describeDomain(autoDomain) : Promise.resolve(null),
   ]);
+  const claim = domainState?.claim ?? null;
   const ownDomainOf = (org: OrgRecord) =>
     autoDomain !== null && org.autoDomain === autoDomain ? autoDomain : null;
 
-  const entries: PickerOrg[] = memberships
-    .filter((m) => m.membership.status === "active")
-    .map((m) => ({
-      id: m.org.id,
-      name: m.org.name,
-      roles: [...m.membership.roles],
-      ownDomain: ownDomainOf(m.org),
-      kind: "member",
-    }));
+  const entries: PickerOrg[] = memberships.map((m) => ({
+    id: m.org.id,
+    name: m.org.name,
+    roles: [...m.membership.roles],
+    ownDomain: ownDomainOf(m.org),
+    kind: "member",
+  }));
 
-  const memberOf = new Set(memberships.map((m) => m.org.id));
-  const joinable = await Promise.all(
-    matchingOrgs
-      .filter((ref) => !memberOf.has(ref.orgId))
-      .map((ref) => getOrgStub(ref.orgId).getConfig()),
+  // The orgs approving would join (or finish creating): each candidate's membership is read where
+  // it lives, not from the user's pointers, which an interrupted write may have left out.
+  const listed = new Set(entries.map((e) => e.id));
+  const candidates = new Set(matchingOrgs.map((ref) => ref.orgId));
+  if (claim) candidates.add(claim.orgId);
+  const found = await Promise.all(
+    [...candidates]
+      .filter((orgId) => !listed.has(orgId))
+      .map(async (orgId) => {
+        const [org, membership] = await Promise.all([
+          getOrgStub(orgId).getConfig(),
+          getOrgMembershipStub(app.id, orgId, user.email).getOrgMembership(),
+        ]);
+        return { orgId, org, membership };
+      }),
   );
-  for (const org of joinable) {
-    if (!org || org.appId !== app.id) continue;
-    entries.push({
-      id: org.id,
-      name: org.name,
-      roles: [policy.defaultRole],
-      ownDomain: ownDomainOf(org),
-      kind: "joins",
-    });
+  for (const { orgId, org, membership } of found) {
+    const founder = claim?.orgId === orgId && claim.creatorUserId === user.id;
+    if (membership) {
+      // Inactive and pending memberships are never reactivated.
+      if (membership.status === "active" && org?.appId === app.id) {
+        entries.push({ id: orgId, name: org.name, roles: [...membership.roles], ownDomain: ownDomainOf(org), kind: "member" });
+      }
+    } else if (org) {
+      if (org.appId !== app.id) continue;
+      entries.push({
+        id: orgId,
+        name: org.name,
+        roles: founder ? ["admin"] : [policy.defaultRole],
+        ownDomain: ownDomainOf(org),
+        kind: "joins",
+      });
+    } else if (claim?.orgId === orgId && autoDomain) {
+      // A claim whose org a first sign-in did not get to create: approving finishes it.
+      entries.push({
+        id: AUTO_DOMAIN_ORG_CHOICE,
+        name: AUTO_DOMAIN_ORG_NAME,
+        roles: founder ? ["admin"] : [policy.defaultRole],
+        ownDomain: autoDomain,
+        kind: founder ? "creates" : "joins",
+      });
+    }
   }
 
-  if (autoDomain && domainState && !domainState.domainOrgId && !domainState.listedByAppOrg) {
+  if (autoDomain && domainState && !claim && !domainState.listedByAppOrg) {
     entries.push({
       id: AUTO_DOMAIN_ORG_CHOICE,
       name: AUTO_DOMAIN_ORG_NAME,
@@ -349,12 +395,18 @@ export class OrgSelectionError extends Error {
   }
 }
 
+const NOT_A_MEMBER = "You are not an active member of the requested organization.";
+const CHOOSE_AGAIN = "That organization is no longer available. Choose an organization again.";
+const CHOOSE = "Please choose an organization to continue.";
+
 /**
- * Provisions (see {@link provisionUserOrgs}) and picks the org an approved sign-in is for: the
- * requested or pinned org, which the user must be an active member of; else the user's choice in
- * the picker; else their only active org; else none. Several orgs and no choice is refused.
+ * Checks, read only, the org an approval asks for, and returns the step that grants it: the
+ * requested or pinned org, which the user must be (or become, by auto-join) an active member of;
+ * else the user's choice in the picker; else their only org; else none. Several and no choice is
+ * refused. Check first, then make the approval's other grants (a username), then `commit()`:
+ * a refused org choice then grants nothing at all.
  */
-export async function provisionAndSelectOrg(params: {
+export async function planOrgSelection(params: {
   app: AppRecord;
   policy: AppPolicy;
   user: { id: string; email: string };
@@ -362,44 +414,36 @@ export async function provisionAndSelectOrg(params: {
   requestedOrgId: string | null;
   /** The picker's choice: an org id, or {@link AUTO_DOMAIN_ORG_CHOICE}. */
   choice: string | null;
-}): Promise<string | null> {
-  // Refuse what cannot work before granting anything: a refused approval leaves no org behind.
-  const preview = await previewUserOrgs(params.app, params.policy, params.user);
+}): Promise<{ commit(): Promise<string | null> }> {
+  const { app, policy, user, requestedOrgId, choice } = params;
+  const preview = await previewUserOrgs(app, policy, user);
   const reachable = (id: string) =>
     id === AUTO_DOMAIN_ORG_CHOICE
       ? preview.some((o) => o.ownDomain !== null)
       : preview.some((o) => o.id === id);
-  if (params.requestedOrgId && !reachable(params.requestedOrgId)) {
-    throw new OrgSelectionError("You are not an active member of the requested organization.");
-  }
-  if (!params.requestedOrgId && params.choice && !reachable(params.choice)) {
-    throw new OrgSelectionError("That organization is no longer available. Choose an organization again.");
-  }
-  if (!params.requestedOrgId && !params.choice && preview.length > 1) {
-    throw new OrgSelectionError("Please choose an organization to continue.");
-  }
+  if (requestedOrgId && !reachable(requestedOrgId)) throw new OrgSelectionError(NOT_A_MEMBER);
+  if (!requestedOrgId && choice && !reachable(choice)) throw new OrgSelectionError(CHOOSE_AGAIN);
+  if (!requestedOrgId && !choice && preview.length > 1) throw new OrgSelectionError(CHOOSE);
 
-  const { domainOrgId } = await provisionUserOrgs(params.app, params.policy, params.user);
-  const active = new Set(
-    (await listUserOrgsInApp(params.app, params.policy, params.user.id, true)).map((s) => s.org.id),
-  );
-  if (params.requestedOrgId) {
-    if (!active.has(params.requestedOrgId)) {
-      throw new OrgSelectionError("You are not an active member of the requested organization.");
-    }
-    return params.requestedOrgId;
-  }
-  if (params.choice) {
-    const chosen = params.choice === AUTO_DOMAIN_ORG_CHOICE ? domainOrgId : params.choice;
-    if (!chosen || !active.has(chosen)) {
-      throw new OrgSelectionError("That organization is no longer available. Choose an organization again.");
-    }
-    return chosen;
-  }
-  if (active.size > 1) {
-    throw new OrgSelectionError("Please choose an organization to continue.");
-  }
-  return active.size === 1 ? [...active][0] : null;
+  return {
+    async commit() {
+      const { domainOrgId } = await provisionUserOrgs(app, policy, user);
+      const active = new Set(
+        (await listUserOrgsInApp(app, policy, user.id, true)).map((s) => s.org.id),
+      );
+      if (requestedOrgId) {
+        if (!active.has(requestedOrgId)) throw new OrgSelectionError(NOT_A_MEMBER);
+        return requestedOrgId;
+      }
+      if (choice) {
+        const chosen = choice === AUTO_DOMAIN_ORG_CHOICE ? domainOrgId : choice;
+        if (!chosen || !active.has(chosen)) throw new OrgSelectionError(CHOOSE_AGAIN);
+        return chosen;
+      }
+      if (active.size > 1) throw new OrgSelectionError(CHOOSE);
+      return active.size === 1 ? [...active][0] : null;
+    },
+  };
 }
 
 /**

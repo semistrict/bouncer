@@ -6,7 +6,7 @@ import {
   type TokenResponse,
   verifyAccessToken,
 } from "../packages/client/src";
-import { BASE, SUPERADMIN, signInWithMagicLink } from "./support/bouncer";
+import { BASE, SUPERADMIN, clearOutbox, signInWithMagicLink, waitForEmail } from "./support/bouncer";
 import { expect, test } from "./support/fixtures";
 import { type TestApp, signInToApp } from "./support/test-app";
 
@@ -267,5 +267,89 @@ test.describe("Auto domain orgs", () => {
     await expect(
       app.client.createOrg({ name: "Grab", domains: [`grab-${ts}.test`] }, { actSub: daveAuth.user.sub }),
     ).rejects.toMatchObject({ status: 403 });
+  });
+  test("invite-only apps: no org for a refused sign-in (waitlisted, underage), and an auto org's invitation does not admit anyone past the waitlist", async ({
+    browser,
+    request,
+    local,
+  }) => {
+    const ts = Date.now();
+    const domain = `crew-${ts}.test`;
+    const app = await local.app({
+      name: "Invite Only",
+      waitlist: true,
+      allowedDomains: [domain],
+      orgs: true,
+      offlineAccess: true,
+    });
+
+    // The founder's domain skips the waitlist: they get the org and its admin role.
+    const alice = await userPage(browser, request, `alice-${ts}@${domain}`);
+    const aliceAuth = await signInToApp(alice, app);
+    expect(aliceAuth.claims).toMatchObject({ org_name: "Team", role: "admin" });
+
+    // A waitlisted user of another work domain is refused: no org is created for them.
+    const queued = await userPage(browser, request, `queued-${ts}@queued-${ts}.test`);
+    await queued.goto((await app.client.createAuthorizationUrl()).url);
+    await queued.getByTestId("authorize-continue-button").click();
+    await expect(queued.getByTestId("authorize-waitlisted")).toBeVisible();
+    expect((await app.client.listOrgs()).map((o) => o.organization.id)).toEqual([aliceAuth.user.orgId]);
+
+    // Alice invites someone from outside: they join her org, and still wait for the app.
+    const inviteeEmail = `invitee-${ts}@elsewhere-${ts}.test`;
+    await clearOutbox(request);
+    const invitation = await app.client.createOrgInvitation(
+      aliceAuth.user.orgId!,
+      { email: inviteeEmail },
+      { actSub: aliceAuth.user.sub },
+    );
+    await waitForEmail(request, inviteeEmail, (m) => m.meta?.type === "org_invitation");
+    const invitee = await userPage(browser, request, inviteeEmail);
+    await invitee.goto(invitation.accept_invitation_url!);
+    await invitee.getByTestId("accept-invitation-button").click();
+    await expect(invitee.getByTestId("invite-accepted-card")).toBeVisible();
+    await invitee.goto((await app.client.createAuthorizationUrl()).url);
+    await invitee.getByTestId("authorize-continue-button").click();
+    await expect(invitee.getByTestId("authorize-waitlisted")).toBeVisible();
+
+    // An underage user of an open app with orgs is refused, and gets no org either.
+    const ageApp = await local.app({ name: "Adults", orgs: true, minAge: 18 });
+    const minor = await userPage(browser, request, `minor-${ts}@minor-${ts}.test`);
+    await minor.goto((await ageApp.client.createAuthorizationUrl()).url);
+    await minor.getByTestId("authorize-dob").fill(`${new Date().getUTCFullYear() - 15}-01-01`);
+    await minor.getByTestId("authorize-continue-button").click();
+    await expect(minor.getByTestId("authorize-age_restricted")).toBeVisible();
+    expect(await ageApp.client.listOrgs()).toEqual([]);
+  });
+
+  test("device login: a membership revoked between approval and redemption fails the exchange", async ({
+    browser,
+    request,
+    local,
+  }) => {
+    const ts = Date.now();
+    const app = await local.app({ name: "Revoke CLI", orgs: true, nativeClients: true, offlineAccess: true });
+    const cli = new BouncerClient({ issuer: BASE, privateApp: false, origin: app.origin, offlineAccess: true });
+    const domain = `revoke-${ts}.test`;
+
+    const founder = await userPage(browser, request, `founder-${ts}@${domain}`);
+    const founderAuth = await signInToApp(founder, app);
+    const erin = await userPage(browser, request, `erin-${ts}@${domain}`);
+    const erinAuth = await signInToApp(erin, app);
+    expect(erinAuth.user.orgId).toBe(founderAuth.user.orgId);
+
+    const device = await cli.startDeviceLogin();
+    await erin.goto(device.verification_uri_complete);
+    await erin.getByTestId("device-approve-button").click();
+    await expect(erin.getByTestId("device-approved")).toBeVisible();
+
+    // The org's admin removes Erin before the CLI redeems the approval.
+    const members = await app.client.listOrgMembers(founderAuth.user.orgId!, { actSub: founderAuth.user.sub });
+    const erinMember = members.find((m) => m.user_sub === erinAuth.user.sub)!;
+    await app.client.removeOrgMember(founderAuth.user.orgId!, erinMember.id, { actSub: founderAuth.user.sub });
+
+    await expect(cli.pollDeviceLogin({ deviceCode: device.device_code, intervalSec: 1 })).rejects.toMatchObject({
+      code: "access_denied",
+    });
   });
 });

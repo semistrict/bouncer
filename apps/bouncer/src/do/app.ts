@@ -401,15 +401,17 @@ export class AppDO extends DurableObject<Env> {
   }
 
   /**
-   * Where `domain` stands, read only: its auto domain org (`orgId`, complete or not), or whether an
-   * org the app configured lists it (then no auto domain org is ever created for it), or neither.
+   * Where `domain` stands, read only: its auto domain org's claim (`orgId` and creator, complete or
+   * not), or whether an org the app configured lists it (then no auto domain org is ever created
+   * for it), or neither.
    */
-  async describeDomain(
-    domain: string,
-  ): Promise<{ domainOrgId: string | null; listedByAppOrg: boolean }> {
+  async describeDomain(domain: string): Promise<{
+    claim: { orgId: string; creatorUserId: string } | null;
+    listedByAppOrg: boolean;
+  }> {
     const claim = this.domainOrgClaim(domain);
     return {
-      domainOrgId: claim?.orgId ?? null,
+      claim: claim ? { orgId: claim.orgId, creatorUserId: claim.creatorUserId } : null,
       listedByAppOrg: !claim && this.orgRefRecords().some((o) => o.domains.includes(domain)),
     };
   }

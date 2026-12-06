@@ -101,8 +101,7 @@ export class OrgDO extends DurableObject<Env> {
     const existing = this.db.select().from(schema.orgConfig).limit(1).get();
     if (existing) {
       const current = toOrgRecord(existing);
-      await this.syncIndexes(current);
-      return current;
+      return (await this.syncIndexes(current)) ? current : null;
     }
 
     this.db
@@ -125,13 +124,16 @@ export class OrgDO extends DurableObject<Env> {
       autoDomain: input.autoDomain ?? null,
       updatedAt: input.createdAt,
     };
-    await this.syncIndexes(record);
-    return record;
+    return (await this.syncIndexes(record)) ? record : null;
   }
 
-  /** Points the app (org refs, for auto-join) and the registry (org index) at this org. */
-  private async syncIndexes(org: OrgRecord): Promise<void> {
-    await Promise.all([
+  /**
+   * Points the app (org refs, for auto-join) and the registry (org index) at this org. False when
+   * the org was deleted meanwhile: the indexes just written are removed again (destroy may already
+   * have removed them), whether or not both writes succeeded.
+   */
+  private async syncIndexes(org: OrgRecord): Promise<boolean> {
+    const writes = await Promise.allSettled([
       this.env.APP_DO.getByName(org.appId).registerOrgRef({
         orgId: org.id,
         name: org.name,
@@ -148,9 +150,12 @@ export class OrgDO extends DurableObject<Env> {
         createdAt: org.createdAt,
       }),
     ]);
-    // Deleted while those were in flight: destroy may already have removed them, so remove the
-    // ones just written again rather than leave the app pointing at a deleted org.
-    if (this.isDeleted()) await this.removeIndexes(org);
+    if (this.isDeleted()) {
+      await this.removeIndexes(org);
+      return false;
+    }
+    for (const write of writes) if (write.status === "rejected") throw write.reason;
+    return true;
   }
 
   private async removeIndexes(org: Pick<OrgRecord, "id" | "appId">): Promise<void> {
@@ -158,6 +163,15 @@ export class OrgDO extends DurableObject<Env> {
       this.env.APP_DO.getByName(org.appId).removeOrgRef(org.id),
       this.env.REGISTRY.getByName(REGISTRY_DO_NAME).deleteOrgIndex(org.id),
     ]);
+  }
+
+  /**
+   * The org this object held, if it was deleted: its cleanup may not have finished (an RPC failed),
+   * and {@link destroy} resumes it.
+   */
+  async deletedOrg(): Promise<{ id: string; appId: string } | null> {
+    const row = this.db.select().from(schema.orgMeta).where(eq(schema.orgMeta.key, DELETED_KEY)).get();
+    return row ? (JSON.parse(row.value) as { org: { id: string; appId: string } | null }).org : null;
   }
 
   private isDeleted(): boolean {
@@ -211,8 +225,7 @@ export class OrgDO extends DurableObject<Env> {
       metadata: nextMetadata,
       updatedAt: now,
     };
-    await this.syncIndexes(updated);
-    return updated;
+    return (await this.syncIndexes(updated)) ? updated : null;
   }
 
   // --- Member Pointer Refs ---
