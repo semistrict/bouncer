@@ -10,6 +10,7 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { listAppAllowlistsFn, listWaitlistBypassFn, moveAppAllowlistFn } from "@/lib/server-fns";
+import { QueryStatus, countOf, hasData } from "@/components/QueryStatus";
 import { WAITLIST_BYPASS_QUERY_KEY } from "./WaitlistBypassCard";
 
 const QUERY_KEY = ["app-allowlists"];
@@ -47,7 +48,7 @@ export function AppAllowlistsCard() {
   return (
     <Card data-testid="app-allowlists-card">
       <CardHeader>
-        <CardTitle>App allowlists to move ({apps.length})</CardTitle>
+        <CardTitle>App allowlists to move ({countOf(listQuery, apps.length)})</CardTitle>
         <CardDescription>
           These apps&apos; policies still list{" "}
           <code className="font-mono">allowed_domains</code>. Bouncer is retiring that field so
@@ -56,12 +57,8 @@ export function AppAllowlistsCard() {
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
-        {listQuery.isPending && <p className="text-sm text-muted-foreground">Reading app policies…</p>}
-        {listQuery.error && (
-          <Alert variant="destructive">
-            {listQuery.error instanceof Error ? listQuery.error.message : "Failed to read app policies"}
-          </Alert>
-        )}
+        <QueryStatus query={listQuery} what="app policies" testId="app-allowlists-list" />
+        <QueryStatus query={bypassQuery} what="global waitlist bypass list" testId="app-allowlists-bypass" />
         {moveMutation.error && (
           <Alert variant="destructive" data-testid="app-allowlists-error">
             {moveMutation.error instanceof Error
@@ -69,7 +66,7 @@ export function AppAllowlistsCard() {
               : "Failed to move the domains"}
           </Alert>
         )}
-        {listQuery.isSuccess && apps.length === 0 && (
+        {hasData(listQuery) && apps.length === 0 && (
           <p className="text-sm text-muted-foreground">No app lists allowed_domains.</p>
         )}
         {apps.length > 0 && (
@@ -87,7 +84,9 @@ export function AppAllowlistsCard() {
                     {app.domains.join(", ")}
                   </div>
                   <div className="text-xs text-muted-foreground">
-                    {app.missing.length === 0
+                    {!hasData(bypassQuery)
+                      ? "Checking the global list…"
+                      : app.missing.length === 0
                       ? "All on the global list"
                       : `${app.missing.length} of ${app.domains.length} not on the global list`}
                   </div>
@@ -96,7 +95,7 @@ export function AppAllowlistsCard() {
                   variant="outline"
                   size="sm"
                   onClick={() => moveMutation.mutate({ appId: app.appId, domains: app.domains })}
-                  disabled={!bypassQuery.isSuccess || app.missing.length === 0 || moveMutation.isPending}
+                  disabled={!hasData(bypassQuery) || app.missing.length === 0 || moveMutation.isPending}
                   data-testid={`app-allowlist-move-${app.clientId}`}
                 >
                   <ArrowUpRight className="size-3.5" />
