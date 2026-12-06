@@ -84,6 +84,7 @@ rotation; SDKs should re-seal when the JWKS `enc` key changes.
 {
   "v": 1,
   "name": "My App",
+  "privacy_policy_uri": "https://app.example.com/privacy",
   "waitlist": false,
   "waitlist_mode": "bouncer",
   "admins": ["owner@example.com"],
@@ -102,11 +103,13 @@ rotation; SDKs should re-seal when the JWKS `enc` key changes.
 ```
 
 Every field except `v` is optional and defaults to off / empty / `"member"` / `"bouncer"` /
-`"opaque"`.
+`"opaque"`. A field Bouncer rejects makes the whole policy invalid (sign-in to the app fails with an
+error naming the field and rule, never its value).
 
 | Field | Meaning |
 |---|---|
 | `name` | Display name on Bouncer's sign-in screens (≤ 80 chars). Defaults to the hostname. |
+| `privacy_policy_uri` | The app's privacy policy, linked on the consent screens (see [Privacy policy](#privacy-policy)). Recommended. |
 | `waitlist`, `waitlist_mode` | Invite-only access. `"bouncer"` shows Bouncer's waitlist page; `"app"` returns the user to the app with `waitlisted: true`. |
 | `admins` | Emails that get role `admin` and can manage the app's waitlist on Bouncer (≤ 50). |
 | `allowed_domains` | Email domains that skip the waitlist (≤ 50). |
@@ -116,6 +119,34 @@ Every field except `v` is optional and defaults to off / empty / `"member"` / `"
 | `min_age` | Minimum age (1–120); Bouncer asks for date of birth privately. |
 | `native_clients` | Allow public native clients (see below) for this origin. |
 | `access_token_format` | `"opaque"` (default) or `"jwt"`: the format of access tokens minted for this origin's RFC 8707 resources and its agents (see below). |
+
+### Privacy policy
+
+Every app should publish a privacy policy and set `privacy_policy_uri` (`privacyPolicyUri` in the
+SDKs). Bouncer shows it as a **Privacy Policy** link on `/authorize` and `/device`, before the user
+approves (and before they sign in to Bouncer), opening in a new tab with `rel="noopener noreferrer"`.
+
+The value is valid when it is:
+
+- an absolute `https://` URL on **any** host, or a URL on the app's **own** origin when that origin
+  is plain `http://` (a private app, or a loopback app in development mode);
+- without credentials (`https://user@…`), whitespace or control characters;
+- at most 2048 characters, as written and once normalized.
+
+Anything else (`http://` elsewhere, `javascript:`, `data:`, relative URLs, other schemes) is a policy
+error. Bouncer stores the WHATWG URL serialization (lowercase scheme and host, punycode). Test
+vector: `docs/testdata/privacy-policy-uri-v1.json`.
+
+Why any `https` host, not only the app's origin: policies often live on a docs site or with a legal
+vendor, and the link reaches Bouncer only from the app itself (its origin, or its own signed
+registration), so it says no more than the app's own redirect, where the user lands anyway. To keep
+it from passing for something else, Bouncer never fetches it, names its host whenever that is not
+the app's, opens it without an opener (so it cannot navigate the consent tab) or a referrer (so it
+never sees the authorization request), and shows hosts as ASCII so lookalike characters stand out. A
+private app's link is shown with its host and marked as linked by an unverified app.
+
+The name is RFC 7591's `policy_uri` spelled out: in this protocol "policy" already means the sealed
+document, so `policy_uri` would read as its location.
 
 ## Authenticating as the app
 
@@ -508,7 +539,8 @@ recently started instance's document is current.
 
 A private app is always marked **Unverified app** with a short fingerprint of `C`; its title is
 the host it claims, never its policy `name`, and a warning says Bouncer cannot verify who runs it,
-what it calls itself and where it says it runs ("on this device" for loopback). A plain-`http`
+what it calls itself and where it says it runs ("on this device" for loopback). Its privacy policy
+link is shown with the host it leads to and marked as linked by an unverified app. A plain-`http`
 origin off loopback is marked **not encrypted**. Device approval shows the requesting client and
 the app signed in to separately. Emails (sign-in links, invitations, approvals) name it
 `<name> (unverified app at <O>)`, derived on the server, and invitation or approval emails a

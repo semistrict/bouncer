@@ -926,8 +926,8 @@ function AppDetailPage() {
               <CardHeader>
                 <CardTitle className="text-base">Display &amp; Policy</CardTitle>
                 <CardDescription>
-                  The app's name, waitlist, admins and roles come from the policy in its
-                  /.well-known/bouncer.json.
+                  The app's name, privacy policy, waitlist, admins and roles come from the policy
+                  in its /.well-known/bouncer.json.
                 </CardDescription>
               </CardHeader>
               <CardContent>
@@ -938,6 +938,30 @@ function AppDetailPage() {
                     updateMutation.mutate();
                   }}
                 >
+                  <div
+                    className="rounded-md border-2 border-border p-3 space-y-1"
+                    data-testid="app-privacy-policy"
+                  >
+                    <div className="text-sm font-medium">Privacy policy</div>
+                    {app!.privacyPolicyUri ? (
+                      <a
+                        href={app!.privacyPolicyUri}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="block font-mono text-xs break-all underline underline-offset-2"
+                        data-testid="app-privacy-policy-link"
+                      >
+                        {app!.privacyPolicyUri}
+                      </a>
+                    ) : (
+                      <p className="text-xs text-muted-foreground">
+                        Not set. Publish one and set <code>privacyPolicyUri</code> (sealed as{" "}
+                        <code>privacy_policy_uri</code>): Bouncer links it on the sign-in and
+                        device approval screens.
+                      </p>
+                    )}
+                  </div>
+
                   <div className="flex items-center justify-between rounded-md border-2 border-border p-3">
                     <div className="space-y-0.5 pr-4">
                       <Label htmlFor="edit-remember" className="cursor-pointer">

@@ -1,0 +1,34 @@
+{
+  "description": "Validation of the policy field privacy_policy_uri per docs/app-protocol.md: for the app at `origin`, `input` is valid when it is an absolute https URL, or a URL on the app's own origin when that origin is plain http (a private or loopback app); never with credentials, never another scheme, never whitespace or control characters, at most `max_length` characters before and after normalization. A valid `input` is stored as `normalized` (its WHATWG URL serialization). Every implementation must accept and reject exactly these cases.",
+  "max_length": 2048,
+  "cases": [
+    { "origin": "https://app.example.com", "input": "https://app.example.com/privacy", "valid": true, "normalized": "https://app.example.com/privacy" },
+    { "origin": "https://app.example.com", "input": "https://legal.vendor.example/policies/app?lang=en#data", "valid": true, "normalized": "https://legal.vendor.example/policies/app?lang=en#data" },
+    { "origin": "https://app.example.com", "input": "HTTPS://APP.example.com/privacy", "valid": true, "normalized": "https://app.example.com/privacy" },
+    { "origin": "https://app.example.com", "input": "https://example.com", "valid": true, "normalized": "https://example.com/" },
+    { "origin": "https://app.example.com", "input": "https://docs.example.com:8443/privacy", "valid": true, "normalized": "https://docs.example.com:8443/privacy" },
+    { "origin": "https://app.example.com", "input": "https://bücher.example/datenschutz", "valid": true, "normalized": "https://xn--bcher-kva.example/datenschutz" },
+    { "origin": "http://localhost:8787", "input": "http://localhost:8787/privacy", "valid": true, "normalized": "http://localhost:8787/privacy" },
+    { "origin": "http://localhost:8787", "input": "https://flamingo.example/privacy", "valid": true, "normalized": "https://flamingo.example/privacy" },
+    { "origin": "http://10.0.0.5:8080", "input": "http://10.0.0.5:8080/legal/privacy", "valid": true, "normalized": "http://10.0.0.5:8080/legal/privacy" },
+
+    { "origin": "https://app.example.com", "input": "http://app.example.com/privacy", "valid": false, "reason": "plain http off the app's own (https) origin" },
+    { "origin": "https://app.example.com", "input": "http://legal.vendor.example/privacy", "valid": false, "reason": "plain http on another origin" },
+    { "origin": "http://localhost:8787", "input": "http://localhost:8788/privacy", "valid": false, "reason": "plain http on another port" },
+    { "origin": "http://localhost:8787", "input": "http://127.0.0.1:8787/privacy", "valid": false, "reason": "plain http on another host" },
+    { "origin": "https://app.example.com", "input": "javascript:alert(1)", "valid": false, "reason": "javascript: scheme" },
+    { "origin": "https://app.example.com", "input": "data:text/html,<h1>Privacy</h1>", "valid": false, "reason": "data: scheme" },
+    { "origin": "https://app.example.com", "input": "ftp://app.example.com/privacy.txt", "valid": false, "reason": "other scheme" },
+    { "origin": "https://app.example.com", "input": "mailto:privacy@app.example.com", "valid": false, "reason": "other scheme" },
+    { "origin": "https://app.example.com", "input": "/privacy", "valid": false, "reason": "relative" },
+    { "origin": "https://app.example.com", "input": "//app.example.com/privacy", "valid": false, "reason": "scheme-relative" },
+    { "origin": "https://app.example.com", "input": "https://user:secret@app.example.com/privacy", "valid": false, "reason": "credentials" },
+    { "origin": "https://app.example.com", "input": "https://app.example.com@evil.example/privacy", "valid": false, "reason": "username (looks like another host)" },
+    { "origin": "https://app.example.com", "input": " https://app.example.com/privacy", "valid": false, "reason": "leading whitespace" },
+    { "origin": "https://app.example.com", "input": "https://app.example.com/privacy\n", "valid": false, "reason": "trailing newline" },
+    { "origin": "https://app.example.com", "input": "https://app.example.com/privacy policy", "valid": false, "reason": "inner whitespace" },
+    { "origin": "https://app.example.com", "input": "https://app.example.com/pri\u0000vacy", "valid": false, "reason": "control character" },
+    { "origin": "https://app.example.com", "input": "", "valid": false, "reason": "empty" },
+    { "origin": "https://app.example.com", "input": "privacy", "valid": false, "reason": "not a URL" }
+  ]
+}

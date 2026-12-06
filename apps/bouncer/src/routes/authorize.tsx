@@ -25,6 +25,7 @@ import { HostUrlDisplay } from "@/components/HostUrlDisplay";
 import { UnverifiedAppNotice, UnverifiedBadge } from "@/components/UnverifiedAppNotice";
 import { MagicLoginCard } from "@/components/MagicLoginCard";
 import { OrgPicker, initialOrgChoice } from "@/components/OrgPicker";
+import { PrivacyPolicyLink } from "@/components/PrivacyPolicyLink";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -505,6 +506,8 @@ function AuthorizePage() {
                   {offlineAccess ? " and a refresh token for offline access." : "."}
                 </span>
               </Alert>
+
+              <PrivacyPolicyLink link={ctx.privacyPolicy} showAppHost={isOAuthClient} />
             </CardHeader>
 
             <CardContent className="space-y-4">

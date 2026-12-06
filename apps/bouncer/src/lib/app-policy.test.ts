@@ -1,19 +1,42 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  AppPolicyError,
   DEFAULT_APP_POLICY,
+  MAX_PRIVACY_POLICY_URI_LENGTH,
   isPolicyAdmin,
   isPolicyDomainAllowed,
   parseAppPolicy,
+  parsePrivacyPolicyUri,
 } from "./app-policy";
+
+/** docs/testdata/privacy-policy-uri-v1.json: what every implementation must accept and reject. */
+const privacyVector = JSON.parse(
+  readFileSync(
+    resolve(import.meta.dirname, "../../../../docs/testdata/privacy-policy-uri-v1.json"),
+    "utf8",
+  ),
+) as {
+  max_length: number;
+  cases: Array<{ origin: string; input: string; valid: boolean; normalized?: string }>;
+};
+
+const ORIGIN = "https://app.example.com";
+
+/** `parseAppPolicy` for the app at ORIGIN. */
+function parse(raw: unknown) {
+  return parseAppPolicy(raw, ORIGIN);
+}
 
 describe("app policy (v1)", () => {
   it("defaults every optional field", () => {
-    expect(parseAppPolicy({ v: 1 })).toEqual(DEFAULT_APP_POLICY);
+    expect(parse({ v: 1 })).toEqual(DEFAULT_APP_POLICY);
   });
 
   it("normalizes admins, domains, roles and flags", () => {
     expect(
-      parseAppPolicy({
+      parse({
         v: 1,
         name: "  Flamingo  ",
         waitlist: true,
@@ -30,6 +53,7 @@ describe("app policy (v1)", () => {
         min_age: 18,
         native_clients: true,
         access_token_format: "jwt",
+        privacy_policy_uri: "https://APP.example.com/privacy",
       }),
     ).toEqual({
       name: "Flamingo",
@@ -47,42 +71,49 @@ describe("app policy (v1)", () => {
       minAge: 18,
       nativeClients: true,
       accessTokenFormat: "jwt",
+      privacyPolicyUri: "https://app.example.com/privacy",
     });
   });
 
   it("keeps auto domain orgs off unless the policy turns them on", () => {
     // A policy sealed before the field existed keeps today's behaviour, even with orgs.
-    expect(parseAppPolicy({ v: 1, orgs: true }).autoDomainOrgs).toBe(false);
-    expect(parseAppPolicy({ v: 1, orgs: true, auto_domain_orgs: false }).autoDomainOrgs).toBe(false);
-    expect(parseAppPolicy({ v: 1, orgs: true, auto_domain_orgs: true }).autoDomainOrgs).toBe(true);
+    expect(parse({ v: 1, orgs: true }).autoDomainOrgs).toBe(false);
+    expect(parse({ v: 1, orgs: true, auto_domain_orgs: false }).autoDomainOrgs).toBe(false);
+    expect(parse({ v: 1, orgs: true, auto_domain_orgs: true }).autoDomainOrgs).toBe(true);
   });
 
   it("rejects invalid policies with a precise message", () => {
-    expect(() => parseAppPolicy({ v: 2 })).toThrow('Unsupported policy version (expected "v": 1)');
-    expect(() => parseAppPolicy({ v: 1, admins: ["ok@example.com", "secret-typo"] })).toThrow(
+    expect(() => parse({ v: 2 })).toThrow('Unsupported policy version (expected "v": 1)');
+    expect(() => parse({ v: 1, admins: ["ok@example.com", "secret-typo"] })).toThrow(
       '"admins" entry 2 is not a valid email address',
     );
-    expect(() => parseAppPolicy({ v: 1, allowed_domains: ["com"] })).toThrow(
+    expect(() => parse({ v: 1, allowed_domains: ["com"] })).toThrow(
       '"allowed_domains" entry 1 is not a registrable domain (e.g. "example.com")',
     );
-    expect(() => parseAppPolicy({ v: 1, waitlist: "yes" })).toThrow('"waitlist" must be a boolean');
-    expect(() => parseAppPolicy({ v: 1, min_age: 200 })).toThrow(
+    expect(() => parse({ v: 1, waitlist: "yes" })).toThrow('"waitlist" must be a boolean');
+    expect(() => parse({ v: 1, min_age: 200 })).toThrow(
       '"min_age" must be an integer between 1 and 120',
     );
-    expect(() => parseAppPolicy({ v: 1, default_role: "Secret Role" })).toThrow(
+    expect(() => parse({ v: 1, default_role: "Secret Role" })).toThrow(
       '"default_role" must be 1-48 lowercase letters, digits, hyphens, or underscores',
     );
-    expect(() => parseAppPolicy({ v: 1, waitlist_mode: "maybe" })).toThrow(
+    expect(() => parse({ v: 1, waitlist_mode: "maybe" })).toThrow(
       '"waitlist_mode" must be "bouncer" or "app"',
     );
-    expect(() => parseAppPolicy({ v: 1, auto_domain_orgs: true })).toThrow(
+    expect(() => parse({ v: 1, auto_domain_orgs: true })).toThrow(
       '"auto_domain_orgs" needs "orgs": true',
     );
-    expect(() => parseAppPolicy({ v: 1, orgs: true, auto_domain_orgs: "yes" })).toThrow(
+    expect(() => parse({ v: 1, orgs: true, auto_domain_orgs: "yes" })).toThrow(
       '"auto_domain_orgs" must be a boolean',
     );
-    expect(() => parseAppPolicy({ v: 1, access_token_format: "JWT" })).toThrow(
+    expect(() => parse({ v: 1, access_token_format: "JWT" })).toThrow(
       '"access_token_format" must be "opaque" or "jwt"',
+    );
+    expect(() => parse({ v: 1, privacy_policy_uri: "javascript:alert(1)" })).toThrow(
+      '"privacy_policy_uri" must be an https:// URL (or on the app\'s own http:// origin)',
+    );
+    expect(() => parse({ v: 1, privacy_policy_uri: 42 })).toThrow(
+      '"privacy_policy_uri" must be a string',
     );
   });
 
@@ -94,11 +125,13 @@ describe("app policy (v1)", () => {
       { v: 1, default_role: secrets[2] },
       { v: 1, roles: { [secrets[3]]: ["x"] } },
       { v: 1, roles: { editor: [secrets[3]] } },
+      { v: 1, privacy_policy_uri: `http://${secrets[1]}.example/privacy` },
+      { v: 1, privacy_policy_uri: `https://${secrets[1]}:pw@example.com/privacy` },
     ];
     for (const attempt of attempts) {
       let message = "";
       try {
-        parseAppPolicy(attempt);
+        parse(attempt);
       } catch (err) {
         message = (err as Error).message;
       }
@@ -108,7 +141,7 @@ describe("app policy (v1)", () => {
   });
 
   it("matches admins and allowed domains case-insensitively", () => {
-    const policy = parseAppPolicy({
+    const policy = parse({
       v: 1,
       admins: ["owner@example.com"],
       allowed_domains: ["acme.io"],
@@ -117,5 +150,42 @@ describe("app policy (v1)", () => {
     expect(isPolicyAdmin(policy, "other@example.com")).toBe(false);
     expect(isPolicyDomainAllowed(policy, "dev@ACME.io")).toBe(true);
     expect(isPolicyDomainAllowed(policy, "dev@sub.acme.io")).toBe(false);
+  });
+});
+
+describe("privacy_policy_uri", () => {
+  it("accepts and normalizes exactly the cross-language vector's valid cases", () => {
+    expect(privacyVector.max_length).toBe(MAX_PRIVACY_POLICY_URI_LENGTH);
+    for (const c of privacyVector.cases) {
+      if (c.valid) {
+        expect(parsePrivacyPolicyUri(c.input, c.origin), c.input).toBe(c.normalized);
+      } else {
+        expect(() => parsePrivacyPolicyUri(c.input, c.origin), c.input).toThrow(AppPolicyError);
+      }
+    }
+  });
+
+  it("caps the length as written and as normalized", () => {
+    const prefix = `${ORIGIN}/`;
+    const longest = prefix + "a".repeat(MAX_PRIVACY_POLICY_URI_LENGTH - prefix.length);
+    expect(parsePrivacyPolicyUri(longest, ORIGIN)).toBe(longest);
+    expect(() => parsePrivacyPolicyUri(`${longest}a`, ORIGIN)).toThrow("at most 2048 characters");
+    // 1,000 characters that percent-encode to 6,000.
+    expect(() => parsePrivacyPolicyUri(prefix + "ü".repeat(1000), ORIGIN)).toThrow(
+      "at most 2048 characters once normalized",
+    );
+  });
+
+  it("is absent unless the policy sets it", () => {
+    expect(parse({ v: 1 }).privacyPolicyUri).toBeNull();
+    expect(parse({ v: 1, privacy_policy_uri: null }).privacyPolicyUri).toBeNull();
+  });
+
+  it("allows plain http only on the app's own http origin", () => {
+    const local = "http://localhost:8787";
+    expect(parseAppPolicy({ v: 1, privacy_policy_uri: `${local}/privacy` }, local).privacyPolicyUri).toBe(
+      `${local}/privacy`,
+    );
+    expect(() => parse({ v: 1, privacy_policy_uri: `${local}/privacy` })).toThrow(AppPolicyError);
   });
 });

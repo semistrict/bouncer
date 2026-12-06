@@ -15,11 +15,46 @@ const AES_GCM_IV_BYTES = 12;
 
 const encoder = new TextEncoder();
 
+/** The longest `privacyPolicyUri`, as written and as normalized. */
+const MAX_PRIVACY_POLICY_URI_LENGTH = 2048;
+/** Whitespace or a control character: a URL parser would drop or encode it silently. */
+const WHITESPACE_OR_CONTROL = /[\s\u0000-\u001f\u007f-\u009f]/;
+
 /**
- * The version 1 policy plaintext for a client config: `v` plus every setting that is not its
- * default, in the order docs/app-protocol.md lists them.
+ * Validates `privacyPolicyUri` for the app at `origin` exactly as Bouncer does, and returns it
+ * normalized (its WHATWG URL serialization): any absolute `https` URL, or one on the app's own
+ * origin when that is plain `http` (a private or loopback app); never credentials, another scheme,
+ * whitespace, or more than 2048 characters. Test vector: docs/testdata/privacy-policy-uri-v1.json.
  */
-export function policyFromConfig(config: BouncerClientConfig): BouncerPolicy {
+export function normalizePrivacyPolicyUri(input: unknown, origin: string): string {
+  const invalid = (rule: string) => new BouncerError("invalid_config", `privacyPolicyUri must ${rule}`);
+  if (typeof input !== "string") throw invalid("be a string");
+  if (input.length > MAX_PRIVACY_POLICY_URI_LENGTH) {
+    throw invalid(`be at most ${MAX_PRIVACY_POLICY_URI_LENGTH} characters`);
+  }
+  if (WHITESPACE_OR_CONTROL.test(input)) throw invalid("not contain whitespace or control characters");
+  let url: URL;
+  try {
+    url = new URL(input);
+  } catch {
+    throw invalid("be an absolute https:// URL");
+  }
+  const ownHttpOrigin = url.protocol === "http:" && url.origin === origin;
+  if (url.protocol !== "https:" && !ownHttpOrigin) {
+    throw invalid(`be an https:// URL (or on the app's own origin ${origin})`);
+  }
+  if (url.username || url.password) throw invalid("not contain credentials");
+  if (url.href.length > MAX_PRIVACY_POLICY_URI_LENGTH) {
+    throw invalid(`be at most ${MAX_PRIVACY_POLICY_URI_LENGTH} characters once normalized`);
+  }
+  return url.href;
+}
+
+/**
+ * The version 1 policy plaintext for the config of the app at `origin` (normalized): `v` plus
+ * every setting that is not its default, in the order docs/app-protocol.md lists them.
+ */
+export function policyFromConfig(config: BouncerClientConfig, origin: string): BouncerPolicy {
   if (
     config.minAge !== undefined &&
     (!Number.isInteger(config.minAge) || config.minAge < 1 || config.minAge > 120)
@@ -31,6 +66,9 @@ export function policyFromConfig(config: BouncerClientConfig): BouncerPolicy {
   }
   const policy: BouncerPolicy = { v: 1 };
   if (config.name) policy.name = config.name;
+  if (config.privacyPolicyUri !== undefined) {
+    policy.privacy_policy_uri = normalizePrivacyPolicyUri(config.privacyPolicyUri, origin);
+  }
   if (config.waitlist) policy.waitlist = true;
   if (config.waitlistMode === "app") policy.waitlist_mode = "app";
   if (config.admins?.length) policy.admins = [...config.admins];

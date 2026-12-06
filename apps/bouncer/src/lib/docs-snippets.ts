@@ -29,6 +29,13 @@ export const POLICY_FIELDS: PolicyField[] = [
     description: "Display name on Bouncer's sign-in screens (at most 80 characters).",
   },
   {
+    field: "privacy_policy_uri",
+    option: "privacyPolicyUri",
+    type: "string (URL)",
+    description:
+      'Recommended: your privacy policy, linked as "Privacy Policy" on the sign-in and device approval screens before the user approves. Any absolute https:// URL (a docs site or legal vendor is fine), or one on your own origin when that is plain http (private and loopback apps); no credentials, at most 2048 characters.',
+  },
+  {
     field: "waitlist",
     option: "waitlist",
     type: "boolean",
@@ -185,6 +192,7 @@ const bouncer = new BouncerClient({
   originKey: { seed: env.BOUNCER_ORIGIN_SEED },      // ML-DSA-65 seed (bqs_...), the only secret
   // Policy: sealed into /.well-known/bouncer.json so only Bouncer can read it
   name: "My App",
+  privacyPolicyUri: "https://myapp.com/privacy",    // recommended: linked on Bouncer's consent screens
   waitlist: true,
   admins: ["alice@example.com"],
 });
@@ -325,6 +333,7 @@ Cache-Control: public, max-age=300
 export const POLICY_PLAINTEXT_EXAMPLE = `{
   "v": 1,
   "name": "My App",
+  "privacy_policy_uri": "https://myapp.com/privacy",
   "waitlist": true,
   "waitlist_mode": "bouncer",
   "admins": ["owner@example.com"],

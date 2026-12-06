@@ -291,7 +291,7 @@ export class BouncerClient {
     this.issuer = (config.issuer ?? DEFAULT_BOUNCER_ISSUER).replace(/\/+$/, "");
     this.redirectUri = config.redirectUri;
     this.offlineAccess = Boolean(config.offlineAccess);
-    this.policy = deepFreeze(policyFromConfig(config));
+    this.policy = deepFreeze(policyFromConfig(config, origin));
     this.originKeyConfig = config.originKey;
     this.customFetch = customFetch;
     this.jwksCacheTtlMs = config.jwksCacheTtlMs ?? 5 * 60 * 1000;

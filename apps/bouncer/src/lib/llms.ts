@@ -67,6 +67,7 @@ export function buildLlmsTxt(issuer: string): string {
 2. **Generate the origin key and store the seed as a secret**: \`generateOriginKeyPair()\`. Store the \`bqs_...\` seed as \`BOUNCER_ORIGIN_SEED\` in the secret store; never commit it.
    - Done when: the server reads the seed from its secrets and passes it as \`originKey\` / \`OriginKey\` / \`origin_key\`.
 3. **Declare the policy in client options** (all optional; sealed into \`bouncer.json\`):
+   - Privacy policy (recommended for every app): publish one and set \`privacyPolicyUri: "https://myapp.com/privacy"\` (any absolute https URL, e.g. on a docs site or with a legal vendor; a private app may also use its own http origin). Bouncer links it as "Privacy Policy" on the sign-in and device approval screens before the user approves.
    - Open access: nothing to set. Invite-only: \`waitlist: true\`, \`admins: ["owner@example.com"]\`, optional \`allowedDomains\`, \`waitlistMode: "bouncer" | "app"\` (\`"app"\` returns queued users with \`user.waitlisted === true\`).
    - Organizations and RBAC: \`orgs: true\`, \`roles: { editor: ["posts:write"] }\`, \`defaultRole\`, \`multipleRoles\`, \`autoDomainOrgs\` (default true with orgs: an organization per work email domain; \`false\` opts out).
    - Profile: \`requestName\`, \`requestUsername\`, \`minAge\` (1-120, private date-of-birth check).
@@ -157,6 +158,7 @@ const bouncer = new BouncerClient({
   origin: "https://myapp.com",
   originKey: { seed: env.BOUNCER_ORIGIN_SEED },   // bqs_..., the only secret
   name: "My App",                    // optional: shown on Bouncer's sign-in screens
+  privacyPolicyUri: "https://myapp.com/privacy", // recommended: linked on Bouncer's consent screens
   waitlist: true,                    // optional: require admin approval
   admins: ["alice@example.com"],     // optional: sealed; only Bouncer can read it
   allowedDomains: ["acme.com"],      // optional: these email domains skip the waitlist as "member"

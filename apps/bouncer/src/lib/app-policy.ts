@@ -32,6 +32,11 @@ export interface AppPolicy {
   nativeClients: boolean;
   /** Format of access tokens minted for this app's resources and agents. */
   accessTokenFormat: AccessTokenFormat;
+  /**
+   * The app's privacy policy, linked on the consent pages (`parsePrivacyPolicyUri`), or null when
+   * it publishes none.
+   */
+  privacyPolicyUri: string | null;
 }
 
 export const DEFAULT_APP_POLICY: AppPolicy = Object.freeze({
@@ -50,11 +55,14 @@ export const DEFAULT_APP_POLICY: AppPolicy = Object.freeze({
   minAge: null,
   nativeClients: false,
   accessTokenFormat: "opaque",
+  privacyPolicyUri: null,
 }) as AppPolicy;
 
 const MAX_ADMINS = 50;
 const MAX_ALLOWED_DOMAINS = 50;
 const MAX_NAME_LENGTH = 80;
+/** The longest `privacy_policy_uri`, as written and as normalized. */
+export const MAX_PRIVACY_POLICY_URI_LENGTH = 2048;
 
 export class AppPolicyError extends Error {
   constructor(message: string) {
@@ -89,8 +97,46 @@ function optionalStringArray(obj: Record<string, unknown>, key: string, max: num
  * to Bouncer, and these messages reach whoever tries to sign in to the app.
  */
 
-/** Validates and normalizes a decrypted v1 policy object. */
-export function parseAppPolicy(raw: unknown): AppPolicy {
+/** Whitespace or a control character: a URL parser would drop or encode it silently. */
+const WHITESPACE_OR_CONTROL = /[\s\u0000-\u001f\u007f-\u009f]/;
+
+/**
+ * Validates the privacy policy link of the app at `appOrigin` and returns it normalized (its
+ * WHATWG URL serialization, so a host is lowercase ASCII, punycode included). Any absolute `https`
+ * URL is accepted, not only the app's own: apps host policies on docs sites and with legal vendors,
+ * and the link reaches Bouncer only from the app itself. Plain `http` only on the app's own origin
+ * when that is `http` (a private or loopback app). Never credentials, another scheme, whitespace,
+ * or more than 2048 characters. Test vector: docs/testdata/privacy-policy-uri-v1.json.
+ */
+export function parsePrivacyPolicyUri(raw: unknown, appOrigin: string): string {
+  const invalid = (rule: string) => new AppPolicyError(`"privacy_policy_uri" must ${rule}`);
+  if (typeof raw !== "string") throw invalid("be a string");
+  if (raw.length > MAX_PRIVACY_POLICY_URI_LENGTH) {
+    throw invalid(`be at most ${MAX_PRIVACY_POLICY_URI_LENGTH} characters`);
+  }
+  if (WHITESPACE_OR_CONTROL.test(raw)) throw invalid("not contain whitespace or control characters");
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw invalid("be an absolute https:// URL");
+  }
+  const ownHttpOrigin = url.protocol === "http:" && url.origin === appOrigin;
+  if (url.protocol !== "https:" && !ownHttpOrigin) {
+    throw invalid("be an https:// URL (or on the app's own http:// origin)");
+  }
+  if (url.username || url.password) throw invalid("not contain credentials");
+  if (url.href.length > MAX_PRIVACY_POLICY_URI_LENGTH) {
+    throw invalid(`be at most ${MAX_PRIVACY_POLICY_URI_LENGTH} characters once normalized`);
+  }
+  return url.href;
+}
+
+/**
+ * Validates and normalizes a decrypted v1 policy object of the app at `appOrigin` (a public app's
+ * origin, or the origin a private app registered).
+ */
+export function parseAppPolicy(raw: unknown, appOrigin: string): AppPolicy {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new AppPolicyError("Policy must be a JSON object");
   }
@@ -189,6 +235,11 @@ export function parseAppPolicy(raw: unknown): AppPolicy {
     throw new AppPolicyError('"min_age" must be an integer between 1 and 120');
   }
 
+  const privacyPolicyUri =
+    obj.privacy_policy_uri === undefined || obj.privacy_policy_uri === null
+      ? null
+      : parsePrivacyPolicyUri(obj.privacy_policy_uri, appOrigin);
+
   const orgs = optionalBoolean(obj, "orgs");
   const autoDomainOrgs = optionalBoolean(obj, "auto_domain_orgs");
   if (autoDomainOrgs && !orgs) {
@@ -211,6 +262,7 @@ export function parseAppPolicy(raw: unknown): AppPolicy {
     minAge,
     nativeClients: optionalBoolean(obj, "native_clients"),
     accessTokenFormat,
+    privacyPolicyUri,
   };
 }
 

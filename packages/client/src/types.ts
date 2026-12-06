@@ -255,6 +255,7 @@ export interface BouncerWellKnownDocument {
 export interface BouncerPolicy {
   v: 1;
   name?: string;
+  privacy_policy_uri?: string;
   waitlist?: boolean;
   waitlist_mode?: WaitlistMode;
   admins?: string[];
@@ -685,6 +686,14 @@ export interface BouncerClientConfig {
 
   /** Display name on Bouncer's sign-in screens (at most 80 characters; default: the hostname). */
   name?: string;
+  /**
+   * Your privacy policy (recommended), linked as "Privacy Policy" on Bouncer's sign-in and device
+   * approval screens before the user approves. Any absolute `https://` URL (it may live on a docs
+   * site or with a legal vendor), or one on your own origin when that is plain `http` (a private
+   * or loopback app); no credentials, at most 2048 characters. A private app's link is shown as
+   * provided by an unverified app.
+   */
+  privacyPolicyUri?: string;
   /** Require admin approval before issuing tokens (default `false`). */
   waitlist?: boolean;
   /**

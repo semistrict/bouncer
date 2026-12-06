@@ -90,7 +90,7 @@ describe("policy sealing (ML-KEM-768 + HKDF-SHA256 + AES-256-GCM)", () => {
   });
 
   it("normalizes the fixture policy", () => {
-    expect(parseAppPolicy(fixture.policy)).toEqual({
+    expect(parseAppPolicy(fixture.policy, fixture.origin)).toEqual({
       name: "Fixture App",
       waitlist: true,
       waitlistMode: "bouncer",
@@ -106,6 +106,7 @@ describe("policy sealing (ML-KEM-768 + HKDF-SHA256 + AES-256-GCM)", () => {
       minAge: null,
       nativeClients: true,
       accessTokenFormat: "opaque",
+      privacyPolicyUri: null,
     });
   });
 });

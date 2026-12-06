@@ -103,7 +103,7 @@ async function openManifest(doc: AppManifestDocument): Promise<ManifestOutcome> 
     return { ok: false, error: `${where}: policy cannot be decrypted for this ${forWhat}` };
   }
   try {
-    const policy = parseAppPolicy(JSON.parse(plaintext));
+    const policy = parseAppPolicy(JSON.parse(plaintext), doc.origin);
     return { ok: true, manifest: { ...base, policy } };
   } catch (err) {
     // AppPolicyError messages name the field and rule, never the sealed value.

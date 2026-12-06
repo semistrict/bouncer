@@ -20,6 +20,7 @@ import { HostUrlDisplay } from "@/components/HostUrlDisplay";
 import { UnverifiedAppNotice, UnverifiedBadge } from "@/components/UnverifiedAppNotice";
 import { MagicLoginCard } from "@/components/MagicLoginCard";
 import { OrgPicker, initialOrgChoice } from "@/components/OrgPicker";
+import { PrivacyPolicyLink } from "@/components/PrivacyPolicyLink";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -327,6 +328,7 @@ function DevicePage() {
                   {ctx.offlineAccess ? " and offline refresh token" : ""}.
                 </span>
               </Alert>
+              <PrivacyPolicyLink link={ctx.privacyPolicy} showAppHost={!ctx.sameParty} />
             </CardHeader>
             <CardContent className="space-y-4">
               {me?.authenticated && me.user ? (

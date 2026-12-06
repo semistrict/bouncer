@@ -25,6 +25,34 @@ export interface PartyDisplay {
   unencrypted: boolean;
 }
 
+/** How the consent pages link the privacy policy of the app a sign-in is for. */
+export interface PrivacyPolicyLink {
+  /** The policy's `privacy_policy_uri` (validated and normalized by lib/app-policy.ts). */
+  url: string;
+  /** Where it opens: its host and any port, as ASCII (punycode). */
+  host: string;
+  /** The app the policy belongs to, by its host: a host is never a claim, unlike a name. */
+  appHost: string;
+  /** It opens on another host than the app's own. */
+  offSite: boolean;
+  /** A private app linked it: nobody verified who runs that app, so nobody vouches for the link. */
+  unverified: boolean;
+}
+
+/** The privacy policy link of an app under its policy, if it publishes one. */
+export function appPrivacyPolicy(app: AppRecord, policy: AppPolicy): PrivacyPolicyLink | null {
+  if (!policy.privacyPolicyUri) return null;
+  const url = new URL(policy.privacyPolicyUri);
+  const appHost = new URL(app.origin).host;
+  return {
+    url: url.href,
+    host: url.host,
+    appHost,
+    offSite: url.host !== appHost,
+    unverified: isPrivateApp(app),
+  };
+}
+
 /** The display of an app under its policy. */
 export function appParty(app: AppRecord, policy: AppPolicy): PartyDisplay {
   const unverified = isPrivateApp(app);

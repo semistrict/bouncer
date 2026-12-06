@@ -98,6 +98,13 @@ function DocsQuickstartPage() {
           anyone else or copied to another site. Admin emails stay private.
         </p>
         <p>
+          <strong className="text-foreground">Privacy policy.</strong> Publish one and set{" "}
+          <C>privacyPolicyUri</C> (<C>privacy_policy_uri</C>): Bouncer links it as{" "}
+          <strong className="text-foreground">Privacy Policy</strong> on the sign-in and device
+          approval screens, before the user approves. Any absolute <C>https</C> URL works, on your
+          origin, a docs site or a legal vendor; Bouncer names its host when it is not yours.
+        </p>
+        <p>
           <strong className="text-foreground">Authentication.</strong> Each token request (code
           exchange, refresh, app token) carries an RFC 7523 client assertion signed with your key.
           Nothing is signed per API call.

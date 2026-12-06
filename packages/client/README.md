@@ -45,6 +45,7 @@ const bouncer = new BouncerClient({
   origin: "https://myapp.com",
   originKey: { seed: env.BOUNCER_ORIGIN_SEED },
   name: "My App",
+  privacyPolicyUri: "https://myapp.com/privacy",
   waitlist: true,
   admins: ["alice@example.com"],
 });
@@ -66,6 +67,16 @@ export default {
   },
 };
 ```
+
+### Privacy policy
+
+Publish a privacy policy and set `privacyPolicyUri` (sealed as `privacy_policy_uri`). Bouncer
+links it as **Privacy Policy** on its sign-in and device approval screens, before the user
+approves, in a new tab (`rel="noopener noreferrer"`). It may be any absolute `https://` URL (your
+site, a docs site, a legal vendor; Bouncer names the host when it is not yours), or a URL on your
+own origin when that is plain `http` (a private or loopback app). Credentials, other schemes and
+URLs over 2048 characters throw `invalid_config` when the client is built. A private app's link is
+marked as linked by an unverified app.
 
 ### Routes
 
@@ -317,6 +328,11 @@ A resource server without the origin key needs `accessTokenFormat: "jwt"` and ve
 - `sealPolicy({ clientId, policy, key })` seals a policy plaintext for an app (its origin, or a private app's `urn:bouncer:private:…`) to a Bouncer JWKS encryption key (`findPolicyEncryptionKey(jwks)`).
 - `signClientAssertion({ clientId, issuer, originKey })` signs one RFC 7523 client assertion (send it with `client_assertion_type = CLIENT_ASSERTION_TYPE`).
 - `derivePrivateClientId(origin, publicKey)` and `isPrivateClientId(id)` compute and recognize a private app's `client_id`.
+
+## Changes in 0.11.0
+
+- `privacyPolicyUri`: your privacy policy, sealed as `privacy_policy_uri` and linked on Bouncer's
+  consent screens (see [Privacy policy](#privacy-policy)).
 
 ## Changes in 0.9.0
 

@@ -59,7 +59,7 @@ import {
   isAppAdmin,
 } from "./apps";
 import type { AppRecord } from "@/do";
-import { appParty, requestingClientParty } from "./client-party";
+import { appParty, appPrivacyPolicy, requestingClientParty } from "./client-party";
 import { signInAppName } from "./sign-in-label";
 import { sendWaitlistApprovedEmail } from "./email";
 import { isUnencryptedOrigin, privateClientFingerprint } from "./private-app-core";
@@ -672,6 +672,8 @@ export const getAuthorizeContextFn = createServerFn({ method: "POST" })
       },
       resource: client.resource,
       resourceOrigin: client.resourceOrigin,
+      // The privacy policy of the app signed in to (the resource's app for RFC 8707 flows).
+      privacyPolicy: appPrivacyPolicy(client.app, client.policy),
       effectiveScope,
       scopes: effectiveScope.split(/\s+/).filter(Boolean),
       forceReauth,
@@ -973,6 +975,7 @@ export const getDeviceCodeContextFn = createServerFn({ method: "POST" })
       requester,
       target,
       sameParty: requester.name === target.name && requester.origin === target.origin,
+      privacyPolicy: appPrivacyPolicy(app, policy),
       appName: target.name,
       accessMode: policy.waitlist ? ("waitlist" as const) : ("open" as const),
       allowRememberMe: app.allowRememberMe,
@@ -1187,6 +1190,7 @@ export const getAppDetailFn = createServerFn({ method: "GET" })
         adminCount: policy.admins.length,
         isSystemApp: app.id === BOUNCER_SELF_APP_ID,
         name: appDisplayName(app, policy),
+        privacyPolicyUri: policy.privacyPolicyUri,
         accessMode: policy.waitlist ? ("waitlist" as const) : ("open" as const),
         allowRememberMe: app.allowRememberMe,
         createdAt: app.createdAt,
