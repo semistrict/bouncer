@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { desc, eq } from "drizzle-orm";
+import { count, desc, eq } from "drizzle-orm";
 import { type DrizzleSqliteDODatabase, drizzle } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import migrations from "./migrations/org/migrations.js";
@@ -262,6 +262,11 @@ export class OrgDO extends DurableObject<Env> {
       .delete(schema.orgMemberRefs)
       .where(eq(schema.orgMemberRefs.email, email.trim().toLowerCase()))
       .run();
+  }
+
+  /** How many memberships the org references, read locally (no membership is loaded). */
+  async memberCount(): Promise<number> {
+    return this.db.select({ n: count() }).from(schema.orgMemberRefs).get()?.n ?? 0;
   }
 
   async listMembers(): Promise<OrgMembershipRecord[]> {

@@ -231,6 +231,16 @@ function DocsOrgsPage() {
           (inactive ones too) are left as they are.
         </p>
         <p>
+          <strong className="text-foreground">Members who signed in before:</strong> when an
+          organization starts auto-joining a domain (created or updated with <C>domains</C> and{" "}
+          <C>auto_join_domains: true</C>, or a new domain organization), Bouncer adds the
+          domain&apos;s existing app members in the background, without a new sign-in: approved
+          members only (never anyone on your waitlist), with the default role, leaving existing
+          memberships as they are. A session with no organization moves into the user&apos;s only
+          organization at its next refresh (with several, it stays without one until they pick), so
+          expect <C>orgId</C> to appear on a session mid-life.
+        </p>
+        <p>
           <strong className="text-foreground">No organization:</strong> the user signs in without{" "}
           <C>org_id</C>, so your app can show onboarding and create one acting for them.
         </p>

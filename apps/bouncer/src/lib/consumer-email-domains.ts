@@ -179,7 +179,14 @@ export function isConsumerEmailDomain(domain: string): boolean {
  */
 export function autoDomainOrgDomain(email: string): string | null {
   const at = email.lastIndexOf("@");
-  if (at <= 0) return null;
-  const domain = normalizeEmailDomain(email.slice(at + 1));
+  return at > 0 ? workEmailDomain(email.slice(at + 1)) : null;
+}
+
+/**
+ * `raw` as a work email domain (normalized), or null when it is not a registrable domain or is a
+ * consumer or shared mailbox domain.
+ */
+export function workEmailDomain(raw: string): string | null {
+  const domain = normalizeEmailDomain(raw);
   return domain && !isConsumerEmailDomain(domain) ? domain : null;
 }

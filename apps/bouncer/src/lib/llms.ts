@@ -121,7 +121,7 @@ export function buildLlmsTxt(issuer: string): string {
 - Bouncer never sends user emails to apps: \`sub\` is pairwise per app (\`client_id\`) (\`usr_...\`), member listings return pairwise \`user_sub\` (plus \`username\` / \`name\` exactly as the member's ID tokens carry them, else null), invitation listings return a masked \`invited_hint\`.
 - SDK sign-in methods (\`exchangeCode\`, \`refresh\`, \`pollDeviceLogin\`) verify the ML-DSA-65 \`id_token\` (signature, \`iss\`, \`aud\`, \`exp\`) before returning.
 - Access tokens are opaque by default (~47-character \`bat_...\` strings, not ~4.6KB ML-DSA JWTs). Resource servers check them with the SDK's \`verifyAccessToken\`, which introspects opaque tokens with the app's own app token, verifies JWTs offline, and enforces the audience and scopes; don't hand-roll this. An app opts out to \`at+jwt\` for its resources with the policy field \`access_token_format: "jwt"\` (\`accessTokenFormat: "jwt"\` in the SDK). ID tokens are always ML-DSA-65 JWTs: verify once at sign-in, never store them in cookies.
-- Refresh tokens are single use and rotate on every refresh; \`organization_id\` switches the active org; denying, revoking or deactivating a user fails later refreshes with \`access_denied\`.
+- Refresh tokens are single use and rotate on every refresh; \`organization_id\` switches the active org; a session with no org moves into the user's only active org at a refresh (so \`org_id\` can appear mid-session); denying, revoking or deactivating a user fails later refreshes with \`access_denied\`.
 `;
 }
 
@@ -231,6 +231,8 @@ ${managementRequests(base)}
 Org-scoped permissions (granted to \`admin\` unless your \`roles\` override them): \`org:manage\`, \`org:members:manage\`, \`org:roles:manage\`. Enable organizations with the policy options \`orgs: true\`, \`roles\`, \`defaultRole\`, \`multipleRoles\`; \`refresh({ refreshToken, organizationId })\` switches the active org.
 
 Auto domain orgs (\`autoDomainOrgs\`, on by default with \`orgs: true\` in @bouncer/client ≥ 0.9.0; policy field \`auto_domain_orgs\`, off when absent): the first user from a work email domain gets a new organization and is its admin (\`role: "admin"\` in it, never \`app_role\`); later users from the domain join with \`defaultRole\`. Never for consumer mail (gmail.com, outlook.com, ...) or a domain one of the app's orgs already lists in \`domains\`. It is named \`"Team"\` (slug \`team\`) with \`auto_domain_org: true\` and \`domains: []\`: Bouncer never tells the app the domain. Its admin renames it with \`PATCH /api/v1/orgs/:orgId\`. Orgs are joined or created when the user approves a sign-in, on \`/authorize\` and \`/device\` alike; the device flow selects the org like the browser (the only one, or the user's pick on \`/device\`, or \`startDeviceLogin({ organizationId })\`) and CLI tokens carry its \`org_id\`.
+
+Auto-join backfill: when an org starts auto-joining a domain (created or updated with \`domains\` and \`auto_join_domains: true\`, or a new auto domain org), Bouncer adds that domain's existing approved app members in the background (default role; waitlisted users never; existing memberships, \`inactive\` included, untouched). A session signed in before its user had an org gets that org at its next refresh when it is their only one.
 
 ### REST endpoints
 

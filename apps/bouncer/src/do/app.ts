@@ -1,9 +1,10 @@
 import { DurableObject } from "cloudflare:workers";
-import { and, eq, inArray, lte } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, lte, sql } from "drizzle-orm";
 import { type DrizzleSqliteDODatabase, drizzle } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import { isWithinAcceptance } from "@/lib/client-assertion-core";
 import { randomId } from "@/lib/crypto";
+import { emailDomain } from "@/lib/email-address";
 import migrations from "./migrations/app/migrations.js";
 import * as schema from "./schema/app";
 import {
@@ -47,6 +48,27 @@ export interface SubjectEntry {
   sharedName?: { email: string; membershipId: string; name: string };
 }
 
+
+/** An app member an org's auto-join backfill considers (lib/org-backfill.ts). */
+export interface BackfillCandidate {
+  email: string;
+  userId: string | null;
+}
+
+/**
+ * A pending auto-join backfill, as the console shows it. Never its progress: a cursor past the first
+ * page would tell app admins that many addresses matched an auto domain org's private domain.
+ */
+export interface OrgBackfillStatus {
+  orgId: string;
+  failures: number;
+  requestedAt: number;
+}
+
+/** A failing backfill is retried after 30 s, doubling, then hourly; never dropped. */
+const BACKFILL_RETRY_BASE_MS = 30_000;
+const BACKFILL_RETRY_MAX_MS = 3_600_000;
+
 export interface AppOrgRefRecord {
   orgId: string;
   name: string;
@@ -69,6 +91,8 @@ export class AppDO extends DurableObject<Env> {
     this.db = drizzle(ctx.storage, { schema });
     ctx.blockConcurrencyWhile(async () => {
       await migrate(this.db, migrations);
+      // Jobs with no alarm (seeded by a migration, or an alarm lost): run them.
+      await this.armBackfillAlarm();
     });
   }
 
@@ -142,6 +166,7 @@ export class AppDO extends DurableObject<Env> {
       const legacy = {
         membershipKey: input.membershipKey,
         userId: input.userId,
+        emailDomain: emailDomain(email),
         synced: 0,
         // Unverifiable without the membership: kept only for the same account.
         sharedName: existing?.userId === input.userId ? existing.sharedName : null,
@@ -168,6 +193,7 @@ export class AppDO extends DurableObject<Env> {
       membershipUpdatedAt: membership.updatedAt,
       status: membership.status,
       username: membership.username ?? null,
+      emailDomain: emailDomain(email),
       synced: 1,
       sharedName: keepsName ? existing.sharedName : null,
     };
@@ -461,6 +487,9 @@ export class AppDO extends DurableObject<Env> {
       .values({ key: PRIVATE_APP_DISABLED_KEY, value: String(Date.now()) })
       .onConflictDoNothing()
       .run();
+    // Its document never resolves again, so no backfill could ever load its policy.
+    this.db.delete(schema.orgBackfills).run();
+    await this.armBackfillAlarm();
   }
 
   private refuseIfDisabled(): void {
@@ -482,7 +511,23 @@ export class AppDO extends DurableObject<Env> {
 
   // --- Organization Pointer Refs ---
 
+  /**
+   * Records an org's config as the app's index of it. Every config change reaches the app here
+   * (`OrgDO.init` and `updateConfig`), so this is where an org that newly auto-joins a domain (new,
+   * auto-join turned on, or a domain added) gets its earlier members backfilled.
+   */
   async registerOrgRef(input: AppOrgRefRecord): Promise<void> {
+    const previous = this.db
+      .select()
+      .from(schema.orgRefs)
+      .where(eq(schema.orgRefs.orgId, input.orgId))
+      .get();
+    const previousDomains = previous?.autoJoinDomains === 1
+      ? (JSON.parse(previous.domainsJson || "[]") as string[])
+      : null;
+    const newlyAutoJoins =
+      input.autoJoinDomains &&
+      (previousDomains === null || input.domains.some((d) => !previousDomains.includes(d)));
     this.db
       .insert(schema.orgRefs)
       .values({
@@ -503,12 +548,20 @@ export class AppDO extends DurableObject<Env> {
         },
       })
       .run();
+    if (newlyAutoJoins) {
+      this.scheduleOrgBackfill(input.orgId);
+      await this.armBackfillAlarm();
+    }
   }
 
-  /** Removes an org's ref, and releases the work email domain it was created for, if any. */
+  /**
+   * Removes an org's ref, releases the work email domain it was created for, if any, and drops its
+   * pending backfill.
+   */
   async removeOrgRef(orgId: string): Promise<void> {
     this.db.delete(schema.orgRefs).where(eq(schema.orgRefs.orgId, orgId)).run();
     this.db.delete(schema.domainOrgs).where(eq(schema.domainOrgs.orgId, orgId)).run();
+    this.db.delete(schema.orgBackfills).where(eq(schema.orgBackfills.orgId, orgId)).run();
   }
 
   async listOrgRefs(): Promise<AppOrgRefRecord[]> {
@@ -622,7 +675,17 @@ export class AppDO extends DurableObject<Env> {
       // Never again once granted: an admin may have removed the founder since.
       once: "founder",
     });
-    this.db.update(schema.domainOrgs).set({ completedAt: Date.now() }).where(sameClaim).run();
+    const completed = this.db
+      .update(schema.domainOrgs)
+      .set({ completedAt: Date.now() })
+      .where(sameClaim)
+      .returning({ orgId: schema.domainOrgs.orgId })
+      .all();
+    // The domain's earlier members join now; never before the founder grant above.
+    if (completed.length > 0) {
+      this.scheduleOrgBackfill(claim.orgId);
+      await this.armBackfillAlarm();
+    }
     return { orgId: claim.orgId };
   }
 
@@ -662,11 +725,176 @@ export class AppDO extends DurableObject<Env> {
     this.refuseIfDisabled();
     this.db.delete(schema.orgRefs).run();
     this.db.delete(schema.domainOrgs).run();
+    this.db.delete(schema.orgBackfills).run();
     this.db.delete(schema.memberRefs).run();
     this.db.delete(schema.subjects).run();
     this.db.delete(schema.assertionJtis).run();
     this.db.delete(schema.appMeta).run();
     this.db.delete(schema.privateDocument).run();
     this.db.delete(schema.appConfig).run();
+    await this.ctx.storage.deleteAlarm();
+  }
+
+  // --- Auto-join backfill (docs/auto-join-backfill-design.md) ---
+
+  /**
+   * Asks for `orgId`'s earlier members to be backfilled (an operator's repair action; config
+   * changes and claim completion request it themselves). Restarts a pending job from its first page.
+   */
+  async requestOrgBackfill(orgId: string): Promise<boolean> {
+    if (!this.db.select().from(schema.orgRefs).where(eq(schema.orgRefs.orgId, orgId)).get()) {
+      return false;
+    }
+    this.scheduleOrgBackfill(orgId);
+    await this.armBackfillAlarm();
+    return true;
+  }
+
+  async listOrgBackfills(): Promise<OrgBackfillStatus[]> {
+    return this.db
+      .select()
+      .from(schema.orgBackfills)
+      .all()
+      .map((job) => ({
+        orgId: job.orgId,
+        failures: job.failures,
+        requestedAt: job.requestedAt,
+      }));
+  }
+
+  /** A page of the app's members at any of `domains` (see {@link memberRefsAtDomains}). */
+  async listMembersAtDomains(
+    domains: string[],
+    after: string | null,
+    limit: number,
+  ): Promise<BackfillCandidate[]> {
+    return this.memberRefsAtDomains(domains, after, limit);
+  }
+
+  /**
+   * The app's members at any of `domains`, in email order after `after`: an indexed read, whatever
+   * the app's size.
+   */
+  private memberRefsAtDomains(
+    domains: string[],
+    after: string | null,
+    limit: number,
+  ): BackfillCandidate[] {
+    if (domains.length === 0) return [];
+    return this.db
+      .select({ email: schema.memberRefs.email, userId: schema.memberRefs.userId })
+      .from(schema.memberRefs)
+      .where(
+        and(
+          inArray(schema.memberRefs.emailDomain, domains),
+          after === null ? undefined : gt(schema.memberRefs.email, after),
+        ),
+      )
+      .orderBy(asc(schema.memberRefs.email))
+      .limit(limit)
+      .all();
+  }
+
+  /** Starts (or restarts, from the first page) `orgId`'s job. Synchronous: callers arm the alarm. */
+  private scheduleOrgBackfill(orgId: string): void {
+    if (this.privateAppDisabledAt() !== null) return;
+    const now = Date.now();
+    this.db
+      .insert(schema.orgBackfills)
+      .values({ orgId, generation: 1, afterEmail: null, runAfter: now, failures: 0, requestedAt: now })
+      .onConflictDoUpdate({
+        target: schema.orgBackfills.orgId,
+        set: {
+          generation: sql`${schema.orgBackfills.generation} + 1`,
+          afterEmail: null,
+          runAfter: now,
+          failures: 0,
+          requestedAt: now,
+        },
+      })
+      .run();
+  }
+
+  /** Sets the alarm for the earliest due job, or clears it when there is none. */
+  private async armBackfillAlarm(): Promise<void> {
+    const next = this.db
+      .select({ runAfter: schema.orgBackfills.runAfter })
+      .from(schema.orgBackfills)
+      .orderBy(asc(schema.orgBackfills.runAfter))
+      .limit(1)
+      .get();
+    const current = await this.ctx.storage.getAlarm();
+    if (!next) {
+      if (current !== null) await this.ctx.storage.deleteAlarm();
+      return;
+    }
+    if (current === null || current > next.runAfter) await this.ctx.storage.setAlarm(next.runAfter);
+  }
+
+  /** Runs one page of the earliest due backfill, then arms the alarm for the next. */
+  async alarm(): Promise<void> {
+    const job = this.db
+      .select()
+      .from(schema.orgBackfills)
+      .where(lte(schema.orgBackfills.runAfter, Date.now()))
+      .orderBy(asc(schema.orgBackfills.runAfter))
+      .limit(1)
+      .get();
+    if (job) await this.runBackfillPage(job);
+    await this.armBackfillAlarm();
+  }
+
+  private async runBackfillPage(job: typeof schema.orgBackfills.$inferSelect): Promise<void> {
+    // Every outcome is stored only for this exact generation: a request that arrived while the
+    // page ran restarted the job, and wins.
+    const sameJob = and(
+      eq(schema.orgBackfills.orgId, job.orgId),
+      eq(schema.orgBackfills.generation, job.generation),
+    );
+    const app = this.db.select().from(schema.appConfig).limit(1).get();
+    const claim = this.db
+      .select({ completedAt: schema.domainOrgs.completedAt })
+      .from(schema.domainOrgs)
+      .where(eq(schema.domainOrgs.orgId, job.orgId))
+      .get();
+    // An auto domain org is backfilled only once its founder grant is made: completing the claim
+    // requests the job again.
+    const gone =
+      !app || this.metaValue(DESTROYING_KEY) !== null || this.privateAppDisabledAt() !== null;
+    if (gone || (claim && claim.completedAt === null)) {
+      this.db.delete(schema.orgBackfills).where(sameJob).run();
+      return;
+    }
+    try {
+      // Loaded at run time: the request layer imports this module, not the other way round.
+      const { runOrgBackfillPage } = await import("@/lib/org-backfill");
+      const { next } = await runOrgBackfillPage({
+        app: toAppRecord(app),
+        orgId: job.orgId,
+        after: job.afterEmail,
+        candidates: (domains, after, limit) => this.memberRefsAtDomains(domains, after, limit),
+      });
+      if (next === null) {
+        this.db.delete(schema.orgBackfills).where(sameJob).run();
+      } else {
+        this.db
+          .update(schema.orgBackfills)
+          .set({ afterEmail: next, failures: 0, runAfter: Date.now() })
+          .where(sameJob)
+          .run();
+      }
+    } catch (err) {
+      console.error(`auto-join backfill of ${job.orgId} failed`, err);
+      const failures = job.failures + 1;
+      const delay = Math.min(
+        BACKFILL_RETRY_BASE_MS * 2 ** Math.min(failures - 1, 16),
+        BACKFILL_RETRY_MAX_MS,
+      );
+      this.db
+        .update(schema.orgBackfills)
+        .set({ failures, runAfter: Date.now() + delay })
+        .where(sameJob)
+        .run();
+    }
   }
 }

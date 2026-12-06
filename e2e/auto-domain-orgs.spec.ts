@@ -6,7 +6,14 @@ import {
   type TokenResponse,
   verifyAccessToken,
 } from "../packages/client/src";
-import { BASE, SUPERADMIN, clearOutbox, signInWithMagicLink, waitForEmail } from "./support/bouncer";
+import {
+  BASE,
+  SUPERADMIN,
+  clearOutbox,
+  openConsoleApp,
+  signInWithMagicLink,
+  waitForEmail,
+} from "./support/bouncer";
 import { expect, test } from "./support/fixtures";
 import { type TestApp, signInToApp } from "./support/test-app";
 
@@ -351,5 +358,68 @@ test.describe("Auto domain orgs", () => {
     await expect(cli.pollDeviceLogin({ deviceCode: device.device_code, intervalSec: 1 })).rejects.toMatchObject({
       code: "access_denied",
     });
+  });
+});
+
+/*
+ * Auto-join backfill (docs/auto-join-backfill-design.md): an org that starts auto-joining a domain
+ * takes in the domain's earlier app members without a new sign-in, and an org-less session moves
+ * into the user's only org at its next refresh.
+ */
+test.describe("Auto-join backfill", () => {
+  test("an org created with domains takes in a user who signed in before it, whose session gains it at refresh", async ({
+    browser,
+    request,
+    local,
+  }) => {
+    const ts = Date.now();
+    const domain = `backfill-${ts}.test`;
+    const app = await local.app({
+      name: "Backfill",
+      orgs: true,
+      autoDomainOrgs: false,
+      offlineAccess: true,
+    });
+
+    // Signed in before any org: an org-less session.
+    const alice = await userPage(browser, request, `alice-${ts}@${domain}`);
+    const aliceAuth = await signInToApp(alice, app);
+    expect(aliceAuth.user.orgId).toBeUndefined();
+    // Someone at another domain stays out.
+    const gina = await userPage(browser, request, `gina-${ts}@other-${ts}.test`);
+    const ginaAuth = await signInToApp(gina, app);
+
+    const org = await app.client.createOrg({
+      name: "langchain",
+      domains: [domain],
+      auto_join_domains: true,
+    });
+
+    // The backfill runs in the background (the app's alarm): alice joins without signing in.
+    await expect
+      .poll(async () => (await app.client.listOrgMembers(org.id)).map((m) => m.user_sub))
+      .toEqual([aliceAuth.user.sub]);
+    const [member] = await app.client.listOrgMembers(org.id);
+    expect(member).toMatchObject({ status: "active", role: { slug: "member" } });
+
+    // Her session moves into it at its next refresh, and stays there.
+    const refreshed = await app.client.refresh({ refreshToken: aliceAuth.refreshToken! });
+    expect(refreshed.user.orgId).toBe(org.id);
+    expect(refreshed.claims).toMatchObject({ org_name: "langchain", role: "member" });
+    const again = await app.client.refresh({ refreshToken: refreshed.refreshToken! });
+    expect(again.user.orgId).toBe(org.id);
+
+    expect((await app.client.refresh({ refreshToken: ginaAuth.refreshToken! })).user.orgId).toBeUndefined();
+
+    // The console shows the org, and the superadmin's check finds nobody missing.
+    const superPage = await userPage(browser, request, SUPERADMIN);
+    await openConsoleApp(superPage, app.origin);
+    await superPage.getByTestId("app-tab-orgs").click();
+    await expect(superPage.getByTestId(`app-org-members-${org.id}`)).toContainText("1 member");
+    await superPage.getByTestId(`app-org-check-button-${org.id}`).click();
+    await expect(superPage.getByTestId(`app-org-check-${org.id}`)).toContainText("0 missing");
+    await expect(superPage.getByTestId(`app-org-check-${org.id}`)).toContainText(
+      "1 app members at its domains: 1 active",
+    );
   });
 });

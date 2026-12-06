@@ -69,6 +69,7 @@ import {
   updateStaticOAuthClient,
 } from "./oauth-clients";
 import { type PickerOrg, planOrgSelection, previewUserOrgs } from "./orgs";
+import { type OrgAutoJoinCheck, checkOrgAutoJoinPage } from "./org-backfill";
 import {
   checkUsernameAvailability,
   claimAndPersistAppUsername,
@@ -1473,6 +1474,74 @@ export const removeMemberFn = createServerFn({ method: "POST" })
       await getMembershipStub(app.id, member.email).remove();
     }
     return { ok: true };
+  });
+
+/**
+ * The app's organizations for its console: config, member count (memberships of any status; the
+ * superadmin's Check breaks them down), and auto-join backfill state. An auto domain org's domain is shown to the superadmin only (Bouncer does not show apps the
+ * domain).
+ */
+export const getAppOrgsFn = createServerFn({ method: "GET" })
+  .validator(z.object({ appId: z.string().min(1) }))
+  .handler(async ({ data }) => {
+    const { app, user } = await requireAppAdmin(data.appId);
+    const appStub = getAppStub(app.id);
+    const [refs, backfills] = await Promise.all([appStub.listOrgRefs(), appStub.listOrgBackfills()]);
+    const backfillByOrg = new Map(backfills.map((b) => [b.orgId, b]));
+    const orgs = await Promise.all(
+      refs.map(async (ref) => {
+        const orgStub = getOrgStub(ref.orgId);
+        const [org, memberCount] = await Promise.all([orgStub.getConfig(), orgStub.memberCount()]);
+        if (!org || org.appId !== app.id) return null;
+        const backfill = backfillByOrg.get(org.id);
+        return {
+          id: org.id,
+          name: org.name,
+          autoJoinDomains: org.autoJoinDomains,
+          domains: org.domains,
+          autoDomainOrg: org.autoDomain !== null,
+          autoDomain: user.isSuperadmin ? org.autoDomain : null,
+          memberCount,
+          backfill: backfill
+            ? { failures: backfill.failures, requestedAt: backfill.requestedAt }
+            : null,
+        };
+      }),
+    );
+    return {
+      canCheck: user.isSuperadmin,
+      orgs: orgs
+        .filter((o): o is NonNullable<typeof o> => o !== null)
+        .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)),
+    };
+  });
+
+/** Starts (or restarts) an org's auto-join backfill: the console's "Add matching members now". */
+export const requestOrgBackfillFn = createServerFn({ method: "POST" })
+  .validator(z.object({ appId: z.string().min(1), orgId: z.string().min(1) }))
+  .handler(async ({ data }) => {
+    const { app } = await requireAppAdmin(data.appId);
+    if (!(await getAppStub(app.id).requestOrgBackfill(data.orgId))) {
+      throw new Error("Organization not found");
+    }
+    return { ok: true };
+  });
+
+/**
+ * One page of the read-only auto-join check (`checkOrgAutoJoinPage`): counts only. Superadmin only:
+ * an auto domain org's counts follow its private domain's app members.
+ */
+export const checkOrgAutoJoinFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({ appId: z.string().min(1), orgId: z.string().min(1), after: z.string().nullable() }),
+  )
+  .handler(async ({ data }): Promise<{ counts: OrgAutoJoinCheck; next: string | null }> => {
+    await requireSuperadmin();
+    const app = await getAppStub(data.appId).getConfig();
+    if (!app) throw new Error("App not found");
+    const org = await getOrgStub(data.orgId).getConfig();
+    if (!org || org.appId !== app.id) throw new Error("Organization not found");
+    return checkOrgAutoJoinPage(app, await getAppPolicy(app), org.id, data.after);
   });
 
 export const getSuperadminOverviewFn = createServerFn({ method: "GET" }).handler(async () => {

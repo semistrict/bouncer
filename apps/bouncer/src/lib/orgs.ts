@@ -13,7 +13,7 @@ import { authenticateAppToken, isAppTokenRejection, readBearerToken } from "./ap
 import { evaluateAccess, getAppPolicy, isAppAdmin, isPrivateApp } from "./apps";
 import { meetsMinAge } from "./age";
 import { computePairwiseSub } from "./crypto";
-import { autoDomainOrgDomain } from "./consumer-email-domains";
+import { autoDomainOrgDomain, workEmailDomain } from "./consumer-email-domains";
 import { emailDomain, normalizeEmailDomain } from "./email-address";
 import { parseActSubHeader } from "./grant-rules";
 import {
@@ -245,25 +245,60 @@ export async function provisionUserOrgs(
   const autoDomain = eligibleAutoDomain(policy, user.email);
   const domainOrgId = autoDomain ? await ensureDomainOrg(app, autoDomain, user) : null;
 
-  // The app's index only finds candidates: each org's own config decides (an update that reached
-  // the org but not the index, say auto-join turned off, must not let anyone in).
+  // The app's index only finds candidates: each org's own config decides.
   const matchingOrgs = await getAppStub(app.id).findAutoJoinOrgs(domain, autoDomain !== null);
   await Promise.all(
-    matchingOrgs.map(async (orgRef) => {
-      const org = await getOrgStub(orgRef.orgId).getConfig();
-      if (!joinsAutomatically(org, app, domain, autoDomain)) return;
-      await getOrgMembershipStub(app.id, orgRef.orgId, user.email).ensureOrgMembership({
-        appId: app.id,
-        orgId: orgRef.orgId,
-        email: user.email,
-        userId: user.id,
-        status: "active",
-        roles: [policy.defaultRole],
-      });
-    }),
+    matchingOrgs.map((orgRef) => joinOrgAutomatically(app, policy, user, orgRef.orgId)),
   );
   return { domainOrgId };
 }
+
+/**
+ * Gives `user` an active membership with the policy's default role in `orgId` if the org, as it
+ * stands (read from the org itself, not the app's index: an update that reached the org but not the
+ * index, say auto-join turned off, must not let anyone in), takes in their domain automatically.
+ * Created only when absent: an existing membership, `inactive` included, is kept as it is. The
+ * caller has decided the user may join (an allowed sign-in, or an approved app member).
+ */
+export async function joinOrgAutomatically(
+  app: AppRecord,
+  policy: AppPolicy,
+  user: { id: string; email: string },
+  orgId: string,
+): Promise<void> {
+  const domain = emailDomain(user.email);
+  const org = await getOrgStub(orgId).getConfig();
+  if (!domain || !joinsAutomatically(org, app, domain, eligibleAutoDomain(policy, user.email))) return;
+  await getOrgMembershipStub(app.id, orgId, user.email).ensureOrgMembership({
+    appId: app.id,
+    orgId,
+    email: user.email,
+    userId: user.id,
+    status: "active",
+    roles: [policy.defaultRole],
+  });
+}
+
+/**
+ * The email domains `org` takes in automatically under `policy`, exactly what
+ * {@link joinsAutomatically} accepts at sign-in: its `domains` while auto-join is on (whatever the
+ * policy's `orgs`: a resource or org-bound client signs users into orgs too), plus its own auto
+ * domain while that is eligible. Empty for an org of another app or a deleted org.
+ */
+export function autoJoinDomainsOf(
+  app: AppRecord,
+  policy: AppPolicy,
+  org: OrgRecord | null,
+): string[] {
+  if (!org || org.appId !== app.id || !org.autoJoinDomains) return [];
+  const domains = new Set(org.domains);
+  const autoDomain = org.autoDomain;
+  if (autoDomain && policy.orgs && policy.autoDomainOrgs && workEmailDomain(autoDomain) === autoDomain) {
+    domains.add(autoDomain);
+  }
+  return [...domains];
+}
+
 
 /**
  * Whether `org`, as it stands (not the app's index of it), takes users of `domain` in automatically:

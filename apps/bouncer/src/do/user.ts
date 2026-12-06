@@ -163,6 +163,17 @@ export class UserDO extends DurableObject<Env> {
     return row ? toProfile(row) : null;
   }
 
+  /** Who the user is and their verified email, and nothing else (no names, no date of birth). */
+  async getIdentity(): Promise<{ id: string; email: string } | null> {
+    return (
+      this.db
+        .select({ id: schema.profile.id, email: schema.profile.email })
+        .from(schema.profile)
+        .limit(1)
+        .get() ?? null
+    );
+  }
+
   async updateName(name: string | null): Promise<UserProfileRecord | null> {
     const existing = this.db.select().from(schema.profile).limit(1).get();
     if (!existing) return null;

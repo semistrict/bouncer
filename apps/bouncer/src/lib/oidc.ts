@@ -72,7 +72,7 @@ import {
 } from "./oauth-clients";
 import { grantManifestRequirement, mayIssueIdToken, resolveRequestedOrg } from "./grant-rules";
 import { OAuthError } from "./oauth-error";
-import { resolveOrgClaimsForToken } from "./orgs";
+import { type ResolvedOrgClaims, listUserOrgsInApp, resolveOrgClaimsForToken } from "./orgs";
 import { resolvePermissionsForRoles } from "./policy";
 import { isPrivateClientId } from "./private-app-core";
 import { isRoutedToken, mintUserToken, userOfToken } from "./routed-token";
@@ -726,6 +726,16 @@ export function buildRedirectUrl(
   return url.toString();
 }
 
+/** The user's only active org in the app, or null when they have none or several. */
+async function soleActiveOrg(
+  app: AppRecord,
+  policy: AppPolicy,
+  user: UserProfileRecord,
+): Promise<string | null> {
+  const active = await listUserOrgsInApp(app, policy, user.id, true);
+  return active.length === 1 ? active[0].org.id : null;
+}
+
 async function mintTokens(params: {
   request: Request;
   clientId: string;
@@ -762,6 +772,11 @@ async function mintTokens(params: {
   device?: DeviceBinding | null;
   /** A new keyed grant: when its device code was created (a later device removal refuses it). */
   deviceEnrolledAt?: number;
+  /**
+   * With no `orgId`: put the tokens in the user's only active org of the app, if they have exactly
+   * one (a refresh of a session that signed in before they joined it). Read only.
+   */
+  selectSoleOrg?: boolean;
 }): Promise<TokenResponsePayload> {
   const { app, policy, user } = params;
   const now = Date.now();
@@ -831,12 +846,9 @@ async function mintTokens(params: {
   let permissions: string[];
   let orgId: string | null = null;
   let orgName: string | null = null;
-  if (isWaitlisted) {
-    role = "member";
-    roles = ["member"];
-    permissions = [];
-  } else if (params.orgId) {
-    const orgClaims = await resolveOrgClaimsForToken(app, policy, user.email, params.orgId);
+  let orgClaims: ResolvedOrgClaims | null = null;
+  if (!isWaitlisted && params.orgId) {
+    orgClaims = await resolveOrgClaimsForToken(app, policy, user.email, params.orgId);
     if (!orgClaims) {
       throw new OAuthError(
         "access_denied",
@@ -844,6 +856,16 @@ async function mintTokens(params: {
         403,
       );
     }
+  } else if (!isWaitlisted && params.selectSoleOrg) {
+    // A selection, never a requirement: losing the org meanwhile leaves the tokens org-less.
+    const soleOrgId = await soleActiveOrg(app, policy, user);
+    orgClaims = soleOrgId ? await resolveOrgClaimsForToken(app, policy, user.email, soleOrgId) : null;
+  }
+  if (isWaitlisted) {
+    role = "member";
+    roles = ["member"];
+    permissions = [];
+  } else if (orgClaims) {
     orgId = orgClaims.orgId;
     orgName = orgClaims.orgName;
     role = orgClaims.role;
@@ -1297,13 +1319,16 @@ export async function exchangeRefreshToken(params: {
   }
 
   // WorkOS-style org switching & context memory: an explicit organization_id switches the
-  // active org; omitting it keeps the last one.
+  // active org; omitting it keeps the last one. A session that has none yet moves into the user's
+  // only org (they may have joined one since they signed in).
+  const orgId = requestedOrgId ?? record.orgId;
   return mintTokens({
     request: params.request,
     clientId: record.clientId,
     app,
     policy,
-    orgId: requestedOrgId ?? record.orgId,
+    orgId,
+    selectSoleOrg: !orgId && policy.orgs,
     resource,
     grantType: "refresh_token",
     staticClientOfApp: isStaticClientOf(registered, app),

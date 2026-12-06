@@ -199,6 +199,13 @@ organization:
 - Organizations are joined and created when the user **approves** a sign-in (`/authorize` or
   `/device`) that the app's access rules (waitlist, `min_age`) let through, never when a page loads
   or for a waitlisted user. An existing membership, `inactive` included, is never changed.
+- **Members who signed in before** join without signing in again. When an organization starts
+  auto-joining a domain (created or updated with `domains` and `auto_join_domains: true`,
+  auto-join turned on, a domain added, or a new domain organization once its first admin is set),
+  Bouncer adds the domain's existing app members in the background: only members the app approved
+  (never anyone waitlisted or denied), who still have that verified address, with `default_role`;
+  existing memberships, `inactive` included, stay as they are. Bouncer never consults a date of
+  birth for this (`min_age` is still required for every token).
 - Eligibility is decided at every sign-in: turning `auto_domain_orgs` off stops new joins to
   existing domain organizations at once (memberships already granted stay until removed).
 - The app never learns the domain. The organization is named `"Team"` (slug `"team"`), its
@@ -365,6 +372,12 @@ Bouncer's superadmin) or `"member"`, and never depends on `org_id`. `role`/`role
 role whenever `org_id` is present, so anyone who creates an organization is `role: "admin"` in
 it. Decide app-wide admin rights from `app_role` only; the SDKs' `isAdmin` does. `at+jwt` access
 tokens and `/oauth/userinfo` carry `app_role` too.
+
+A refresh keeps the grant's organization (`organization_id` switches it). A grant with **no**
+organization, in an app with `orgs`, moves into the user's only active organization of the app at a
+refresh (an organization they joined after signing in), and later refreshes keep it; with none or
+several it stays without one. So a session can gain `org_id` mid-life; refresh never adds anyone to
+an organization.
 
 Refresh tokens are `brt_` + a sealed segment + `.` + 43 base64url characters, and authorization
 codes are `bac_` + a sealed segment + `.` + 43 characters. Treat both as opaque: their length and

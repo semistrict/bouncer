@@ -18,28 +18,34 @@ export const appConfig = sqliteTable("app_config", {
  * (`${appId}:${email}`) that atomically owns membership state. It also holds what the app's tokens
  * disclose about each member, so org member listings read every member's in one call.
  */
-export const memberRefs = sqliteTable("member_refs", {
-  email: text("email").primaryKey(),
-  membershipKey: text("membership_key").notNull().unique(),
-  userId: text("user_id"),
-  /** Mirrored from the membership by every write of it (`MembershipDO.syncPointers`). */
-  membershipId: text("membership_id"),
-  /** The mirrored membership's `updatedAt`: a mirror older than the one held is ignored. */
-  membershipUpdatedAt: integer("membership_updated_at"),
-  status: text("status"),
-  username: text("username"),
-  /**
-   * 0 on rows written before the membership was mirrored here: the mirror is read from the
-   * membership the first time it is needed (`memberDisclosures`).
-   */
-  synced: integer("synced").notNull().default(0),
-  /**
-   * The full name (`name` claim) the app's tokens last carried for this membership of this user,
-   * with their consent. Cleared when the membership is re-created or the email changes hands.
-   */
-  sharedName: text("shared_name"),
-  addedAt: integer("added_at").notNull(),
-});
+export const memberRefs = sqliteTable(
+  "member_refs",
+  {
+    email: text("email").primaryKey(),
+    /** The email's domain (`emailDomain`), indexed so an org's auto-join backfill finds its members. */
+    emailDomain: text("email_domain"),
+    membershipKey: text("membership_key").notNull().unique(),
+    userId: text("user_id"),
+    /** Mirrored from the membership by every write of it (`MembershipDO.syncPointers`). */
+    membershipId: text("membership_id"),
+    /** The mirrored membership's `updatedAt`: a mirror older than the one held is ignored. */
+    membershipUpdatedAt: integer("membership_updated_at"),
+    status: text("status"),
+    username: text("username"),
+    /**
+     * 0 on rows written before the membership was mirrored here: the mirror is read from the
+     * membership the first time it is needed (`memberDisclosures`).
+     */
+    synced: integer("synced").notNull().default(0),
+    /**
+     * The full name (`name` claim) the app's tokens last carried for this membership of this user,
+     * with their consent. Cleared when the membership is re-created or the email changes hands.
+     */
+    sharedName: text("shared_name"),
+    addedAt: integer("added_at").notNull(),
+  },
+  (table) => [index("idx_member_refs_email_domain").on(table.emailDomain, table.email)],
+);
 
 /**
  * Pointer table inside each AppDO referencing every OrgDO belonging to this app,
@@ -67,6 +73,22 @@ export const domainOrgs = sqliteTable("domain_orgs", {
   creatorEmail: text("creator_email").notNull(),
   createdAt: integer("created_at").notNull(),
   completedAt: integer("completed_at"),
+});
+
+/**
+ * Pending auto-join backfills (lib/org-backfill.ts), one per org, run a page at a time by the
+ * AppDO alarm. A new request bumps `generation` and restarts from the first page; a page's outcome
+ * is stored only if the generation is unchanged.
+ */
+export const orgBackfills = sqliteTable("org_backfills", {
+  orgId: text("org_id").primaryKey(),
+  generation: integer("generation").notNull(),
+  /** The last member (email) the job has processed; null before the first page. */
+  afterEmail: text("after_email"),
+  /** Not run before this time (ms): now, or later after a failure. */
+  runAfter: integer("run_after").notNull(),
+  failures: integer("failures").notNull().default(0),
+  requestedAt: integer("requested_at").notNull(),
 });
 
 /**

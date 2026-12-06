@@ -1,6 +1,6 @@
 # Auto-join for members who signed in before (design)
 
-Status: proposed; revised after design reviews #802 and #804. Requested by Flamingo (for Ramon): everyone at
+Status: implemented; revised after design reviews #802 and #804. Requested by Flamingo (for Ramon): everyone at
 a work domain, including users who signed in **before** their org existed or before it listed the
 domain, should be in that org, without signing in again. This builds on
 [auto domain orgs](auto-domain-orgs-design.md) (`AppDO` `domain_orgs` and `ensureDomainOrg`,

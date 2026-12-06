@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { AppHeader } from "@/components/AppHeader";
+import { AppOrgsCard } from "@/components/AppOrgsCard";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -359,6 +360,14 @@ function AppDetailPage() {
                 </Badge>
               )}
             </TabsTrigger>
+            <TabsTrigger value="orgs" data-testid="app-tab-orgs">
+              Organizations
+              {orgs.length > 0 && (
+                <Badge variant="outline" className="ml-2 px-1.5 py-0 text-[10px]">
+                  {orgs.length}
+                </Badge>
+              )}
+            </TabsTrigger>
             <TabsTrigger value="settings" data-testid="app-tab-settings">
               Settings
             </TabsTrigger>
@@ -534,6 +543,10 @@ function AppDetailPage() {
                 )}
               </CardContent>
             </Card>
+          </TabsContent>
+
+          <TabsContent value="orgs" className="space-y-4">
+            {meQuery.data?.user && <AppOrgsCard appId={appId} viewerId={meQuery.data.user.id} />}
           </TabsContent>
 
           <TabsContent value="clients" className="space-y-4">

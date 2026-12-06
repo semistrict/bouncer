@@ -62,8 +62,18 @@ function createStorage(): DurableObjectStorage {
       return new Cursor(columns, stmt.all(...params) as unknown as SqlStorageValue[][]);
     },
   };
+  let alarm: number | null = null;
   const storage = {
     sql,
+    async getAlarm(): Promise<number | null> {
+      return alarm;
+    },
+    async setAlarm(time: number | Date): Promise<void> {
+      alarm = typeof time === "number" ? time : time.getTime();
+    },
+    async deleteAlarm(): Promise<void> {
+      alarm = null;
+    },
     transactionSync<T>(fn: () => T): T {
       db.exec("BEGIN");
       try {
@@ -111,6 +121,22 @@ class TestNamespace<T> {
 
   getByName(name: string): T {
     return this.instance(name).object;
+  }
+
+  /** When the object's alarm is set for, or null. */
+  async alarmAt(name: string): Promise<number | null> {
+    return this.instance(name).state.storage.getAlarm();
+  }
+
+  /**
+   * Fires the object's alarm as the runtime does: cleared first (so the handler sees none), then
+   * `alarm()`. Throws if no alarm is set.
+   */
+  async fireAlarm(name: string): Promise<void> {
+    const { object, state } = this.instance(name);
+    if ((await state.storage.getAlarm()) === null) throw new Error(`${name} has no alarm set`);
+    await state.storage.deleteAlarm();
+    await (object as { alarm(): Promise<void> }).alarm();
   }
 
   /** Raw SQL on the object's storage, to set up rows its methods cannot create. */
