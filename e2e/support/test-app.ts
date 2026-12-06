@@ -31,6 +31,30 @@ export type RouteHandler = (url: URL, method: string) => RouteResponse | null;
  * redirects, Referrer-Policy and Origin headers behave as on a real site).
  * Every request's path and query is recorded in `requests`.
  */
+/**
+ * Ports (so origins) handed out in this test run. An origin must never come back: Bouncer caches
+ * each origin's bouncer.json outcome (a failure for 60 s, a success for longer), so a new app on
+ * a port an earlier app or dead origin used would get that stale outcome ("fetch failed …" or
+ * another app's keys) instead of its own document.
+ */
+const usedPorts = new Set<number>();
+
+/** Listens on an OS-assigned loopback port this run has never used, and returns it. */
+async function listenOnUnusedPort(server: Server): Promise<number> {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as { port: number };
+    if (!usedPorts.has(port)) {
+      usedPorts.add(port);
+      return port;
+    }
+    await new Promise<void>((resolve, reject) =>
+      server.close((err) => (err ? reject(err) : resolve())),
+    );
+  }
+  throw new Error("No unused loopback port after 50 attempts");
+}
+
 export class LocalServer {
   readonly requests: string[] = [];
 
@@ -46,16 +70,12 @@ export class LocalServer {
     const server = createServer((req, res) => {
       const url = new URL(req.url ?? "/", self!.origin);
       self!.requests.push(`${url.pathname}${url.search}`);
-      // No keep-alive: Node drops idle sockets after 5 s while the dev server's fetch pool may
-      // reuse them, which fails a later bouncer.json fetch with "Network connection lost".
-      res.setHeader("Connection", "close");
       handle(req, res, url).catch((err: unknown) => {
         res.writeHead(500, { "Content-Type": "text/plain" });
         res.end(err instanceof Error ? (err.stack ?? err.message) : String(err));
       });
     });
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const { port } = server.address() as { port: number };
+    const port = await listenOnUnusedPort(server);
     self = new LocalServer(server, `http://127.0.0.1:${port}`);
     return self;
   }
