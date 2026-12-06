@@ -19,7 +19,11 @@ export default defineConfig({
   },
   plugins: [
     rawSqlPlugin(),
-    cloudflare({ viteEnvironment: { name: "ssr" } }),
+    cloudflare({
+      viteEnvironment: { name: "ssr" },
+      // The e2e suite runs each time on fresh state of its own (e2e/run-dir.ts).
+      ...(process.env.BOUNCER_DEV_STATE ? { persistState: { path: process.env.BOUNCER_DEV_STATE } } : {}),
+    }),
     tailwindcss(),
     tanstackStart(),
     viteReact(),

@@ -1,8 +1,10 @@
 import { defineConfig } from "@playwright/test";
 import { BASE, E2E_PORT } from "./e2e/base-url";
+import { E2E_STATE_DIR } from "./e2e/run-dir";
 
 export default defineConfig({
   testDir: "./e2e",
+  globalTeardown: "./e2e/global-teardown.ts",
   fullyParallel: false,
   workers: 1,
   retries: 0,
@@ -22,7 +24,10 @@ export default defineConfig({
   webServer: {
     command: `pnpm --filter @bouncer/web exec vite dev --port ${E2E_PORT} --strictPort`,
     url: `${BASE}/.well-known/openid-configuration`,
-    reuseExistingServer: !process.env.CI,
+    // A dev server of this run's own, on fresh state (e2e/run-dir.ts): one already running has
+    // state from earlier test apps whose origins this run could hand out again.
+    env: { BOUNCER_DEV_STATE: E2E_STATE_DIR },
+    reuseExistingServer: false,
     timeout: 60_000,
   },
 });
