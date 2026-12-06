@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type BouncerClientConfig,
   BouncerError,
+  BouncerTokenClient,
   type BouncerUser,
   base64UrlEncode,
   createBouncerClientCache,
@@ -16,6 +17,7 @@ import {
   generateTestKeyPair,
   isolatedClient,
   json,
+  requestUrl,
   signJwt,
 } from "./helpers.js";
 
@@ -190,14 +192,14 @@ describe("sign-in routes", () => {
         ),
       ),
     ]);
-    expect(await client.getSession(get("/", { Cookie: session }))).toEqual({ user: MEMBER_USER, setCookie: [] });
+    expect(await client.getSession(get("/", { Cookie: session }))).toEqual({ user: MEMBER_USER, sessionId: expect.any(String), ended: false, setCookie: [] });
   });
 
   it("refuses a callback whose state has no matching cookie", async () => {
     const { client, requests } = webApp();
     const res = await handle(client, get("/auth/callback?code=c&state=forged"));
-    expect(res.status).toBe(400);
-    expect(await res.text()).toBe("This sign-in expired or was started in another browser. Please sign in again.");
+    expect(res.status).toBe(302);
+    expect(res.headers.get("Location")).toBe(`${ORIGIN}/?bouncer_error=invalid_state`);
     expect(requests).toEqual([]);
   });
 
@@ -209,7 +211,7 @@ describe("sign-in routes", () => {
       client,
       get(`/auth/callback?code=c&state=${stateOf(login)}`, { Cookie: cookiePair(setCookies(login)[0]) }),
     );
-    expect(res.status).toBe(400);
+    expect(res.headers.get("Location")).toBe(`${ORIGIN}/?bouncer_error=invalid_state`);
   });
 
   it("sends Bouncer's error back to return_to as bouncer_error", async () => {
@@ -223,6 +225,25 @@ describe("sign-in routes", () => {
     const failed = await handle(client, get(`/auth/callback?code=c&state=${stateOf(login)}`, cookie));
     expect(failed.headers.get("Location")).toBe(`${ORIGIN}/docs?x=1&bouncer_error=invalid_grant`);
     expect(setCookies(failed)).toHaveLength(1);
+  });
+
+  it("lands a sign-in Bouncer could not complete on errorPath, naming the intended return_to", async () => {
+    const { client } = webApp(
+      {
+        "POST /oauth/token": () => {
+          throw new TypeError("fetch failed");
+        },
+      },
+      { web: { errorPath: "/signin-error" } },
+    );
+    const login = await handle(client, get("/auth/login?return_to=%2Fdocs"));
+    const failed = await handle(
+      client,
+      get(`/auth/callback?code=c&state=${stateOf(login)}`, { Cookie: cookiePair(setCookies(login)[0]) }),
+    );
+    expect(failed.headers.get("Location")).toBe(
+      `${ORIGIN}/signin-error?bouncer_error=temporarily_unavailable&return_to=${encodeURIComponent(`${ORIGIN}/docs`)}`,
+    );
   });
 
   it("lands only on its own origin, whatever return_to says", async () => {
@@ -256,12 +277,13 @@ describe("sessions", () => {
     const tokenCalls = () => requests.filter((r) => r.url === `${ISSUER}/oauth/token`);
 
     vi.setSystemTime(NOW + 299_000);
-    expect(await client.getSession(get("/", { Cookie: session }))).toEqual({ user: MEMBER_USER, setCookie: [] });
+    expect(await client.getSession(get("/", { Cookie: session }))).toEqual({ user: MEMBER_USER, sessionId: expect.any(String), ended: false, setCookie: [] });
     expect(tokenCalls()).toHaveLength(1);
 
     vi.setSystemTime(NOW + 300_000);
     expect(await client.getSession(get("/", { Cookie: session }))).toEqual({
       user: { ...MEMBER_USER, appRole: "member", isAdmin: false },
+      sessionId: expect.any(String), ended: false,
       setCookie: [expect.stringMatching(/^__Host-bouncer_session=bws1\./)],
     });
     expect(formOf(tokenCalls()[1])).toEqual({
@@ -279,7 +301,7 @@ describe("sessions", () => {
     });
     const { session } = await signIn(client);
     vi.setSystemTime(NOW + 300_000);
-    expect(await client.getSession(get("/", { Cookie: session }))).toEqual({ user: null, setCookie: [CLEAR_SESSION] });
+    expect(await client.getSession(get("/", { Cookie: session }))).toEqual({ user: null, sessionId: null, ended: true, setCookie: [CLEAR_SESSION] });
   });
 
   it("keeps the session while Bouncer is unavailable and its claims are unexpired, then fails", async () => {
@@ -289,7 +311,7 @@ describe("sessions", () => {
     const { session } = await signIn(client);
 
     vi.setSystemTime(NOW + 3_599_000);
-    expect(await client.getSession(get("/", { Cookie: session }))).toEqual({ user: MEMBER_USER, setCookie: [] });
+    expect(await client.getSession(get("/", { Cookie: session }))).toEqual({ user: MEMBER_USER, sessionId: expect.any(String), ended: false, setCookie: [] });
 
     vi.setSystemTime(NOW + 3_600_000);
     await expect(client.getSession(get("/", { Cookie: session }))).rejects.toMatchObject({
@@ -311,28 +333,67 @@ describe("sessions", () => {
     await expect(client.getSession(get("/", { Cookie: session }))).rejects.toMatchObject({ code: "server_error" });
   });
 
+  it("keeps the session when a refresh fails for a reason that is not a verdict on the user's grant", async () => {
+    const { client } = webApp({
+      "POST /oauth/token": (_req, call) =>
+        call === 1 ? tokens("rt_1") : json({ error: "invalid_client", error_description: "Unknown key" }, 401),
+    });
+    const { session } = await signIn(client);
+    vi.setSystemTime(NOW + 300_000);
+    expect(await client.getSession(get("/", { Cookie: session }))).toEqual({ user: MEMBER_USER, sessionId: expect.any(String), ended: false, setCookie: [] });
+    vi.setSystemTime(NOW + 3_600_000);
+    const res = await handle(client, get("/auth/session", { Cookie: session }));
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ error: "temporarily_unavailable" });
+  });
+
   it("reads without calling Bouncer when refresh is false, until the claims expire", async () => {
     const { client, requests } = webApp({ "POST /oauth/token": () => tokens("rt_1") });
     const { session } = await signIn(client);
     vi.setSystemTime(NOW + 3_599_000);
     expect(await client.getSession(get("/", { Cookie: session }), { refresh: false })).toEqual({
       user: MEMBER_USER,
+      sessionId: expect.any(String), ended: false,
       setCookie: [],
     });
     vi.setSystemTime(NOW + 3_600_000);
     expect(await client.getSession(get("/", { Cookie: session }), { refresh: false })).toEqual({
       user: null,
+      sessionId: null, ended: false,
       setCookie: [],
     });
     expect(requests.filter((r) => r.url === `${ISSUER}/oauth/token`)).toHaveLength(1);
   });
 
-  it("ends a session without a refresh token when its claims are due for a refresh", async () => {
-    const { client } = webApp({ "POST /oauth/token": () => tokens(null) });
+  it("keeps a session without a refresh token until its ID token expires, without calling Bouncer", async () => {
+    const { client, requests } = webApp({ "POST /oauth/token": () => tokens(null) });
     const { callback, session } = await signIn(client);
     expect(setCookies(callback)[1]).toMatch(/; Max-Age=3600; /);
-    vi.setSystemTime(NOW + 300_000);
-    expect(await client.getSession(get("/", { Cookie: session }))).toEqual({ user: null, setCookie: [CLEAR_SESSION] });
+    vi.setSystemTime(NOW + 3_599_000);
+    expect(await client.getSession(get("/", { Cookie: session }))).toMatchObject({ user: MEMBER_USER, ended: false });
+    vi.setSystemTime(NOW + 3_600_000);
+    expect(await client.getSession(get("/", { Cookie: session }))).toEqual({
+      user: null,
+      sessionId: null,
+      ended: false,
+      setCookie: [CLEAR_SESSION],
+    });
+    expect(requests.filter((r) => r.url === `${ISSUER}/oauth/token`)).toHaveLength(1);
+  });
+
+  it("never opens a session sealed without a session id", async () => {
+    const { client } = webApp();
+    const legacy = await new WebSealer(SEED, ORIGIN).seal(
+      "session",
+      { user: MEMBER_USER, verifiedAt: NOW_SEC, claimsExp: NOW_SEC + 3600 },
+      NOW_SEC + 3600,
+    );
+    expect(await client.getSession(get("/", { Cookie: `__Host-bouncer_session=${legacy}` }))).toEqual({
+      user: null,
+      sessionId: null,
+      ended: false,
+      setCookie: [CLEAR_SESSION],
+    });
   });
 
   it("clears a cookie that does not open, and never opens a value sealed for another purpose", async () => {
@@ -343,15 +404,17 @@ describe("sessions", () => {
     const flipped = `${value.slice(0, 10)}${value[10] === "A" ? "B" : "A"}${value.slice(11)}`;
     expect(await client.getSession(get("/", { Cookie: `__Host-bouncer_session=${flipped}` }))).toEqual({
       user: null,
+      sessionId: null, ended: false,
       setCookie: [CLEAR_SESSION],
     });
 
     const stateValue = cookiePair(setCookies(login)[0]).split("=")[1];
     expect(await client.getSession(get("/", { Cookie: `__Host-bouncer_session=${stateValue}` }))).toEqual({
       user: null,
+      sessionId: null, ended: false,
       setCookie: [CLEAR_SESSION],
     });
-    expect(await client.getSession(get("/"))).toEqual({ user: null, setCookie: [] });
+    expect(await client.getSession(get("/"))).toEqual({ user: null, sessionId: null, ended: false, setCookie: [] });
   });
 
   it("serves the user at /auth/session, 401 when signed out", async () => {
@@ -420,6 +483,55 @@ describe("sign-out and org switching", () => {
     expect(requests.some((r) => r.url === `${ISSUER}/oauth/revoke`)).toBe(false);
   });
 
+  it("accepts Origin: null from its own page by Sec-Fetch-Site, and refuses it without one", async () => {
+    const { client } = webApp({ "POST /oauth/token": () => tokens("rt_1"), "POST /oauth/revoke": () => json({ revoked: true }) });
+    const { session } = await signIn(client);
+    const logout = (headers: Record<string, string>) =>
+      handle(client, new Request(`${ORIGIN}/auth/logout`, { method: "POST", headers: { Cookie: session, ...headers } }));
+    expect((await logout({ Origin: "null" })).status).toBe(403);
+    expect((await logout({ Origin: "null", "Sec-Fetch-Site": "cross-site" })).status).toBe(403);
+    expect((await logout({ Origin: "null", "Sec-Fetch-Site": "same-origin" })).status).toBe(303);
+  });
+
+  it("switches organization from server code, keeps the session id, and leaves the session alone on refusal", async () => {
+    const { client, requests } = webApp({
+      "POST /oauth/token": (_req, call) =>
+        call === 1
+          ? tokens("rt_1")
+          : call === 2
+            ? tokens("rt_2", { ...MEMBER_CLAIMS, org_id: "org_2" })
+            : json({ error: "access_denied", error_description: "Not a member" }, 403),
+    });
+    const { session } = await signIn(client);
+    const before = await client.getSession(get("/", { Cookie: session }));
+
+    const switched = await client.switchOrganization(get("/", { Cookie: session }), "org_2");
+    expect(switched).toEqual({
+      user: { ...MEMBER_USER, orgId: "org_2" },
+      sessionId: before.sessionId,
+      ended: false,
+      setCookie: [expect.stringMatching(/^__Host-bouncer_session=bws1\./)],
+    });
+    expect(formOf(requests.filter((r) => r.url === `${ISSUER}/oauth/token`)[1])).toMatchObject({ organization_id: "org_2" });
+
+    const switchedCookie = cookiePair(switched.setCookie[0]);
+    await expect(client.switchOrganization(get("/", { Cookie: switchedCookie }), "org_9")).rejects.toMatchObject({
+      code: "access_denied",
+      status: 403,
+    });
+    const refused = await handle(
+      client,
+      post("/auth/switch-org", { organization_id: "org_9" }, { Cookie: switchedCookie, Origin: ORIGIN }),
+    );
+    expect(refused.status).toBe(403);
+    expect(await refused.json()).toEqual({ error: "access_denied" });
+    expect(setCookies(refused)).toEqual([]);
+    expect(await client.getSession(get("/", { Cookie: switchedCookie }))).toMatchObject({
+      user: { orgId: "org_2" },
+      sessionId: before.sessionId,
+    });
+  });
+
   it("re-scopes the session to an organization and lands on return_to", async () => {
     const { client, requests } = webApp({
       "POST /oauth/token": (_req, call) =>
@@ -445,6 +557,7 @@ describe("sign-out and org switching", () => {
     });
     expect(await client.getSession(get("/", { Cookie: cookiePair(setCookies(res)[0]) }))).toEqual({
       user: { ...MEMBER_USER, orgId: "org_2", role: "admin", roles: ["admin"] },
+      sessionId: expect.any(String), ended: false,
       setCookie: [],
     });
   });
@@ -516,12 +629,13 @@ describe("device login proxy", () => {
     });
 
     const bearer = { Authorization: `Bearer ${approved.session}` };
-    expect(await client.getSession(get("/", bearer))).toEqual({ user: MEMBER_USER, setCookie: [] });
+    expect(await client.getSession(get("/", bearer))).toEqual({ user: MEMBER_USER, sessionId: expect.any(String), ended: false, setCookie: [] });
     expect(
       await client.getSession(get(`/ws?session_token=${encodeURIComponent(approved.session)}`), { allowQueryToken: true }),
-    ).toEqual({ user: MEMBER_USER, setCookie: [] });
+    ).toEqual({ user: MEMBER_USER, sessionId: expect.any(String), ended: false, setCookie: [] });
     expect(await client.getSession(get(`/ws?session_token=${encodeURIComponent(approved.session)}`))).toEqual({
       user: null,
+      sessionId: null, ended: false,
       setCookie: [],
     });
     // A bad query token says nothing about the browser's cookie: it is not cleared
@@ -529,9 +643,9 @@ describe("device login proxy", () => {
       await client.getSession(get("/ws?session_token=bws1.forged", { Cookie: "__Host-bouncer_session=whatever" }), {
         allowQueryToken: true,
       }),
-    ).toEqual({ user: null, setCookie: [] });
+    ).toEqual({ user: null, sessionId: null, ended: false, setCookie: [] });
     vi.setSystemTime(NOW + 300_000);
-    expect(await client.getSession(get("/", bearer))).toEqual({ user: null, setCookie: [] });
+    expect(await client.getSession(get("/", bearer))).toEqual({ user: null, sessionId: null, ended: false, setCookie: [] });
   });
 
   it("rotates a token-mode session at /auth/refresh, and reports a refused refresh as session_ended", async () => {
@@ -584,6 +698,209 @@ describe("device login proxy", () => {
       expect(await res.json()).toEqual({ status: "error", error: "expired_token" });
     }
     expect(requests.filter((r) => r.url === `${ISSUER}/oauth/token`)).toEqual([]);
+  });
+});
+
+describe("token-mode client", () => {
+  /** A fetch that hands every request to the app's handleRequest, as the app's server would. */
+  function viaApp(client: WebClient, headers: HeadersInit = {}): typeof fetch {
+    return async (input, init) => {
+      const request = new Request(requestUrl(input), init);
+      for (const [name, value] of new Headers(headers)) request.headers.set(name, value);
+      return (await client.handleRequest(request)) ?? new Response("not found", { status: 404 });
+    };
+  }
+
+  function tokenApp(tokenRoute: FakeRoute, web: BouncerClientConfig["web"] = {}) {
+    return webApp(
+      {
+        "POST /oauth/device_authorization": () =>
+          json({ device_code: "dc", user_code: "ABCD-EFGH", verification_uri: `${ISSUER}/device`, expires_in: 900, interval: 5 }),
+        "POST /oauth/token": tokenRoute,
+        "POST /oauth/revoke": () => json({ revoked: true }),
+      },
+      { nativeClients: true, web: { deviceLogin: true, ...web } },
+    );
+  }
+
+  it("signs in with device login, refreshes, switches org, looks up the user, and signs out", async () => {
+    const { client, requests } = tokenApp((_req, call) =>
+      call === 1
+        ? json({ error: "authorization_pending" }, 400)
+        : call === 2
+          ? tokens("rt_1")
+          : call === 3
+            ? tokens("rt_2")
+            : call === 4
+              ? tokens("rt_3", { ...MEMBER_CLAIMS, org_id: "org_2" })
+              : json({ error: "invalid_grant" }, 400),
+    );
+    const tokenClient = new BouncerTokenClient({ appOrigin: ORIGIN, fetch: viaApp(client) });
+
+    const device = await tokenClient.startDeviceLogin();
+    expect(device).toEqual({
+      userCode: "ABCD-EFGH",
+      verificationUri: `${ISSUER}/device`,
+      verificationUriComplete: `${ISSUER}/device?user_code=ABCD-EFGH`,
+      expiresIn: 900,
+      interval: 5,
+      deviceToken: expect.stringMatching(/^bws1\./),
+    });
+    expect(await tokenClient.pollDeviceLoginOnce({ deviceToken: device.deviceToken, interval: 5 })).toEqual({
+      status: "pending",
+      interval: 5,
+      slowDown: false,
+    });
+    const approved = await tokenClient.pollDeviceLoginOnce({ deviceToken: device.deviceToken });
+    expect(approved).toEqual({
+      status: "approved",
+      session: { user: MEMBER_USER, token: expect.stringMatching(/^bws1\./), refreshAt: NOW_SEC + 300 },
+    });
+    const session = (approved as { session: { token: string } }).session;
+
+    expect(await tokenClient.getUser(session.token)).toEqual(MEMBER_USER);
+    const refreshed = await tokenClient.refresh(session.token);
+    expect(refreshed.user).toEqual(MEMBER_USER);
+    const switched = await tokenClient.switchOrganization(refreshed.token, "org_2");
+    expect(switched.user).toEqual({ ...MEMBER_USER, orgId: "org_2" });
+    expect(await tokenClient.logout(switched.token)).toEqual({
+      logoutUrl: `${ISSUER}/oauth/logout?client_id=${encodeURIComponent(ORIGIN)}&post_logout_redirect_uri=${encodeURIComponent(`${ORIGIN}/`)}`,
+    });
+    expect(formOf(requests.find((r) => r.url === `${ISSUER}/oauth/revoke`)!)).toEqual({ token: "rt_3" });
+
+    const err = await tokenClient.refresh(switched.token).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(BouncerError);
+    expect({ code: (err as BouncerError).code, status: (err as BouncerError).status }).toEqual({
+      code: "session_ended",
+      status: 401,
+    });
+  });
+
+  it("waits the interval before each poll and backs off on slow_down", async () => {
+    const delays: number[] = [];
+    const timer = vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, ms?: number) => {
+      delays.push(ms ?? 0);
+      queueMicrotask(fn);
+      return 0;
+    }) as unknown as typeof setTimeout);
+    try {
+      const { client, requests } = tokenApp((_req, call) =>
+        call === 1 ? json({ error: "slow_down" }, 400) : tokens("rt_1"),
+      );
+      const tokenClient = new BouncerTokenClient({ appOrigin: ORIGIN, fetch: viaApp(client) });
+      const device = await tokenClient.startDeviceLogin();
+      const session = await tokenClient.pollDeviceLogin({ deviceToken: device.deviceToken, interval: device.interval });
+      expect(session.user).toEqual(MEMBER_USER);
+      expect(delays).toEqual([5_000, 10_000]);
+      expect(requests.filter((r) => r.url === `${ISSUER}/oauth/token`)).toHaveLength(2);
+    } finally {
+      timer.mockRestore();
+    }
+  });
+
+  it("answers preflights and adds CORS headers only for configured origins, never credentialed", async () => {
+    const extension = "chrome-extension://abcdefghijklmnop";
+    const { client } = tokenApp(() => tokens("rt_1"), { corsOrigins: [extension] });
+
+    const preflight = await handle(
+      client,
+      new Request(`${ORIGIN}/auth/refresh`, { method: "OPTIONS", headers: { Origin: extension } }),
+    );
+    expect(preflight.status).toBe(204);
+    expect(Object.fromEntries(preflight.headers)).toEqual({
+      "access-control-allow-origin": extension,
+      "access-control-allow-methods": "POST",
+      "access-control-allow-headers": "Authorization, Content-Type",
+      "access-control-max-age": "600",
+      vary: "Origin",
+    });
+
+    const start = await handle(client, post("/auth/device/start", {}, { Origin: extension }));
+    expect(start.headers.get("Access-Control-Allow-Origin")).toBe(extension);
+    expect(start.headers.get("Access-Control-Allow-Credentials")).toBeNull();
+
+    const stranger = await handle(client, post("/auth/device/start", {}, { Origin: "chrome-extension://other" }));
+    expect(stranger.headers.get("Access-Control-Allow-Origin")).toBeNull();
+
+    // The app's own paths under basePath, and routes it turned off, are left to the app
+    const preflightOf = (path: string, c: WebClient) =>
+      c.handleRequest(new Request(`${ORIGIN}${path}`, { method: "OPTIONS", headers: { Origin: extension } }));
+    expect(await preflightOf("/auth/profile", client)).toBeNull();
+    const noDevice = webApp({}, { web: { corsOrigins: [extension] } });
+    expect(await preflightOf("/auth/device/start", noDevice.client)).toBeNull();
+  });
+
+  it("asks for no refresh token with offlineAccess: false, and reports an unverifiable token as a bad gateway", async () => {
+    const { client, requests } = tokenApp(() => json({ access_token: "at", token_type: "Bearer", expires_in: 600, scope: "openid", id_token: "bad.id.token" }), {
+      offlineAccess: false,
+    });
+    const tokenClient = new BouncerTokenClient({ appOrigin: ORIGIN, fetch: viaApp(client) });
+    const { deviceToken } = await tokenClient.startDeviceLogin();
+    expect(formOf(requests.find((r) => r.url === `${ISSUER}/oauth/device_authorization`)!).scope).toBe("openid");
+    const login = await handle(client, get("/auth/login"));
+    expect(new URL(login.headers.get("Location")!).searchParams.get("scope")).toBe("openid");
+
+    const poll = await handle(client, post("/auth/device/poll", { device_token: deviceToken, mode: "token" }));
+    expect(poll.status).toBe(502);
+    expect(await poll.json()).toMatchObject({ status: "error", error: "invalid_token" });
+  });
+
+  it("exports BouncerError from the token entry point, the same class the client throws", async () => {
+    const token = await import("../src/token-client.js");
+    expect(token.BouncerError).toBe(BouncerError);
+  });
+
+  it("refuses a basePath without a leading slash, an empty token, and never sends cookies", async () => {
+    expect(() => new BouncerTokenClient({ appOrigin: ORIGIN, basePath: "auth" })).toThrow(
+      'basePath must start with "/", got "auth"',
+    );
+    const seen: RequestInit[] = [];
+    const recording = new BouncerTokenClient({
+      appOrigin: ORIGIN,
+      fetch: async (_input, init) => {
+        seen.push(init ?? {});
+        return json({ user: MEMBER_USER, session: "bws1.x", refresh_at: NOW_SEC + 300 });
+      },
+    });
+    await expect(recording.refresh("")).rejects.toMatchObject({ code: "invalid_request" });
+    await expect(recording.logout("")).rejects.toMatchObject({ code: "invalid_request" });
+    expect(seen).toEqual([]);
+    await recording.refresh("bws1.token");
+    expect(seen.map((i) => i.credentials)).toEqual(["omit"]);
+  });
+
+  it("answers a device poll that cannot reach Bouncer with a 502", async () => {
+    const { client } = tokenApp(() => {
+      throw new TypeError("fetch failed");
+    });
+    const { deviceToken } = await new BouncerTokenClient({ appOrigin: ORIGIN, fetch: viaApp(client) }).startDeviceLogin();
+    const res = await handle(client, post("/auth/device/poll", { device_token: deviceToken, mode: "token" }));
+    expect(res.status).toBe(502);
+    expect(await res.json()).toEqual({ status: "error", error: "temporarily_unavailable", error_description: "fetch failed" });
+  });
+
+  it("serves only token mode with cookieSessions: false", async () => {
+    const cookieApp = webApp({ "POST /oauth/token": () => tokens("rt_1") });
+    const { session: cookie } = await signIn(cookieApp.client);
+    const { client } = tokenApp(() => tokens("rt_1"), { cookieSessions: false });
+
+    expect(await client.handleRequest(get("/auth/login"))).toBeNull();
+    expect(await client.handleRequest(get("/auth/callback?code=c&state=s"))).toBeNull();
+    // Same origin key, so the cookie would open: it is simply not read
+    expect(await client.getSession(get("/", { Cookie: cookie }))).toEqual({ user: null, sessionId: null, ended: false, setCookie: [] });
+
+    const deviceToken = (await new BouncerTokenClient({ appOrigin: ORIGIN, fetch: viaApp(client) }).startDeviceLogin())
+      .deviceToken;
+    const cookiePoll = await handle(client, post("/auth/device/poll", { device_token: deviceToken }));
+    expect(cookiePoll.status).toBe(400);
+    expect(await cookiePoll.json()).toEqual({
+      status: "error",
+      error: "invalid_request",
+      error_description: 'Poll with mode: "token"',
+    });
+    const logout = await handle(client, new Request(`${ORIGIN}/auth/logout`, { method: "POST", headers: { Cookie: cookie } }));
+    expect(logout.status).toBe(401);
+    expect(setCookies(logout)).toEqual([]);
   });
 });
 
@@ -725,8 +1042,11 @@ describe("configuration", () => {
     );
   });
 
-  it("needs the origin key for every web-layer call", async () => {
+  it("needs the origin key for the routes and sessions it serves, and only for those", async () => {
     const client = isolatedClient({ issuer: ISSUER, origin: ORIGIN });
+    expect(await client.handleRequest(get("/other"))).toBeNull();
+    const bearer = await client.verifyBearerRequest(get("/mcp"), { resource: `${ORIGIN}/mcp` });
+    expect(bearer.ok).toBe(false);
     await expect(client.handleRequest(get("/auth/login"))).rejects.toThrow(
       "handleRequest needs originKey (the origin's ML-DSA-65 seed), which only the web app holds",
     );

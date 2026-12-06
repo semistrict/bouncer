@@ -1,5 +1,8 @@
 export const DEFAULT_BOUNCER_ISSUER = "https://bouncer.semistrict.com";
 
+/** Where an app serves its identity document (docs/app-protocol.md). */
+export const WELL_KNOWN_BOUNCER_PATH = "/.well-known/bouncer.json";
+
 export type BouncerMetadata = Record<string, string | number | boolean | null>;
 
 /**
@@ -452,6 +455,11 @@ export interface BouncerWebOptions {
   refreshAfterSec?: number;
   /** Where to land after sign-in when no `return_to` was given (default `"/"`). */
   afterLoginPath?: string;
+  /**
+   * Where a failed sign-in lands, with `?bouncer_error=<code>&return_to=<url>` (default: the
+   * sign-in's `return_to` itself, with `?bouncer_error=<code>`).
+   */
+  errorPath?: string;
   /** Where Bouncer sends the browser after sign-out (default `"/"`). */
   afterLogoutPath?: string;
   /** Serve `<basePath>/device/start` and `/device/poll` (default `false`; needs `nativeClients: true`). */
@@ -462,11 +470,76 @@ export interface BouncerWebOptions {
    * `/.well-known/oauth-protected-resource<path>`.
    */
   protectedResource?: { resource: string; scopesSupported?: string[]; resourceName?: string };
+  /**
+   * Browser sessions in a cookie (default `true`). `false` keeps only token mode: no
+   * `<basePath>/login` or callback, `getSession` reads only bearer sessions, and device polls
+   * must ask for `mode: "token"`. For apps whose only clients are extensions or native apps.
+   */
+  cookieSessions?: boolean;
+  /**
+   * Ask Bouncer for rotating 30-day refresh tokens (default `true`). `false` suits apps that only
+   * need the identity once to start their own session: a web-layer session then ends when its ID
+   * token does (an hour at most) and is never refreshed.
+   */
+  offlineAccess?: boolean;
+  /**
+   * Exact origins (e.g. `"chrome-extension://<id>"`) allowed to call the routes cross-origin
+   * with a token-mode session: preflights are answered and responses carry
+   * `Access-Control-Allow-Origin` for them. Never credentialed, so no cookie crosses origins.
+   */
+  corsOrigins?: string[];
+}
+
+// The web layer's wire format (snake_case JSON), shared by `handleRequest` and `BouncerTokenClient`.
+
+/** `POST <basePath>/device/start`: the device code itself stays sealed in `device_token`. */
+export interface DeviceStartResponse {
+  user_code: string;
+  verification_uri: string;
+  verification_uri_complete: string;
+  expires_in: number;
+  interval: number;
+  device_token: string;
+}
+
+/** A token-mode session: send `session` as `Authorization: Bearer`, refresh it before `refresh_at`. */
+export interface TokenSessionResponse {
+  user: BouncerUser;
+  session: string;
+  /**
+   * Unix seconds after which `getSession` stops accepting it (verified claims are trusted for
+   * `refreshAfterSec`): `POST <basePath>/refresh` before then.
+   */
+  refresh_at: number;
+}
+
+/** `POST <basePath>/device/poll`: still waiting, signed in (token mode or cookie), or failed. */
+export type DevicePollResponse =
+  | { status: "pending"; interval: number; slow_down: boolean }
+  | ({ status: "approved" } & TokenSessionResponse)
+  | { status: "approved"; user: BouncerUser }
+  | { status: "error"; error: string; error_description?: string };
+
+/** `POST <basePath>/logout` with a token-mode session. */
+export interface TokenLogoutResponse {
+  logged_out: true;
+  /** Bouncer's `/oauth/logout` URL, to open if the client also has a Bouncer browser session. */
+  logout_url: string;
 }
 
 /** `getSession`'s result: the signed-in user (or `null`) and any `Set-Cookie` values to send back. */
 export interface BouncerSessionResult {
   user: BouncerUser | null;
+  /**
+   * Stable for the life of the session (set at sign-in, kept across refreshes and org
+   * switches): key per-browser state on it. `null` when signed out.
+   */
+  sessionId: string | null;
+  /**
+   * `true` when the request carried a session that has just ended (Bouncer refused its refresh:
+   * revoked, waitlisted, consent needed), as opposed to never having been signed in.
+   */
+  ended: boolean;
   /**
    * `Set-Cookie` header values to append to the response: the refreshed session cookie, or one
    * that clears it when the session has ended. Empty when nothing changed.
@@ -475,6 +548,11 @@ export interface BouncerSessionResult {
 }
 
 export interface GetSessionOptions {
+  /**
+   * `false` never calls Bouncer: claims stay trusted until their ID token expires (an hour at
+   * most). For hot paths that must not wait on Bouncer. Default `true`.
+   */
+  refresh?: boolean;
   /**
    * Also accept a token-mode session from the `session_token` query parameter (for WebSockets,
    * which cannot set headers). Default `false`.

@@ -174,7 +174,14 @@ const bouncer = new BouncerClient({ origin, originKey, nativeClients: true, web:
 // POST /auth/logout   (Bearer <session>)  -> { logged_out: true, logout_url }
 
 // Server side, e.g. a WebSocket that cannot set headers (?session_token=...):
-const { user } = await bouncer.getSession(request, { allowQueryToken: true });`;
+const { user } = await bouncer.getSession(request, { allowQueryToken: true });
+
+// Client side, fetch-only (browser, extension): no hand-rolled calls
+import { BouncerTokenClient } from "@bouncer/client/token";
+const auth = new BouncerTokenClient({ appOrigin: "https://myapp.com" });
+const device = await auth.startDeviceLogin(); // show device.userCode
+const session = await auth.pollDeviceLogin({ deviceToken: device.deviceToken, interval: device.interval });
+// Authorization: Bearer session.token; auth.refresh(session.token) before session.refreshAt`;
 
 export const TS_LOW_LEVEL_SIGN_IN = `// handleRequest is built from these; use them for a flow it does not cover.
 const { url, state, codeVerifier } = await bouncer.createAuthorizationUrl({ redirectUri });

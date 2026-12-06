@@ -1,3 +1,4 @@
+import { generateRandomString } from "./pkce.js";
 import type { BouncerClient } from "./server.js";
 import { claimsToUser } from "./user.js";
 import { WebSealer } from "./web-seal.js";
@@ -8,8 +9,13 @@ import {
   type BouncerSessionResult,
   type BouncerUser,
   type BouncerWebOptions,
+  type DevicePollResponse,
+  type DeviceStartResponse,
   type GetSessionOptions,
+  type TokenLogoutResponse,
+  type TokenSessionResponse,
   type VerifyBearerRequestOptions,
+  WELL_KNOWN_BOUNCER_PATH,
 } from "./types.js";
 
 const DEFAULT_BASE_PATH = "/auth";
@@ -25,6 +31,22 @@ const SESSION_QUERY_PARAM = "session_token";
 /** Query parameter `return_to` gets when sign-in fails, naming Bouncer's error code. */
 const ERROR_QUERY_PARAM = "bouncer_error";
 const SEALED_PREFIX = "bws1.";
+/** Query parameter carrying the sign-in's intended landing when it fails on `errorPath`. */
+const RETURN_TO_QUERY_PARAM = "return_to";
+
+/**
+ * OAuth errors that are Bouncer's verdict on the user's grant: they end a session. Anything
+ * else from a refresh (e.g. `invalid_client` while a new origin key propagates) is the app's or
+ * Bouncer's problem, not the user's, and must not sign everyone out.
+ */
+const GRANT_VERDICTS = new Set([
+  "invalid_grant",
+  "access_denied",
+  "waitlist_pending",
+  "interaction_required",
+  "consent_required",
+  "login_required",
+]);
 
 /** What a sign-in state cookie holds while the browser is at Bouncer. */
 interface StatePayload {
@@ -36,6 +58,8 @@ interface StatePayload {
 
 /** What a session holds: never raw JWTs (an ML-DSA-65 JWT alone is ~4.5 KB, over a cookie's limit). */
 interface SessionPayload {
+  /** Stable for the life of the session: set at sign-in, kept across refreshes and org switches. */
+  sessionId: string;
   /** The rotating refresh token (absent when Bouncer issued none). */
   refreshToken?: string;
   user: BouncerUser;
@@ -56,7 +80,7 @@ type SessionSource = { mode: "cookie" | "token"; session: SessionPayload };
 
 type RefreshOutcome =
   | { status: "ok"; session: SessionPayload }
-  | { status: "ended" }
+  | { status: "ended"; error: string }
   | { status: "unavailable"; error: unknown };
 
 function nowSec(): number {
@@ -122,7 +146,7 @@ function quote(value: string): string {
  * helpers, built only from the client's public API plus its origin seed.
  */
 export class BouncerWeb {
-  private readonly sealer: WebSealer;
+  private sealerInstance: WebSealer | null = null;
   private readonly basePath: string;
   private readonly callbackPath: string;
   private readonly redirectUri: string;
@@ -133,14 +157,17 @@ export class BouncerWeb {
   private readonly refreshAfterSec: number;
   private readonly afterLoginPath: string;
   private readonly afterLogoutPath: string;
+  private readonly cookieSessions: boolean;
+  private readonly offlineAccess: boolean;
+  private readonly corsOrigins: ReadonlySet<string>;
 
   constructor(
     private readonly client: BouncerClient,
-    seed: Uint8Array,
+    /** The origin key's seed, read on first use; throws (naming `operation`) without one. */
+    private readonly seed: (operation: string) => Uint8Array,
     private readonly options: BouncerWebOptions,
   ) {
     const origin = new URL(client.origin);
-    this.sealer = new WebSealer(seed, client.origin);
     this.secure = origin.protocol === "https:";
     this.basePath = (options.basePath ?? DEFAULT_BASE_PATH).replace(/\/+$/, "");
     if (!this.basePath.startsWith("/")) {
@@ -176,6 +203,19 @@ export class BouncerWeb {
     this.refreshAfterSec = options.refreshAfterSec ?? DEFAULT_REFRESH_AFTER_SEC;
     this.afterLoginPath = options.afterLoginPath ?? "/";
     this.afterLogoutPath = options.afterLogoutPath ?? "/";
+    this.cookieSessions = options.cookieSessions ?? true;
+    this.offlineAccess = options.offlineAccess ?? true;
+    this.corsOrigins = new Set(options.corsOrigins ?? []);
+  }
+
+  /** Seals with keys from the origin seed, which only a route or session that needs it reads. */
+  private sealerFor(operation: string): WebSealer {
+    this.sealerInstance ??= new WebSealer(this.seed(operation), this.client.origin);
+    return this.sealerInstance;
+  }
+
+  private get sealer(): WebSealer {
+    return this.sealerFor("handleRequest");
   }
 
   // -------------------------------------------------------------------------
@@ -183,30 +223,54 @@ export class BouncerWeb {
   // -------------------------------------------------------------------------
 
   async handle(request: Request): Promise<Response | null> {
-    const wellKnown = await this.client.handleWellKnownRequest(request);
-    if (wellKnown) return wellKnown;
-
     const { pathname } = new URL(request.url);
+    if (pathname === WELL_KNOWN_BOUNCER_PATH) return this.client.handleWellKnownRequest(request);
     const metadata = this.protectedResourceResponse(request, pathname);
     if (metadata) return metadata;
 
-    if (pathname === this.callbackPath) return this.only(request, ["GET"], () => this.callback(request));
+    if (this.cookieSessions && pathname === this.callbackPath) {
+      return this.only(request, ["GET"], () => this.callback(request));
+    }
     if (!pathname.startsWith(`${this.basePath}/`)) return null;
-    switch (pathname.slice(this.basePath.length)) {
+    const route = this.routeFor(pathname.slice(this.basePath.length));
+    // Anything else under basePath is the app's own: not served, not even preflighted.
+    if (!route) return null;
+    const corsOrigin = request.headers.get("Origin");
+    const cors =
+      corsOrigin !== null && this.corsOrigins.has(corsOrigin)
+        ? {
+            "Access-Control-Allow-Origin": corsOrigin,
+            "Access-Control-Allow-Methods": route.methods.join(", "),
+            "Access-Control-Allow-Headers": "Authorization, Content-Type",
+            "Access-Control-Max-Age": "600",
+            Vary: "Origin",
+          }
+        : null;
+    if (cors && request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
+    const res = route.methods.includes(request.method)
+      ? await route.run(request)
+      : new Response(null, { status: 405, headers: { Allow: route.methods.join(", ") } });
+    if (cors) for (const [name, value] of Object.entries(cors)) res.headers.set(name, value);
+    return res;
+  }
+
+  /** The route at `<basePath><sub>`, if this configuration serves one there. */
+  private routeFor(sub: string): { methods: string[]; run: (request: Request) => Promise<Response> } | null {
+    switch (sub) {
       case "/login":
-        return this.only(request, ["GET"], () => this.login(request));
+        return this.cookieSessions ? { methods: ["GET"], run: (r) => this.login(r) } : null;
       case "/logout":
-        return this.only(request, ["GET", "POST"], () => this.logout(request));
+        return { methods: ["GET", "POST"], run: (r) => this.logout(r) };
       case "/session":
-        return this.only(request, ["GET"], () => this.sessionRoute(request));
+        return { methods: ["GET"], run: (r) => this.sessionRoute(r) };
       case "/refresh":
-        return this.only(request, ["POST"], () => this.refreshRoute(request));
+        return { methods: ["POST"], run: (r) => this.refreshRoute(r) };
       case "/switch-org":
-        return this.only(request, ["POST"], () => this.switchOrg(request));
+        return { methods: ["POST"], run: (r) => this.switchOrg(r) };
       case "/device/start":
-        return this.options.deviceLogin ? this.only(request, ["POST"], () => this.deviceStart()) : null;
+        return this.options.deviceLogin ? { methods: ["POST"], run: () => this.deviceStart() } : null;
       case "/device/poll":
-        return this.options.deviceLogin ? this.only(request, ["POST"], () => this.devicePoll(request)) : null;
+        return this.options.deviceLogin ? { methods: ["POST"], run: (r) => this.devicePoll(r) } : null;
       default:
         return null;
     }
@@ -225,8 +289,10 @@ export class BouncerWeb {
    */
   private fromOwnPage(request: Request, allowNavigation: boolean): boolean {
     const origin = request.headers.get("Origin");
-    if (origin !== null) return origin === this.client.origin || this.isCookieDomainOrigin(origin);
+    // `Origin: null` (e.g. a no-referrer page) says nothing either way: fall back to Sec-Fetch-Site.
+    if (origin !== null && origin !== "null") return origin === this.client.origin || this.isCookieDomainOrigin(origin);
     const site = request.headers.get("Sec-Fetch-Site");
+    if (origin === "null" && site === null) return false;
     if (site === null) return true;
     return site === "same-origin" || (allowNavigation && site === "none");
   }
@@ -254,7 +320,7 @@ export class BouncerWeb {
     const prompt = params.get("prompt");
     const auth = await this.client.createAuthorizationUrl({
       redirectUri: this.redirectUri,
-      offlineAccess: true,
+      offlineAccess: this.offlineAccess,
       ...(prompt === "login" ? { prompt } : {}),
       ...(params.get("login_hint") ? { loginHint: params.get("login_hint")! } : {}),
       ...(params.get("organization_id") ? { organizationId: params.get("organization_id")! } : {}),
@@ -278,10 +344,8 @@ export class BouncerWeb {
     const sealed = cookieName ? readCookie(request, cookieName) : null;
     const signIn = sealed ? await this.sealer.open<StatePayload>("state", sealed, nowSec()) : null;
     if (!cookieName || !signIn || signIn.state !== state) {
-      return new Response("This sign-in expired or was started in another browser. Please sign in again.", {
-        status: 400,
-        headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
-      });
+      // Expired, or started in another browser: return_to went with the state, so land on the default.
+      return redirect(this.withError(this.returnTo(null), "invalid_state"), 302);
     }
     const clearState = this.clearCookie(cookieName, false);
 
@@ -298,8 +362,10 @@ export class BouncerWeb {
         redirectUri: this.redirectUri,
       });
     } catch (err) {
-      if (!(err instanceof BouncerError)) throw err;
-      return redirect(this.withError(signIn.returnTo, err.code), 302, [clearState]);
+      // A BouncerError is Bouncer's answer; a TypeError is fetch failing to reach it at all.
+      if (!(err instanceof BouncerError) && !(err instanceof TypeError)) throw err;
+      const code = err instanceof BouncerError ? err.code : "temporarily_unavailable";
+      return redirect(this.withError(signIn.returnTo, code), 302, [clearState]);
     }
     const session = this.sessionFromAuth(auth);
     return redirect(signIn.returnTo, 302, [clearState, await this.sessionCookie(session)]);
@@ -330,9 +396,12 @@ export class BouncerWeb {
     return url.origin === this.client.origin || this.isCookieDomainOrigin(url.origin) ? url.toString() : fallback;
   }
 
+  /** Where a failed sign-in lands: `errorPath` (naming the intended `return_to`), else `return_to`. */
   private withError(returnTo: string, code: string): string {
-    const url = new URL(returnTo);
+    const errorPath = this.options.errorPath;
+    const url = new URL(errorPath ?? returnTo, this.client.origin);
     url.searchParams.set(ERROR_QUERY_PARAM, code);
+    if (errorPath !== undefined) url.searchParams.set(RETURN_TO_QUERY_PARAM, returnTo);
     return url.toString();
   }
 
@@ -340,9 +409,11 @@ export class BouncerWeb {
   // Sessions
   // -------------------------------------------------------------------------
 
-  private sessionFromAuth(auth: BouncerAuthResult): SessionPayload {
+  /** A session from a verified sign-in or refresh; a refresh keeps the session's id. */
+  private sessionFromAuth(auth: BouncerAuthResult, sessionId = generateRandomString(16)): SessionPayload {
     const now = nowSec();
     return {
+      sessionId,
       ...(auth.refreshToken ? { refreshToken: auth.refreshToken } : {}),
       user: auth.user,
       verifiedAt: now,
@@ -351,8 +422,20 @@ export class BouncerWeb {
     };
   }
 
+  /** A session sealed before it carried an id does not open, so no two users share an undefined id. */
+  private validSession(session: SessionPayload | null): SessionPayload | null {
+    return session && typeof session.sessionId === "string" && session.sessionId ? session : null;
+  }
+
+  /** When verified claims are due for a refresh: never past their ID token, nor (with no refresh token to use) before it. */
+  private refreshDue(session: SessionPayload): number {
+    return session.refreshToken
+      ? Math.min(session.verifiedAt + this.refreshAfterSec, session.claimsExp)
+      : session.claimsExp;
+  }
+
   private isFresh(session: SessionPayload, now: number): boolean {
-    return now < session.verifiedAt + this.refreshAfterSec && now < session.claimsExp;
+    return now < this.refreshDue(session);
   }
 
   /**
@@ -368,12 +451,12 @@ export class BouncerWeb {
       bearerToken(request) ??
       (options.allowQueryToken ? new URL(request.url).searchParams.get(SESSION_QUERY_PARAM) : null);
     if (token?.startsWith(SEALED_PREFIX)) {
-      const session = await this.sealer.open<SessionPayload>("session", token, nowSec());
+      const session = this.validSession(await this.sealer.open<SessionPayload>("session", token, nowSec()));
       return { source: session ? { mode: "token", session } : null, badCookie: false };
     }
-    const cookie = readCookie(request, this.sessionCookieName);
+    const cookie = this.cookieSessions ? readCookie(request, this.sessionCookieName) : null;
     if (!cookie) return { source: null, badCookie: false };
-    const session = await this.sealer.open<SessionPayload>("session", cookie, nowSec());
+    const session = this.validSession(await this.sealer.open<SessionPayload>("session", cookie, nowSec()));
     return { source: session ? { mode: "cookie", session } : null, badCookie: !session };
   }
 
@@ -383,58 +466,101 @@ export class BouncerWeb {
    * does not, and is reported as `unavailable` with the error.
    */
   private async refreshSession(session: SessionPayload, organizationId?: string): Promise<RefreshOutcome> {
-    if (!session.refreshToken) return { status: "ended" };
+    if (!session.refreshToken) return { status: "ended", error: "session_ended" };
     try {
       const auth = await this.client.refresh({
         refreshToken: session.refreshToken,
         ...(organizationId ? { organizationId } : {}),
       });
-      return { status: "ok", session: this.sessionFromAuth(auth) };
+      return { status: "ok", session: this.sessionFromAuth(auth, session.sessionId) };
     } catch (err) {
-      if (err instanceof BouncerError && err.status !== undefined && err.status < 500) return { status: "ended" };
+      if (err instanceof BouncerError && GRANT_VERDICTS.has(err.code)) return { status: "ended", error: err.code };
       if (err instanceof BouncerError && err.status === undefined) throw err;
       return { status: "unavailable", error: err };
     }
   }
 
-  async getSession(request: Request, options: GetSessionOptions & { refresh?: boolean } = {}): Promise<BouncerSessionResult> {
+  async getSession(request: Request, options: GetSessionOptions = {}): Promise<BouncerSessionResult> {
+    const signedOut = (setCookie: string[] = [], ended = false): BouncerSessionResult => ({
+      user: null,
+      sessionId: null,
+      ended,
+      setCookie,
+    });
+    const signedIn = (session: SessionPayload, setCookie: string[] = []): BouncerSessionResult => ({
+      user: session.user,
+      sessionId: session.sessionId,
+      ended: false,
+      setCookie,
+    });
+    this.sealerFor("getSession");
     const { source, badCookie } = await this.readSession(request, options);
-    if (!source) return { user: null, setCookie: badCookie ? [this.clearSessionCookie()] : [] };
+    if (!source) return signedOut(badCookie ? [this.clearSessionCookie()] : []);
     const { mode, session } = source;
     const now = nowSec();
-    if (this.isFresh(session, now)) return { user: session.user, setCookie: [] };
-    if (options.refresh === false) {
-      return { user: now < session.claimsExp ? session.user : null, setCookie: [] };
-    }
+    if (this.isFresh(session, now)) return signedIn(session);
+    if (options.refresh === false) return now < session.claimsExp ? signedIn(session) : signedOut();
     // A token-mode client refreshes its own session with `<basePath>/refresh`.
-    if (mode === "token") return { user: null, setCookie: [] };
+    if (mode === "token") return signedOut();
 
     const outcome = await this.refreshSession(session);
-    if (outcome.status === "ok") return { user: outcome.session.user, setCookie: [await this.sessionCookie(outcome.session)] };
-    if (outcome.status === "ended") return { user: null, setCookie: [this.clearSessionCookie()] };
+    if (outcome.status === "ok") return signedIn(outcome.session, [await this.sessionCookie(outcome.session)]);
+    if (outcome.status === "ended") return signedOut([this.clearSessionCookie()], true);
     // The refresh may have taken long enough for the claims to expire meanwhile.
-    if (nowSec() < session.claimsExp) return { user: session.user, setCookie: [] };
+    if (nowSec() < session.claimsExp) return signedIn(session);
     throw outcome.error;
   }
 
+  /**
+   * Re-scopes the request's cookie session to `organizationId` (one the user belongs to) from
+   * server code. A refusal leaves the session as it was and throws a `BouncerError`: Bouncer
+   * checks the organization before it spends the refresh token.
+   */
+  async switchOrganization(request: Request, organizationId: string): Promise<BouncerSessionResult> {
+    this.sealerFor("switchOrganization");
+    const { source } = await this.readSession(request, {});
+    if (!source) return { user: null, sessionId: null, ended: false, setCookie: [] };
+    if (source.mode === "token") {
+      throw new BouncerError(
+        "invalid_request",
+        `A token-mode session switches organization with POST ${this.basePath}/switch-org`,
+      );
+    }
+    const outcome = await this.refreshSession(source.session, organizationId);
+    if (outcome.status === "unavailable") throw outcome.error;
+    if (outcome.status === "ended") throw new BouncerError(outcome.error, `Switching to organization ${organizationId} was refused`, 403);
+    return {
+      user: outcome.session.user,
+      sessionId: outcome.session.sessionId,
+      ended: false,
+      setCookie: [await this.sessionCookie(outcome.session)],
+    };
+  }
+
   private async sessionRoute(request: Request): Promise<Response> {
-    const { user, setCookie } = await this.getSession(request);
-    return withCookies(json({ user }, user ? 200 : 401), setCookie);
+    let result: BouncerSessionResult;
+    try {
+      result = await this.getSession(request);
+    } catch (err) {
+      if (!(err instanceof BouncerError) && !(err instanceof TypeError)) throw err;
+      return json({ error: "temporarily_unavailable" }, 503);
+    }
+    return withCookies(json({ user: result.user }, result.user ? 200 : 401), result.setCookie);
   }
 
   /** `{ user, session, refresh_at }` for a token-mode client. */
-  private async tokenSessionBody(session: SessionPayload): Promise<Record<string, unknown>> {
+  private async tokenSessionBody(session: SessionPayload): Promise<TokenSessionResponse> {
     return {
       user: session.user,
       session: await this.sealer.seal("session", session, session.exp),
-      refresh_at: Math.min(session.verifiedAt + this.refreshAfterSec, session.claimsExp),
+      refresh_at: this.refreshDue(session),
     };
   }
 
   private async refreshRoute(request: Request): Promise<Response> {
     const token = bearerToken(request);
     const session = token?.startsWith(SEALED_PREFIX)
-      ? await this.sealer.open<SessionPayload>("session", token, nowSec())
+      ? this.validSession(await this.sealer.open<SessionPayload>("session", token, nowSec()))
       : null;
     if (!session) return json({ error: "session_ended" }, 401);
     const outcome = await this.refreshSession(session);
@@ -453,12 +579,9 @@ export class BouncerWeb {
 
     const outcome = await this.refreshSession(source.session, organizationId);
     if (outcome.status === "unavailable") return json({ error: "temporarily_unavailable" }, 503);
-    if (outcome.status === "ended") {
-      return withCookies(
-        json({ error: "session_ended" }, 401),
-        source.mode === "cookie" ? [this.clearSessionCookie()] : [],
-      );
-    }
+    // Bouncer checks the organization before it spends the refresh token, so a refusal leaves
+    // the session as it was; a session that really ended shows at its next refresh.
+    if (outcome.status === "ended") return json({ error: outcome.error }, 403);
     if (source.mode === "token") return json(await this.tokenSessionBody(outcome.session));
     const setCookie = [await this.sessionCookie(outcome.session)];
     if (fields.return_to !== undefined) return redirect(this.returnTo(fields.return_to), 303, setCookie);
@@ -469,6 +592,7 @@ export class BouncerWeb {
     const { source } = await this.readSession(request, {});
     // A browser sign-out clears the cookie and Bouncer's session, so it must come from the
     // origin's own pages even when no cookie came along (a cross-site POST leaves it out).
+    if (source?.mode !== "token" && !this.cookieSessions) return json({ error: "session_ended" }, 401);
     if (source?.mode !== "token" && !this.fromOwnPage(request, request.method === "GET")) {
       return json({ error: "forbidden" }, 403);
     }
@@ -480,7 +604,10 @@ export class BouncerWeb {
     const logoutUrl = this.client.createLogoutUrl({
       postLogoutRedirectUri: new URL(this.afterLogoutPath, this.client.origin).toString(),
     });
-    if (source?.mode === "token") return json({ logged_out: true, logout_url: logoutUrl });
+    if (source?.mode === "token") {
+      const body: TokenLogoutResponse = { logged_out: true, logout_url: logoutUrl };
+      return json(body);
+    }
     return redirect(logoutUrl, 303, [this.clearSessionCookie()]);
   }
 
@@ -489,8 +616,8 @@ export class BouncerWeb {
   // -------------------------------------------------------------------------
 
   private async deviceStart(): Promise<Response> {
-    const device = await this.client.startDeviceLogin({ offlineAccess: true });
-    return json({
+    const device = await this.client.startDeviceLogin({ offlineAccess: this.offlineAccess });
+    const body: DeviceStartResponse = {
       user_code: device.user_code,
       verification_uri: device.verification_uri,
       verification_uri_complete: device.verification_uri_complete,
@@ -501,18 +628,26 @@ export class BouncerWeb {
         { deviceCode: device.device_code },
         nowSec() + device.expires_in,
       ),
-    });
+    };
+    return json(body);
   }
 
   private async devicePoll(request: Request): Promise<Response> {
     const fields = await readFields(request);
-    // Setting a session cookie from another site's form would sign this browser in as whoever
-    // approved that device code; only token mode (no cookie) may be polled from elsewhere.
-    if (fields.mode !== "token" && !this.fromOwnPage(request, false)) return json({ error: "forbidden" }, 403);
+    const respond = (body: DevicePollResponse, status = 200, setCookie: string[] = []) =>
+      withCookies(json(body, status), setCookie);
+    if (fields.mode !== "token") {
+      if (!this.cookieSessions) {
+        return respond({ status: "error", error: "invalid_request", error_description: 'Poll with mode: "token"' }, 400);
+      }
+      // Setting a session cookie from another site's form would sign this browser in as whoever
+      // approved that device code; only token mode (no cookie) may be polled from elsewhere.
+      if (!this.fromOwnPage(request, false)) return json({ error: "forbidden" }, 403);
+    }
     const device = fields.device_token
       ? await this.sealer.open<DevicePayload>("device", fields.device_token, nowSec())
       : null;
-    if (!device) return json({ status: "error", error: "expired_token" }, 400);
+    if (!device) return respond({ status: "error", error: "expired_token" }, 400);
     const interval = Number(fields.interval);
     let poll;
     try {
@@ -521,15 +656,21 @@ export class BouncerWeb {
         ...(Number.isFinite(interval) && interval > 0 ? { intervalSec: interval } : {}),
       });
     } catch (err) {
-      if (!(err instanceof BouncerError) || err.status === undefined || err.status >= 500) throw err;
-      return json({ status: "error", error: err.code, error_description: err.message }, 400);
+      // Bouncer refusing (4xx: denied, expired) is the client's answer; anything else (Bouncer
+      // failing or unreachable, or a token that does not verify) is a bad gateway.
+      if (err instanceof TypeError) {
+        return respond({ status: "error", error: "temporarily_unavailable", error_description: err.message }, 502);
+      }
+      if (!(err instanceof BouncerError)) throw err;
+      const refused = err.status !== undefined && err.status < 500;
+      return respond({ status: "error", error: err.code, error_description: err.message }, refused ? 400 : 502);
     }
     if (poll.status === "pending") {
-      return json({ status: "pending", interval: poll.intervalSec, slow_down: poll.slowDown });
+      return respond({ status: "pending", interval: poll.intervalSec, slow_down: poll.slowDown });
     }
     const session = this.sessionFromAuth(poll.result);
-    if (fields.mode === "token") return json({ status: "approved", ...(await this.tokenSessionBody(session)) });
-    return withCookies(json({ status: "approved", user: session.user }), [await this.sessionCookie(session)]);
+    if (fields.mode === "token") return respond({ status: "approved", ...(await this.tokenSessionBody(session)) });
+    return respond({ status: "approved", user: session.user }, 200, [await this.sessionCookie(session)]);
   }
 
   // -------------------------------------------------------------------------
