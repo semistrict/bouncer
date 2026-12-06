@@ -1,5 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { AppRecord, MembershipStatus, SigningKeyRecord } from "@/do";
+import {
+  type AppRecord,
+  type MembershipStatus,
+  type SigningKeyRecord,
+  membershipDoKey,
+  usernameClaimDoKey,
+} from "@/do";
 import { type TestEnv, installTestEnv } from "@/do/testing/harness";
 import { DEFAULT_APP_POLICY, type AppPolicy } from "./app-policy";
 import { computePairwiseSub } from "./crypto";
@@ -182,6 +188,31 @@ describe("serializeOrgMembers", () => {
     expect((await list(all))["ada@example.test"]).toEqual({ username: "ada_01", name: "Ada Lovelace" });
   });
 
+  it("keeps a denial that lands while a username is being claimed", async () => {
+    await signIn("dan@example.test", "u_dan");
+    await getOrgMembershipStub(APP_ID, ORG_ID, "dan@example.test").linkOrgUserId("u_dan");
+    const dan = getMembershipStub(APP_ID, "dan@example.test");
+    const claim = t.MEMBERSHIP_DO.getByName(usernameClaimDoKey(APP_ID, "dan_04"));
+    const claimUsername = claim.claimUsername.bind(claim);
+    vi.spyOn(claim, "claimUsername").mockImplementationOnce(async (input) => {
+      await dan.setStatus("denied");
+      return claimUsername(input);
+    });
+    await dan.setUsername({ appId: APP_ID, email: "dan@example.test", userId: "u_dan", username: "dan_04" });
+    expect((await list(all))["dan@example.test"]).toEqual(blank);
+  });
+
+  it("ignores a mirror older than the one it holds", async () => {
+    const ada = (await getMembershipStub(APP_ID, "ada@example.test").get())!;
+    await getMembershipStub(APP_ID, "ada@example.test").setStatus("denied");
+    // The approved mirror, sent before the denial, arrives after it
+    await t.APP_DO.getByName(APP_ID).registerMemberRef({
+      membershipKey: membershipDoKey(APP_ID, "ada@example.test"),
+      membership: { ...ada, updatedAt: ada.updatedAt - 1 },
+    });
+    expect((await list(all))["ada@example.test"]).toEqual(blank);
+  });
+
   it("forgets the username and name of a member removed from the app", async () => {
     await getMembershipStub(APP_ID, "ada@example.test").remove();
     expect((await list(all))["ada@example.test"]).toEqual(blank);
@@ -207,9 +238,10 @@ describe("serializeOrgMembers", () => {
   });
 
   it("mirrors memberships recorded before the mirror once, saving progress when a read fails", async () => {
+    // Legacy refs mirrored nothing but the user, which could be stale.
     t.APP_DO.sql(
       APP_ID,
-      "UPDATE member_refs SET membership_id = NULL, status = NULL, username = NULL, synced = 0",
+      "UPDATE member_refs SET user_id = 'u_stale', membership_id = NULL, membership_updated_at = NULL, status = NULL, username = NULL, synced = 0",
     );
     const bobMembership = getMembershipStub(APP_ID, "bob@example.test");
     const get = vi.spyOn(bobMembership, "get").mockRejectedValueOnce(new Error("overloaded"));

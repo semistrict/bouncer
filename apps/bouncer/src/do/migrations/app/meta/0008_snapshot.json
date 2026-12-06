@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "2495bf07-c9da-49f1-91db-12c863c41e6d",
+  "id": "54ed0e98-ae3e-4066-ac5e-2e26f71e2f2c",
   "prevId": "4196aa84-d59b-46fc-ad45-23f5bbbc042b",
   "tables": {
     "app_config": {
@@ -214,6 +214,13 @@
         "membership_id": {
           "name": "membership_id",
           "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "membership_updated_at": {
+          "name": "membership_updated_at",
+          "type": "integer",
           "primaryKey": false,
           "notNull": false,
           "autoincrement": false

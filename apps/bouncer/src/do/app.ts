@@ -112,7 +112,10 @@ export class AppDO extends DurableObject<Env> {
   /** Mirrors an app membership (`MembershipDO.syncPointers`, on every write of it). */
   async registerMemberRef(input: {
     membershipKey: string;
-    membership: Pick<MembershipRecord, "id" | "email" | "userId" | "status" | "username">;
+    membership: Pick<
+      MembershipRecord,
+      "id" | "email" | "userId" | "status" | "username" | "updatedAt"
+    >;
   }): Promise<void> {
     const { membership } = input;
     const email = membership.email.trim().toLowerCase();
@@ -121,6 +124,10 @@ export class AppDO extends DurableObject<Env> {
       .from(schema.memberRefs)
       .where(eq(schema.memberRefs.email, email))
       .get();
+    // Mirrors can arrive out of order: keep the newest.
+    if (existing?.membershipUpdatedAt != null && membership.updatedAt < existing.membershipUpdatedAt) {
+      return;
+    }
     // A shared name belongs to one membership of one account: a re-created membership, or another
     // account signing in under this email, starts without it.
     const keepsName =
@@ -129,6 +136,7 @@ export class AppDO extends DurableObject<Env> {
       membershipKey: input.membershipKey,
       userId: membership.userId,
       membershipId: membership.id,
+      membershipUpdatedAt: membership.updatedAt,
       status: membership.status,
       username: membership.username ?? null,
       synced: 1,
@@ -194,7 +202,9 @@ export class AppDO extends DurableObject<Env> {
         .update(schema.memberRefs)
         .set({
           // A ref without its membership mirrors nothing (and is not disclosed).
+          userId: record?.userId ?? null,
           membershipId: record?.id ?? null,
+          membershipUpdatedAt: record?.updatedAt ?? null,
           status: record?.status ?? null,
           username: record?.username ?? null,
           synced: 1,

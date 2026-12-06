@@ -24,6 +24,8 @@ export const memberRefs = sqliteTable("member_refs", {
   userId: text("user_id"),
   /** Mirrored from the membership by every write of it (`MembershipDO.syncPointers`). */
   membershipId: text("membership_id"),
+  /** The mirrored membership's `updatedAt`: a mirror older than the one held is ignored. */
+  membershipUpdatedAt: integer("membership_updated_at"),
   status: text("status"),
   username: text("username"),
   /**

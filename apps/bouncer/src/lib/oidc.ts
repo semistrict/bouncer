@@ -726,12 +726,6 @@ export function buildRedirectUrl(
   return url.toString();
 }
 
-/** The full name to share as claims, or null. */
-function fullName(profile: UserProfileRecord): string | null {
-  if (profile.firstName && profile.lastName) return `${profile.firstName} ${profile.lastName}`;
-  return profile.name && !profile.name.includes("@") ? profile.name : null;
-}
-
 async function mintTokens(params: {
   request: Request;
   clientId: string;
@@ -862,8 +856,16 @@ async function mintTokens(params: {
   }
 
   const scopes = new Set(params.scope.split(/\s+/).filter(Boolean));
-  // Checked above: requestName implies consent and both names.
-  const sharedName = policy.requestName && params.shareName ? fullName(user) : null;
+  // Checked above: requestName implies consent and both names. Every token of this mint carries
+  // exactly these, and org member listings show the same name (`recordTokenIssued`).
+  const nameClaims =
+    policy.requestName && params.shareName && user.firstName && user.lastName
+      ? {
+          given_name: user.firstName,
+          family_name: user.lastName,
+          name: `${user.firstName} ${user.lastName}`,
+        }
+      : null;
 
   let idToken: string | undefined;
   if (scopes.has("openid") && mayIssueIdToken(clientOwnOrigin(params.clientId), normalizedResource)) {
@@ -886,11 +888,7 @@ async function mintTokens(params: {
       claims.org_id = orgId;
       claims.org_name = orgName;
     }
-    if (sharedName && user.firstName && user.lastName) {
-      claims.given_name = user.firstName;
-      claims.family_name = user.lastName;
-      claims.name = sharedName;
-    }
+    if (nameClaims) Object.assign(claims, nameClaims);
     if (policy.requestUsername && username) claims.preferred_username = username;
     if (policy.minAge) {
       claims.age_verified = true;
@@ -918,9 +916,7 @@ async function mintTokens(params: {
     permissions,
     ...(isWaitlisted ? { waitlisted: true } : {}),
     ...(orgId && orgName !== null ? { org_id: orgId, org_name: orgName } : {}),
-    ...(sharedName && user.firstName && user.lastName
-      ? { given_name: user.firstName, family_name: user.lastName, name: sharedName }
-      : {}),
+    ...nameClaims,
     ...(username ? { preferred_username: username } : {}),
     ...(params.device ? { device_id: params.device.deviceId } : {}),
   };
@@ -977,7 +973,7 @@ async function mintTokens(params: {
       orgId,
       resource: normalizedResource,
       grantType: params.grantType,
-      shareName: Boolean(sharedName),
+      shareName: Boolean(nameClaims),
       userId: user.id,
       scope: params.scope,
     },
@@ -991,7 +987,7 @@ async function mintTokens(params: {
       userId: user.id,
       email: user.email,
       membershipId: access.membershipId,
-      sharedName,
+      sharedName: nameClaims?.name ?? null,
     }),
   ]);
 

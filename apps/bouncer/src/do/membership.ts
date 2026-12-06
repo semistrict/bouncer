@@ -79,7 +79,14 @@ export class MembershipDO extends DurableObject<Env> {
     return row ? toRecord(row) : null;
   }
 
-  private async syncPointers(record: MembershipRecord): Promise<void> {
+  /**
+   * Mirrors this membership into the objects that point to it, from its current row: a caller's
+   * snapshot may have been superseded by a write that ran while the caller awaited another object.
+   */
+  private async syncPointers(): Promise<void> {
+    const row = this.db.select().from(schema.membership).limit(1).get();
+    if (!row) return;
+    const record = toRecord(row);
     const key = membershipDoKey(record.appId, record.email);
     const ops: Promise<unknown>[] = [
       this.env.APP_DO.getByName(record.appId).registerMemberRef({ membershipKey: key, membership: record }),
@@ -237,7 +244,7 @@ export class MembershipDO extends DurableObject<Env> {
       };
     }
 
-    await this.syncPointers(record);
+    await this.syncPointers();
     return {
       allowed,
       status: record.status,
@@ -306,7 +313,7 @@ export class MembershipDO extends DurableObject<Env> {
       };
     }
 
-    await this.syncPointers(record);
+    await this.syncPointers();
     return record;
   }
 
@@ -331,7 +338,7 @@ export class MembershipDO extends DurableObject<Env> {
         .where(eq(schema.membership.id, existing.id))
         .run();
       const record: MembershipRecord = { ...toRecord(existing), userId: input.userId, updatedAt: now };
-      await this.syncPointers(record);
+      await this.syncPointers();
       return record;
     }
     return this.inviteOrApprove(input);
@@ -357,7 +364,7 @@ export class MembershipDO extends DurableObject<Env> {
       status,
       updatedAt: now,
     };
-    await this.syncPointers(record);
+    await this.syncPointers();
     return { previousStatus, record };
   }
 
@@ -377,7 +384,7 @@ export class MembershipDO extends DurableObject<Env> {
       userId,
       updatedAt: now,
     };
-    await this.syncPointers(record);
+    await this.syncPointers();
     return record;
   }
 
@@ -884,7 +891,7 @@ export class MembershipDO extends DurableObject<Env> {
       };
     }
 
-    await this.syncPointers(record);
+    await this.syncPointers();
 
     return { ok: true, username: normalized };
   }
