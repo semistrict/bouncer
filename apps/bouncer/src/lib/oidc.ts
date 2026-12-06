@@ -1777,7 +1777,8 @@ export async function exchangeDeviceCode(params: {
   if (row.expiresAt <= now) {
     throw new OAuthError("expired_token", "The device code has expired");
   }
-  if (row.status === "pending") {
+  // "approving": the user approved and Bouncer is granting what the approval brings.
+  if (row.status === "pending" || row.status === "approving") {
     throw new OAuthError("authorization_pending", "User has not completed authorization yet");
   }
   if (row.status === "waitlisted") {

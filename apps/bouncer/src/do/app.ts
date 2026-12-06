@@ -1,8 +1,9 @@
 import { DurableObject } from "cloudflare:workers";
-import { eq, lte } from "drizzle-orm";
+import { and, eq, lte } from "drizzle-orm";
 import { type DrizzleSqliteDODatabase, drizzle } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import { isWithinAcceptance } from "@/lib/client-assertion-core";
+import { randomId } from "@/lib/crypto";
 import migrations from "./migrations/app/migrations.js";
 import * as schema from "./schema/app";
 import {
@@ -10,6 +11,7 @@ import {
   type MembershipRecord,
   type MembershipStatus,
   REGISTRY_DO_NAME,
+  orgMembershipDoKey,
 } from "./types";
 
 function toAppRecord(row: typeof schema.appConfig.$inferSelect): AppRecord {
@@ -27,6 +29,8 @@ function toAppRecord(row: typeof schema.appConfig.$inferSelect): AppRecord {
 
 const SUBJECT_BACKFILL_KEY = "subjects_backfilled_at";
 const PRIVATE_APP_DISABLED_KEY = "private_app_disabled_at";
+/** Set when {@link AppDO.destroy} starts: no new auto domain org is claimed after it. */
+const DESTROYING_KEY = "destroying_at";
 
 const STATUS_ORDER: Record<MembershipStatus, number> = {
   waitlisted: 0,
@@ -328,12 +332,12 @@ export class AppDO extends DurableObject<Env> {
   }
 
   private privateAppDisabledAt(): number | null {
-    const row = this.db
-      .select()
-      .from(schema.appMeta)
-      .where(eq(schema.appMeta.key, PRIVATE_APP_DISABLED_KEY))
-      .get();
-    return row ? Number(row.value) : null;
+    const value = this.metaValue(PRIVATE_APP_DISABLED_KEY);
+    return value === null ? null : Number(value);
+  }
+
+  private metaValue(key: string): string | null {
+    return this.db.select().from(schema.appMeta).where(eq(schema.appMeta.key, key)).get()?.value ?? null;
   }
 
   // --- Organization Pointer Refs ---
@@ -361,11 +365,17 @@ export class AppDO extends DurableObject<Env> {
       .run();
   }
 
+  /** Removes an org's ref, and releases the work email domain it was created for, if any. */
   async removeOrgRef(orgId: string): Promise<void> {
     this.db.delete(schema.orgRefs).where(eq(schema.orgRefs.orgId, orgId)).run();
+    this.db.delete(schema.domainOrgs).where(eq(schema.domainOrgs.orgId, orgId)).run();
   }
 
   async listOrgRefs(): Promise<AppOrgRefRecord[]> {
+    return this.orgRefRecords();
+  }
+
+  private orgRefRecords(): AppOrgRefRecord[] {
     const rows = this.db.select().from(schema.orgRefs).all();
     return rows.map((r) => ({
       orgId: r.orgId,
@@ -378,16 +388,106 @@ export class AppDO extends DurableObject<Env> {
   }
 
   /**
-   * Finds all organizations in this app configured with autoJoinDomains matching
-   * the user's email domain (WorkOS-style JIT provisioning).
+   * The organizations a user with an address at `domain` joins automatically (WorkOS-style JIT):
+   * every org of this app with `autoJoinDomains` that lists `domain`, plus, when `domain` is
+   * eligible for an auto domain org (`includeDomainOrg`, decided by the caller from the policy and
+   * the consumer list at each sign-in), the org created for it.
    */
-  async findAutoJoinOrgsForEmail(email: string): Promise<AppOrgRefRecord[]> {
-    const at = email.lastIndexOf("@");
-    if (at <= 0) return [];
-    const domain = email.slice(at + 1).trim().toLowerCase();
-    if (!domain) return [];
-    const orgs = await this.listOrgRefs();
-    return orgs.filter((o) => o.autoJoinDomains && o.domains.includes(domain));
+  async findAutoJoinOrgs(domain: string, includeDomainOrg: boolean): Promise<AppOrgRefRecord[]> {
+    const domainOrgId = includeDomainOrg ? this.domainOrgClaim(domain)?.orgId : undefined;
+    return this.orgRefRecords().filter(
+      (o) => o.autoJoinDomains && (o.domains.includes(domain) || o.orgId === domainOrgId),
+    );
+  }
+
+  /**
+   * Where `domain` stands, read only: its auto domain org (`orgId`, complete or not), or whether an
+   * org the app configured lists it (then no auto domain org is ever created for it), or neither.
+   */
+  async describeDomain(
+    domain: string,
+  ): Promise<{ domainOrgId: string | null; listedByAppOrg: boolean }> {
+    const claim = this.domainOrgClaim(domain);
+    return {
+      domainOrgId: claim?.orgId ?? null,
+      listedByAppOrg: !claim && this.orgRefRecords().some((o) => o.domains.includes(domain)),
+    };
+  }
+
+  /**
+   * The app's organization for the work email domain `domain`, created on the first call with
+   * `creator` as its admin. Atomic per domain: the claim is read and written with no await in
+   * between, so concurrent calls (and calls that interleave while another awaits) agree on one org.
+   * A claim not yet completed is completed by whichever call reaches it, repairing anything an
+   * interrupted call left out. Null when an org the app configured lists `domain` (it claims the
+   * domain; nothing is created), or when the org was deleted while being completed (the claim is
+   * released, and the next call creates a new one).
+   */
+  async ensureDomainOrg(input: {
+    domain: string;
+    creator: { userId: string; email: string };
+    org: { name: string; slug: string };
+  }): Promise<{ orgId: string } | null> {
+    const app = this.db.select().from(schema.appConfig).limit(1).get();
+    if (!app) throw new Error("App not initialized");
+    if (this.metaValue(DESTROYING_KEY) !== null) return null;
+
+    let claim = this.domainOrgClaim(input.domain);
+    if (!claim) {
+      if (this.orgRefRecords().some((o) => o.domains.includes(input.domain))) return null;
+      claim = {
+        domain: input.domain,
+        orgId: randomId("org_", 12),
+        creatorUserId: input.creator.userId,
+        creatorEmail: input.creator.email.trim().toLowerCase(),
+        createdAt: Date.now(),
+        completedAt: null,
+      };
+      this.db.insert(schema.domainOrgs).values(claim).run();
+    }
+    if (claim.completedAt !== null) return { orgId: claim.orgId };
+
+    const org = await this.env.ORG_DO.getByName(claim.orgId).init({
+      id: claim.orgId,
+      appId: app.id,
+      name: input.org.name,
+      slug: input.org.slug,
+      domains: [],
+      autoJoinDomains: true,
+      autoDomain: claim.domain,
+      metadata: {},
+      createdAt: claim.createdAt,
+    });
+    const sameClaim = and(
+      eq(schema.domainOrgs.domain, claim.domain),
+      eq(schema.domainOrgs.orgId, claim.orgId),
+    );
+    if (!org) {
+      this.db.delete(schema.domainOrgs).where(sameClaim).run();
+      return null;
+    }
+    await this.env.MEMBERSHIP_DO.getByName(
+      orgMembershipDoKey(app.id, claim.orgId, claim.creatorEmail),
+    ).ensureOrgMembership({
+      appId: app.id,
+      orgId: claim.orgId,
+      email: claim.creatorEmail,
+      userId: claim.creatorUserId,
+      status: "active",
+      roles: ["admin"],
+      // Never again once granted: an admin may have removed the founder since.
+      once: "founder",
+    });
+    this.db.update(schema.domainOrgs).set({ completedAt: Date.now() }).where(sameClaim).run();
+    return { orgId: claim.orgId };
+  }
+
+  private domainOrgClaim(domain: string): typeof schema.domainOrgs.$inferSelect | undefined {
+    return this.db
+      .select()
+      .from(schema.domainOrgs)
+      .where(eq(schema.domainOrgs.domain, domain))
+      .get();
   }
 
   /**
@@ -396,8 +496,18 @@ export class AppDO extends DurableObject<Env> {
    */
   async destroy(): Promise<void> {
     this.refuseIfDisabled();
-    const orgRows = this.db.select().from(schema.orgRefs).all();
-    await Promise.all(orgRows.map((o) => this.env.ORG_DO.getByName(o.orgId).destroy()));
+    // Before the snapshot below, with no await in between: every claim is either in it or refused.
+    this.db
+      .insert(schema.appMeta)
+      .values({ key: DESTROYING_KEY, value: String(Date.now()) })
+      .onConflictDoNothing()
+      .run();
+    const orgIds = new Set([
+      ...this.db.select({ orgId: schema.orgRefs.orgId }).from(schema.orgRefs).all(),
+      // An auto domain org whose completion was interrupted may have no ref yet.
+      ...this.db.select({ orgId: schema.domainOrgs.orgId }).from(schema.domainOrgs).all(),
+    ].map((r) => r.orgId));
+    await Promise.all([...orgIds].map((id) => this.env.ORG_DO.getByName(id).destroy()));
 
     const refs = this.db.select().from(schema.memberRefs).all();
     await Promise.all(
@@ -407,6 +517,7 @@ export class AppDO extends DurableObject<Env> {
     // await between this check and the deletes, so the marker is never erased.
     this.refuseIfDisabled();
     this.db.delete(schema.orgRefs).run();
+    this.db.delete(schema.domainOrgs).run();
     this.db.delete(schema.memberRefs).run();
     this.db.delete(schema.subjects).run();
     this.db.delete(schema.assertionJtis).run();

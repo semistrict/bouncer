@@ -117,6 +117,7 @@ describe("BouncerClient configuration", () => {
       v: 1,
       waitlist_mode: "app",
       orgs: true,
+      auto_domain_orgs: true,
       default_role: "viewer",
       multiple_roles: true,
       roles: { viewer: ["posts:read"] },
@@ -125,6 +126,22 @@ describe("BouncerClient configuration", () => {
       min_age: 18,
     });
     expect(Object.isFrozen(client.policy.roles)).toBe(true);
+  });
+
+  it("turns auto domain orgs on with orgs unless the app opts out", () => {
+    expect(isolatedClient({ origin: ORIGIN, orgs: true }).policy).toEqual({
+      v: 1,
+      orgs: true,
+      auto_domain_orgs: true,
+    });
+    expect(isolatedClient({ origin: ORIGIN, orgs: true, autoDomainOrgs: false }).policy).toEqual({
+      v: 1,
+      orgs: true,
+    });
+    expect(isolatedClient({ origin: ORIGIN }).policy).toEqual({ v: 1 });
+    expect(() => isolatedClient({ origin: ORIGIN, autoDomainOrgs: true })).toThrow(
+      "autoDomainOrgs needs orgs: true",
+    );
   });
 });
 

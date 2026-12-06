@@ -1036,6 +1036,8 @@ export class RegistryDO extends DurableObject<Env> {
     userId?: string;
     authTime?: number;
     shareName?: boolean;
+    /** The org the approval chose (null: none). */
+    orgId?: string | null;
   }): Promise<boolean> {
     const existing = this.db
       .select({ status: schema.deviceCodes.status })
@@ -1052,6 +1054,7 @@ export class RegistryDO extends DurableObject<Env> {
         ...(input.userId !== undefined ? { userId: input.userId } : {}),
         ...(input.authTime !== undefined ? { authTime: input.authTime } : {}),
         ...(input.shareName !== undefined ? { shareName: input.shareName ? 1 : 0 } : {}),
+        ...(input.orgId !== undefined ? { orgId: input.orgId } : {}),
       })
       .where(eq(schema.deviceCodes.deviceCodeHash, input.deviceCodeHash))
       .run();

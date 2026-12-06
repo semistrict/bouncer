@@ -116,8 +116,14 @@ export interface OrgRecord {
   appId: string;
   name: string;
   slug: string;
+  /** Email domains the app set (auto-join matches them when `autoJoinDomains`). */
   domains: string[];
   autoJoinDomains: boolean;
+  /**
+   * The work email domain Bouncer created this org for (auto domain orgs), matched like `domains`
+   * but never shown to the app; null for every other org.
+   */
+  autoDomain: string | null;
   metadata: MetadataMap;
   createdAt: number;
   updatedAt: number;

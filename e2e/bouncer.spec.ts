@@ -709,6 +709,8 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       name: "Org Suite",
       admins: [aliceEmail],
       orgs: true,
+      // Org features other than auto domain orgs (covered in their own test).
+      autoDomainOrgs: false,
       defaultRole: "member",
       multipleRoles: true,
       offlineAccess: true,
@@ -1779,6 +1781,8 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       name: "Flamingo",
       admins: [adminEmail],
       orgs: true,
+      // Org features other than auto domain orgs (covered in their own test).
+      autoDomainOrgs: false,
       roles: {
         admin: ["org:manage", "mcp:admin", "mcp:read", "mcp:write"],
         member: ["mcp:read"],
@@ -2156,6 +2160,8 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       admins: [adminEmail],
       allowedDomains: [crewDomain],
       orgs: true,
+      // Org features other than auto domain orgs (covered in their own test).
+      autoDomainOrgs: false,
     };
     const app = await local.app(policy);
     const other = await local.app();

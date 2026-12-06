@@ -68,6 +68,14 @@ export const POLICY_FIELDS: PolicyField[] = [
       "Organizations: org picker on sign-in, JIT domain auto-join, and org_id / org_name claims.",
   },
   {
+    field: "auto_domain_orgs",
+    option: "autoDomainOrgs",
+    type: "boolean",
+    defaultValue: "SDK: true with orgs; wire: false when absent",
+    description:
+      'With orgs: each work email domain gets its own organization. Its first user is its admin; coworkers join with the default role. Never for consumer mail (gmail.com, outlook.com, ...). Named "Team" (auto_domain_org: true) until its admin renames it; the domain is never shown to the app. Set false to opt out.',
+  },
+  {
     field: "default_role",
     option: "defaultRole",
     type: "string",

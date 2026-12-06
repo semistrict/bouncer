@@ -17,6 +17,11 @@ export interface AppPolicy {
   /** Lowercased email domains that skip the waitlist. */
   allowedDomains: string[];
   orgs: boolean;
+  /**
+   * With `orgs`: each work email domain gets its own organization, whose first user is its admin
+   * (lib/domain-orgs.ts). Off unless the policy says `auto_domain_orgs: true`.
+   */
+  autoDomainOrgs: boolean;
   defaultRole: string;
   multipleRoles: boolean;
   roles: Record<string, string[]>;
@@ -36,6 +41,7 @@ export const DEFAULT_APP_POLICY: AppPolicy = Object.freeze({
   admins: [],
   allowedDomains: [],
   orgs: false,
+  autoDomainOrgs: false,
   defaultRole: "member",
   multipleRoles: false,
   roles: {},
@@ -183,13 +189,20 @@ export function parseAppPolicy(raw: unknown): AppPolicy {
     throw new AppPolicyError('"min_age" must be an integer between 1 and 120');
   }
 
+  const orgs = optionalBoolean(obj, "orgs");
+  const autoDomainOrgs = optionalBoolean(obj, "auto_domain_orgs");
+  if (autoDomainOrgs && !orgs) {
+    throw new AppPolicyError('"auto_domain_orgs" needs "orgs": true');
+  }
+
   return {
     name,
     waitlist: optionalBoolean(obj, "waitlist"),
     waitlistMode,
     admins: Array.from(admins).sort(),
     allowedDomains: Array.from(allowedDomains).sort(),
-    orgs: optionalBoolean(obj, "orgs"),
+    orgs,
+    autoDomainOrgs,
     defaultRole,
     multipleRoles: optionalBoolean(obj, "multiple_roles"),
     roles,

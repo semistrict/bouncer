@@ -22,6 +22,7 @@ function toOrgRecord(row: typeof schema.orgConfig.$inferSelect): OrgRecord {
     slug: row.slug,
     domains: JSON.parse(row.domainsJson || "[]") as string[],
     autoJoinDomains: row.autoJoinDomains === 1,
+    autoDomain: row.autoDomain ?? null,
     metadata: JSON.parse(row.metadataJson || "{}") as MetadataMap,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -62,6 +63,8 @@ function toInvitation(
   };
 }
 
+const DELETED_KEY = "deleted_at";
+
 /**
  * Per-organization Durable Object keyed by `orgId` (`org_...`).
  * Scoped to an app/origin bucket. Holds org config, org-scoped custom roles,
@@ -78,6 +81,11 @@ export class OrgDO extends DurableObject<Env> {
     });
   }
 
+  /**
+   * Creates the org, or returns it as it stands when it exists, re-registering its indexes (the
+   * app's org ref, the registry's org index) on the way so a retry repairs an interrupted earlier
+   * call. Null when the org was deleted: a deleted org never comes back.
+   */
   async init(input: {
     id: string;
     appId: string;
@@ -85,12 +93,16 @@ export class OrgDO extends DurableObject<Env> {
     slug: string;
     domains: string[];
     autoJoinDomains: boolean;
+    autoDomain?: string | null;
     metadata: MetadataMap;
     createdAt: number;
-  }): Promise<OrgRecord> {
+  }): Promise<OrgRecord | null> {
+    if (this.isDeleted()) return null;
     const existing = this.db.select().from(schema.orgConfig).limit(1).get();
     if (existing) {
-      return toOrgRecord(existing);
+      const current = toOrgRecord(existing);
+      await this.syncIndexes(current);
+      return current;
     }
 
     this.db
@@ -102,34 +114,56 @@ export class OrgDO extends DurableObject<Env> {
         slug: input.slug,
         domainsJson: JSON.stringify(input.domains),
         autoJoinDomains: input.autoJoinDomains ? 1 : 0,
+        autoDomain: input.autoDomain ?? null,
         metadataJson: JSON.stringify(input.metadata),
         createdAt: input.createdAt,
         updatedAt: input.createdAt,
       })
       .run();
-
-    await Promise.all([
-      this.env.APP_DO.getByName(input.appId).registerOrgRef({
-        orgId: input.id,
-        name: input.name,
-        slug: input.slug,
-        domains: input.domains,
-        autoJoinDomains: input.autoJoinDomains,
-        createdAt: input.createdAt,
-      }),
-      this.env.REGISTRY.getByName(REGISTRY_DO_NAME).registerOrgIndex({
-        orgId: input.id,
-        appId: input.appId,
-        name: input.name,
-        slug: input.slug,
-        createdAt: input.createdAt,
-      }),
-    ]);
-
-    return {
+    const record: OrgRecord = {
       ...input,
+      autoDomain: input.autoDomain ?? null,
       updatedAt: input.createdAt,
     };
+    await this.syncIndexes(record);
+    return record;
+  }
+
+  /** Points the app (org refs, for auto-join) and the registry (org index) at this org. */
+  private async syncIndexes(org: OrgRecord): Promise<void> {
+    await Promise.all([
+      this.env.APP_DO.getByName(org.appId).registerOrgRef({
+        orgId: org.id,
+        name: org.name,
+        slug: org.slug,
+        domains: org.domains,
+        autoJoinDomains: org.autoJoinDomains,
+        createdAt: org.createdAt,
+      }),
+      this.env.REGISTRY.getByName(REGISTRY_DO_NAME).registerOrgIndex({
+        orgId: org.id,
+        appId: org.appId,
+        name: org.name,
+        slug: org.slug,
+        createdAt: org.createdAt,
+      }),
+    ]);
+    // Deleted while those were in flight: destroy may already have removed them, so remove the
+    // ones just written again rather than leave the app pointing at a deleted org.
+    if (this.isDeleted()) await this.removeIndexes(org);
+  }
+
+  private async removeIndexes(org: Pick<OrgRecord, "id" | "appId">): Promise<void> {
+    await Promise.all([
+      this.env.APP_DO.getByName(org.appId).removeOrgRef(org.id),
+      this.env.REGISTRY.getByName(REGISTRY_DO_NAME).deleteOrgIndex(org.id),
+    ]);
+  }
+
+  private isDeleted(): boolean {
+    return Boolean(
+      this.db.select().from(schema.orgMeta).where(eq(schema.orgMeta.key, DELETED_KEY)).get(),
+    );
   }
 
   async getConfig(): Promise<OrgRecord | null> {
@@ -168,25 +202,7 @@ export class OrgDO extends DurableObject<Env> {
       .where(eq(schema.orgConfig.id, existing.id))
       .run();
 
-    await Promise.all([
-      this.env.APP_DO.getByName(current.appId).registerOrgRef({
-        orgId: current.id,
-        name: nextName,
-        slug: nextSlug,
-        domains: nextDomains,
-        autoJoinDomains: nextAutoJoin,
-        createdAt: current.createdAt,
-      }),
-      this.env.REGISTRY.getByName(REGISTRY_DO_NAME).registerOrgIndex({
-        orgId: current.id,
-        appId: current.appId,
-        name: nextName,
-        slug: nextSlug,
-        createdAt: current.createdAt,
-      }),
-    ]);
-
-    return {
+    const updated: OrgRecord = {
       ...current,
       name: nextName,
       slug: nextSlug,
@@ -195,6 +211,8 @@ export class OrgDO extends DurableObject<Env> {
       metadata: nextMetadata,
       updatedAt: now,
     };
+    await this.syncIndexes(updated);
+    return updated;
   }
 
   // --- Member Pointer Refs ---
@@ -204,6 +222,9 @@ export class OrgDO extends DurableObject<Env> {
     membershipKey: string;
     userId: string | null;
   }): Promise<void> {
+    // A membership written while the org was being deleted stays unreferenced (and inert: every
+    // reader needs the org's config).
+    if (this.isDeleted()) return;
     const email = input.email.trim().toLowerCase();
     this.db
       .insert(schema.orgMemberRefs)
@@ -500,21 +521,39 @@ export class OrgDO extends DurableObject<Env> {
     return true;
   }
 
+  /**
+   * Deletes the org. Its config goes first, before any await, together with a tombstone that is
+   * kept for good: from that instant nothing authorizes against the org (every reader needs its
+   * config), and nothing initializes it or adds a member to it again. The cleanup that follows
+   * (memberships, the app's and registry's indexes) can run again: the tombstone remembers the app.
+   */
   async destroy(): Promise<void> {
-    const cfg = await this.getConfig();
+    const cfg = this.db.select().from(schema.orgConfig).limit(1).get();
+    const tombstone = this.db
+      .select()
+      .from(schema.orgMeta)
+      .where(eq(schema.orgMeta.key, DELETED_KEY))
+      .get();
+    const org: { id: string; appId: string } | null = tombstone
+      ? (JSON.parse(tombstone.value) as { org: { id: string; appId: string } | null }).org
+      : cfg
+        ? { id: cfg.id, appId: cfg.appId }
+        : null;
+    if (!tombstone) {
+      this.db
+        .insert(schema.orgMeta)
+        .values({ key: DELETED_KEY, value: JSON.stringify({ org, at: Date.now() }) })
+        .run();
+    }
+    this.db.delete(schema.orgConfig).run();
+    this.db.delete(schema.orgInvitations).run();
+    this.db.delete(schema.orgCustomRoles).run();
+
     const refs = this.db.select().from(schema.orgMemberRefs).all();
     await Promise.all(
       refs.map((ref) => this.env.MEMBERSHIP_DO.getByName(ref.membershipKey).removeOrgMembership()),
     );
-    if (cfg) {
-      await Promise.all([
-        this.env.APP_DO.getByName(cfg.appId).removeOrgRef(cfg.id),
-        this.env.REGISTRY.getByName(REGISTRY_DO_NAME).deleteOrgIndex(cfg.id),
-      ]);
-    }
-    this.db.delete(schema.orgInvitations).run();
-    this.db.delete(schema.orgCustomRoles).run();
+    if (org) await this.removeIndexes(org);
     this.db.delete(schema.orgMemberRefs).run();
-    this.db.delete(schema.orgConfig).run();
   }
 }

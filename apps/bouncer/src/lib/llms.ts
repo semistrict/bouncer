@@ -68,7 +68,7 @@ export function buildLlmsTxt(issuer: string): string {
    - Done when: the server reads the seed from its secrets and passes it as \`originKey\` / \`OriginKey\` / \`origin_key\`.
 3. **Declare the policy in client options** (all optional; sealed into \`bouncer.json\`):
    - Open access: nothing to set. Invite-only: \`waitlist: true\`, \`admins: ["owner@example.com"]\`, optional \`allowedDomains\`, \`waitlistMode: "bouncer" | "app"\` (\`"app"\` returns queued users with \`user.waitlisted === true\`).
-   - Organizations and RBAC: \`orgs: true\`, \`roles: { editor: ["posts:write"] }\`, \`defaultRole\`, \`multipleRoles\`.
+   - Organizations and RBAC: \`orgs: true\`, \`roles: { editor: ["posts:write"] }\`, \`defaultRole\`, \`multipleRoles\`, \`autoDomainOrgs\` (default true with orgs: an organization per work email domain; \`false\` opts out).
    - Profile: \`requestName\`, \`requestUsername\`, \`minAge\` (1-120, private date-of-birth check).
    - Resource servers (MCP): \`accessTokenFormat: "jwt"\` opts out of opaque access tokens. CLIs: \`nativeClients: true\`. Long sessions: \`offlineAccess: true\` (rotating 30-day refresh tokens).
    - Done when: the options are in code; no dashboard step exists.
@@ -229,6 +229,8 @@ ${managementRequests(base)}
 \`\`\`
 
 Org-scoped permissions (granted to \`admin\` unless your \`roles\` override them): \`org:manage\`, \`org:members:manage\`, \`org:roles:manage\`. Enable organizations with the policy options \`orgs: true\`, \`roles\`, \`defaultRole\`, \`multipleRoles\`; \`refresh({ refreshToken, organizationId })\` switches the active org.
+
+Auto domain orgs (\`autoDomainOrgs\`, on by default with \`orgs: true\` in @bouncer/client ≥ 0.9.0; policy field \`auto_domain_orgs\`, off when absent): the first user from a work email domain gets a new organization and is its admin (\`role: "admin"\` in it, never \`app_role\`); later users from the domain join with \`defaultRole\`. Never for consumer mail (gmail.com, outlook.com, ...) or a domain one of the app's orgs already lists in \`domains\`. It is named \`"Team"\` (slug \`team\`) with \`auto_domain_org: true\` and \`domains: []\`: Bouncer never tells the app the domain. Its admin renames it with \`PATCH /api/v1/orgs/:orgId\`. Orgs are joined or created when the user approves a sign-in, on \`/authorize\` and \`/device\` alike; the device flow selects the org like the browser (the only one, or the user's pick on \`/device\`, or \`startDeviceLogin({ organizationId })\`) and CLI tokens carry its \`org_id\`.
 
 ### REST endpoints
 

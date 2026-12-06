@@ -196,6 +196,20 @@ const members = await bouncer.listOrgMembers(org.id, { actSub: auth.user.sub });
 const token = await bouncer.getAppToken(); // bapp_..., if you need it directly
 ```
 
+### An organization per work email domain
+
+With `orgs: true`, `autoDomainOrgs` is on by default: the first user from a work email domain
+(`alice@acme.com`) gets a new organization and is its admin, and everyone else from `acme.com`
+joins it with `defaultRole`. Consumer mail (gmail.com, outlook.com, icloud.com, …) never gets one.
+Bouncer never tells your app the domain: the org is named `"Team"` with `auto_domain_org: true`
+and `domains: []`, so prompt its admin to rename it (`updateOrg(orgId, { name }, { actSub })`). Its
+admin has `role: "admin"` in that org only; `appRole` stays `"member"`. Opt out with
+`autoDomainOrgs: false`. Device logins (CLIs, MCP) land in the same org as browser sign-ins:
+the user's only org, the one they pick on Bouncer's `/device` page, or
+`startDeviceLogin({ organizationId })`.
+
+Only Bouncer's superadmin and the emails in `admins` get `appRole: "admin"`; `admins: []` is fine.
+
 ## Native clients (CLIs, desktop apps, device login)
 
 A binary cannot hold the app's key, so it is a public client of its parent app: same `origin`, no

@@ -26,6 +26,9 @@ export function policyFromConfig(config: BouncerClientConfig): BouncerPolicy {
   ) {
     throw new BouncerError("invalid_config", "minAge must be an integer between 1 and 120");
   }
+  if (config.autoDomainOrgs && !config.orgs) {
+    throw new BouncerError("invalid_config", "autoDomainOrgs needs orgs: true");
+  }
   const policy: BouncerPolicy = { v: 1 };
   if (config.name) policy.name = config.name;
   if (config.waitlist) policy.waitlist = true;
@@ -33,6 +36,8 @@ export function policyFromConfig(config: BouncerClientConfig): BouncerPolicy {
   if (config.admins?.length) policy.admins = [...config.admins];
   if (config.allowedDomains?.length) policy.allowed_domains = [...config.allowedDomains];
   if (config.orgs) policy.orgs = true;
+  // On by default with orgs: sent explicitly, since a policy without it means off.
+  if (config.orgs && config.autoDomainOrgs !== false) policy.auto_domain_orgs = true;
   if (config.defaultRole && config.defaultRole !== "member") policy.default_role = config.defaultRole;
   if (config.multipleRoles) policy.multiple_roles = true;
   if (config.roles && Object.keys(config.roles).length > 0) {

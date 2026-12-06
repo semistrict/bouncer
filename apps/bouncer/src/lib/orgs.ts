@@ -12,7 +12,8 @@ import { authenticateAppToken, isAppTokenRejection, readBearerToken } from "./ap
 import { evaluateAccess, getAppPolicy, isAppAdmin, isPrivateApp } from "./apps";
 import { meetsMinAge } from "./age";
 import { computePairwiseSub } from "./crypto";
-import { normalizeEmailDomain } from "./email-address";
+import { autoDomainOrgDomain } from "./consumer-email-domains";
+import { emailDomain, normalizeEmailDomain } from "./email-address";
 import { parseActSubHeader } from "./grant-rules";
 import {
   getAppStub,
@@ -210,35 +211,195 @@ async function resolveActingUserId(
   return entries.find((e) => e.sub === sub)?.userId ?? null;
 }
 
+/** What an auto domain organization is called until its admin renames it (it never names its domain). */
+export const AUTO_DOMAIN_ORG_NAME = "Team";
+export const AUTO_DOMAIN_ORG_SLUG = "team";
+
+/** The org picker's choice for the auto domain organization, before it exists. */
+export const AUTO_DOMAIN_ORG_CHOICE = "auto_domain";
+
 /**
- * WorkOS-style Just-In-Time (JIT) domain auto-join:
- * When a user signs into an app with an email matching an org's auto-join domain,
- * automatically creates an active org membership with the app's default role.
+ * The domain `email` gets an auto domain organization for in this app, decided afresh at every
+ * sign-in: null unless the policy has `orgs` and `auto_domain_orgs` and the domain is a work domain
+ * (lib/consumer-email-domains.ts).
  */
-export async function provisionAutoJoinOrgs(
+export function eligibleAutoDomain(policy: AppPolicy, email: string): string | null {
+  return policy.orgs && policy.autoDomainOrgs ? autoDomainOrgDomain(email) : null;
+}
+
+/**
+ * Grants a user the organizations they get by email domain, at the approval of a sign-in that is
+ * allowed (never when a page loads): the auto domain organization of their work domain, created
+ * with them as admin if they are first, and an active membership with the policy's default role in
+ * every org they join automatically. Existing memberships, `inactive` included, are never changed.
+ * Returns the id of their domain's auto domain organization, if there is one.
+ */
+export async function provisionUserOrgs(
   app: AppRecord,
   policy: AppPolicy,
   user: { id: string; email: string },
-): Promise<void> {
-  const matchingOrgs = await getAppStub(app.id).findAutoJoinOrgsForEmail(user.email);
-  if (matchingOrgs.length === 0) return;
+): Promise<{ domainOrgId: string | null }> {
+  const domain = emailDomain(user.email);
+  if (!domain) return { domainOrgId: null };
+  const appStub = getAppStub(app.id);
+  const autoDomain = eligibleAutoDomain(policy, user.email);
+  const domainOrg = autoDomain
+    ? await appStub.ensureDomainOrg({
+        domain: autoDomain,
+        creator: { userId: user.id, email: user.email },
+        org: { name: AUTO_DOMAIN_ORG_NAME, slug: AUTO_DOMAIN_ORG_SLUG },
+      })
+    : null;
 
+  const matchingOrgs = await appStub.findAutoJoinOrgs(domain, autoDomain !== null);
   await Promise.all(
-    matchingOrgs.map(async (orgRef) => {
-      const stub = getOrgMembershipStub(app.id, orgRef.orgId, user.email);
-      const existing = await stub.getOrgMembership();
-      if (!existing) {
-        await stub.upsertOrgMembership({
-          appId: app.id,
-          orgId: orgRef.orgId,
-          email: user.email,
-          userId: user.id,
-          status: "active",
-          roles: [policy.defaultRole],
-        });
-      }
-    }),
+    matchingOrgs.map((orgRef) =>
+      getOrgMembershipStub(app.id, orgRef.orgId, user.email).ensureOrgMembership({
+        appId: app.id,
+        orgId: orgRef.orgId,
+        email: user.email,
+        userId: user.id,
+        status: "active",
+        roles: [policy.defaultRole],
+      }),
+    ),
   );
+  return { domainOrgId: domainOrg?.orgId ?? null };
+}
+
+/** An entry of the org picker on `/authorize` and `/device`. */
+export interface PickerOrg {
+  /** The org's id, or {@link AUTO_DOMAIN_ORG_CHOICE} for an auto domain org not created yet. */
+  id: string;
+  name: string;
+  roles: string[];
+  /**
+   * Shown to the signed-in user only (never to the app): their own email domain, for the org that
+   * holds it ("your acme.com organization"), or null.
+   */
+  ownDomain: string | null;
+  /** Already a member; not yet, and approving joins it; or approving creates it (auto domain org). */
+  kind: "member" | "joins" | "creates";
+}
+
+/**
+ * The orgs a sign-in would end up with, read only, for the picker: the user's active orgs, the
+ * orgs approving would join automatically, and the auto domain organization approving would create.
+ */
+export async function previewUserOrgs(
+  app: AppRecord,
+  policy: AppPolicy,
+  user: { id: string; email: string },
+): Promise<PickerOrg[]> {
+  const domain = emailDomain(user.email);
+  const autoDomain = eligibleAutoDomain(policy, user.email);
+  const appStub = getAppStub(app.id);
+  const [memberships, matchingOrgs, domainState] = await Promise.all([
+    listUserOrgsInApp(app, policy, user.id, false),
+    domain ? appStub.findAutoJoinOrgs(domain, autoDomain !== null) : Promise.resolve([]),
+    autoDomain ? appStub.describeDomain(autoDomain) : Promise.resolve(null),
+  ]);
+  const ownDomainOf = (org: OrgRecord) =>
+    autoDomain !== null && org.autoDomain === autoDomain ? autoDomain : null;
+
+  const entries: PickerOrg[] = memberships
+    .filter((m) => m.membership.status === "active")
+    .map((m) => ({
+      id: m.org.id,
+      name: m.org.name,
+      roles: [...m.membership.roles],
+      ownDomain: ownDomainOf(m.org),
+      kind: "member",
+    }));
+
+  const memberOf = new Set(memberships.map((m) => m.org.id));
+  const joinable = await Promise.all(
+    matchingOrgs
+      .filter((ref) => !memberOf.has(ref.orgId))
+      .map((ref) => getOrgStub(ref.orgId).getConfig()),
+  );
+  for (const org of joinable) {
+    if (!org || org.appId !== app.id) continue;
+    entries.push({
+      id: org.id,
+      name: org.name,
+      roles: [policy.defaultRole],
+      ownDomain: ownDomainOf(org),
+      kind: "joins",
+    });
+  }
+
+  if (autoDomain && domainState && !domainState.domainOrgId && !domainState.listedByAppOrg) {
+    entries.push({
+      id: AUTO_DOMAIN_ORG_CHOICE,
+      name: AUTO_DOMAIN_ORG_NAME,
+      roles: ["admin"],
+      ownDomain: autoDomain,
+      kind: "creates",
+    });
+  }
+  return entries;
+}
+
+/** An org choice that cannot be honoured; its message is shown to the user. */
+export class OrgSelectionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "OrgSelectionError";
+  }
+}
+
+/**
+ * Provisions (see {@link provisionUserOrgs}) and picks the org an approved sign-in is for: the
+ * requested or pinned org, which the user must be an active member of; else the user's choice in
+ * the picker; else their only active org; else none. Several orgs and no choice is refused.
+ */
+export async function provisionAndSelectOrg(params: {
+  app: AppRecord;
+  policy: AppPolicy;
+  user: { id: string; email: string };
+  /** An `organization_id` request parameter, or the org a registered client is pinned to. */
+  requestedOrgId: string | null;
+  /** The picker's choice: an org id, or {@link AUTO_DOMAIN_ORG_CHOICE}. */
+  choice: string | null;
+}): Promise<string | null> {
+  // Refuse what cannot work before granting anything: a refused approval leaves no org behind.
+  const preview = await previewUserOrgs(params.app, params.policy, params.user);
+  const reachable = (id: string) =>
+    id === AUTO_DOMAIN_ORG_CHOICE
+      ? preview.some((o) => o.ownDomain !== null)
+      : preview.some((o) => o.id === id);
+  if (params.requestedOrgId && !reachable(params.requestedOrgId)) {
+    throw new OrgSelectionError("You are not an active member of the requested organization.");
+  }
+  if (!params.requestedOrgId && params.choice && !reachable(params.choice)) {
+    throw new OrgSelectionError("That organization is no longer available. Choose an organization again.");
+  }
+  if (!params.requestedOrgId && !params.choice && preview.length > 1) {
+    throw new OrgSelectionError("Please choose an organization to continue.");
+  }
+
+  const { domainOrgId } = await provisionUserOrgs(params.app, params.policy, params.user);
+  const active = new Set(
+    (await listUserOrgsInApp(params.app, params.policy, params.user.id, true)).map((s) => s.org.id),
+  );
+  if (params.requestedOrgId) {
+    if (!active.has(params.requestedOrgId)) {
+      throw new OrgSelectionError("You are not an active member of the requested organization.");
+    }
+    return params.requestedOrgId;
+  }
+  if (params.choice) {
+    const chosen = params.choice === AUTO_DOMAIN_ORG_CHOICE ? domainOrgId : params.choice;
+    if (!chosen || !active.has(chosen)) {
+      throw new OrgSelectionError("That organization is no longer available. Choose an organization again.");
+    }
+    return chosen;
+  }
+  if (active.size > 1) {
+    throw new OrgSelectionError("Please choose an organization to continue.");
+  }
+  return active.size === 1 ? [...active][0] : null;
 }
 
 /**
@@ -450,6 +611,10 @@ export function buildAllOrgRolesList(
   };
 }
 
+/**
+ * An org as apps see it. An auto domain org's own domain (`autoDomain`) is never included: apps
+ * learn that its members share a domain (`auto_domain_org`), never which.
+ */
 export function serializeOrg(org: OrgRecord) {
   return {
     object: "organization" as const,
@@ -458,6 +623,7 @@ export function serializeOrg(org: OrgRecord) {
     slug: org.slug,
     domains: org.domains,
     auto_join_domains: org.autoJoinDomains,
+    auto_domain_org: org.autoDomain !== null,
     metadata: org.metadata,
     created_at: org.createdAt,
     updated_at: org.updatedAt,

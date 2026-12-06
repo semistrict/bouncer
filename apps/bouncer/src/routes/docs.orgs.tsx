@@ -27,6 +27,7 @@ const bouncer = new BouncerClient({
   originKey: { seed: env.BOUNCER_ORIGIN_SEED },
   redirectUri: "https://saas.example.com/auth/callback",
   orgs: true,              // org picker on sign-in + org claims
+  // autoDomainOrgs: false, // opt out of an org per work email domain (on by default with orgs)
   defaultRole: "member",   // on invitation, domain auto-join, or custom role deletion
   multipleRoles: true,     // several roles per membership (optional)
   offlineAccess: true,     // needed to switch orgs with a refresh token
@@ -85,7 +86,7 @@ const REST_ENDPOINTS: OptionRow[] = [
     name: "GET / PATCH / DELETE /api/v1/orgs/:orgId",
     type: "org:manage (PATCH, DELETE)",
     description:
-      "Read, update (name, slug, metadata; domains and auto_join_domains need the app or an app admin), or delete an organization.",
+      "Read, update (name, slug, metadata; domains and auto_join_domains need the app or an app admin), or delete an organization. auto_domain_org: true marks an organization Bouncer created for a work email domain (its domain is never shown; deleting it lets the next user of the domain create a new one).",
   },
   {
     name: "GET / POST /api/v1/orgs/:orgId/members",
@@ -211,9 +212,23 @@ function DocsOrgsPage() {
         }
       >
         <p>
+          <strong className="text-foreground">An organization per work domain</strong> (
+          <C>autoDomainOrgs</C>, on by default with <C>orgs: true</C>): the first user from a work
+          email domain (say <C>alice@acme.com</C>) gets a new organization and is its admin;
+          everyone else from <C>acme.com</C> joins it with the default role. Consumer mail
+          (gmail.com, outlook.com, icloud.com, …) never gets one, and nor does a domain one of
+          your organizations already lists in <C>domains</C>. The organization is called{" "}
+          <C>Team</C> and carries <C>auto_domain_org: true</C>; Bouncer never tells your app the
+          domain, so prompt its admin to rename it (<C>PATCH /api/v1/orgs/:orgId</C>). Its admin
+          is admin of that organization only, never of your app (<C>app_role</C>), and its
+          invitations do not let people past your waitlist.
+        </p>
+        <p>
           <strong className="text-foreground">Domain auto-join:</strong> if an organization claims
           the user&apos;s verified email domain with <C>auto_join_domains: true</C>, Bouncer adds
-          them as an active member with the default role first.
+          them as an active member with the default role. Like creating a domain organization,
+          this happens when the user approves the sign-in, never before; existing memberships
+          (inactive ones too) are left as they are.
         </p>
         <p>
           <strong className="text-foreground">No organization:</strong> the user signs in without{" "}
@@ -227,6 +242,11 @@ function DocsOrgsPage() {
         <p>
           <strong className="text-foreground">Several:</strong> Bouncer shows an organization
           picker.
+        </p>
+        <p>
+          <strong className="text-foreground">CLIs and MCP clients (device login):</strong> the
+          same rules on <C>/device</C>, and the approved login carries the chosen{" "}
+          <C>org_id</C>. Pass <C>organizationId</C> to <C>startDeviceLogin()</C> to target one.
         </p>
         <p>
           <strong className="text-foreground">Switching:</strong>{" "}

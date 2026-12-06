@@ -260,6 +260,7 @@ export interface BouncerPolicy {
   admins?: string[];
   allowed_domains?: string[];
   orgs?: boolean;
+  auto_domain_orgs?: boolean;
   default_role?: string;
   multiple_roles?: boolean;
   roles?: Record<string, string[]>;
@@ -702,6 +703,14 @@ export interface BouncerClientConfig {
   allowedDomains?: string[];
   /** Enable multi-tenant Organizations, org picker on `/authorize`, and org JWT claims. */
   orgs?: boolean;
+  /**
+   * With `orgs: true` (default `true` then): each work email domain gets its own organization.
+   * The first user from a domain (e.g. `alice@acme.com`) gets a new org and is its admin; later
+   * users from the domain join it with `defaultRole`. Never for consumer mail domains (gmail.com,
+   * outlook.com, ...). The org is named `"Team"` and its domain is never shown to the app
+   * (`auto_domain_org: true` on the org); its admin renames it with `updateOrg`. Set `false` to opt out.
+   */
+  autoDomainOrgs?: boolean;
   /** Default role slug assigned to newly invited or auto-joined members (default `"member"`). */
   defaultRole?: string;
   /** Allow assigning multiple roles per organization membership (default `false`). */
@@ -799,6 +808,11 @@ export interface StartDeviceLoginOptions {
   offlineAccess?: boolean;
   /** The device's name, shown on Bouncer's approval page (and certified, with keys). */
   deviceName?: string;
+  /**
+   * Sign in to this organization (`org_...`): the user must be an active member, and `/device`
+   * shows no org picker. Without it, the user's only org is selected, or they pick one on `/device`.
+   */
+  organizationId?: string;
   /** The device's public keys, for Bouncer to certify (docs/app-protocol.md, "Device certificates"). */
   deviceKeys?: DeviceKeys;
   /** Signs the device proof with the private key of `deviceKeys.sig` (required with `deviceKeys`). */
@@ -890,8 +904,14 @@ export interface BouncerOrganization {
   id: string;
   name: string;
   slug: string;
+  /** Email domains the app set (never an auto domain org's own domain, which apps don't see). */
   domains: string[];
   auto_join_domains: boolean;
+  /**
+   * Bouncer created this org for a work email domain (`autoDomainOrgs`). Its members share that
+   * domain; which domain it is stays private. Until its admin renames it, it is named `"Team"`.
+   */
+  auto_domain_org: boolean;
   metadata: BouncerMetadata;
   created_at: number;
   updated_at: number;

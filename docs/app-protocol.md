@@ -89,6 +89,7 @@ rotation; SDKs should re-seal when the JWKS `enc` key changes.
   "admins": ["owner@example.com"],
   "allowed_domains": ["example.com"],
   "orgs": false,
+  "auto_domain_orgs": false,
   "default_role": "member",
   "multiple_roles": false,
   "roles": { "editor": ["docs:write"] },
@@ -110,6 +111,7 @@ Every field except `v` is optional and defaults to off / empty / `"member"` / `"
 | `admins` | Emails that get role `admin` and can manage the app's waitlist on Bouncer (≤ 50). |
 | `allowed_domains` | Email domains that skip the waitlist (≤ 50). |
 | `orgs`, `default_role`, `multiple_roles`, `roles` | Organizations and RBAC. |
+| `auto_domain_orgs` | With `orgs: true`: an organization per work email domain (see [Organizations per work email domain](#organizations-per-work-email-domain)). Off when absent; `@bouncer/client` ≥ 0.9.0 sends `true` whenever `orgs` is on unless the app sets `autoDomainOrgs: false`. `true` without `orgs: true` is a policy error. |
 | `request_name`, `request_username` | Ask the user to share a name / pick a username. |
 | `min_age` | Minimum age (1–120); Bouncer asks for date of birth privately. |
 | `native_clients` | Allow public native clients (see below) for this origin. |
@@ -168,6 +170,34 @@ With that header the call runs with that user's permissions (their organizations
 roles and permissions, "my orgs", the creator of an org becoming its admin). A `sub` Bouncer
 has never issued to this app is rejected with `403 invalid_act_sub`.
 
+## Organizations per work email domain
+
+With `orgs` and `auto_domain_orgs`, every work email domain that signs in gets its own
+organization:
+
+- The domain is the user's email domain exactly as verified (`eng.acme.com` and `acme.com` differ).
+  It is **not eligible** when it is not a registrable domain (a bare public suffix such as `com` or
+  `github.io`), or when it or a parent domain is a consumer or shared mailbox domain (gmail.com,
+  outlook.com, icloud.com, proton.me, yahoo.*, address relays such as
+  privaterelay.appleid.com, disposable inboxes, …). Those users get no organization unless invited
+  or auto-joined.
+- The **first** user of an eligible domain gets a new organization, with `roles: ["admin"]`.
+  Concurrent first sign-ins create exactly one. Later users of the domain join it as active members
+  with `default_role`. Nothing is created when an organization of the app already lists the domain
+  in `domains` (whatever its `auto_join_domains`).
+- Organizations are joined and created when the user **approves** a sign-in (`/authorize` or
+  `/device`) that the app's access rules (waitlist, `min_age`) let through, never when a page loads
+  or for a waitlisted user. An existing membership, `inactive` included, is never changed.
+- Eligibility is decided at every sign-in: turning `auto_domain_orgs` off stops new joins to
+  existing domain organizations at once (memberships already granted stay until removed).
+- The app never learns the domain. The organization is named `"Team"` (slug `"team"`), its
+  `domains` are only those the app sets, and the management API marks it `"auto_domain_org": true`.
+  Its admin renames it with `PATCH /api/v1/orgs/:orgId`. Deleting it lets the next user of the
+  domain create a new one; to stop that, keep it with `auto_join_domains: false`.
+- Its admin is admin of that organization only: `app_role` is unchanged, `domains` and
+  `auto_join_domains` stay app-admin only, and accepting its invitations does not admit anyone
+  past an invite-only app's waitlist (invitations to organizations the app created still do).
+
 ## Native clients (CLIs, desktop apps, device login)
 
 A binary cannot hold the app's private key, so it is a public client of its parent app. When
@@ -176,7 +206,10 @@ the app's policy has `native_clients: true`:
 - `client_id` is still the app's `client_id` (its https origin, or a private app's URN).
 - `redirect_uri` may be `http://127.0.0.1:<any port>/…` or `http://localhost:<any port>/…`
   (RFC 8252); the code exchange then needs PKCE but no client assertion.
-- The device flow (`/oauth/device_authorization`) is allowed.
+- The device flow (`/oauth/device_authorization`) is allowed. With `orgs`, approving a device login
+  selects the organization exactly as `/authorize` does — an `organization_id` sent to
+  `/oauth/device_authorization` (the user must be an active member), else the user's only active
+  organization, else the one they pick on `/device` — and its tokens carry that `org_id`.
 - Tokens from these flows carry `"client_auth": "none"`.
 
 There is no `http://127.0.0.1` *public* client identity; a private app on loopback has its own

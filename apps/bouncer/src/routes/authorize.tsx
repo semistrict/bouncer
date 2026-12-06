@@ -4,7 +4,6 @@ import {
   AlertCircle,
   ArrowRight,
   AtSign,
-  Building2,
   Calendar,
   CheckCircle2,
   Clock,
@@ -25,6 +24,7 @@ import { BouncerLogo } from "@/components/BouncerLogo";
 import { HostUrlDisplay } from "@/components/HostUrlDisplay";
 import { UnverifiedAppNotice, UnverifiedBadge } from "@/components/UnverifiedAppNotice";
 import { MagicLoginCard } from "@/components/MagicLoginCard";
+import { OrgPicker, initialOrgChoice } from "@/components/OrgPicker";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -73,7 +73,8 @@ function AuthorizePage() {
   const search = Route.useSearch();
   const queryClient = useQueryClient();
   const [switchAccount, setSwitchAccount] = useState(false);
-  const [selectedOrgId, setSelectedOrgId] = useState<string>(search.organization_id || "");
+  // The picker's choice: an org id, or "auto_domain" for the org approving would create.
+  const [selectedOrgId, setSelectedOrgId] = useState<string>("");
   const [firstName, setFirstName] = useState("");
   const [lastName, setLastName] = useState("");
   const [editingName, setEditingName] = useState(false);
@@ -123,13 +124,7 @@ function AuthorizePage() {
 
   useEffect(() => {
     if (!ctx?.valid) return;
-    if (ctx.requestedOrgId) {
-      setSelectedOrgId(ctx.requestedOrgId);
-    } else if (ctx.userOrgs.length === 1) {
-      setSelectedOrgId(ctx.userOrgs[0].id);
-    } else if (ctx.userOrgs.length > 1 && !ctx.userOrgs.some((o) => o.id === selectedOrgId)) {
-      setSelectedOrgId(ctx.userOrgs[0].id);
-    }
+    setSelectedOrgId((current) => initialOrgChoice(ctx.userOrgs, ctx.requestedOrgId, current));
     if (ctx.currentUser) {
       setFirstName((prev) => prev || ctx.currentUser?.firstName || "");
       setLastName((prev) => prev || ctx.currentUser?.lastName || "");
@@ -175,7 +170,8 @@ function AuthorizePage() {
       approveAuthorizeFn({
         data: {
           ...search,
-          organization_id: selectedOrgId || search.organization_id,
+          // A requested organization_id (in `search`) wins; otherwise the user's pick, if any.
+          ...(ctx?.valid && !ctx.requestedOrgId && selectedOrgId ? { org_choice: selectedOrgId } : {}),
           // Tells Bouncer which disclosures this page showed: approval releases no more.
           ...(ctx?.valid && ctx.client.requestName
             ? {
@@ -535,55 +531,12 @@ function AuthorizePage() {
                     )}
                   </div>
 
-                  {ctx.userOrgs.length > 1 && !ctx.requestedOrgId && (
-                    <div className="space-y-2" data-testid="org-picker">
-                      <div className="text-xs font-semibold text-foreground flex items-center gap-1.5">
-                        <Building2 className="size-3.5" />
-                        Choose organization
-                      </div>
-                      <div className="space-y-1.5">
-                        {ctx.userOrgs.map((org) => {
-                          const active = selectedOrgId === org.id;
-                          return (
-                            <button
-                              key={org.id}
-                              type="button"
-                              onClick={() => setSelectedOrgId(org.id)}
-                              data-testid={`org-option-${org.id}`}
-                              className={`w-full rounded-md border-2 px-3 py-2.5 text-left flex items-center justify-between gap-2 transition-colors ${
-                                active
-                                  ? "border-border bg-highlight text-highlight-foreground shadow-[2px_2px_0_0_var(--brutal-shadow)]"
-                                  : "border-border bg-card hover:bg-muted text-foreground"
-                              }`}
-                            >
-                              <div className="min-w-0">
-                                <div className="text-sm font-semibold truncate">{org.name}</div>
-                                <div className="text-[11px] font-mono opacity-80 truncate">
-                                  {org.roles.join(", ")}
-                                </div>
-                              </div>
-                              {active && <Badge variant="secondary">Selected</Badge>}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-
-                  {ctx.userOrgs.length === 1 && (
-                    <div
-                      className="rounded-md border-2 border-border bg-card px-3 py-2 flex items-center justify-between gap-2 text-xs"
-                      data-testid="selected-org-banner"
-                    >
-                      <span className="inline-flex items-center gap-1.5 font-semibold truncate">
-                        <Building2 className="size-3.5 shrink-0" />
-                        <span className="truncate">{ctx.userOrgs[0].name}</span>
-                      </span>
-                      <Badge variant="outline" className="font-mono text-[11px] shrink-0">
-                        {ctx.userOrgs[0].roles.join(", ")}
-                      </Badge>
-                    </div>
-                  )}
+                  <OrgPicker
+                    orgs={ctx.userOrgs}
+                    requestedOrgId={ctx.requestedOrgId}
+                    selected={selectedOrgId}
+                    onSelect={setSelectedOrgId}
+                  />
 
                   {ctx.client.minAge &&
                   ctx.currentUser.hasDateOfBirth &&

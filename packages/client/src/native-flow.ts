@@ -78,6 +78,7 @@ export async function deviceAuthorizationForm(params: {
     scope: offline ? "openid offline_access" : "openid",
   });
   if (options.deviceName !== undefined) body.set("device_name", options.deviceName);
+  if (options.organizationId) body.set("organization_id", options.organizationId);
   if (!options.deviceKeys) {
     if (options.signDeviceProof) {
       throw new BouncerError("invalid_request", "signDeviceProof is only used with deviceKeys");

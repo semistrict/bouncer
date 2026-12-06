@@ -34,3 +34,12 @@ export const usernameClaims = sqliteTable("username_claims", {
   email: text("email").notNull(),
   claimedAt: integer("claimed_at").notNull(),
 });
+
+/**
+ * One-time grants this membership object has made (e.g. `founder`: an auto domain org's first
+ * admin), kept after the membership is removed so a retried grant never restores it.
+ */
+export const membershipGrants = sqliteTable("membership_grants", {
+  key: text("key").primaryKey(),
+  grantedAt: integer("granted_at").notNull(),
+});

@@ -68,7 +68,7 @@ import {
   createStaticOAuthClient,
   updateStaticOAuthClient,
 } from "./oauth-clients";
-import { listUserOrgsInApp, provisionAutoJoinOrgs } from "./orgs";
+import { type PickerOrg, previewUserOrgs, provisionAndSelectOrg } from "./orgs";
 import {
   checkUsernameAvailability,
   claimAndPersistAppUsername,
@@ -168,6 +168,24 @@ async function findManagedAppsForUser(user: AuthUser): Promise<
 }
 
 /** The cancel redirect for a user blocked by the app's waitlist or a denial. */
+/**
+ * Whether a consent page should preview the orgs a user would get: a prediction of the access
+ * decision approval makes (waitlist, admins, bypass, approval). Only for display; approval
+ * decides again with `evaluateAccess` before granting anything.
+ */
+async function mayJoinOrgs(
+  app: AppRecord,
+  policy: AppPolicy,
+  user: { email: string },
+): Promise<boolean> {
+  return (
+    !policy.waitlist ||
+    isAppAdmin(policy, user.email) ||
+    (await bypassesWaitlist(policy, user.email)) ||
+    (await getMembershipStub(app.id, user.email).get())?.status === "approved"
+  );
+}
+
 function blockedRedirect(
   access: AccessResult,
   redirectUri: string,
@@ -516,6 +534,8 @@ const authorizeInputSchema = z.object({
   login_hint: z.string().optional(),
   max_age: z.coerce.number().int().nonnegative().optional(),
   organization_id: z.string().optional(),
+  /** The org picker's choice (an org id, or "auto_domain"); `organization_id` wins over it. */
+  org_choice: z.string().max(80).optional(),
   resource: z.string().optional(),
   requested_name: z.boolean().optional(),
   first_name: z.string().optional(),
@@ -591,34 +611,18 @@ export const getAuthorizeContextFn = createServerFn({ method: "POST" })
 
     const activeUser = current && !forceReauth ? current.user : null;
 
-    let userOrgs: Array<{
-      id: string;
-      name: string;
-      slug: string;
-      role: string;
-      roles: string[];
-    }> = [];
+    let userOrgs: PickerOrg[] = [];
     let requestedOrgBlocked = false;
     const { policy } = client;
-    if (activeUser && (policy.orgs || Boolean(client.resource) || Boolean(effectiveRequestedOrgId))) {
-      const canProvisionOrgs =
-        !policy.waitlist ||
-        isAppAdmin(policy, activeUser.email) ||
-        (await bypassesWaitlist(policy, activeUser.email)) ||
-        (await getMembershipStub(client.app.id, activeUser.email).get())?.status === "approved";
-      if (canProvisionOrgs) {
-        await provisionAutoJoinOrgs(client.app, policy, activeUser);
-        const summaries = await listUserOrgsInApp(client.app, policy, activeUser.id, true);
-        userOrgs = summaries.map((s) => ({
-          id: s.org.id,
-          name: s.org.name,
-          slug: s.org.slug,
-          role: s.membership.role,
-          roles: s.membership.roles,
-        }));
-        if (effectiveRequestedOrgId && !userOrgs.some((o) => o.id === effectiveRequestedOrgId)) {
-          requestedOrgBlocked = true;
-        }
+    if (
+      activeUser &&
+      (policy.orgs || Boolean(client.resource) || Boolean(effectiveRequestedOrgId)) &&
+      (await mayJoinOrgs(client.app, policy, activeUser))
+    ) {
+      // Read only: nothing is joined or created until the user approves.
+      userOrgs = await previewUserOrgs(client.app, policy, activeUser);
+      if (effectiveRequestedOrgId && !userOrgs.some((o) => o.id === effectiveRequestedOrgId)) {
+        requestedOrgBlocked = true;
       }
     }
 
@@ -746,34 +750,27 @@ export const approveAuthorizeFn = createServerFn({ method: "POST" })
       };
     }
 
-    let selectedOrgId: string | null = null;
-    const effectiveRequestedOrgId = resolveRequestedOrg(params.organizationId, client.pinnedOrgId);
-    if (
-      !access.passthroughWaitlisted &&
-      (policy.orgs || Boolean(client.resource) || Boolean(effectiveRequestedOrgId))
-    ) {
-      await provisionAutoJoinOrgs(client.app, policy, current.user);
-      const summaries = await listUserOrgsInApp(client.app, policy, current.user.id, true);
-      if (effectiveRequestedOrgId) {
-        const match = summaries.find((s) => s.org.id === effectiveRequestedOrgId);
-        if (!match) {
-          throw new Error("You are not an active member of the requested organization.");
-        }
-        selectedOrgId = match.org.id;
-      } else if (summaries.length === 1) {
-        // WorkOS behavior: automatically select when user belongs to exactly 1 org
-        selectedOrgId = summaries[0].org.id;
-      } else if (summaries.length > 1) {
-        throw new Error("Please choose an organization to continue.");
-      }
-    }
-
     if (policy.requestUsername) {
       await ensureConsentedUsername({
         appId: client.app.id,
         email: current.user.email,
         userId: current.user.id,
         submittedUsername: data.username,
+      });
+    }
+
+    let selectedOrgId: string | null = null;
+    const effectiveRequestedOrgId = resolveRequestedOrg(params.organizationId, client.pinnedOrgId);
+    if (
+      !access.passthroughWaitlisted &&
+      (policy.orgs || Boolean(client.resource) || Boolean(effectiveRequestedOrgId))
+    ) {
+      selectedOrgId = await provisionAndSelectOrg({
+        app: client.app,
+        policy,
+        user: current.user,
+        requestedOrgId: effectiveRequestedOrgId,
+        choice: data.org_choice ?? null,
       });
     }
 
@@ -873,7 +870,9 @@ export const acceptInvitationFn = createServerFn({ method: "POST" })
 
     // Activate the org membership (with the invited org roles) and let the user into the app.
     // Org roles never become app-level roles: an org admin can invite people into their org,
-    // not make them admins of the whole app.
+    // not make them admins of the whole app. Nor can the admin of an auto domain org (whoever
+    // signed in first from a domain) let people past an invite-only app's waitlist: only an org
+    // the app created admits its invitees.
     await Promise.all([
       getOrgMembershipStub(app.id, org.id, user.email).upsertOrgMembership({
         appId: app.id,
@@ -883,12 +882,14 @@ export const acceptInvitationFn = createServerFn({ method: "POST" })
         status: "active",
         roles: inv.roleSlugs,
       }),
-      getMembershipStub(app.id, user.email).approveForOrgInvitation({
-        appId: app.id,
-        email: user.email,
-        userId: user.id,
-        note: `Invited to ${org.name}`,
-      }),
+      org.autoDomain === null
+        ? getMembershipStub(app.id, user.email).approveForOrgInvitation({
+            appId: app.id,
+            email: user.email,
+            userId: user.id,
+            note: `Invited to ${org.name}`,
+          })
+        : Promise.resolve(),
     ]);
 
     return {
@@ -949,6 +950,18 @@ export const getDeviceCodeContextFn = createServerFn({ method: "POST" })
         ? ((await getMembershipStub(app.id, current.user.email).get())?.username ?? null)
         : null;
 
+    // The orgs approving would sign the device in to, read only (as on /authorize).
+    let userOrgs: PickerOrg[] = [];
+    let requestedOrgBlocked = false;
+    if (
+      current &&
+      (policy.orgs || Boolean(row.resource) || Boolean(row.orgId)) &&
+      (await mayJoinOrgs(app, policy, current.user))
+    ) {
+      userOrgs = await previewUserOrgs(app, policy, current.user);
+      requestedOrgBlocked = Boolean(row.orgId) && !userOrgs.some((o) => o.id === row.orgId);
+    }
+
     // The client asking (e.g. a private app's CLI) and the app it signs in to (e.g. a public
     // resource) are separate parties, each shown with its own trust status.
     const target = appParty(app, policy);
@@ -975,6 +988,10 @@ export const getDeviceCodeContextFn = createServerFn({ method: "POST" })
       // What the device says it is, and the keys it asks to have certified.
       deviceName: row.deviceName,
       deviceFingerprint: row.deviceKeys ? await deviceKeysFingerprint(row.deviceKeys) : null,
+      orgsEnabled: policy.orgs || userOrgs.length > 0,
+      requestedOrgId: row.orgId,
+      requestedOrgBlocked,
+      userOrgs,
     };
   });
 
@@ -990,6 +1007,8 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
       date_of_birth: z.string().optional(),
       /** The device-key fingerprint this page showed and the user confirmed. */
       device_fingerprint: z.string().optional(),
+      /** The org picker's choice (an org id, or "auto_domain"); a code bound to an org keeps it. */
+      org_choice: z.string().max(80).optional(),
     }),
   )
   .handler(async ({ data }) => {
@@ -1002,14 +1021,15 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
     if (!row || row.expiresAt <= Date.now() || row.status !== "pending") {
       throw new Error("Device code is invalid, expired, or already used.");
     }
-    /** Moves the code out of pending; another tab may have decided it first. */
+    /** Moves the code on; another tab may have decided it first. */
     const decide = async (
-      toStatus: "approved" | "denied" | "waitlisted",
-      extra: { authTime?: number; shareName?: boolean } = {},
+      toStatus: "approving" | "approved" | "denied" | "waitlisted",
+      extra: { authTime?: number; shareName?: boolean; orgId?: string | null } = {},
+      fromStatus: "pending" | "approving" = "pending",
     ) => {
       const moved = await registry.updateDeviceCodeStatus({
         deviceCodeHash: row.deviceCodeHash,
-        fromStatus: "pending",
+        fromStatus,
         toStatus,
         userId: user.id,
         ...extra,
@@ -1047,26 +1067,50 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
       return { status: nextStatus, appName };
     }
 
-    // A device code bound to an organization (an org-bound client, or one it asked for) needs
-    // the user's active membership there; redemption checks it again.
-    if (row.orgId && !access.passthroughWaitlisted) {
-      await provisionAutoJoinOrgs(app, policy, user);
-      const summaries = await listUserOrgsInApp(app, policy, user.id, true);
-      if (!summaries.some((s) => s.org.id === row.orgId)) {
-        throw new Error("You are not an active member of the organization this device signs in to.");
+    // Claim the decision before granting anything (a username, orgs): a denial in another tab
+    // then loses, rather than racing grants it would leave behind. Released if granting fails.
+    await decide("approving");
+    let orgId = row.orgId;
+    try {
+      if (policy.requestUsername) {
+        await ensureConsentedUsername({
+          appId: app.id,
+          email: user.email,
+          userId: user.id,
+          submittedUsername: data.username,
+        });
       }
-    }
 
-    if (policy.requestUsername) {
-      await ensureConsentedUsername({
-        appId: app.id,
-        email: user.email,
-        userId: user.id,
-        submittedUsername: data.username,
+      // The org the device signs in to, chosen as on /authorize: a code bound to an org (an
+      // org-bound client, or one the CLI asked for) needs the user's active membership there;
+      // redemption checks it again. A waitlisted passthrough gets an org-less token, as on
+      // /authorize.
+      if (
+        !access.passthroughWaitlisted &&
+        (policy.orgs || Boolean(row.resource) || Boolean(row.orgId))
+      ) {
+        orgId = await provisionAndSelectOrg({
+          app,
+          policy,
+          user,
+          requestedOrgId: row.orgId,
+          choice: data.org_choice ?? null,
+        });
+      }
+    } catch (err) {
+      await registry.updateDeviceCodeStatus({
+        deviceCodeHash: row.deviceCodeHash,
+        fromStatus: "approving",
+        toStatus: "pending",
       });
+      throw err;
     }
 
-    await decide("approved", { authTime: Math.floor(session.createdAt / 1000), shareName });
+    await decide(
+      "approved",
+      { authTime: Math.floor(session.createdAt / 1000), shareName, orgId },
+      "approving",
+    );
 
     return { status: "approved" as const, appName };
   });

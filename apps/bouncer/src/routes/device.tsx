@@ -19,6 +19,7 @@ import { BouncerLogo } from "@/components/BouncerLogo";
 import { HostUrlDisplay } from "@/components/HostUrlDisplay";
 import { UnverifiedAppNotice, UnverifiedBadge } from "@/components/UnverifiedAppNotice";
 import { MagicLoginCard } from "@/components/MagicLoginCard";
+import { OrgPicker, initialOrgChoice } from "@/components/OrgPicker";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -61,6 +62,8 @@ function DevicePage() {
   const [dateOfBirth, setDateOfBirth] = useState("");
   // Which code and keys the user confirmed: a confirmation never carries over to another code.
   const [confirmedKeys, setConfirmedKeys] = useState<string | null>(null);
+  // The picker's choice: an org id, or "auto_domain" for the org approving would create.
+  const [selectedOrgId, setSelectedOrgId] = useState("");
   const [result, setResult] = useState<
     | { status: "approved"; appName: string }
     | { status: "waitlisted"; appName: string }
@@ -117,6 +120,10 @@ function DevicePage() {
           ...(approve && ctx?.valid && ctx.deviceFingerprint && fingerprintConfirmed
             ? { device_fingerprint: ctx.deviceFingerprint }
             : {}),
+          // A code bound to an org keeps it; otherwise the user's pick, if any.
+          ...(approve && ctx?.valid && !ctx.requestedOrgId && selectedOrgId
+            ? { org_choice: selectedOrgId }
+            : {}),
         },
       }),
     onSuccess: (res) => {
@@ -134,6 +141,7 @@ function DevicePage() {
 
   useEffect(() => {
     if (!ctx?.valid) return;
+    setSelectedOrgId((current) => initialOrgChoice(ctx.userOrgs, ctx.requestedOrgId, current));
     if (ctx.userFirstName) setFirstName((prev) => prev || ctx.userFirstName || "");
     if (ctx.userLastName) setLastName((prev) => prev || ctx.userLastName || "");
   }, [ctx]);
@@ -326,7 +334,17 @@ function DevicePage() {
                   <div className="rounded-md border-2 border-border bg-muted px-3 py-2 text-xs font-mono break-all">
                     Signed in as {me.user.email}
                   </div>
-                  {ctx.minAge && ctx.userHasDateOfBirth && ctx.ageRequirementMet === false ? (
+                  <OrgPicker
+                    orgs={ctx.userOrgs}
+                    requestedOrgId={ctx.requestedOrgId}
+                    selected={selectedOrgId}
+                    onSelect={setSelectedOrgId}
+                  />
+                  {ctx.requestedOrgBlocked ? (
+                    <Alert variant="destructive" data-testid="device-org-blocked">
+                      You are not an active member of the organization this device signs in to.
+                    </Alert>
+                  ) : ctx.minAge && ctx.userHasDateOfBirth && ctx.ageRequirementMet === false ? (
                     <Alert variant="destructive">
                       {ctx.appName} requires users to be at least {ctx.minAge} years
                       old. Your date of birth was not shared.

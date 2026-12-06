@@ -38,6 +38,21 @@ export const orgRefs = sqliteTable("org_refs", {
 });
 
 /**
+ * The app's auto domain organizations: one per work email domain (`auto_domain_orgs`), claimed
+ * here before the org exists so concurrent first sign-ins create exactly one. A claim whose
+ * `completed_at` is null is finished by whichever sign-in reaches it next. Deleting the org
+ * releases the claim.
+ */
+export const domainOrgs = sqliteTable("domain_orgs", {
+  domain: text("domain").primaryKey(),
+  orgId: text("org_id").notNull().unique(),
+  creatorUserId: text("creator_user_id").notNull(),
+  creatorEmail: text("creator_email").notNull(),
+  createdAt: integer("created_at").notNull(),
+  completedAt: integer("completed_at"),
+});
+
+/**
  * Reverse index of the pairwise `sub`s this app has been issued (`sub` → user id), so a
  * management API call can act on behalf of a user named by `Bouncer-Act-Sub`.
  */

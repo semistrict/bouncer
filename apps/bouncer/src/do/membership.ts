@@ -509,42 +509,105 @@ export class MembershipDO extends DurableObject<Env> {
         updatedAt: now,
       };
     } else {
-      const id = randomId("om_", 12);
-      const attrs = input.customAttributes ?? {};
-      this.db
-        .insert(schema.membership)
-        .values({
-          id,
-          appId: input.appId,
-          orgId: input.orgId,
-          email,
-          userId: input.userId,
-          status: input.status,
-          role: primaryRole,
-          rolesJson: JSON.stringify(roles),
-          customAttributesJson: JSON.stringify(attrs),
-          note: null,
-          createdAt: now,
-          updatedAt: now,
-        })
-        .run();
-      record = {
-        id,
-        appId: input.appId,
-        orgId: input.orgId,
-        email,
-        userId: input.userId,
-        status: input.status,
-        role: primaryRole,
-        roles,
-        customAttributes: attrs,
-        createdAt: now,
-        updatedAt: now,
-      };
+      record = this.insertOrgMembership({ ...input, email, roles });
     }
 
     await this.syncOrgPointers(record);
     return record;
+  }
+
+  /**
+   * Creates the membership only when there is none: an existing one (`inactive` included, or one
+   * an admin changed since the caller looked) is kept as it is, and its pointers (org member ref,
+   * user org ref) are registered again, repairing an earlier call interrupted after its write.
+   * Atomic, unlike reading {@link getOrgMembership} and then upserting.
+   *
+   * `once` names a one-time grant (e.g. `"founder"`): made at most once ever, so after the
+   * membership is removed a retry returns `record: null` instead of granting it again.
+   */
+  async ensureOrgMembership(input: {
+    appId: string;
+    orgId: string;
+    email: string;
+    userId: string | null;
+    status: OrgMembershipStatus;
+    roles: string[];
+    once?: string;
+  }): Promise<{ record: OrgMembershipRecord | null; created: boolean }> {
+    const existing = this.db.select().from(schema.membership).limit(1).get();
+    if (existing) {
+      const current = toOrgRecord(existing);
+      if (!current) throw new Error("This membership object holds no organization membership");
+      await this.syncOrgPointers(current);
+      return { record: current, created: false };
+    }
+    if (input.once && this.grantMade(input.once)) return { record: null, created: false };
+
+    const email = input.email.trim().toLowerCase();
+    const roles = input.roles.length > 0 ? Array.from(new Set(input.roles)) : ["member"];
+    const record = this.insertOrgMembership({
+      appId: input.appId,
+      orgId: input.orgId,
+      email,
+      userId: input.userId,
+      status: input.status,
+      roles,
+    });
+    if (input.once) {
+      this.db.insert(schema.membershipGrants).values({ key: input.once, grantedAt: Date.now() }).run();
+    }
+    await this.syncOrgPointers(record);
+    return { record, created: true };
+  }
+
+  private grantMade(key: string): boolean {
+    return Boolean(
+      this.db.select().from(schema.membershipGrants).where(eq(schema.membershipGrants.key, key)).get(),
+    );
+  }
+
+  private insertOrgMembership(input: {
+    appId: string;
+    orgId: string;
+    email: string;
+    userId: string | null;
+    status: OrgMembershipStatus;
+    roles: string[];
+    customAttributes?: MetadataMap;
+  }): OrgMembershipRecord {
+    const id = randomId("om_", 12);
+    const attrs = input.customAttributes ?? {};
+    const now = Date.now();
+    this.db
+      .insert(schema.membership)
+      .values({
+        id,
+        appId: input.appId,
+        orgId: input.orgId,
+        email: input.email,
+        userId: input.userId,
+        status: input.status,
+        role: input.roles[0],
+        rolesJson: JSON.stringify(input.roles),
+        customAttributesJson: JSON.stringify(attrs),
+        note: null,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .run();
+    return {
+      id,
+      appId: input.appId,
+      orgId: input.orgId,
+      email: input.email,
+      userId: input.userId,
+      status: input.status,
+      role: input.roles[0],
+      roles: input.roles,
+      customAttributes: attrs,
+      createdAt: now,
+      updatedAt: now,
+    };
   }
 
   async updateOrgMembership(input: {

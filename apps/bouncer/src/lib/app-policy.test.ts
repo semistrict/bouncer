@@ -21,6 +21,7 @@ describe("app policy (v1)", () => {
         admins: ["Owner@Example.com", "owner@example.com", "b@example.com"],
         allowed_domains: ["@Example.com", "acme.io"],
         orgs: true,
+        auto_domain_orgs: true,
         default_role: "Viewer",
         multiple_roles: true,
         roles: { Viewer: ["docs:read", "docs:read"], editor: ["docs:write"] },
@@ -37,6 +38,7 @@ describe("app policy (v1)", () => {
       admins: ["b@example.com", "owner@example.com"],
       allowedDomains: ["acme.io", "example.com"],
       orgs: true,
+      autoDomainOrgs: true,
       defaultRole: "viewer",
       multipleRoles: true,
       roles: { editor: ["docs:write"], viewer: ["docs:read"] },
@@ -46,6 +48,13 @@ describe("app policy (v1)", () => {
       nativeClients: true,
       accessTokenFormat: "jwt",
     });
+  });
+
+  it("keeps auto domain orgs off unless the policy turns them on", () => {
+    // A policy sealed before the field existed keeps today's behaviour, even with orgs.
+    expect(parseAppPolicy({ v: 1, orgs: true }).autoDomainOrgs).toBe(false);
+    expect(parseAppPolicy({ v: 1, orgs: true, auto_domain_orgs: false }).autoDomainOrgs).toBe(false);
+    expect(parseAppPolicy({ v: 1, orgs: true, auto_domain_orgs: true }).autoDomainOrgs).toBe(true);
   });
 
   it("rejects invalid policies with a precise message", () => {
@@ -65,6 +74,12 @@ describe("app policy (v1)", () => {
     );
     expect(() => parseAppPolicy({ v: 1, waitlist_mode: "maybe" })).toThrow(
       '"waitlist_mode" must be "bouncer" or "app"',
+    );
+    expect(() => parseAppPolicy({ v: 1, auto_domain_orgs: true })).toThrow(
+      '"auto_domain_orgs" needs "orgs": true',
+    );
+    expect(() => parseAppPolicy({ v: 1, orgs: true, auto_domain_orgs: "yes" })).toThrow(
+      '"auto_domain_orgs" must be a boolean',
     );
     expect(() => parseAppPolicy({ v: 1, access_token_format: "JWT" })).toThrow(
       '"access_token_format" must be "opaque" or "jwt"',

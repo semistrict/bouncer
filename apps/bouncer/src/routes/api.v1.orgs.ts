@@ -110,6 +110,8 @@ export const Route = createFileRoute("/api/v1/orgs")({
             metadata,
             createdAt: now,
           });
+          // A fresh random id is never a deleted org's.
+          if (!org) throw new Error("Organization could not be created");
 
           // Acting for a user (Bouncer-Act-Sub): the creator becomes the org's admin.
           // As the app itself: optionally seed an initial admin by email.
