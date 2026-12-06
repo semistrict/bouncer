@@ -1,6 +1,13 @@
 export { BouncerClient, WELL_KNOWN_BOUNCER_PATH, createBouncerClientCache } from "./server.js";
 export { claimsToUser } from "./user.js";
 export {
+  BouncerTokenClient,
+  type BouncerTokenClientOptions,
+  type TokenDeviceLogin,
+  type TokenDevicePoll,
+  type TokenSession,
+} from "./token-client.js";
+export {
   bouncerJwksUri,
   fetchJwks,
   verifyAccessToken,
@@ -64,6 +71,8 @@ export {
   type CreateOrgParams,
   type CreateStaticClientParams,
   type DeviceAuthorizationResponse,
+  type DevicePollResponse,
+  type DeviceStartResponse,
   type DeviceLoginPollResult,
   type ExchangeCodeParams,
   type GetSessionOptions,
@@ -80,7 +89,9 @@ export {
   type SealedPolicy,
   type StandaloneVerifyAccessTokenOptions,
   type StartDeviceLoginOptions,
+  type TokenLogoutResponse,
   type TokenResponse,
+  type TokenSessionResponse,
   type UpdateOrgMemberParams,
   type UpdateOrgParams,
   type UpdateStaticClientParams,

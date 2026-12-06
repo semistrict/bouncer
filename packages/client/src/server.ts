@@ -20,6 +20,7 @@ import {
   policyFromConfig,
   sealPolicy,
 } from "./policy.js";
+import { sleep } from "./sleep.js";
 import { claimsToUser } from "./user.js";
 import { BouncerWeb } from "./web.js";
 import {
@@ -74,10 +75,11 @@ import {
   type UserInfoResponse,
   type VerifyAccessTokenOptions,
   type VerifyBearerRequestOptions,
+  WELL_KNOWN_BOUNCER_PATH,
 } from "./types.js";
 
-/** Where an app serves its identity document (docs/app-protocol.md). */
-export const WELL_KNOWN_BOUNCER_PATH = "/.well-known/bouncer.json";
+export { WELL_KNOWN_BOUNCER_PATH };
+
 
 /** Header naming the user (pairwise `sub`) a management API call acts for. */
 const ACT_SUB_HEADER = "Bouncer-Act-Sub";
@@ -203,24 +205,6 @@ async function cachedLookup<T>(
   const value = deepFreeze(await load());
   setBounded(cache, key, { value, expiresAt: Date.now() + ttlMs });
   return value;
-}
-
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new BouncerError("aborted", "Polling aborted"));
-      return;
-    }
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(new BouncerError("aborted", "Polling aborted"));
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
 }
 
 /** Turns a failed Bouncer response's OAuth-style error body into a `BouncerError`. */
@@ -824,15 +808,24 @@ export class BouncerClient {
   // Web layer: sign-in routes, sessions, device-login proxy, bearer verification
   // -------------------------------------------------------------------------
 
-  /** The web layer, built on first use (it needs the origin key's seed). */
-  private webLayer(operation: string): BouncerWeb {
-    if (!this.originKeyConfig) {
-      throw new BouncerError(
-        "invalid_config",
-        `${operation} needs originKey (the origin's ML-DSA-65 seed), which only the web app holds`,
-      );
-    }
-    this.web ??= new BouncerWeb(this, decodeSeed(this.originKeyConfig.seed), this.plainConfig.web ?? {});
+  /**
+   * The web layer, built on first use. It reads the origin key's seed only when a route or
+   * session needs it, so requests it does not serve never depend on the seed.
+   */
+  private webLayer(): BouncerWeb {
+    this.web ??= new BouncerWeb(
+      this,
+      (operation) => {
+        if (!this.originKeyConfig) {
+          throw new BouncerError(
+            "invalid_config",
+            `${operation} needs originKey (the origin's ML-DSA-65 seed), which only the web app holds`,
+          );
+        }
+        return decodeSeed(this.originKeyConfig.seed);
+      },
+      this.plainConfig.web ?? {},
+    );
     return this.web;
   }
 
@@ -840,10 +833,11 @@ export class BouncerClient {
    * Serves everything Bouncer needs from the web app, so it hand-rolls none of it:
    * `/.well-known/bouncer.json`, protected resource metadata (`web.protectedResource`), and the
    * sign-in, session, and device-login routes under `web.basePath` (see `BouncerWebOptions`).
-   * Returns `null` for any other request, so it sits in front of the app's own routing.
+   * Returns `null` for any other request, so it sits in front of the app's own routing; those
+   * never touch the origin key, so they keep working while it is misconfigured.
    */
   async handleRequest(request: Request): Promise<Response | null> {
-    return this.webLayer("handleRequest").handle(request);
+    return this.webLayer().handle(request);
   }
 
   /**
@@ -852,24 +846,30 @@ export class BouncerClient {
    * `setCookie` to the response. Pass `refresh: false` for a read that never calls Bouncer
    * (claims stay trusted until their ID token expires).
    */
-  async getSession(
-    request: Request,
-    options: GetSessionOptions & { refresh?: boolean } = {},
-  ): Promise<BouncerSessionResult> {
-    return this.webLayer("getSession").getSession(request, options);
+  async getSession(request: Request, options: GetSessionOptions = {}): Promise<BouncerSessionResult> {
+    return this.webLayer().getSession(request, options);
+  }
+
+  /**
+   * Re-scopes the request's cookie session to `organizationId` from server code (the HTTP form is
+   * `POST <basePath>/switch-org`). Append `setCookie` to the response. A refusal (not a member)
+   * throws a `BouncerError` and leaves the session as it was.
+   */
+  async switchOrganization(request: Request, organizationId: string): Promise<BouncerSessionResult> {
+    return this.webLayer().switchOrganization(request, organizationId);
   }
 
   /**
    * Verifies a resource server request's `Authorization: Bearer` access token (at+jwt) for
    * `resource`. Returns the caller, or the `401`/`403` response with an RFC 9728
    * `WWW-Authenticate` (pointing MCP clients at the protected resource metadata) to return as is.
-   * Waitlisted users are refused.
+   * Waitlisted users are refused. Needs no origin key, so a separate resource server can use it.
    */
   async verifyBearerRequest(
     request: Request,
     options: VerifyBearerRequestOptions,
   ): Promise<BearerRequestResult> {
-    return this.webLayer("verifyBearerRequest").verifyBearerRequest(request, options);
+    return this.webLayer().verifyBearerRequest(request, options);
   }
 
   // -------------------------------------------------------------------------

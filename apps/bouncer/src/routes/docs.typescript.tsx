@@ -111,6 +111,31 @@ const WEB_OPTIONS: OptionRow[] = [
       "Where sign-in lands without a return_to, and where Bouncer sends the browser after sign-out. A failed sign-in lands on return_to with ?bouncer_error=<code>.",
   },
   {
+    name: "errorPath",
+    type: "string",
+    description:
+      "Where a failed sign-in lands, with ?bouncer_error=<code>&return_to=<url> (default: the sign-in's return_to with ?bouncer_error=<code>).",
+  },
+  {
+    name: "offlineAccess",
+    type: "boolean",
+    defaultValue: "true",
+    description:
+      "Ask for 30-day refresh tokens. false suits apps that read the identity once to start their own session: the session then ends with its ID token.",
+  },
+  {
+    name: "cookieSessions",
+    type: "boolean",
+    defaultValue: "true",
+    description: "false keeps only token mode (no login/callback routes, no cookie), for extension- or native-only apps.",
+  },
+  {
+    name: "corsOrigins",
+    type: "string[]",
+    description:
+      'Exact origins (e.g. "chrome-extension://<id>") allowed to call the routes cross-origin with a token-mode session; never credentialed.',
+  },
+  {
     name: "deviceLogin",
     type: "boolean",
     defaultValue: "false",
@@ -165,9 +190,15 @@ const METHODS: OptionRow[] = [
   },
   {
     name: "getSession(request, { refresh?, allowQueryToken? })",
-    type: "Promise<{ user, setCookie }>",
+    type: "Promise<{ user, sessionId, ended, setCookie }>",
     description:
       "The signed-in user (or null) from the session cookie or a token-mode bearer session. Refreshes with Bouncer once claims are refreshAfterSec old; append setCookie to your response. refresh: false never calls Bouncer.",
+  },
+  {
+    name: "switchOrganization(request, organizationId)",
+    type: "Promise<{ user, sessionId, ended, setCookie }>",
+    description:
+      "Re-scopes the cookie session to an organization from server code (POST <basePath>/switch-org is the HTTP form). A refusal throws and leaves the session as it was.",
   },
   {
     name: "verifyBearerRequest(request, { resource, requiredScopes? })",

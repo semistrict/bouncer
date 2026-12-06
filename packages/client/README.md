@@ -70,7 +70,7 @@ All under `web.basePath` (default `/auth`):
 | Route | What it does |
 |---|---|
 | `GET /login` | Redirects to Bouncer (PKCE, `offline_access`). Query: `return_to` (a path on the origin, or an https URL on `web.cookieDomain`), `organization_id`, `login_hint`, `prompt=login`. |
-| `GET /callback` | Exchanges the code with a client assertion, sets the session cookie, lands on `return_to`. A failure lands there with `?bouncer_error=<code>`. |
+| `GET /callback` | Exchanges the code with a client assertion, sets the session cookie, lands on `return_to`. A failure lands there with `?bouncer_error=<code>` (or on `web.errorPath` with `?bouncer_error=<code>&return_to=<url>`); an expired sign-in with `bouncer_error=invalid_state`. |
 | `GET\|POST /logout` | Revokes the refresh token, clears the cookie, redirects once through Bouncer's `/oauth/logout` (`{ logged_out, logout_url }` for a token-mode session). |
 | `GET /session` | `{ user }`, or `401 { user: null }`. |
 | `POST /refresh` | Token mode: rotates `Authorization: Bearer <session>` into `{ user, session, refresh_at }` (`401 { error: "session_ended" }` once Bouncer refuses). |
@@ -90,7 +90,20 @@ metadata at `/.well-known/oauth-protected-resource` and `/.well-known/oauth-prot
 - `getSession` trusts the claims for `web.refreshAfterSec` (default 300), then refreshes with
   Bouncer and returns the new cookie in `setCookie`. Bouncer refusing (revoked, waitlisted,
   consent needed) ends the session; Bouncer being unreachable keeps it until its ID token would
-  have expired. `getSession(request, { refresh: false })` never calls Bouncer.
+  have expired. `getSession(request, { refresh: false })` never calls Bouncer. `ended: true`
+  in the result means the request carried a session that has just ended (show "your session
+  ended"), as opposed to never having been signed in.
+- `sessionId` in the result is stable for the life of the session (sign-in to sign-out, across
+  refreshes and org switches): key per-browser state on it instead of keeping a cookie of your own.
+- `switchOrganization(request, organizationId)` re-scopes the cookie session from server code
+  (`POST /auth/switch-org` is the HTTP form). A refusal throws and leaves the session as it was.
+- Only Bouncer's verdicts on the grant end a session (`invalid_grant`, `access_denied`,
+  `waitlist_pending`, consent or login required). Other refresh failures, such as `invalid_client`
+  while a new origin key propagates, keep it like an outage does.
+- Sign-out revokes the refresh token, so a copy of the cookie stops working at its next refresh
+  (within `refreshAfterSec`), not at once.
+- `web.offlineAccess: false` asks Bouncer for no refresh token: the session then ends with its
+  ID token (an hour at most). For apps that only read the identity once to start their own session.
 - The cookie is `__Host-bouncer_session` (`HttpOnly; SameSite=Lax; Secure; Path=/`), or
   `__Secure-bouncer_session` with `Domain=` when `web.cookieDomain` shares it with subdomains.
   Cookie-authenticated POSTs and sign-out must come from the origin's own pages.
@@ -105,7 +118,22 @@ const bouncer = new BouncerClient({ origin, originKey, nativeClients: true, web:
 
 - `POST /auth/device/start` returns `{ user_code, verification_uri, verification_uri_complete, expires_in, interval, device_token }`; the device code itself stays sealed in `device_token`.
 - `POST /auth/device/poll` with `{ device_token, mode: "token" }` returns `{ status: "pending", interval, slow_down }` or `{ status: "approved", user, session, refresh_at }`. Without `mode: "token"` it sets the session cookie instead (a browser).
-- Send `Authorization: Bearer <session>`; `getSession` accepts it (and `?session_token=` with `{ allowQueryToken: true }`, for WebSockets). Before `refresh_at`, `POST /auth/refresh` with it.
+- Send `Authorization: Bearer <session>`; `getSession` accepts it (and `?session_token=` with `{ allowQueryToken: true }`, for WebSockets) until `refresh_at`. Before then, `POST /auth/refresh` with it.
+- `web.corsOrigins: ["chrome-extension://<id>"]` lets those origins call the routes cross-origin (never with credentials). `web.cookieSessions: false` turns the cookie routes off for apps with no browser sign-in.
+
+The client side is `BouncerTokenClient`, fetch-only and safe in a browser or extension (import it
+alone from `@bouncer/client/token`):
+
+```ts
+import { BouncerTokenClient } from "@bouncer/client/token";
+
+const auth = new BouncerTokenClient({ appOrigin: "https://myapp.com" });
+const device = await auth.startDeviceLogin();          // show device.userCode, open verificationUriComplete
+let session = await auth.pollDeviceLogin({ deviceToken: device.deviceToken, interval: device.interval });
+fetch("https://myapp.com/api", { headers: { Authorization: `Bearer ${session.token}` } });
+session = await auth.refresh(session.token);           // before session.refreshAt; BouncerError "session_ended" -> sign in again
+await auth.logout(session.token);
+```
 
 ### Lower-level calls
 
