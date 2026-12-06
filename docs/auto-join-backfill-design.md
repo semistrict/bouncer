@@ -1,6 +1,6 @@
 # Auto-join for members who signed in before (design)
 
-Status: proposed; revised after design review #802. Requested by Flamingo (for Ramon): everyone at
+Status: proposed; revised after design reviews #802 and #804. Requested by Flamingo (for Ramon): everyone at
 a work domain, including users who signed in **before** their org existed or before it listed the
 domain, should be in that org, without signing in again. This builds on
 [auto domain orgs](auto-domain-orgs-design.md) (`AppDO` `domain_orgs` and `ensureDomainOrg`,
@@ -37,7 +37,6 @@ A candidate gets an **active** membership with `policy.defaultRole` through
   (`userId`): never `waitlisted` (invite-only apps, `waitlist_mode: "app"` passthroughs included),
   `denied`, or an invitee who has no Bouncer account;
 - that user still exists and their verified email is still the ref's email;
-- they meet `policy.minAge` (as `mintTokens` requires on every issuance);
 - the org, read from `OrgDO` itself (not the app's index), still joins that domain automatically.
 
 Nothing else changes: an existing membership (`inactive`, `pending`, or one an admin edited) stays
@@ -50,6 +49,12 @@ is the only admin grant Bouncer adds on its own).
 
 The backfill never grants app access: it only reads the app membership status, so nothing it does
 admits anyone past an invite-only app's waitlist (the same rule as #796 for invitations).
+
+**It never reads a date of birth.** In an age-gated app a membership made from the user's stored
+birth date would tell the app the result of an age check for someone who may never have signed in to
+it. The age needs no check here: approval at sign-in already required it (`approveAuthorizeFn` checks
+`minAge` before access), and every token issuance requires it again (`mintTokens`), so a membership
+of someone under age grants them nothing.
 
 **Approved invitees who never signed in.** An app admin who approves an address on the console
 (`inviteMemberFn`) links it to the person's Bouncer account if they have one, so an approved, linked
@@ -148,6 +153,9 @@ whenever jobs exist and none is set, so no job is stranded by a lost alarm.
   completion itself requests it. Claims only ever go from incomplete to complete (or are deleted).
 - **App deletion**: `AppDO.destroy` deletes `org_backfills` with everything else and clears the
   alarm; an alarm firing afterwards finds no app and no jobs.
+- **Disabled private app**: its document never resolves again, so its jobs could never load the
+  policy. Disabling deletes its jobs and alarm, and a job found on a disabled app (seeded at
+  rollout) is dropped instead of run.
 - **Policy changes**: the policy is loaded for every page, so turning `auto_domain_orgs` off stops
   an auto domain org's backfill at its next page.
 
@@ -184,10 +192,13 @@ that fails after consumption behaves as any mint failure does today.
 
 - The rotated family keeps its id; family revocation, reuse detection and device certificates are
   unchanged (the org was never part of them).
-- Rotation overlap: each refresh selects from the memberships it reads. Two refreshes of the same
-  org-less token within 30 s normally select the same org; if a membership changes between them, the
-  sibling that read the older state may stay org-less, and the session converges at its next
-  refresh (whichever token the client keeps).
+- Rotation overlap: each refresh selects from the memberships it reads, and a selected org is then
+  stored (sticky). Two refreshes of the same org-less token within 30 s normally select the same
+  org. If memberships change between them, the siblings can differ: one that saw a single org stores
+  it, one that saw none or two stays org-less (and a later refresh of it selects again). The client
+  keeps one of them (the last response it stores), so its context depends on response order until an
+  explicit switch or another membership change; both outcomes are ones the user could have had from
+  a refresh at either moment.
 - ID token, opaque and `at+jwt` access tokens, introspection and `/oauth/userinfo` carry the new
   `org_id`, `org_name`, org `role`/`roles`/`permissions` from that refresh on. Access tokens minted
   earlier keep their claims until they expire (≤ 1 h), as for an org switch.
@@ -203,14 +214,18 @@ The app's console page (app admins and the superadmin) gets an **Organizations**
 name, id, whether it auto-joins, the domains the app configured (apps see them already), "auto domain
 org" for those (their domain shown to the superadmin only, keeping the rule that Bouncer does not
 show apps the domain), its member count by status, and its backfill state (pending, failing with a
-count). For auto-join orgs, two actions:
+count). For auto-join orgs:
 
-- **Check** (read only): runs the backfill's decision over every candidate and reports counts:
-  candidates, active members, kept as they are (`inactive`/`pending`), not eligible (by reason:
-  not approved, no account, email changed, under age), and **missing** (eligible with no
+- **Add matching members now** (app admins and the superadmin): requests the job.
+- **Check** (superadmin only, read only): runs the backfill's decision over every candidate and
+  reports counts: candidates, active members, kept as they are (`inactive`/`pending`), not admitted
+  (by reason: not approved, no account, email changed), and **missing** (admitted, with no
   membership). Missing must be 0 after a backfill; this is the rollout check, by the same code that
-  grants, without listing anyone.
-- **Add matching members now**: requests the job.
+  grants, without listing anyone. Candidate counts follow the domain's app members (invitees
+  included), so for an auto domain org they say something about a private domain: only the
+  superadmin sees them. The check is paged like the backfill (one server call per 50 candidates,
+  the page accumulating counts and passing the cursor), so a large org never exceeds a Worker
+  invocation's subrequest budget, and a total is shown only after the last page.
 
 ## Flamingo, live
 
@@ -243,13 +258,14 @@ Naming: auto domain orgs stay "Team" (the domain is never revealed). Flamingo re
 ## Tests
 
 - Unit: candidates by domain (exact domain, not subdomains or lookalikes), approved only (waitlisted,
-  denied, never-signed-up invitee, deleted user, changed email, under `minAge` skipped), existing
+  denied, never-signed-up invitee, deleted user, changed email skipped; age never read), existing
   memberships untouched (`inactive` stays inactive, edited roles kept), idempotent re-runs, paging
   and resumption from the cursor, generation (a request during a page restarts it), failure backoff
   without dropping, triggers (create with domains, PATCH adding a domain or turning auto-join on, no
   trigger on rename, auto domain org completion, seeded jobs re-armed by the constructor), deferred
   until a claim completes (founder stays admin), deletion mid-backfill, turning auto-join off
-  mid-backfill, auto domain eligibility checked per page, the check's counts; refresh selection with
+  mid-backfill, auto domain eligibility checked per page, disabled private apps, the check's counts
+across pages; refresh selection with
   zero, one and several orgs, waitlisted users, an explicit `organization_id` and a stored org left
   alone, the rotated token storing the org, no writes before reuse detection.
 - e2e: an org created through the management API with domains takes in a user who signed in before
