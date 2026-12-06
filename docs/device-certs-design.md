@@ -1,6 +1,6 @@
 # Device certificates (design)
 
-Status: design, revised after review #778 round 1. Requested by loopin (post-quantum end-to-end
+Status: design, revised after reviews #778 and #780. Requested by loopin (post-quantum end-to-end
 encryption between its Chrome extension and its CLI; the loopin backend must stay a blind relay).
 
 ## Problem
@@ -111,7 +111,10 @@ New optional parameters (form or JSON body, all strings): `device_name`, `device
 - `client_id` is an app (`https://` origin or private URN) with `native_clients: true` (registered
   third-party device clients are refused: the cert binds a sub pairwise to the app to the app's
   `client_id`, and a third-party client is a different party), and
-- the grant signs in to that same app (no `resource` on another app).
+- the grant signs in to that same app (no `resource` on another app), and
+- the scope includes `openid offline_access`: every certified device then has an ID token (whose
+  `sub` and `device_id` the SDK checks the cert against) and a refresh family (so it appears in
+  "Your devices" and can be removed there). There are no one-shot certificates.
 
 The response adds `device_fingerprint` when keys were sent, so the device can show the exact string
 the approval page will show (the SDK checks it against its own computation).
@@ -204,8 +207,11 @@ the calling device verifies a request signed with the certified key.
   removal no new cert is minted; peers stop trusting the device when its last cert expires (≤ 24 h).
   This list is also the issuer-controlled view of which devices exist: a hostile relay can hide a
   new device from the user's other devices, but not from Bouncer.
-- A `device_code` grant without `offline_access` gets one cert at redemption and no more (and
-  appears in no list: it has no family).
+- **Removal also covers approvals not yet redeemed.** Removing a device records a removal marker
+  `(app, device_id, removed_at)` in the UserDO (kept an hour, longer than any device code lives).
+  Redeeming a keyed device code created before the marker is refused (`invalid_grant`), checked
+  atomically with storing the family's first token, so a code the user approved just before removing
+  the device cannot bring it back; keys that sign in again need a fresh approval.
 - Everything else is unchanged: client assertions for confidential clients, single-use `jti`s,
   refresh-family revocation and overlap, introspection `aud` rules, private-app handling.
 
@@ -220,6 +226,8 @@ the calling device verifies a request signed with the certified key.
 - **Authenticate with the certified key**: a cert is public, so holding one proves nothing. Bind
   handshakes and messages to the certified `sig` key (sign them, with the peer's `device_id` and
   the session context in the signed data), and validate your own suite and KEM members yourself.
+- **Reject replays**: the relay can deliver a signed message twice. Give every authenticated action
+  a fresh nonce or a per-session sequence number inside the signed data, and refuse repeats.
 - **Announce new devices** on existing devices (best effort: the relay chooses what it forwards),
   and tell users to check "Your devices" on Bouncer and compare fingerprints only against a device
   in front of them.
@@ -297,9 +305,11 @@ class BouncerDeviceClient {                           // a native client talking
   an MV3 worker that is suspended mid-login resumes by calling `pollDeviceLoginOnce` again.
 - `BouncerAuthResult` gains `deviceCert?: string` and `device?: VerifiedDeviceCert`. When a token
   response carries a cert, the SDK verifies it (signature, `iss`, `client_id`, `sub` = the ID
-  token's `sub`, `device_id` = the ID token's `device_id`) and, when the caller passes its
-  `deviceKeys`, that the cert certifies exactly those keys. A keyed caller that gets no cert is an
-  error.
+  token's `sub`, `device_id` = the ID token's `device_id`) and that it certifies exactly the
+  caller's `deviceKeys` — which the caller must pass whenever it polls or refreshes a keyed grant
+  (a device keeps its keys anyway: it needs them to decrypt). A response with a cert and no
+  `deviceKeys` from the caller is an error, so a restarted worker cannot skip the check; a caller
+  that passes `deviceKeys` and gets no cert is an error too.
 - `BouncerClient.startDeviceLogin` / `pollDeviceLogin*` / `refresh` take the same options (it uses
   the same code), and `client.verifyDeviceCert` checks with its own issuer, `client_id` and JWKS
   cache.
