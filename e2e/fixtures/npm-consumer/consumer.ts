@@ -5,13 +5,15 @@
 // client assertion, calls the management API, and builds an authorization URL. It also loads the
 // slim `@bouncer/client/device` entry and fingerprints a device-key bundle with it.
 //
-//   node consumer.ts <issuer-url>
+//   node consumer.ts <issuer-url> <port>
+//
+// The test picks the port: it must be one no earlier test app used (e2e/support/ports.ts).
 import { createServer } from "node:http";
 import { BouncerClient, type BouncerClientConfig, generateOriginKeyPair } from "@bouncer/client";
 import { deviceKeysFingerprint } from "@bouncer/client/device";
 
-const issuer = process.argv[2];
-if (!issuer) throw new Error("usage: node consumer.ts <issuer-url>");
+const [issuer, portArg] = process.argv.slice(2);
+if (!issuer || !portArg) throw new Error("usage: node consumer.ts <issuer-url> <port>");
 
 const key = await generateOriginKeyPair({ seed: new Uint8Array(32).fill(7) });
 
@@ -29,9 +31,8 @@ const server = createServer((req, res) => {
       res.writeHead(500).end(String(err));
     });
 });
-await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-const { port } = server.address() as { port: number };
-const origin = `http://127.0.0.1:${port}`;
+await new Promise<void>((resolve) => server.listen(Number(portArg), "127.0.0.1", resolve));
+const origin = `http://127.0.0.1:${portArg}`;
 
 try {
   const config: BouncerClientConfig = {

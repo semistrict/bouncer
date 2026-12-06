@@ -10,6 +10,7 @@ import {
   generateOriginKeyPair,
 } from "../packages/client/src";
 import { BASE } from "./base-url";
+import { reserveLoopbackPort } from "./support/ports";
 
 const REGISTRY = `${BASE}/npm/`;
 const FIXTURE = resolve(import.meta.dirname, "fixtures/npm-consumer");
@@ -78,7 +79,7 @@ test.describe("npm registry (/npm/)", () => {
 
       run("pnpm", ["typecheck"]);
 
-      const output = JSON.parse(run("node", ["consumer.ts", BASE]));
+      const output = JSON.parse(run("node", ["consumer.ts", BASE, String(await reserveLoopbackPort())]));
       // The same seed through the workspace SDK gives the kid the installed package must derive.
       const { kid } = await generateOriginKeyPair({ seed: new Uint8Array(32).fill(7) });
       const jwks = (await (await request.get(`${BASE}/.well-known/jwks.json`)).json()) as JwksDocument;
