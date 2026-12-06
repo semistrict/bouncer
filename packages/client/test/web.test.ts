@@ -365,12 +365,35 @@ describe("sessions", () => {
     expect(requests.filter((r) => r.url === `${ISSUER}/oauth/token`)).toHaveLength(1);
   });
 
-  it("ends a session without a refresh token when its claims are due for a refresh", async () => {
-    const { client } = webApp({ "POST /oauth/token": () => tokens(null) });
+  it("keeps a session without a refresh token until its ID token expires, without calling Bouncer", async () => {
+    const { client, requests } = webApp({ "POST /oauth/token": () => tokens(null) });
     const { callback, session } = await signIn(client);
     expect(setCookies(callback)[1]).toMatch(/; Max-Age=3600; /);
-    vi.setSystemTime(NOW + 300_000);
-    expect(await client.getSession(get("/", { Cookie: session }))).toEqual({ user: null, sessionId: null, ended: true, setCookie: [CLEAR_SESSION] });
+    vi.setSystemTime(NOW + 3_599_000);
+    expect(await client.getSession(get("/", { Cookie: session }))).toMatchObject({ user: MEMBER_USER, ended: false });
+    vi.setSystemTime(NOW + 3_600_000);
+    expect(await client.getSession(get("/", { Cookie: session }))).toEqual({
+      user: null,
+      sessionId: null,
+      ended: false,
+      setCookie: [CLEAR_SESSION],
+    });
+    expect(requests.filter((r) => r.url === `${ISSUER}/oauth/token`)).toHaveLength(1);
+  });
+
+  it("never opens a session sealed without a session id", async () => {
+    const { client } = webApp();
+    const legacy = await new WebSealer(SEED, ORIGIN).seal(
+      "session",
+      { user: MEMBER_USER, verifiedAt: NOW_SEC, claimsExp: NOW_SEC + 3600 },
+      NOW_SEC + 3600,
+    );
+    expect(await client.getSession(get("/", { Cookie: `__Host-bouncer_session=${legacy}` }))).toEqual({
+      user: null,
+      sessionId: null,
+      ended: false,
+      setCookie: [CLEAR_SESSION],
+    });
   });
 
   it("clears a cookie that does not open, and never opens a value sealed for another purpose", async () => {
@@ -786,7 +809,7 @@ describe("token-mode client", () => {
     expect(preflight.status).toBe(204);
     expect(Object.fromEntries(preflight.headers)).toEqual({
       "access-control-allow-origin": extension,
-      "access-control-allow-methods": "GET, POST",
+      "access-control-allow-methods": "POST",
       "access-control-allow-headers": "Authorization, Content-Type",
       "access-control-max-age": "600",
       vary: "Origin",
@@ -798,6 +821,13 @@ describe("token-mode client", () => {
 
     const stranger = await handle(client, post("/auth/device/start", {}, { Origin: "chrome-extension://other" }));
     expect(stranger.headers.get("Access-Control-Allow-Origin")).toBeNull();
+
+    // The app's own paths under basePath, and routes it turned off, are left to the app
+    const preflightOf = (path: string, c: WebClient) =>
+      c.handleRequest(new Request(`${ORIGIN}${path}`, { method: "OPTIONS", headers: { Origin: extension } }));
+    expect(await preflightOf("/auth/profile", client)).toBeNull();
+    const noDevice = webApp({}, { web: { corsOrigins: [extension] } });
+    expect(await preflightOf("/auth/device/start", noDevice.client)).toBeNull();
   });
 
   it("asks for no refresh token with offlineAccess: false, and reports an unverifiable token as a bad gateway", async () => {
@@ -813,6 +843,35 @@ describe("token-mode client", () => {
     const poll = await handle(client, post("/auth/device/poll", { device_token: deviceToken, mode: "token" }));
     expect(poll.status).toBe(502);
     expect(await poll.json()).toMatchObject({ status: "error", error: "invalid_token" });
+  });
+
+  it("refuses a basePath without a leading slash, an empty token, and never sends cookies", async () => {
+    expect(() => new BouncerTokenClient({ appOrigin: ORIGIN, basePath: "auth" })).toThrow(
+      'basePath must start with "/", got "auth"',
+    );
+    const seen: RequestInit[] = [];
+    const recording = new BouncerTokenClient({
+      appOrigin: ORIGIN,
+      fetch: async (_input, init) => {
+        seen.push(init ?? {});
+        return json({ user: MEMBER_USER, session: "bws1.x", refresh_at: NOW_SEC + 300 });
+      },
+    });
+    await expect(recording.refresh("")).rejects.toMatchObject({ code: "invalid_request" });
+    await expect(recording.logout("")).rejects.toMatchObject({ code: "invalid_request" });
+    expect(seen).toEqual([]);
+    await recording.refresh("bws1.token");
+    expect(seen.map((i) => i.credentials)).toEqual(["omit"]);
+  });
+
+  it("answers a device poll that cannot reach Bouncer with a 502", async () => {
+    const { client } = tokenApp(() => {
+      throw new TypeError("fetch failed");
+    });
+    const { deviceToken } = await new BouncerTokenClient({ appOrigin: ORIGIN, fetch: viaApp(client) }).startDeviceLogin();
+    const res = await handle(client, post("/auth/device/poll", { device_token: deviceToken, mode: "token" }));
+    expect(res.status).toBe(502);
+    expect(await res.json()).toEqual({ status: "error", error: "temporarily_unavailable", error_description: "fetch failed" });
   });
 
   it("serves only token mode with cookieSessions: false", async () => {

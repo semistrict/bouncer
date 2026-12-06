@@ -232,37 +232,45 @@ export class BouncerWeb {
       return this.only(request, ["GET"], () => this.callback(request));
     }
     if (!pathname.startsWith(`${this.basePath}/`)) return null;
+    const route = this.routeFor(pathname.slice(this.basePath.length));
+    // Anything else under basePath is the app's own: not served, not even preflighted.
+    if (!route) return null;
     const corsOrigin = request.headers.get("Origin");
-    if (corsOrigin === null || !this.corsOrigins.has(corsOrigin)) return this.route(request, pathname);
-    const cors = {
-      "Access-Control-Allow-Origin": corsOrigin,
-      "Access-Control-Allow-Methods": "GET, POST",
-      "Access-Control-Allow-Headers": "Authorization, Content-Type",
-      "Access-Control-Max-Age": "600",
-      Vary: "Origin",
-    };
-    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
-    const res = await this.route(request, pathname);
-    if (res) for (const [name, value] of Object.entries(cors)) res.headers.set(name, value);
+    const cors =
+      corsOrigin !== null && this.corsOrigins.has(corsOrigin)
+        ? {
+            "Access-Control-Allow-Origin": corsOrigin,
+            "Access-Control-Allow-Methods": route.methods.join(", "),
+            "Access-Control-Allow-Headers": "Authorization, Content-Type",
+            "Access-Control-Max-Age": "600",
+            Vary: "Origin",
+          }
+        : null;
+    if (cors && request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
+    const res = route.methods.includes(request.method)
+      ? await route.run(request)
+      : new Response(null, { status: 405, headers: { Allow: route.methods.join(", ") } });
+    if (cors) for (const [name, value] of Object.entries(cors)) res.headers.set(name, value);
     return res;
   }
 
-  private route(request: Request, pathname: string): Promise<Response | null> | null {
-    switch (pathname.slice(this.basePath.length)) {
+  /** The route at `<basePath><sub>`, if this configuration serves one there. */
+  private routeFor(sub: string): { methods: string[]; run: (request: Request) => Promise<Response> } | null {
+    switch (sub) {
       case "/login":
-        return this.cookieSessions ? this.only(request, ["GET"], () => this.login(request)) : null;
+        return this.cookieSessions ? { methods: ["GET"], run: (r) => this.login(r) } : null;
       case "/logout":
-        return this.only(request, ["GET", "POST"], () => this.logout(request));
+        return { methods: ["GET", "POST"], run: (r) => this.logout(r) };
       case "/session":
-        return this.only(request, ["GET"], () => this.sessionRoute(request));
+        return { methods: ["GET"], run: (r) => this.sessionRoute(r) };
       case "/refresh":
-        return this.only(request, ["POST"], () => this.refreshRoute(request));
+        return { methods: ["POST"], run: (r) => this.refreshRoute(r) };
       case "/switch-org":
-        return this.only(request, ["POST"], () => this.switchOrg(request));
+        return { methods: ["POST"], run: (r) => this.switchOrg(r) };
       case "/device/start":
-        return this.options.deviceLogin ? this.only(request, ["POST"], () => this.deviceStart()) : null;
+        return this.options.deviceLogin ? { methods: ["POST"], run: () => this.deviceStart() } : null;
       case "/device/poll":
-        return this.options.deviceLogin ? this.only(request, ["POST"], () => this.devicePoll(request)) : null;
+        return this.options.deviceLogin ? { methods: ["POST"], run: (r) => this.devicePoll(r) } : null;
       default:
         return null;
     }
@@ -414,8 +422,20 @@ export class BouncerWeb {
     };
   }
 
+  /** A session sealed before it carried an id does not open, so no two users share an undefined id. */
+  private validSession(session: SessionPayload | null): SessionPayload | null {
+    return session && typeof session.sessionId === "string" && session.sessionId ? session : null;
+  }
+
+  /** When verified claims are due for a refresh: never past their ID token, nor (with no refresh token to use) before it. */
+  private refreshDue(session: SessionPayload): number {
+    return session.refreshToken
+      ? Math.min(session.verifiedAt + this.refreshAfterSec, session.claimsExp)
+      : session.claimsExp;
+  }
+
   private isFresh(session: SessionPayload, now: number): boolean {
-    return now < session.verifiedAt + this.refreshAfterSec && now < session.claimsExp;
+    return now < this.refreshDue(session);
   }
 
   /**
@@ -431,12 +451,12 @@ export class BouncerWeb {
       bearerToken(request) ??
       (options.allowQueryToken ? new URL(request.url).searchParams.get(SESSION_QUERY_PARAM) : null);
     if (token?.startsWith(SEALED_PREFIX)) {
-      const session = await this.sealer.open<SessionPayload>("session", token, nowSec());
+      const session = this.validSession(await this.sealer.open<SessionPayload>("session", token, nowSec()));
       return { source: session ? { mode: "token", session } : null, badCookie: false };
     }
     const cookie = this.cookieSessions ? readCookie(request, this.sessionCookieName) : null;
     if (!cookie) return { source: null, badCookie: false };
-    const session = await this.sealer.open<SessionPayload>("session", cookie, nowSec());
+    const session = this.validSession(await this.sealer.open<SessionPayload>("session", cookie, nowSec()));
     return { source: session ? { mode: "cookie", session } : null, badCookie: !session };
   }
 
@@ -533,14 +553,14 @@ export class BouncerWeb {
     return {
       user: session.user,
       session: await this.sealer.seal("session", session, session.exp),
-      refresh_at: Math.min(session.verifiedAt + this.refreshAfterSec, session.claimsExp),
+      refresh_at: this.refreshDue(session),
     };
   }
 
   private async refreshRoute(request: Request): Promise<Response> {
     const token = bearerToken(request);
     const session = token?.startsWith(SEALED_PREFIX)
-      ? await this.sealer.open<SessionPayload>("session", token, nowSec())
+      ? this.validSession(await this.sealer.open<SessionPayload>("session", token, nowSec()))
       : null;
     if (!session) return json({ error: "session_ended" }, 401);
     const outcome = await this.refreshSession(session);
@@ -636,9 +656,12 @@ export class BouncerWeb {
         ...(Number.isFinite(interval) && interval > 0 ? { intervalSec: interval } : {}),
       });
     } catch (err) {
-      if (!(err instanceof BouncerError)) throw err;
       // Bouncer refusing (4xx: denied, expired) is the client's answer; anything else (Bouncer
-      // failing, or a token that does not verify) is a bad gateway.
+      // failing or unreachable, or a token that does not verify) is a bad gateway.
+      if (err instanceof TypeError) {
+        return respond({ status: "error", error: "temporarily_unavailable", error_description: err.message }, 502);
+      }
+      if (!(err instanceof BouncerError)) throw err;
       const refused = err.status !== undefined && err.status < 500;
       return respond({ status: "error", error: err.code, error_description: err.message }, refused ? 400 : 502);
     }

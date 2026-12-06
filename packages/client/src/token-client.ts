@@ -59,17 +59,26 @@ export class BouncerTokenClient {
   constructor(options: BouncerTokenClientOptions) {
     const origin = new URL(options.appOrigin).origin;
     const basePath = (options.basePath ?? "/auth").replace(/\/+$/, "");
+    if (!basePath.startsWith("/")) {
+      throw new BouncerError("invalid_config", `basePath must start with "/", got "${options.basePath}"`);
+    }
     this.base = `${origin}${basePath}`;
     this.customFetch = options.fetch;
   }
 
   private async call<T>(path: string, init: { token?: string; body?: Record<string, string | number> }): Promise<{ status: number; body: T }> {
     const headers: Record<string, string> = { Accept: "application/json" };
-    if (init.token) headers.Authorization = `Bearer ${init.token}`;
+    if (init.token !== undefined) {
+      // Without a token the app would fall back to a cookie session the browser holds.
+      if (!init.token) throw new BouncerError("invalid_request", "A session token is required");
+      headers.Authorization = `Bearer ${init.token}`;
+    }
     if (init.body) headers["Content-Type"] = "application/json";
     const res = await (this.customFetch ?? globalThis.fetch)(`${this.base}${path}`, {
       method: path === "/session" ? "GET" : "POST",
       headers,
+      // Token mode only: never send (or accept) the browser's cookies, even on the app's origin.
+      credentials: "omit",
       ...(init.body ? { body: JSON.stringify(init.body) } : {}),
     });
     const body = (await res.json().catch(() => ({}))) as T;
