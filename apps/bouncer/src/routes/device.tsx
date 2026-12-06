@@ -46,7 +46,8 @@ import {
 const MIN_USER_CODE_LENGTH = 4;
 
 const deviceSearchSchema = z.object({
-  code: z.string().optional().default(""),
+  // The router parses an all-digit value ("12", from a submit before hydration) as a number.
+  code: z.union([z.string(), z.number()]).transform(String).optional().default(""),
 });
 
 export const Route = createFileRoute("/device")({

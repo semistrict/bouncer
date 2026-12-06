@@ -447,7 +447,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
 
     // Typed in by hand: a code too short to be one keeps the form, saying so, and is never looked up
     await page.goto(device.verification_uri);
-    await page.getByTestId("device-code-input").fill("AB");
+    await page.getByTestId("device-code-input").fill("12"); // all digits: parsed as a number from ?code=
     await page.getByTestId("device-code-continue").click();
     await expect(page.getByTestId("device-code-too-short")).toBeVisible();
     await page.getByTestId("device-code-input").fill(device.user_code);

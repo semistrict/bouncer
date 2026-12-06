@@ -36,6 +36,9 @@ export function WaitlistBypassCard() {
     // A list fetch still in flight read the list before this change: it must not land after it.
     await queryClient.cancelQueries({ queryKey: WAITLIST_BYPASS_QUERY_KEY });
     queryClient.setQueryData(WAITLIST_BYPASS_QUERY_KEY, data);
+    // Edits can overlap and answer out of order: the list each returns may already be stale, so
+    // the server's current list has the last word.
+    void queryClient.invalidateQueries({ queryKey: WAITLIST_BYPASS_QUERY_KEY });
   };
 
   const addMutation = useMutation({

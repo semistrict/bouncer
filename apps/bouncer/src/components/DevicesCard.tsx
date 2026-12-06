@@ -4,7 +4,7 @@ import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { QueryStatus } from "@/components/QueryStatus";
+import { QueryStatus, hasData } from "@/components/QueryStatus";
 import { listMyDevicesFn, removeMyDeviceFn } from "@/lib/server-fns";
 import { formatRelativeTime } from "@/lib/utils";
 
@@ -25,7 +25,7 @@ export function DevicesCard({ userId }: { userId: string }) {
     },
   });
   const devices = devicesQuery.data ?? [];
-  if (devicesQuery.isError) {
+  if (!hasData(devicesQuery) && devicesQuery.isError) {
     return (
       <Card data-testid="my-devices-error">
         <CardContent className="space-y-3 py-4">
@@ -39,7 +39,7 @@ export function DevicesCard({ userId }: { userId: string }) {
   }
   // Hidden only once the list is known to be empty, never while it loads.
   if (devicesQuery.isPending) return <QueryStatus query={devicesQuery} what="your devices" testId="my-devices" />;
-  if (devices.length === 0) return null;
+  if (devices.length === 0 && !devicesQuery.isError) return null;
 
   return (
     <Card data-testid="my-devices">
@@ -55,6 +55,11 @@ export function DevicesCard({ userId }: { userId: string }) {
         </CardDescription>
       </CardHeader>
       <CardContent className="divide-y">
+        {devicesQuery.isError && (
+          <div className="mb-3">
+            <QueryStatus query={devicesQuery} what="latest list of your devices" testId="my-devices-refresh" />
+          </div>
+        )}
         {removeMutation.isError && (
           <Alert variant="destructive" className="mb-3" data-testid="my-device-remove-error">
             The device was not removed and can still renew its certificate. Try again.
