@@ -164,18 +164,11 @@ export async function bypassWaitlist(
 ): Promise<() => Promise<void>> {
   const context = await browser.newContext();
   const page = await context.newPage();
-  await signInWithMagicLink(page, request, SUPERADMIN);
-  await page.goto(`${BASE}/`);
-  await page.getByTestId("tab-superadmin").click();
   const card = page.getByTestId("waitlist-bypass-card");
-  for (const entry of entries) {
-    await card.getByTestId("waitlist-bypass-entry-input").fill(entry);
-    await card.getByTestId("waitlist-bypass-add-button").click();
-    await expect(card.getByTestId(`waitlist-bypass-row-${entry}`)).toBeVisible();
-  }
-  return async () => {
+  const listed: string[] = [];
+  const remove = async () => {
     try {
-      for (const entry of entries) {
+      for (const entry of listed) {
         await card.getByTestId(`waitlist-bypass-remove-${entry}`).click();
         await expect(card.getByTestId(`waitlist-bypass-row-${entry}`)).toHaveCount(0);
       }
@@ -183,4 +176,19 @@ export async function bypassWaitlist(
       await context.close();
     }
   };
+  try {
+    await signInWithMagicLink(page, request, SUPERADMIN);
+    await page.goto(`${BASE}/`);
+    await page.getByTestId("tab-superadmin").click();
+    for (const entry of entries) {
+      await card.getByTestId("waitlist-bypass-entry-input").fill(entry);
+      listed.push(entry); // before submitting: an add that lands but is not seen is removed too
+      await card.getByTestId("waitlist-bypass-add-button").click();
+      await expect(card.getByTestId(`waitlist-bypass-row-${entry}`)).toBeVisible();
+    }
+  } catch (err) {
+    await remove().catch(() => {}); // best effort: the setup error is what the test reports
+    throw err;
+  }
+  return remove;
 }
