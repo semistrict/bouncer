@@ -218,6 +218,8 @@ function DevicePage() {
                   <Label htmlFor="device-user-code">Device code</Label>
                   <Input
                     id="device-user-code"
+                    // Submitted before hydration, the form still lands here as ?code=…
+                    name="code"
                     data-testid="device-code-input"
                     placeholder="ABCD-1234"
                     value={userCodeInput}
