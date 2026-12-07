@@ -1,6 +1,7 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Loader2, RefreshCw, Smartphone } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { CopyButton } from "@/components/CopyButton";
 import { ScanLoginQr } from "@/components/ScanLoginQr";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -82,6 +83,7 @@ export function ScanLoginPanel({
     refetchIntervalInBackground: false,
   });
   const code = codeQuery.data ?? null;
+  const scanUrl = code ? buildScanUrl(window.location.origin, code.token) : null;
 
   useEffect(() => {
     if (status === "expired" && !startMutation.isPending && !startMutation.isError) start();
@@ -158,17 +160,17 @@ export function ScanLoginPanel({
 
   return (
     <div className="flex flex-col items-center gap-3" data-testid="scan-login-panel-code">
-      {code ? (
-        <ScanLoginQr
-          value={buildScanUrl(window.location.origin, code.token)}
-          changesInMs={code.rotateInMs}
-        />
+      {code && scanUrl ? (
+        <>
+          <ScanLoginQr value={scanUrl} changesInMs={code.rotateInMs} />
+          <CopyButton value={scanUrl} label="Copy link" data-testid="copy-scan-link-button" />
+        </>
       ) : (
         <Loader2 className="size-5 animate-spin text-muted-foreground" />
       )}
       <p className="text-center text-xs text-muted-foreground leading-relaxed max-w-xs">
-        Point the camera of a phone where you are signed in at this code. It changes every few
-        seconds.
+        Point the camera of a phone where you are signed in at this code, or copy the link and open
+        it there. Both change every few seconds.
       </p>
     </div>
   );

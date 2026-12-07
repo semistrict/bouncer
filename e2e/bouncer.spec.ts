@@ -649,7 +649,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     }
   });
 
-  test("9b. Scan-to-sign-in from a signed-out phone keeps the scanned code while signing in", async ({
+  test("9b. Scan-to-sign-in with a copied link from a signed-out phone keeps the code while signing in", async ({
     browser,
     request,
   }) => {
@@ -660,7 +660,12 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       await laptop.goto(`${BASE}/login`);
       await laptop.locator('form[data-hydrated="true"]').waitFor({ state: "visible" });
       await laptop.getByTestId("tab-scan-login").click();
-      const scanUrl = await readScanQr(laptop);
+      // The copied link is the URL the QR code holds.
+      await laptopCtx.grantPermissions(["clipboard-read", "clipboard-write"], { origin: BASE });
+      await laptop.getByTestId("copy-scan-link-button").click();
+      await expect(laptop.getByTestId("copy-scan-link-button")).toHaveText("Copied");
+      const scanUrl = await laptop.evaluate(() => navigator.clipboard.readText());
+      expect(scanUrl).toMatch(new RegExp(`^${BASE}/scan#t=[A-Za-z0-9_-]{22}$`));
 
       const phone = await phoneCtx.newPage();
       await phone.goto(scanUrl);

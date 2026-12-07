@@ -4,13 +4,13 @@ import {
   C,
   CodeBlock,
   CodeCard,
-  CopyCodeButton,
   DocsPageHeader,
   OptionList,
   type OptionRow,
   PolicyFieldList,
   ProseCard,
 } from "@/components/DocsContent";
+import { CopyButton } from "@/components/CopyButton";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   DEFAULT_DOCS_ISSUER,
@@ -100,7 +100,7 @@ function DocsOidcPage() {
                 <div className="text-foreground break-all">{url}</div>
               </div>
               <div className="shrink-0">
-                <CopyCodeButton value={url} />
+                <CopyButton value={url} />
               </div>
             </div>
           ))}

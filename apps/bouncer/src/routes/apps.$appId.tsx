@@ -5,7 +5,6 @@ import {
   Bot,
   CheckCircle2,
   Clock,
-  Copy,
   KeyRound,
   Plus,
   RefreshCw,
@@ -17,6 +16,7 @@ import { useEffect, useState } from "react";
 import { AppHeader } from "@/components/AppHeader";
 import { AppOrgsCard } from "@/components/AppOrgsCard";
 import { AuditLogPanel } from "@/components/AuditLogPanel";
+import { CopyButton } from "@/components/CopyButton";
 import { QueryStatus } from "@/components/QueryStatus";
 import { ImpersonationsCard } from "@/components/ImpersonationsCard";
 import { Alert } from "@/components/ui/alert";
@@ -94,7 +94,6 @@ function AppDetailPage() {
     clientSecret: string;
     label: string;
   } | null>(null);
-  const [copiedSecret, setCopiedSecret] = useState(false);
 
   const app = detailQuery.data?.app;
   useEffect(() => {
@@ -208,7 +207,6 @@ function AppDetailPage() {
       setNewAgentName("");
       setNewAgentKind("");
       if (res.clientSecret) {
-        setCopiedSecret(false);
         setRevealedSecret({
           clientId: res.clientId,
           clientSecret: res.clientSecret,
@@ -225,7 +223,6 @@ function AppDetailPage() {
       rotateAppOAuthClientSecretFn({ data: { appId, clientId } }),
     onSuccess: async (res) => {
       if (res.clientSecret) {
-        setCopiedSecret(false);
         setRevealedSecret({
           clientId: res.clientId,
           clientSecret: res.clientSecret,
@@ -536,17 +533,7 @@ function AppDetailPage() {
                     </div>
                   </div>
                   <div className="flex items-center gap-2">
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={async () => {
-                        await navigator.clipboard?.writeText(revealedSecret.clientSecret);
-                        setCopiedSecret(true);
-                      }}
-                    >
-                      <Copy className="size-3.5" />
-                      {copiedSecret ? "Copied" : "Copy secret"}
-                    </Button>
+                    <CopyButton value={revealedSecret.clientSecret} label="Copy secret" />
                     <Button size="sm" variant="ghost" onClick={() => setRevealedSecret(null)}>
                       Dismiss
                     </Button>

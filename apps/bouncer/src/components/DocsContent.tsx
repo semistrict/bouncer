@@ -1,6 +1,7 @@
 import { Link } from "@tanstack/react-router";
-import { ArrowRight, Check, Copy, ExternalLink } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { ArrowRight, ExternalLink } from "lucide-react";
+import type { ReactNode } from "react";
+import { CopyButton } from "@/components/CopyButton";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -11,25 +12,6 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { MANAGEMENT_ERRORS, POLICY_FIELDS, TS_SERVER_QUICKSTART } from "@/lib/docs-snippets";
-
-export function CopyCodeButton({ value }: { value: string }) {
-  const [copied, setCopied] = useState(false);
-  return (
-    <Button
-      type="button"
-      variant="outline"
-      size="sm"
-      onClick={() => {
-        void navigator.clipboard.writeText(value);
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1800);
-      }}
-    >
-      {copied ? <Check className="size-3.5 text-primary" /> : <Copy className="size-3.5" />}
-      {copied ? "Copied" : "Copy"}
-    </Button>
-  );
-}
 
 /** Inline code in docs prose. */
 export function C({ children }: { children: ReactNode }) {
@@ -61,7 +43,7 @@ export function CodeCard({
           {description && <CardDescription className="text-xs">{description}</CardDescription>}
         </div>
         <div className="shrink-0">
-          <CopyCodeButton value={code} />
+          <CopyButton value={code} />
         </div>
       </CardHeader>
       <CardContent className="min-w-0">

@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Copy, Mail, RefreshCw, SearchCheck, UserPlus, XCircle } from "lucide-react";
+import { Mail, RefreshCw, SearchCheck, UserPlus, XCircle } from "lucide-react";
 import { useRef, useState } from "react";
+import { CopyButton } from "@/components/CopyButton";
 import { Alert } from "@/components/ui/alert";
 import { QueryStatus, countOf, hasData } from "@/components/QueryStatus";
 import { Badge } from "@/components/ui/badge";
@@ -57,7 +58,6 @@ export function AppOrgsCard({ appId, viewerId }: { appId: string; viewerId: stri
     emailRequested: boolean;
     emailSent: boolean;
   } | null>(null);
-  const [copiedInviteUrl, setCopiedInviteUrl] = useState(false);
   const emailInputRef = useRef<HTMLInputElement>(null);
 
   const effectiveOrgId = orgs.some((o) => o.id === selectedOrgId)
@@ -97,7 +97,6 @@ export function AppOrgsCard({ appId, viewerId }: { appId: string; viewerId: stri
       }),
     onSuccess: async (res) => {
       setInviteEmail("");
-      setCopiedInviteUrl(false);
       setCreatedInvite({
         id: res.id,
         orgName: res.orgName,
@@ -136,18 +135,11 @@ export function AppOrgsCard({ appId, viewerId }: { appId: string; viewerId: stri
               <span data-testid="org-invite-accept-url">{createdInvite.acceptInvitationUrl}</span>
             </div>
             <div className="flex items-center gap-2">
-              <Button
-                size="sm"
-                variant="outline"
+              <CopyButton
+                value={createdInvite.acceptInvitationUrl}
+                label="Copy invite link"
                 data-testid="copy-org-invite-url"
-                onClick={async () => {
-                  await navigator.clipboard?.writeText(createdInvite.acceptInvitationUrl);
-                  setCopiedInviteUrl(true);
-                }}
-              >
-                <Copy className="size-3.5" />
-                {copiedInviteUrl ? "Copied" : "Copy invite link"}
-              </Button>
+              />
               <Button size="sm" variant="ghost" onClick={() => setCreatedInvite(null)}>
                 Dismiss
               </Button>
