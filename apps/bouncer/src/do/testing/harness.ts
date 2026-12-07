@@ -1,6 +1,5 @@
 import { env as workerEnv } from "cloudflare:workers";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
-import { DEV_SUPERADMIN_EMAIL } from "../../lib/dev-superadmin";
 import { AppDO } from "../app";
 import { AuditLogDO } from "../audit-log";
 import { MembershipDO } from "../membership";
@@ -181,6 +180,9 @@ function createMemoryKv(): KVNamespace {
   return kv as unknown as KVNamespace;
 }
 
+/** The `SUPERADMIN_EMAIL` every test env is configured with. */
+export const TEST_SUPERADMIN_EMAIL = "superadmin@semistrict.com";
+
 /** A fresh set of Durable Object namespaces (and KV) sharing one `env`. */
 export function createTestEnv(): TestEnv {
   let env: Env;
@@ -197,7 +199,7 @@ export function createTestEnv(): TestEnv {
     ...namespaces,
     CONFIG_KV: createMemoryKv(),
     ISSUER_URL: "https://bouncer.semistrict.com",
-    SUPERADMIN_EMAIL: DEV_SUPERADMIN_EMAIL,
+    SUPERADMIN_EMAIL: TEST_SUPERADMIN_EMAIL,
   } as unknown as Env;
   return { env, ...namespaces };
 }

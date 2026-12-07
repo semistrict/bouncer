@@ -1,6 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { type TestEnv, installTestEnv } from "@/do/testing/harness";
-import { DEV_SUPERADMIN_EMAIL as SUPERADMIN } from "./dev-superadmin";
+import { TEST_SUPERADMIN_EMAIL as SUPERADMIN, type TestEnv, installTestEnv } from "@/do/testing/harness";
 import { DEFAULT_APP_POLICY, type AppPolicy, parseAppPolicy } from "./app-policy";
 import { evaluateAccess, getAppForOrigin } from "./apps";
 import { getMembershipStub } from "./db";

@@ -1,7 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppRecord, UserProfileRecord } from "@/do";
-import { installTestEnv } from "@/do/testing/harness";
-import { DEV_SUPERADMIN_EMAIL as SUPERADMIN } from "./dev-superadmin";
+import { TEST_SUPERADMIN_EMAIL as SUPERADMIN, installTestEnv } from "@/do/testing/harness";
 import { ISSUER, type Key, assertedClientAuth, key, register } from "@/do/testing/private-apps";
 import { introspectAccessToken } from "./access-tokens";
 import type { AppPolicy } from "./app-policy";

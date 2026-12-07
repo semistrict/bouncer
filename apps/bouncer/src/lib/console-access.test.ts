@@ -1,7 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppRecord } from "@/do";
-import { type TestEnv, installTestEnv } from "@/do/testing/harness";
-import { DEV_SUPERADMIN_EMAIL as SUPERADMIN } from "./dev-superadmin";
+import { TEST_SUPERADMIN_EMAIL as SUPERADMIN, type TestEnv, installTestEnv } from "@/do/testing/harness";
 import { REGISTRY_DO_NAME } from "@/do/types";
 import { type AppPolicy, DEFAULT_APP_POLICY } from "./app-policy";
 import { getAppForOrigin } from "./apps";

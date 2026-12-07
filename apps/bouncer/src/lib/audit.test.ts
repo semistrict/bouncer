@@ -10,8 +10,7 @@ import {
   globalAuditIndexName,
   globalAuditShardName,
 } from "@/do/audit-sql";
-import { type TestEnv, installTestEnv } from "@/do/testing/harness";
-import { DEV_SUPERADMIN_EMAIL as SUPERADMIN } from "./dev-superadmin";
+import { TEST_SUPERADMIN_EMAIL as SUPERADMIN, type TestEnv, installTestEnv } from "@/do/testing/harness";
 import { REGISTRY_DO_NAME } from "@/do/types";
 import {
   auditActorFromApiContext,
