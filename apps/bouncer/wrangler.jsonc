@@ -14,7 +14,7 @@
     "ISSUER_URL": "https://bouncer.semistrict.com",
     "EMAIL_FROM": "bouncer@mail.semistrict.com",
     "EMAIL_FROM_NAME": "Bouncer",
-    "SUPERADMIN_EMAIL": "ramon@echophase.com",
+    // SUPERADMIN_EMAIL, Bouncer's administrator, is a secret: `wrangler secret put SUPERADMIN_EMAIL`.
     "TURNSTILE_SITE_KEY": "0x4AAAAAAGjr3UD5sushZ5Vq"
   },
   "durable_objects": {

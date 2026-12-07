@@ -26,7 +26,12 @@ function policy(flags: PolicyFlags): AppPolicy {
 }
 
 describe("discloseMemberProfile", () => {
-  const stored = (status: MembershipStatus | null, username: string | null, sharedName: string | null) => ({
+  // Whether a member is an app admin reads the superadmin from the Worker env.
+  beforeEach(() => {
+    installTestEnv();
+  });
+
+  const stored =(status: MembershipStatus | null, username: string | null, sharedName: string | null) => ({
     email: "ada@example.test",
     status,
     username,

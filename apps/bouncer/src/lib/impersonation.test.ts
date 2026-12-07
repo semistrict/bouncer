@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppRecord, UserProfileRecord } from "@/do";
-import { installTestEnv } from "@/do/testing/harness";
+import { TEST_SUPERADMIN_EMAIL as SUPERADMIN, installTestEnv } from "@/do/testing/harness";
 import { ISSUER, type Key, assertedClientAuth, key, register } from "@/do/testing/private-apps";
 import { introspectAccessToken } from "./access-tokens";
 import type { AppPolicy } from "./app-policy";
@@ -337,7 +337,7 @@ describe("who may impersonate whom", () => {
       reason: "actor_not_admin",
     });
 
-    const superadmin = await profile("ramon@echophase.com");
+    const superadmin = await profile(SUPERADMIN);
     await signIn(w, superadmin);
     await expect(start(w, { subject: superadmin })).rejects.toMatchObject({ reason: "target_is_admin" });
 
@@ -347,7 +347,7 @@ describe("who may impersonate whom", () => {
 
   it("lets the superadmin impersonate in any app that opted in", async () => {
     const w = await world({ admins: [] });
-    const superadmin = await profile("ramon@echophase.com");
+    const superadmin = await profile(SUPERADMIN);
     const { tokens } = await impersonate({ ...w, admin: superadmin, adminSession: await session(superadmin) });
     expect(payload(tokens.id_token!).act).toMatchObject({ app_role: "admin" });
     expect(audit.entries[0].metadata).toMatchObject({ actor_role: "superadmin" });

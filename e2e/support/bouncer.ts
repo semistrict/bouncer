@@ -2,10 +2,12 @@ import { type APIRequestContext, type APIResponse, type Browser, type Page, expe
 import jsQR from "jsqr";
 import { PNG } from "pngjs";
 import { BASE } from "../base-url";
+import { devVar } from "./dev-vars";
 
 /** The Bouncer dev server under test (playwright.config.ts starts it in DEV_MODE). */
 export { BASE };
-export const SUPERADMIN = "ramon@echophase.com";
+/** Bouncer's administrator on the dev server under test: its SUPERADMIN_EMAIL. */
+export const SUPERADMIN = devVar("SUPERADMIN_EMAIL");
 
 export interface DevEmail {
   id: string;

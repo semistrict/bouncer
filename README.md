@@ -52,6 +52,15 @@ Never depend on `@bouncer/client` without the `.npmrc` line: npm would then look
 
 ## Development & Verification
 
+The dev server and the e2e suite read `apps/bouncer/.dev.vars` (gitignored), which must set:
+
+```bash
+DEV_MODE=true
+SUPERADMIN_EMAIL=you@example.com   # Bouncer's administrator; the e2e suite signs in as it
+```
+
+Production takes `SUPERADMIN_EMAIL` as a secret (`wrangler secret put SUPERADMIN_EMAIL`).
+
 ```bash
 pnpm install
 pnpm typecheck
