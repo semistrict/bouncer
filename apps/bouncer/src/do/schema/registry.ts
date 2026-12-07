@@ -316,3 +316,15 @@ export const waitlistBypass = sqliteTable("waitlist_bypass", {
   createdBy: text("created_by").notNull(),
   createdAt: integer("created_at").notNull(),
 });
+
+/**
+ * Durable queue of deleted apps whose per-app audit shards still need handoff to `AuditLogDO`.
+ * Inserted atomically alongside `apps_index` deletion so even a full `AUDIT_LOG_DO` namespace
+ * outage during `deleteApp()` retries automatically via `RegistryDO.alarm()`.
+ */
+export const pendingAuditCleanups = sqliteTable("pending_audit_cleanups", {
+  appId: text("app_id").primaryKey(),
+  failures: integer("failures").notNull().default(0),
+  runAfter: integer("run_after").notNull(),
+  createdAt: integer("created_at").notNull(),
+});

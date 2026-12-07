@@ -1,4 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { auditActorFromApiContext, recordAuditLog } from "@/lib/audit";
 import { getRegistryStub } from "@/lib/db";
 import {
   OAuthClientError,
@@ -116,6 +117,20 @@ export const Route = createFileRoute("/api/v1/clients/$clientId")({
             rotateSecret: Boolean(body.rotate_secret),
           });
 
+          await recordAuditLog({
+            action: body.rotate_secret ? "client.secret_rotated" : "client.updated",
+            category: "client",
+            app: { id: ctx.app.id, name: ctx.app.name, origin: ctx.app.origin },
+            actor: auditActorFromApiContext(ctx),
+            target: { type: "client", id: client.clientId, label: client.clientName },
+            orgId: client.orgId,
+            request,
+            metadata: {
+              rotatedSecret: Boolean(body.rotate_secret),
+              via: "api",
+            },
+          });
+
           return jsonResponse(serializeOAuthClient(client, clientSecret), { headers: CORS_HEADERS });
         } catch (err) {
           return handleApiError(toApiError(err), CORS_HEADERS);
@@ -137,6 +152,16 @@ export const Route = createFileRoute("/api/v1/clients/$clientId")({
           }
 
           await getRegistryStub().deleteOAuthClient(existing.clientId);
+          await recordAuditLog({
+            action: "client.deleted",
+            category: "client",
+            app: { id: ctx.app.id, name: ctx.app.name, origin: ctx.app.origin },
+            actor: auditActorFromApiContext(ctx),
+            target: { type: "client", id: existing.clientId, label: existing.clientName },
+            orgId: existing.orgId,
+            request,
+            metadata: { via: "api" },
+          });
           return jsonResponse(
             { deleted: true, client_id: existing.clientId },
             { headers: CORS_HEADERS },

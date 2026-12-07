@@ -3066,4 +3066,192 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     expect(me.user.sub).toMatch(/^usr_/);
     expect(me.user.sub).not.toBe(auth.user.sub);
   });
+
+  test("24. Audit logs: global (superadmin-only) and per-app (superadmin & app admin), plus management API", async ({
+    browser,
+    request,
+    local,
+  }) => {
+    const uniq = Date.now();
+    const appAdminEmail = `audit-admin-${uniq}@example.com`;
+    const memberEmail = `audit-member-${uniq}@example.com`;
+
+    const appA = await local.app({
+      name: `Audit App A ${uniq}`,
+      admins: [appAdminEmail],
+    });
+    const appB = await local.app({
+      name: `Audit App B ${uniq}`,
+    });
+
+    // 1. Trigger events on App B (superadmin signs into App B so App B exists with events)
+    const superCtx = await browser.newContext();
+    const superPage = await superCtx.newPage();
+    await signInWithMagicLink(superPage, request, SUPERADMIN);
+    await signInToApp(superPage, appB);
+
+    // 2. App Admin signs into App A, regular member signs into App A
+    const adminCtx = await browser.newContext();
+    const adminPage = await adminCtx.newPage();
+    await signInWithMagicLink(adminPage, request, appAdminEmail);
+    const adminLoginA = await signInToApp(adminPage, appA);
+
+    const memberCtx = await browser.newContext();
+    const memberPage = await memberCtx.newPage();
+    await signInWithMagicLink(memberPage, request, memberEmail);
+    const memberLoginA = await signInToApp(memberPage, appA);
+
+    // 3. App Admin opens Bouncer Console: must NOT see global Audit Logs tab
+    await adminPage.goto(`${BASE}/`);
+    await expect(adminPage.getByTestId("tab-apps")).toBeVisible();
+    await expect(adminPage.getByTestId("tab-global-audit-logs")).toHaveCount(0);
+    await expect(adminPage.getByTestId("tab-superadmin")).toHaveCount(0);
+
+    // 4. App Admin opens App A, changes a member's status, and inspects App A's Audit Log tab
+    await openConsoleApp(adminPage, appA.origin);
+    const appAId = new URL(adminPage.url()).pathname.split("/").pop()!;
+
+    await expect(adminPage.getByTestId(`member-row-${memberEmail}`)).toBeVisible();
+    await adminPage.getByTestId(`deny-member-${memberEmail}`).click();
+    await expect(adminPage.getByTestId(`member-status-${memberEmail}`)).toHaveText("denied");
+    await adminPage.getByTestId(`approve-member-${memberEmail}`).click();
+    await expect(adminPage.getByTestId(`member-status-${memberEmail}`)).toHaveText("approved");
+
+    await adminPage.getByTestId("app-tab-audit-logs").click();
+    const appAPanel = adminPage.getByTestId("app-audit-logs-panel");
+    await expect(appAPanel).toBeVisible();
+    await expect(
+      appAPanel.locator('[data-testid="audit-log-row"][data-audit-action="member.status_changed"]').first(),
+    ).toContainText(memberEmail);
+    await expect(
+      appAPanel.locator('[data-testid="audit-log-row"][data-audit-action="oauth.token_issued"]').first(),
+    ).toBeVisible();
+    // Per-app log must never contain global-only auth events or App B events
+    await expect(
+      appAPanel.locator('[data-testid="audit-log-row"][data-audit-action="auth.login_magic_link"]'),
+    ).toHaveCount(0);
+    await expect(appAPanel).not.toContainText(`Audit App B ${uniq}`);
+
+    // 5. Management API: /api/v1/audit-logs allows the app itself and app admins, forbids regular members,
+    //    and preserves pairwise identity (no raw user emails, email domains, or platform-wide u_ IDs).
+    const appAToken = await appA.client.getAppToken();
+    const apiAsApp = await apiGet(request, "/api/v1/audit-logs?limit=20", appAToken);
+    expect(apiAsApp.status).toBe(200);
+    const rawApiJson = JSON.stringify(apiAsApp.body);
+    expect(rawApiJson).not.toContain(appAdminEmail);
+    expect(rawApiJson).not.toContain(memberEmail);
+
+    const appAApiEntries = apiAsApp.body.data as Array<{
+      action: string;
+      app_id: string;
+      actor: { type: string; id: string | null; label: string | null; email?: unknown };
+      target: { type: string | null; id: string | null; label: string | null } | null;
+    }>;
+    const statusApiEntry = appAApiEntries.find((e) => e.action === "member.status_changed");
+    expect(statusApiEntry).toBeDefined();
+    expect(statusApiEntry!.actor.id).toBe(adminLoginA.claims.sub);
+    expect(statusApiEntry!.actor.label).toBe(adminLoginA.claims.sub);
+    expect("email" in statusApiEntry!.actor).toBe(false);
+    expect(statusApiEntry!.target?.label).toBeNull();
+    expect(appAApiEntries.every((e) => e.app_id === appAId)).toBe(true);
+
+    // Search must not allow probing hidden user emails via /api/v1/audit-logs
+    const emailProbe = await apiGet(
+      request,
+      `/api/v1/audit-logs?search=${encodeURIComponent(memberEmail)}`,
+      appAToken,
+    );
+    expect(emailProbe.status).toBe(200);
+    expect(emailProbe.body.data).toEqual([]);
+
+    // Partial/malformed pagination cursors must be rejected with 400
+    const badCursor1 = await apiGet(request, "/api/v1/audit-logs?before_id=aud_1", appAToken);
+    expect(badCursor1.status).toBe(400);
+    const badCursor2 = await apiGet(
+      request,
+      "/api/v1/audit-logs?before_created_at=&before_id=aud_1",
+      appAToken,
+    );
+    expect(badCursor2.status).toBe(400);
+
+    const apiAsAdminRes = await request.get(`${BASE}/api/v1/audit-logs?category=member`, {
+      headers: {
+        Authorization: `Bearer ${appAToken}`,
+        "Bouncer-Act-Sub": adminLoginA.claims.sub,
+      },
+    });
+    expect(apiAsAdminRes.status()).toBe(200);
+    const adminEntries = ((await apiAsAdminRes.json()) as { data: Array<{ action: string }> }).data;
+    expect(adminEntries.some((e) => e.action === "member.status_changed")).toBe(true);
+
+    const apiAsMemberRes = await request.get(`${BASE}/api/v1/audit-logs`, {
+      headers: {
+        Authorization: `Bearer ${appAToken}`,
+        "Bouncer-Act-Sub": memberLoginA.claims.sub,
+      },
+    });
+    expect(apiAsMemberRes.status()).toBe(403);
+
+    // 6. Superadmin sees Global Audit Logs (including global auth events + both App A and App B)
+    await openConsoleApp(superPage, appB.origin);
+    const appBId = new URL(superPage.url()).pathname.split("/").pop()!;
+
+    await superPage.goto(`${BASE}/`);
+    await expect(superPage.getByTestId("tab-global-audit-logs")).toBeVisible();
+    await superPage.getByTestId("tab-global-audit-logs").click();
+
+    const globalPanel = superPage.getByTestId("global-audit-logs-panel");
+    await expect(globalPanel).toBeVisible();
+    await expect(
+      globalPanel
+        .locator(
+          `[data-testid="audit-log-row"][data-audit-action="member.status_changed"][data-audit-app-id="${appAId}"]`,
+        )
+        .first(),
+    ).toContainText(memberEmail);
+    await expect(
+      globalPanel
+        .locator(
+          `[data-testid="audit-log-row"][data-audit-action="oauth.token_issued"][data-audit-app-id="${appBId}"]`,
+        )
+        .first(),
+    ).toBeVisible();
+    await expect(
+      globalPanel.locator('[data-testid="audit-log-row"][data-audit-action="auth.login_magic_link"]').first(),
+    ).toBeVisible();
+
+    // Filter global logs to global-only events
+    await globalPanel.getByTestId("audit-log-app-filter").selectOption("__global__");
+    await expect(
+      globalPanel.locator('[data-testid="audit-log-row"][data-audit-action="auth.login_magic_link"]').first(),
+    ).toBeVisible();
+    await expect(
+      globalPanel.locator('[data-testid="audit-log-row"][data-audit-action="member.status_changed"]'),
+    ).toHaveCount(0);
+
+    // Filter global logs to App A
+    await globalPanel.getByTestId("audit-log-app-filter").selectOption(appAId);
+    await expect(
+      globalPanel.locator('[data-testid="audit-log-row"][data-audit-action="member.status_changed"]').first(),
+    ).toContainText(memberEmail);
+
+    // 7. Superadmin can also open App A and view its per-app Audit Log tab, while App Admin cannot open App B
+    await openConsoleApp(superPage, appA.origin);
+    await superPage.getByTestId("app-tab-audit-logs").click();
+    await expect(
+      superPage
+        .getByTestId("app-audit-logs-panel")
+        .locator('[data-testid="audit-log-row"][data-audit-action="member.status_changed"]')
+        .first(),
+    ).toContainText(memberEmail);
+
+    // App Admin trying to navigate to App B is blocked
+    await adminPage.goto(`${BASE}/apps/${appBId}`);
+    await expect(adminPage.getByText(/Forbidden/i)).toBeVisible();
+    await expect(adminPage.getByTestId("app-tab-audit-logs")).toHaveCount(0);
+
+    await superCtx.close();
+    await adminCtx.close();
+    await memberCtx.close();
+  });
 });

@@ -12,8 +12,14 @@ export type { AppRecord, SigningKeyRecord };
 
 export const BOUNCER_SELF_APP_ID = "app_bouncer";
 
+export interface AuditLogStream {
+  send(records: Record<string, unknown>[]): Promise<void>;
+}
+
 export type BouncerEnv = Omit<Env, "DEV_MODE"> & {
   DEV_MODE?: string;
+  /** Optional Cloudflare Basin Pipeline stream binding for cold audit log archival in R2. */
+  AUDIT_LOG_STREAM?: AuditLogStream;
 };
 
 export function getEnv(): BouncerEnv {
@@ -42,6 +48,10 @@ export function getMembershipStub(appId: string, email: string) {
 
 export function getOrgStub(orgId: string) {
   return getEnv().ORG_DO.getByName(orgId);
+}
+
+export function getAuditLogStub(shardName: string) {
+  return getEnv().AUDIT_LOG_DO.getByName(shardName);
 }
 
 export function getOrgMembershipStub(appId: string, orgId: string, email: string) {

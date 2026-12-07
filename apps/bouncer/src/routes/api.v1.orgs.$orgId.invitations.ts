@@ -1,4 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { auditActorFromApiContext, recordAuditLog } from "@/lib/audit";
 import { isValidEmail, normalizeEmail } from "@/lib/auth";
 import { randomId, randomToken, sha256Base64Url } from "@/lib/crypto";
 import { getIssuer, getOrgStub } from "@/lib/db";
@@ -95,6 +96,20 @@ export const Route = createFileRoute("/api/v1/orgs/$orgId/invitations")({
 
           const issuer = getIssuer(request);
           const acceptUrl = `${issuer}/invite?token=${encodeURIComponent(rawToken)}`;
+
+          await recordAuditLog({
+            action: "org.invitation_created",
+            category: "org",
+            app: { id: ctx.app.id, name: ctx.app.name, origin: ctx.app.origin },
+            actor: auditActorFromApiContext(ctx),
+            target: { type: "org_invitation", id: inv.id, label: email },
+            orgId: org.id,
+            request,
+            metadata: {
+              orgName: org.name,
+              roles: roleSlugs.join(","),
+            },
+          });
 
           if (body.send_email !== false) {
             await sendOrgInvitationEmail({

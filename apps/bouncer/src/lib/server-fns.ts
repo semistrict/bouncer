@@ -2,6 +2,12 @@ import { createServerFn } from "@tanstack/react-start";
 import { getRequest, setResponseHeader } from "@tanstack/react-start/server";
 import { z } from "zod";
 import { meetsMinAge, validateDateOfBirth } from "./age";
+import {
+  AUDIT_LOG_CATEGORIES,
+  queryAppAuditLogs,
+  queryGlobalAuditLogs,
+  recordAuditLog,
+} from "./audit";
 import { type ConsentForm, consentedName } from "./consent";
 import {
   type AuthUser,
@@ -57,7 +63,7 @@ import {
   invalidateAppCache,
   isAppAdmin,
 } from "./apps";
-import type { AppRecord } from "@/do";
+import type { AppRecord, AuditLogPage } from "@/do";
 import { appParty, appPrivacyPolicy, requestingClientParty } from "./client-party";
 import { signInAppName } from "./sign-in-label";
 import { sendWaitlistApprovedEmail } from "./email";
@@ -321,12 +327,20 @@ export const getMeFn = createServerFn({ method: "GET" }).handler(async () => {
 export const updateProfileFn = createServerFn({ method: "POST" })
   .validator(z.object({ name: z.string().trim().max(100) }))
   .handler(async ({ data }) => {
-    const { user } = await requireAuth();
+    const { user, request } = await requireAuth();
     const nextName = data.name || null;
     await Promise.all([
       getUserStub(user.id).updateName(nextName),
       getRegistryStub().updateUserNameIndex(user.id, nextName),
     ]);
+    await recordAuditLog({
+      action: "user.profile_updated",
+      category: "session",
+      actor: { type: "user", id: user.id, email: user.email, label: user.email },
+      target: { type: "user", id: user.id, label: user.email },
+      request,
+      metadata: { name: nextName },
+    });
     return { ok: true, name: nextName };
   });
 
@@ -335,6 +349,19 @@ export const logoutFn = createServerFn({ method: "POST" }).handler(async () => {
   const current = await getSessionFromRequest(request);
   if (current) {
     await revokeSessionById(current.user.id, current.session.id);
+    await recordAuditLog({
+      action: "session.logout",
+      category: "session",
+      actor: {
+        type: "user",
+        id: current.user.id,
+        email: current.user.email,
+        label: current.user.email,
+      },
+      target: { type: "session", id: current.session.id, label: current.user.email },
+      request,
+      metadata: { via: "console" },
+    });
   }
   setResponseHeader("Set-Cookie", buildClearSessionCookieHeader(request));
   return { ok: true };
@@ -352,6 +379,24 @@ export const revokeSessionFn = createServerFn({ method: "POST" })
       throw new Error("Forbidden");
     }
     await revokeSessionById(target.userId, target.sessionId);
+    const targetUser =
+      target.userId === user.id ? user : await getRegistryStub().findUserById(target.userId);
+    await recordAuditLog({
+      action: "session.revoked",
+      category: "session",
+      actor: { type: "user", id: user.id, email: user.email, label: user.email },
+      target: {
+        type: "session",
+        id: target.sessionId,
+        label: targetUser?.email ?? target.userId,
+      },
+      request,
+      metadata: {
+        targetUserId: target.userId,
+        revokedSelf: target.userId === user.id,
+        revokedCurrent: target.sessionId === session.id,
+      },
+    });
     if (target.sessionId === session.id) {
       setResponseHeader("Set-Cookie", buildClearSessionCookieHeader(request));
     }
@@ -737,6 +782,20 @@ export const approveAuthorizeFn = createServerFn({ method: "POST" })
 
     const { dob, shareName } = await collectConsentedProfile(current.user, policy, data);
     if (policy.minAge && !meetsMinAge(dob, policy.minAge)) {
+      await recordAuditLog({
+        action: "member.access_denied",
+        category: "member",
+        app: { id: client.app.id, name: client.displayName, origin: client.app.origin },
+        actor: {
+          type: "user",
+          id: current.user.id,
+          email: current.user.email,
+          label: current.user.email,
+        },
+        target: { type: "client", id: client.clientId, label: client.displayName },
+        request,
+        metadata: { reason: "min_age", minAge: policy.minAge },
+      });
       return {
         status: "age_restricted" as const,
         minAge: policy.minAge,
@@ -751,6 +810,20 @@ export const approveAuthorizeFn = createServerFn({ method: "POST" })
 
     const access = await evaluateAccess(client.app, policy, current.user);
     if (!access.allowed && !access.passthroughWaitlisted) {
+      await recordAuditLog({
+        action: access.status === "denied" ? "member.access_denied" : "member.waitlisted",
+        category: "member",
+        app: { id: client.app.id, name: client.displayName, origin: client.app.origin },
+        actor: {
+          type: "user",
+          id: current.user.id,
+          email: current.user.email,
+          label: current.user.email,
+        },
+        target: { type: "client", id: client.clientId, label: client.displayName },
+        request,
+        metadata: { status: access.status },
+      });
       return {
         ...blockedRedirect(access, params.redirectUri, params.state),
         appName: client.displayName,
@@ -791,6 +864,26 @@ export const approveAuthorizeFn = createServerFn({ method: "POST" })
       codeChallenge: params.codeChallenge!,
       authTimeSec: Math.floor(current.session.createdAt / 1000),
       shareName,
+    });
+
+    await recordAuditLog({
+      action: "oauth.authorize_approved",
+      category: "oauth",
+      app: { id: client.app.id, name: client.displayName, origin: client.app.origin },
+      actor: {
+        type: "user",
+        id: current.user.id,
+        email: current.user.email,
+        label: current.user.email,
+      },
+      target: { type: "client", id: client.clientId, label: client.displayName },
+      orgId: selectedOrgId,
+      request,
+      metadata: {
+        scope: effectiveScope,
+        resource: client.resource,
+        waitlisted: access.passthroughWaitlisted ? true : undefined,
+      },
     });
 
     const redirectUrl = buildRedirectUrl(params.redirectUri, {
@@ -846,7 +939,7 @@ export const getInvitationContextFn = createServerFn({ method: "POST" })
 export const acceptInvitationFn = createServerFn({ method: "POST" })
   .validator(z.object({ token: z.string().min(1) }))
   .handler(async ({ data }) => {
-    const { user } = await requireAuth();
+    const { user, request } = await requireAuth();
     const tokenHash = await sha256Base64Url(data.token.trim());
     const idx = await getRegistryStub().lookupInvitationByTokenHash(tokenHash);
     if (!idx) {
@@ -899,11 +992,23 @@ export const acceptInvitationFn = createServerFn({ method: "POST" })
         : Promise.resolve(),
     ]);
 
+    const appName = await loadAppDisplayName(app);
+    await recordAuditLog({
+      action: "org.invitation_accepted",
+      category: "org",
+      app: { id: app.id, name: appName, origin: app.origin },
+      actor: { type: "user", id: user.id, email: user.email, label: user.email },
+      target: { type: "org_invitation", id: inv.id, label: org.name },
+      orgId: org.id,
+      request,
+      metadata: { orgName: org.name, roles: inv.roleSlugs.join(",") },
+    });
+
     return {
       ok: true,
       orgId: org.id,
       orgName: org.name,
-      appName: await loadAppDisplayName(app),
+      appName,
       appOrigin: app.origin,
       roleSlugs: inv.roleSlugs,
     };
@@ -1020,7 +1125,7 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
   )
   .handler(async ({ data }) => {
     await enforceIpRateLimit(getRequest(), RATE_LIMITS.deviceCodeIp);
-    const { user, session } = await requireAuth();
+    const { user, session, request } = await requireAuth();
     const registry = getRegistryStub();
     const normalized = normalizeUserCode(data.userCode);
 
@@ -1046,6 +1151,29 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
 
     if (!data.approve) {
       await decide("denied");
+      let deniedApp: AppRecord | null = null;
+      let deniedAppName: string | null = null;
+      try {
+        deniedApp = await getAppStub(row.appId).getConfig();
+        if (deniedApp) {
+          deniedAppName = await loadAppDisplayName(deniedApp);
+        }
+      } catch (err) {
+        console.error("Failed to enrich device denial audit log:", err);
+      }
+      await recordAuditLog({
+        action: "oauth.device_denied",
+        category: "oauth",
+        app: {
+          id: row.appId,
+          name: deniedAppName ?? row.clientId,
+          origin: deniedApp?.origin ?? null,
+        },
+        actor: { type: "user", id: user.id, email: user.email, label: user.email },
+        target: { type: "client", id: row.clientId, label: row.clientId },
+        orgId: row.orgId,
+        request,
+      });
       return { status: "denied" as const };
     }
     // Keys are approved only as the page showed them, with the user's confirmation.
@@ -1063,6 +1191,16 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
     const { dob, shareName } = await collectConsentedProfile(user, policy, data);
     if (policy.minAge && !meetsMinAge(dob, policy.minAge)) {
       await decide("denied");
+      await recordAuditLog({
+        action: "member.access_denied",
+        category: "member",
+        app: { id: app.id, name: appName, origin: app.origin },
+        actor: { type: "user", id: user.id, email: user.email, label: user.email },
+        target: { type: "client", id: row.clientId, label: row.clientId },
+        orgId: row.orgId,
+        request,
+        metadata: { reason: "min_age", minAge: policy.minAge, flow: "device" },
+      });
       return { status: "age_restricted" as const, minAge: policy.minAge, appName };
     }
 
@@ -1071,6 +1209,16 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
       const nextStatus: "waitlisted" | "denied" =
         access.status === "denied" ? "denied" : "waitlisted";
       await decide(nextStatus);
+      await recordAuditLog({
+        action: nextStatus === "denied" ? "member.access_denied" : "member.waitlisted",
+        category: "member",
+        app: { id: app.id, name: appName, origin: app.origin },
+        actor: { type: "user", id: user.id, email: user.email, label: user.email },
+        target: { type: "client", id: row.clientId, label: row.clientId },
+        orgId: row.orgId,
+        request,
+        metadata: { status: nextStatus, flow: "device" },
+      });
       return { status: nextStatus, appName };
     }
 
@@ -1094,6 +1242,7 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
     // behind. Released if anything fails here; if the request itself dies, the code stays reserved
     // until it expires (10 minutes) and the device starts its login again.
     await decide("approving");
+    let committedOrgId: string | null = row.orgId;
     try {
       if (policy.requestUsername) {
         await ensureConsentedUsername({
@@ -1104,6 +1253,7 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
         });
       }
       const orgId = orgPlan ? await orgPlan.commit() : row.orgId;
+      committedOrgId = orgId;
       await decide(
         "approved",
         { authTime: Math.floor(session.createdAt / 1000), shareName, orgId },
@@ -1118,6 +1268,17 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
       });
       throw err;
     }
+
+    await recordAuditLog({
+      action: "oauth.device_approved",
+      category: "oauth",
+      app: { id: app.id, name: appName, origin: app.origin },
+      actor: { type: "user", id: user.id, email: user.email, label: user.email },
+      target: { type: "client", id: row.clientId, label: row.clientId },
+      orgId: committedOrgId,
+      request,
+      metadata: { scope: row.scope, resource: row.resource ?? null },
+    });
 
     return { status: "approved" as const, appName };
   });
@@ -1256,7 +1417,7 @@ export const createAppOAuthClientFn = createServerFn({ method: "POST" })
     }),
   )
   .handler(async ({ data }) => {
-    const { app, user } = await requireAppAdmin(data.appId);
+    const { app, policy, user, request } = await requireAppAdmin(data.appId);
     const orgId = data.orgId?.trim() || null;
     if (orgId) {
       const org = await getOrgStub(orgId).getConfig();
@@ -1281,6 +1442,20 @@ export const createAppOAuthClientFn = createServerFn({ method: "POST" })
         agentName: data.agentName?.trim() || null,
         agentKind: data.agentKind?.trim() || null,
       });
+      await recordAuditLog({
+        action: "client.created",
+        category: "client",
+        app: { id: app.id, name: appDisplayName(app, policy), origin: app.origin },
+        actor: { type: "user", id: user.id, email: user.email, label: user.email },
+        target: { type: "client", id: client.clientId, label: client.clientName },
+        orgId: client.orgId,
+        request,
+        metadata: {
+          clientType: client.clientType,
+          grantTypes: client.grantTypes.join(","),
+          via: "console",
+        },
+      });
       return {
         ok: true,
         clientId: client.clientId,
@@ -1304,7 +1479,7 @@ export const rotateAppOAuthClientSecretFn = createServerFn({ method: "POST" })
     }),
   )
   .handler(async ({ data }) => {
-    const { app } = await requireAppAdmin(data.appId);
+    const { app, policy, user, request } = await requireAppAdmin(data.appId);
     const existing = await getRegistryStub().getOAuthClient(data.clientId);
     if (!existing || existing.registrationType !== "static" || existing.appId !== app.id) {
       throw new Error("OAuth client not found");
@@ -1312,6 +1487,16 @@ export const rotateAppOAuthClientSecretFn = createServerFn({ method: "POST" })
     try {
       const { client, clientSecret } = await updateStaticOAuthClient(existing, {
         rotateSecret: true,
+      });
+      await recordAuditLog({
+        action: "client.secret_rotated",
+        category: "client",
+        app: { id: app.id, name: appDisplayName(app, policy), origin: app.origin },
+        actor: { type: "user", id: user.id, email: user.email, label: user.email },
+        target: { type: "client", id: client.clientId, label: client.clientName },
+        orgId: client.orgId,
+        request,
+        metadata: { via: "console" },
       });
       return {
         ok: true,
@@ -1334,12 +1519,22 @@ export const deleteAppOAuthClientFn = createServerFn({ method: "POST" })
     }),
   )
   .handler(async ({ data }) => {
-    const { app } = await requireAppAdmin(data.appId);
+    const { app, policy, user, request } = await requireAppAdmin(data.appId);
     const existing = await getRegistryStub().getOAuthClient(data.clientId);
     if (!existing || existing.registrationType !== "static" || existing.appId !== app.id) {
       throw new Error("OAuth client not found");
     }
     await getRegistryStub().deleteOAuthClient(existing.clientId);
+    await recordAuditLog({
+      action: "client.deleted",
+      category: "client",
+      app: { id: app.id, name: appDisplayName(app, policy), origin: app.origin },
+      actor: { type: "user", id: user.id, email: user.email, label: user.email },
+      target: { type: "client", id: existing.clientId, label: existing.clientName },
+      orgId: existing.orgId,
+      request,
+      metadata: { via: "console" },
+    });
     return { ok: true };
   });
 
@@ -1351,8 +1546,20 @@ export const updateAppFn = createServerFn({ method: "POST" })
     }),
   )
   .handler(async ({ data }) => {
-    const { app } = await requireAppAdmin(data.appId);
+    const { app, policy, user, request } = await requireAppAdmin(data.appId);
     await getAppStub(app.id).updateConfig({ allowRememberMe: data.allowRememberMe });
+    await recordAuditLog({
+      action: "app.settings_updated",
+      category: "app",
+      app: { id: app.id, name: appDisplayName(app, policy), origin: app.origin },
+      actor: { type: "user", id: user.id, email: user.email, label: user.email },
+      target: { type: "app", id: app.id, label: appDisplayName(app, policy) },
+      request,
+      metadata: {
+        allowRememberMe: data.allowRememberMe,
+        previousAllowRememberMe: app.allowRememberMe,
+      },
+    });
     await invalidateAppCache(app);
     return { ok: true };
   });
@@ -1360,11 +1567,22 @@ export const updateAppFn = createServerFn({ method: "POST" })
 export const deleteAppFn = createServerFn({ method: "POST" })
   .validator(z.object({ appId: z.string().min(1) }))
   .handler(async ({ data }) => {
-    const { app } = await requireAppAdmin(data.appId);
+    const { app, policy, user, request } = await requireAppAdmin(data.appId);
     if (app.id === BOUNCER_SELF_APP_ID) {
       throw new Error("The built-in Bouncer system app cannot be deleted.");
     }
+    const name = appDisplayName(app, policy);
     await getRegistryStub().deleteApp(app.id);
+    await recordAuditLog({
+      action: "app.deleted",
+      category: "app",
+      app: { id: app.id, name, origin: app.origin },
+      writeToApp: false,
+      actor: { type: "user", id: user.id, email: user.email, label: user.email },
+      target: { type: "app", id: app.id, label: name },
+      request,
+      metadata: { origin: app.origin },
+    });
     await invalidateAppCache(app);
     return { ok: true };
   });
@@ -1400,7 +1618,7 @@ export const setMemberStatusFn = createServerFn({ method: "POST" })
     }),
   )
   .handler(async ({ data }) => {
-    const { app, policy, request } = await requireAppAdmin(data.appId);
+    const { app, policy, user, request } = await requireAppAdmin(data.appId);
     const member = await getAppStub(app.id).findMemberById(data.memberId);
     if (!member) {
       throw new Error("Member not found");
@@ -1414,6 +1632,20 @@ export const setMemberStatusFn = createServerFn({ method: "POST" })
       throw new Error("Member not found");
     }
 
+    const displayName = appDisplayName(app, policy);
+    await recordAuditLog({
+      action: "member.status_changed",
+      category: "member",
+      app: { id: app.id, name: displayName, origin: app.origin },
+      actor: { type: "user", id: user.id, email: user.email, label: user.email },
+      target: { type: "member", id: member.id, label: member.email },
+      request,
+      metadata: {
+        previousStatus: updated.previousStatus,
+        status: data.status,
+      },
+    });
+
     if (
       data.status === "approved" &&
       updated.previousStatus !== "approved" &&
@@ -1421,7 +1653,7 @@ export const setMemberStatusFn = createServerFn({ method: "POST" })
     ) {
       await sendWaitlistApprovedEmail({
         to: member.email,
-        appName: appDisplayName(app, policy),
+        appName: displayName,
         appUrl: app.origin,
         bouncerUrl: getIssuer(request),
       });
@@ -1438,10 +1670,19 @@ export const removeMemberFn = createServerFn({ method: "POST" })
     }),
   )
   .handler(async ({ data }) => {
-    const { app } = await requireAppAdmin(data.appId);
+    const { app, policy, user, request } = await requireAppAdmin(data.appId);
     const member = await getAppStub(app.id).findMemberById(data.memberId);
     if (member) {
       await getMembershipStub(app.id, member.email).remove();
+      await recordAuditLog({
+        action: "member.removed",
+        category: "member",
+        app: { id: app.id, name: appDisplayName(app, policy), origin: app.origin },
+        actor: { type: "user", id: user.id, email: user.email, label: user.email },
+        target: { type: "member", id: member.id, label: member.email },
+        request,
+        metadata: { previousStatus: member.status },
+      });
     }
     return { ok: true };
   });
@@ -1547,4 +1788,94 @@ export const removeWaitlistBypassFn = createServerFn({ method: "POST" })
   .handler(async ({ data }) => {
     await requireSuperadmin();
     return { entries: await removeWaitlistBypass(data.entry) };
+  });
+
+const auditLogQueryShape = {
+  limit: z.number().int().min(1).max(200).optional(),
+  beforeCreatedAt: z.number().int().optional(),
+  beforeId: z.string().trim().min(1).optional(),
+  category: z.enum(AUDIT_LOG_CATEGORIES).optional(),
+  action: z.string().trim().max(120).optional(),
+  search: z.string().trim().max(200).optional(),
+};
+
+const globalAuditLogQuerySchema = z
+  .object({
+    ...auditLogQueryShape,
+    appId: z.string().trim().max(120).optional(),
+  })
+  .refine((d) => (d.beforeCreatedAt === undefined) === (d.beforeId === undefined), {
+    message: "beforeCreatedAt and beforeId must be provided together",
+  });
+
+const appAuditLogQuerySchema = z
+  .object({
+    ...auditLogQueryShape,
+    appId: z.string().min(1),
+  })
+  .refine((d) => (d.beforeCreatedAt === undefined) === (d.beforeId === undefined), {
+    message: "beforeCreatedAt and beforeId must be provided together",
+  });
+
+function toPlainAuditLogPage(page: AuditLogPage): AuditLogPage {
+  return {
+    items: page.items.map((item) => ({
+      id: item.id,
+      appId: item.appId,
+      appName: item.appName,
+      appOrigin: item.appOrigin,
+      action: item.action,
+      category: item.category,
+      actorType: item.actorType,
+      actorId: item.actorId,
+      actorEmail: item.actorEmail,
+      actorLabel: item.actorLabel,
+      targetType: item.targetType,
+      targetId: item.targetId,
+      targetLabel: item.targetLabel,
+      orgId: item.orgId,
+      ipCountry: item.ipCountry,
+      userAgent: item.userAgent,
+      metadata: { ...item.metadata },
+      createdAt: item.createdAt,
+    })),
+    nextCursor: page.nextCursor
+      ? { createdAt: page.nextCursor.createdAt, id: page.nextCursor.id }
+      : null,
+  };
+}
+
+export const getGlobalAuditLogsFn = createServerFn({ method: "GET" })
+  .validator(globalAuditLogQuerySchema)
+  .handler(async ({ data }): Promise<AuditLogPage> => {
+    await requireSuperadmin();
+    const page = await queryGlobalAuditLogs({
+      limit: data.limit,
+      before:
+        data.beforeCreatedAt !== undefined && data.beforeId
+          ? { createdAt: data.beforeCreatedAt, id: data.beforeId }
+          : null,
+      category: data.category,
+      action: data.action || undefined,
+      appId: data.appId || undefined,
+      search: data.search || undefined,
+    });
+    return toPlainAuditLogPage(page);
+  });
+
+export const getAppAuditLogsFn = createServerFn({ method: "GET" })
+  .validator(appAuditLogQuerySchema)
+  .handler(async ({ data }): Promise<AuditLogPage> => {
+    const { app } = await requireAppAdmin(data.appId);
+    const page = await queryAppAuditLogs(app.id, {
+      limit: data.limit,
+      before:
+        data.beforeCreatedAt !== undefined && data.beforeId
+          ? { createdAt: data.beforeCreatedAt, id: data.beforeId }
+          : null,
+      category: data.category,
+      action: data.action || undefined,
+      search: data.search || undefined,
+    });
+    return toPlainAuditLogPage(page);
   });

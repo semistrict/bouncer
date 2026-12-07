@@ -1,4 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { recordAuditLog } from "@/lib/audit";
 import {
   buildClearSessionCookieHeader,
   getSessionFromRequest,
@@ -75,6 +76,24 @@ async function handleLogout(request: Request): Promise<Response> {
     }
     if (sideEffects.length > 0) {
       await Promise.all(sideEffects);
+    }
+    if (current) {
+      await recordAuditLog({
+        action: "session.logout",
+        category: "session",
+        actor: {
+          type: "user",
+          id: current.user.id,
+          email: current.user.email,
+          label: current.user.email,
+        },
+        target: { type: "session", id: current.session.id, label: current.user.email },
+        request,
+        metadata: {
+          via: "oauth_logout",
+          tokensSubmitted: tokensToRevoke.length,
+        },
+      });
     }
 
     const baseHeaders: Record<string, string> = {

@@ -5,6 +5,7 @@ import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import migrations from "./migrations/org/migrations.js";
 import * as schema from "./schema/org";
 import {
+  type AuditActorType,
   type MetadataMap,
   type OrgCustomRoleRecord,
   type OrgInvitationRecord,
@@ -13,6 +14,21 @@ import {
   type OrgRecord,
   REGISTRY_DO_NAME,
 } from "./types";
+
+export interface OrgDeletionAuditContext {
+  actorType: AuditActorType;
+  actorId: string | null;
+  actorEmail: string | null;
+  actorLabel: string | null;
+  ipCountry: string | null;
+  userAgent: string | null;
+}
+
+export interface OrgDeletionTombstone {
+  org: { id: string; appId: string; name?: string; slug?: string } | null;
+  at: number;
+  audit?: OrgDeletionAuditContext | null;
+}
 
 function toOrgRecord(row: typeof schema.orgConfig.$inferSelect): OrgRecord {
   return {
@@ -545,22 +561,25 @@ export class OrgDO extends DurableObject<Env> {
    * config), and nothing initializes it or adds a member to it again. The cleanup that follows
    * (memberships, the app's and registry's indexes) can run again: the tombstone remembers the app.
    */
-  async destroy(): Promise<void> {
+  async destroy(audit?: OrgDeletionAuditContext): Promise<OrgDeletionTombstone> {
     const cfg = this.db.select().from(schema.orgConfig).limit(1).get();
-    const tombstone = this.db
+    const tombstoneRow = this.db
       .select()
       .from(schema.orgMeta)
       .where(eq(schema.orgMeta.key, DELETED_KEY))
       .get();
-    const org: { id: string; appId: string } | null = tombstone
-      ? (JSON.parse(tombstone.value) as { org: { id: string; appId: string } | null }).org
-      : cfg
-        ? { id: cfg.id, appId: cfg.appId }
-        : null;
-    if (!tombstone) {
+    const existingTombstone = tombstoneRow
+      ? (JSON.parse(tombstoneRow.value) as OrgDeletionTombstone)
+      : null;
+    const tombstone: OrgDeletionTombstone = existingTombstone ?? {
+      org: cfg ? { id: cfg.id, appId: cfg.appId, name: cfg.name, slug: cfg.slug } : null,
+      at: Date.now(),
+      audit: audit ?? null,
+    };
+    if (!existingTombstone) {
       this.db
         .insert(schema.orgMeta)
-        .values({ key: DELETED_KEY, value: JSON.stringify({ org, at: Date.now() }) })
+        .values({ key: DELETED_KEY, value: JSON.stringify(tombstone) })
         .run();
     }
     this.db.delete(schema.orgConfig).run();
@@ -571,7 +590,8 @@ export class OrgDO extends DurableObject<Env> {
     await Promise.all(
       refs.map((ref) => this.env.MEMBERSHIP_DO.getByName(ref.membershipKey).removeOrgMembership()),
     );
-    if (org) await this.removeIndexes(org);
+    if (tombstone.org) await this.removeIndexes(tombstone.org);
     this.db.delete(schema.orgMemberRefs).run();
+    return tombstone;
   }
 }

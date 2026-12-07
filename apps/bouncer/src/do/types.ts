@@ -407,3 +407,63 @@ export interface LoginTransferRecord {
   createdAt: number;
   expiresAt: number;
 }
+
+export type AuditLogCategory =
+  | "auth"
+  | "session"
+  | "app"
+  | "member"
+  | "oauth"
+  | "client"
+  | "org"
+  | "impersonation";
+
+export type AuditActorType = "user" | "app" | "agent" | "system";
+
+export interface AuditLogRecord {
+  id: string;
+  appId: string | null;
+  appName: string | null;
+  appOrigin: string | null;
+  action: string;
+  category: AuditLogCategory;
+  actorType: AuditActorType;
+  actorId: string | null;
+  actorEmail: string | null;
+  actorLabel: string | null;
+  targetType: string | null;
+  targetId: string | null;
+  targetLabel: string | null;
+  orgId: string | null;
+  ipCountry: string | null;
+  userAgent: string | null;
+  metadata: MetadataMap;
+  createdAt: number;
+}
+
+export interface AuditLogCursor {
+  createdAt: number;
+  id: string;
+}
+
+export interface AuditLogQuery {
+  limit?: number;
+  before?: AuditLogCursor | null;
+  category?: AuditLogCategory;
+  action?: string;
+  /** Filter by app id on global queries; use `"__global__"` for events without an app. */
+  appId?: string;
+  targetType?: string;
+  targetId?: string;
+  search?: string;
+  /**
+   * When true (app-facing `/api/v1/audit-logs`), restrict `search` to non-PII fields so callers
+   * cannot probe user emails or platform-wide user IDs.
+   */
+  publicSearchOnly?: boolean;
+}
+
+export interface AuditLogPage {
+  items: AuditLogRecord[];
+  nextCursor: AuditLogCursor | null;
+}

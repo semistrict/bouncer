@@ -1,6 +1,7 @@
 import { env as workerEnv } from "cloudflare:workers";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { AppDO } from "../app";
+import { AuditLogDO } from "../audit-log";
 import { MembershipDO } from "../membership";
 import { OrgDO } from "../org";
 import { RegistryDO } from "../registry";
@@ -95,6 +96,9 @@ function createState(): DurableObjectState {
     blockConcurrencyWhile<T>(fn: () => Promise<T>): Promise<T> {
       return fn();
     },
+    waitUntil(promise: Promise<unknown>): void {
+      void promise;
+    },
   };
   return state as unknown as DurableObjectState;
 }
@@ -153,6 +157,7 @@ export interface TestEnv {
   USER_DO: TestNamespace<UserDO>;
   MEMBERSHIP_DO: TestNamespace<MembershipDO>;
   ORG_DO: TestNamespace<OrgDO>;
+  AUDIT_LOG_DO: TestNamespace<AuditLogDO>;
 }
 
 /** An in-memory KV namespace (the `get`/`put`/`delete` subset Bouncer uses; no expiry). */
@@ -185,6 +190,7 @@ export function createTestEnv(): TestEnv {
     USER_DO: new TestNamespace(UserDO, getEnv),
     MEMBERSHIP_DO: new TestNamespace(MembershipDO, getEnv),
     ORG_DO: new TestNamespace(OrgDO, getEnv),
+    AUDIT_LOG_DO: new TestNamespace(AuditLogDO, getEnv),
   };
   env = {
     ...namespaces,

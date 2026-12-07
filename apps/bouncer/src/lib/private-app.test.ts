@@ -202,7 +202,10 @@ describe("private app registration", () => {
       createdAt: 1,
     });
     // The superadmin disables the app while deletion awaits the app's organizations.
-    t.ORG_DO.getByName("org_interleaved").destroy = () => appDo.disablePrivateApp();
+    t.ORG_DO.getByName("org_interleaved").destroy = async () => {
+      await appDo.disablePrivateApp();
+      return { org: null, at: 0 };
+    };
     await expect(registry.deleteApp(appId)).rejects.toThrow("cannot be deleted");
     expect(await appDo.isPrivateAppDisabled()).toBe(true);
     expect(await registry.getCanonicalAppId(client_id)).toBe(appId);

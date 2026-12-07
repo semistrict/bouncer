@@ -1,5 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import type { OrgMembershipStatus } from "@/do";
+import { auditActorFromApiContext, recordAuditLog } from "@/lib/audit";
 import { getOrgMembershipStub, getOrgStub } from "@/lib/db";
 import { CORS_HEADERS, jsonResponse } from "@/lib/oidc";
 import {
@@ -87,6 +88,21 @@ export const Route = createFileRoute("/api/v1/orgs/$orgId/members/$memberId")({
             throw new ApiError("not_found", "Organization membership not found", 404);
           }
 
+          await recordAuditLog({
+            action: "org.member_updated",
+            category: "org",
+            app: { id: ctx.app.id, name: ctx.app.name, origin: ctx.app.origin },
+            actor: auditActorFromApiContext(ctx),
+            target: { type: "org_member", id: updated.id, label: updated.email },
+            orgId: org.id,
+            request,
+            metadata: {
+              orgName: org.name,
+              status: updated.status,
+              roles: updated.roles.join(","),
+            },
+          });
+
           const [serialized] = await serializeOrgMembers(ctx, [updated], customRoles);
           return jsonResponse(serialized, { headers: CORS_HEADERS });
         } catch (err) {
@@ -103,6 +119,16 @@ export const Route = createFileRoute("/api/v1/orgs/$orgId/members/$memberId")({
             throw new ApiError("not_found", "Organization membership not found", 404);
           }
           await getOrgMembershipStub(ctx.app.id, org.id, member.email).removeOrgMembership();
+          await recordAuditLog({
+            action: "org.member_removed",
+            category: "org",
+            app: { id: ctx.app.id, name: ctx.app.name, origin: ctx.app.origin },
+            actor: auditActorFromApiContext(ctx),
+            target: { type: "org_member", id: member.id, label: member.email },
+            orgId: org.id,
+            request,
+            metadata: { orgName: org.name },
+          });
           return jsonResponse({ deleted: true, id: member.id }, { headers: CORS_HEADERS });
         } catch (err) {
           return handleApiError(err, CORS_HEADERS);

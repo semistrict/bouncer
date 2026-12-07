@@ -1,5 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import type { OrgMembershipStatus } from "@/do";
+import { auditActorFromApiContext, recordAuditLog } from "@/lib/audit";
 import { isValidEmail, normalizeEmail } from "@/lib/auth";
 import { getOrgMembershipStub, getOrgStub, getRegistryStub } from "@/lib/db";
 import { CORS_HEADERS, jsonResponse } from "@/lib/oidc";
@@ -86,6 +87,21 @@ export const Route = createFileRoute("/api/v1/orgs/$orgId/members")({
             status,
             roles,
             customAttributes,
+          });
+
+          await recordAuditLog({
+            action: "org.member_added",
+            category: "org",
+            app: { id: ctx.app.id, name: ctx.app.name, origin: ctx.app.origin },
+            actor: auditActorFromApiContext(ctx),
+            target: { type: "org_member", id: membership.id, label: rawEmail },
+            orgId: org.id,
+            request,
+            metadata: {
+              orgName: org.name,
+              status: membership.status,
+              roles: membership.roles.join(","),
+            },
           });
 
           const [serialized] = await serializeOrgMembers(ctx, [membership], customRoles);

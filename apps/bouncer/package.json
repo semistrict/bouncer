@@ -11,7 +11,7 @@
     "npm:publish": "node scripts/npm-publish.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "db:generate": "drizzle-kit generate --config=drizzle/registry.config.ts && drizzle-kit generate --config=drizzle/app.config.ts && drizzle-kit generate --config=drizzle/user.config.ts && drizzle-kit generate --config=drizzle/membership.config.ts && drizzle-kit generate --config=drizzle/org.config.ts"
+    "db:generate": "drizzle-kit generate --config=drizzle/registry.config.ts && drizzle-kit generate --config=drizzle/app.config.ts && drizzle-kit generate --config=drizzle/user.config.ts && drizzle-kit generate --config=drizzle/membership.config.ts && drizzle-kit generate --config=drizzle/org.config.ts && drizzle-kit generate --config=drizzle/audit-log.config.ts"
   },
   "dependencies": {
     "@noble/post-quantum": "^0.7.1",

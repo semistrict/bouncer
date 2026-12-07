@@ -28,6 +28,7 @@ import {
   isCanonicalApp,
   isPrivateApp,
 } from "./apps";
+import { recordAuditLog } from "./audit";
 import { authenticateAppClient } from "./client-assertion";
 import {
   BOUNCER_SIGNING_ALG,
@@ -1000,7 +1001,7 @@ async function mintTokens(params: {
       scope: params.scope,
     },
   });
-  await Promise.all([
+  const [resolvedAccessToken] = await Promise.all([
     accessToken,
     // Lets the management API resolve this sub for `Bouncer-Act-Sub`, and org member listings show
     // the name these tokens share.
@@ -1032,8 +1033,26 @@ async function mintTokens(params: {
       })
     : undefined;
 
+  await recordAuditLog({
+    action: "oauth.token_issued",
+    category: "oauth",
+    app: { id: app.id, name: appDisplayName(app, policy), origin: app.origin },
+    actor: { type: "user", id: user.id, email: user.email, label: user.email },
+    target: { type: "client", id: params.clientId, label: params.clientId },
+    orgId,
+    request: params.request,
+    metadata: {
+      grantType: params.grantType,
+      scope: params.scope,
+      resource: normalizedResource,
+      role,
+      appRole,
+      waitlisted: isWaitlisted ? true : undefined,
+    },
+  });
+
   return {
-    access_token: await accessToken,
+    access_token: resolvedAccessToken,
     token_type: "Bearer",
     expires_in: ACCESS_TOKEN_TTL_SEC,
     scope: params.scope,
@@ -1315,6 +1334,18 @@ export async function exchangeRefreshToken(params: {
   // Rotation, with a short overlap for concurrent refreshes (lib/refresh-rotation.ts).
   const consumed = await userStub.consumeRefreshToken(tokenHash, record.clientId);
   if (!consumed.ok) {
+    if (consumed.description.includes("already used")) {
+      await recordAuditLog({
+        action: "oauth.refresh_reuse_detected",
+        category: "oauth",
+        app: { id: app.id, name: appDisplayName(app, policy), origin: app.origin },
+        actor: { type: "user", id: user.id, email: user.email, label: user.email },
+        target: { type: "client", id: record.clientId, label: record.clientId },
+        orgId: record.orgId,
+        request: params.request,
+        metadata: { familyId: record.familyId },
+      });
+    }
     throw new OAuthError(consumed.error, consumed.description);
   }
 
@@ -1385,7 +1416,17 @@ export async function exchangeClientCredentials(params: {
       clientAssertion: params.clientAuth.clientAssertion,
       issuer: getIssuer(params.request),
     });
-    return issueAppToken({ app: authenticated.app, kid: authenticated.kid });
+    const issued = await issueAppToken({ app: authenticated.app, kid: authenticated.kid });
+    await recordAuditLog({
+      action: "oauth.app_token_issued",
+      category: "oauth",
+      app: { id: authenticated.app.id, name: authenticated.app.name, origin: authenticated.app.origin },
+      actor: { type: "app", id: authenticated.app.id, label: authenticated.app.origin },
+      target: { type: "app", id: authenticated.app.id, label: authenticated.app.origin },
+      request: params.request,
+      metadata: { grantType: "client_credentials", kid: authenticated.kid },
+    });
+    return issued;
   }
 
   const registry = getRegistryStub();
@@ -1549,6 +1590,26 @@ export async function exchangeClientCredentials(params: {
       shareName: false,
       userId: agentSub,
       scope: grantedScopeString,
+    },
+  });
+
+  await recordAuditLog({
+    action: "oauth.token_issued",
+    category: "oauth",
+    app: { id: app.id, name: appDisplayName(app, policy), origin: app.origin },
+    actor: {
+      type: "agent",
+      id: client.clientId,
+      label: client.agentName || client.clientName,
+    },
+    target: { type: "client", id: client.clientId, label: client.clientName },
+    orgId: resolvedOrgId,
+    request: params.request,
+    metadata: {
+      grantType: "client_credentials",
+      scope: grantedScopeString,
+      resource: audience,
+      role: effectiveRole,
     },
   });
 

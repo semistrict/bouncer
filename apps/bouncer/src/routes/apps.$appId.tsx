@@ -9,12 +9,14 @@ import {
   KeyRound,
   Plus,
   RefreshCw,
+  ScrollText,
   Trash2,
   XCircle,
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { AppHeader } from "@/components/AppHeader";
 import { AppOrgsCard } from "@/components/AppOrgsCard";
+import { AuditLogPanel } from "@/components/AuditLogPanel";
 import { QueryStatus } from "@/components/QueryStatus";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -115,6 +117,7 @@ function AppDetailPage() {
       }),
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["app-detail", appId] });
+      await queryClient.invalidateQueries({ queryKey: ["app-audit-logs", appId] });
       await queryClient.invalidateQueries({ queryKey: ["apps"] });
     },
   });
@@ -123,6 +126,7 @@ function AppDetailPage() {
     mutationFn: (memberId: string) => removeMemberFn({ data: { appId, memberId } }),
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["app-detail", appId] });
+      await queryClient.invalidateQueries({ queryKey: ["app-audit-logs", appId] });
       await queryClient.invalidateQueries({ queryKey: ["apps"] });
     },
   });
@@ -137,6 +141,7 @@ function AppDetailPage() {
       }),
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["app-detail", appId] });
+      await queryClient.invalidateQueries({ queryKey: ["app-audit-logs", appId] });
       await queryClient.invalidateQueries({ queryKey: ["apps"] });
     },
   });
@@ -145,6 +150,7 @@ function AppDetailPage() {
     mutationFn: () => deleteAppFn({ data: { appId } }),
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["apps"] });
+      await queryClient.invalidateQueries({ queryKey: ["global-audit-logs"] });
       await navigate({ to: "/" });
     },
   });
@@ -209,6 +215,7 @@ function AppDetailPage() {
         });
       }
       await queryClient.invalidateQueries({ queryKey: ["app-detail", appId] });
+      await queryClient.invalidateQueries({ queryKey: ["app-audit-logs", appId] });
     },
   });
 
@@ -225,6 +232,7 @@ function AppDetailPage() {
         });
       }
       await queryClient.invalidateQueries({ queryKey: ["app-detail", appId] });
+      await queryClient.invalidateQueries({ queryKey: ["app-audit-logs", appId] });
     },
   });
 
@@ -232,6 +240,7 @@ function AppDetailPage() {
     mutationFn: (clientId: string) => deleteAppOAuthClientFn({ data: { appId, clientId } }),
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["app-detail", appId] });
+      await queryClient.invalidateQueries({ queryKey: ["app-audit-logs", appId] });
     },
   });
 
@@ -348,6 +357,10 @@ function AppDetailPage() {
                   {orgs.length}
                 </Badge>
               )}
+            </TabsTrigger>
+            <TabsTrigger value="audit" data-testid="app-tab-audit-logs">
+              <ScrollText className="size-3.5 mr-1.5" />
+              Audit Log
             </TabsTrigger>
             <TabsTrigger value="settings" data-testid="app-tab-settings">
               Settings
@@ -848,6 +861,10 @@ function AppDetailPage() {
                 )}
               </CardContent>
             </Card>
+          </TabsContent>
+
+          <TabsContent value="audit" className="space-y-4">
+            <AuditLogPanel scope="app" appId={appId} />
           </TabsContent>
 
           <TabsContent value="settings" className="space-y-4">

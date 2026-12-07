@@ -1,4 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { auditActorFromApiContext, recordAuditLog } from "@/lib/audit";
 import { getOrgStub } from "@/lib/db";
 import { CORS_HEADERS, jsonResponse } from "@/lib/oidc";
 import {
@@ -68,6 +69,20 @@ export const Route = createFileRoute("/api/v1/orgs/$orgId/roles")({
             name,
             description,
             permissions,
+          });
+
+          await recordAuditLog({
+            action: "org.role_upserted",
+            category: "org",
+            app: { id: ctx.app.id, name: ctx.app.name, origin: ctx.app.origin },
+            actor: auditActorFromApiContext(ctx),
+            target: { type: "org_role", id: role.slug, label: role.name },
+            orgId: org.id,
+            request,
+            metadata: {
+              orgName: org.name,
+              permissions: role.permissions.join(","),
+            },
           });
 
           return jsonResponse(

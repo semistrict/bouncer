@@ -1,4 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { auditActorFromApiContext, recordAuditLog } from "@/lib/audit";
 import { isValidEmail, normalizeEmail } from "@/lib/auth";
 import { randomId } from "@/lib/crypto";
 import { getAppStub, getOrgMembershipStub, getOrgStub, getRegistryStub } from "@/lib/db";
@@ -164,6 +165,21 @@ export const Route = createFileRoute("/api/v1/orgs")({
               roles: membership.roles.map((r) => ({ slug: r })),
             };
           }
+
+          await recordAuditLog({
+            action: "org.created",
+            category: "org",
+            app: { id: ctx.app.id, name: ctx.app.name, origin: ctx.app.origin },
+            actor: auditActorFromApiContext(ctx),
+            target: { type: "org", id: org.id, label: org.name },
+            orgId: org.id,
+            request,
+            metadata: {
+              slug: org.slug,
+              autoJoinDomains: org.autoJoinDomains,
+              domainsCount: org.domains.length,
+            },
+          });
 
           return jsonResponse(
             {

@@ -1,3 +1,4 @@
+import { recordAuditLog } from "./audit";
 import {
   randomId,
   randomNumericCode,
@@ -310,12 +311,25 @@ export async function startMagicLinkChallenge(params: {
   const issuer = getIssuer(params.request);
   const magicLink = `${issuer}/magic?token=${encodeURIComponent(rawToken)}`;
 
+  const appName = (await params.resolveAppName?.(returnTo)) ?? null;
   await sendMagicLinkEmail({
     to: email,
     magicLink,
     code: rawCode,
-    appName: (await params.resolveAppName?.(returnTo)) ?? null,
+    appName,
     rememberMe: params.rememberMe,
+  });
+
+  await recordAuditLog({
+    action: "auth.magic_link_requested",
+    category: "auth",
+    actor: { type: "user", email, label: email },
+    target: { type: "magic_challenge", id: challengeId, label: email },
+    request: params.request,
+    metadata: {
+      rememberMe: params.rememberMe,
+      appName,
+    },
   });
 
   return {
@@ -373,6 +387,15 @@ export async function verifyMagicLinkToken(params: {
     request: params.request,
   });
 
+  await recordAuditLog({
+    action: "auth.login_magic_link",
+    category: "auth",
+    actor: { type: "user", id: user.id, email: user.email, label: user.email },
+    target: { type: "session", id: session.id, label: user.email },
+    request: params.request,
+    metadata: { rememberMe: challenge.rememberMe },
+  });
+
   return {
     user,
     session,
@@ -426,6 +449,14 @@ export async function verifyMagicCode(params: {
   const providedHash = await sha256Base64Url(cleanedCode);
   if (!timingSafeEqual(providedHash, challenge.codeHash)) {
     await registry.incrementMagicAttempts(challenge.id);
+    await recordAuditLog({
+      action: "auth.login_code_failed",
+      category: "auth",
+      actor: { type: "user", email: challenge.email, label: challenge.email },
+      target: { type: "magic_challenge", id: challenge.id, label: challenge.email },
+      request: params.request,
+      metadata: { attempts: challenge.attempts + 1 },
+    });
     throw new Error("Incorrect code. Please check your email and try again.");
   }
 
@@ -444,6 +475,15 @@ export async function verifyMagicCode(params: {
     user,
     rememberMe: challenge.rememberMe,
     request: params.request,
+  });
+
+  await recordAuditLog({
+    action: "auth.login_magic_code",
+    category: "auth",
+    actor: { type: "user", id: user.id, email: user.email, label: user.email },
+    target: { type: "session", id: session.id, label: user.email },
+    request: params.request,
+    metadata: { rememberMe: challenge.rememberMe },
   });
 
   return {
@@ -496,10 +536,19 @@ export async function pollMagicChallengeStatus(params: {
     }
 
     const user = await upsertUserByEmail(challenge.email);
-    const { cookieHeader } = await createSession({
+    const { session, cookieHeader } = await createSession({
       user,
       rememberMe: challenge.rememberMe,
       request: params.request,
+    });
+
+    await recordAuditLog({
+      action: "auth.login_magic_poll",
+      category: "auth",
+      actor: { type: "user", id: user.id, email: user.email, label: user.email },
+      target: { type: "session", id: session.id, label: user.email },
+      request: params.request,
+      metadata: { rememberMe: challenge.rememberMe },
     });
 
     return {
@@ -749,6 +798,18 @@ export async function approveLoginTransferByToken(params: {
     throw new Error("This sign-in code has already been used.");
   }
 
+  await recordAuditLog({
+    action: params.approve ? "auth.login_transfer_approved" : "auth.login_transfer_denied",
+    category: "auth",
+    actor: { type: "user", id: params.user.id, email: params.user.email, label: params.user.email },
+    target: { type: "login_transfer", id: transfer.id, label: transfer.appName ?? "Bouncer" },
+    request: params.request,
+    metadata: {
+      rememberMe: transfer.rememberMe,
+      targetCountry: transfer.targetCountry,
+    },
+  });
+
   return { status: nextStatus };
 }
 
@@ -791,10 +852,22 @@ export async function pollLoginTransferStatus(params: {
     }
 
     const user = await upsertUserByEmail(transfer.approvedEmail);
-    const { cookieHeader } = await createSession({
+    const { session, cookieHeader } = await createSession({
       user,
       rememberMe: transfer.rememberMe,
       request: params.request,
+    });
+
+    await recordAuditLog({
+      action: "auth.login_scan",
+      category: "auth",
+      actor: { type: "user", id: user.id, email: user.email, label: user.email },
+      target: { type: "session", id: session.id, label: user.email },
+      request: params.request,
+      metadata: {
+        rememberMe: transfer.rememberMe,
+        transferId: transfer.id,
+      },
     });
 
     return {

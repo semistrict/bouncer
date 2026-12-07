@@ -4,12 +4,14 @@ import {
   Clock,
   KeyRound,
   Laptop,
+  ScrollText,
   ShieldCheck,
   Trash2,
   Users,
 } from "lucide-react";
 import { useState } from "react";
 import { AppHeader } from "@/components/AppHeader";
+import { AuditLogPanel } from "@/components/AuditLogPanel";
 import { BouncerLogo } from "@/components/BouncerLogo";
 import { DevicesCard } from "@/components/DevicesCard";
 import { HomeLandingOverview } from "@/components/DocsContent";
@@ -125,6 +127,7 @@ function DashboardView({
     mutationFn: () => updateProfileFn({ data: { name: displayName } }),
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["me"] });
+      await queryClient.invalidateQueries({ queryKey: ["global-audit-logs"] });
     },
   });
 
@@ -133,6 +136,7 @@ function DashboardView({
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["me"] });
       await queryClient.invalidateQueries({ queryKey: ["superadmin-overview"] });
+      await queryClient.invalidateQueries({ queryKey: ["global-audit-logs"] });
     },
   });
 
@@ -251,10 +255,16 @@ function DashboardView({
               Account &amp; Sessions ({me.sessions.length})
             </TabsTrigger>
             {me.user.isSuperadmin && (
-              <TabsTrigger value="superadmin" data-testid="tab-superadmin">
-                <ShieldCheck className="size-3.5 mr-1.5" />
-                Superadmin
-              </TabsTrigger>
+              <>
+                <TabsTrigger value="audit" data-testid="tab-global-audit-logs">
+                  <ScrollText className="size-3.5 mr-1.5" />
+                  Audit Logs
+                </TabsTrigger>
+                <TabsTrigger value="superadmin" data-testid="tab-superadmin">
+                  <ShieldCheck className="size-3.5 mr-1.5" />
+                  Superadmin
+                </TabsTrigger>
+              </>
             )}
           </TabsList>
 
@@ -402,6 +412,15 @@ function DashboardView({
             </Card>
             <DevicesCard userId={me.user.id} />
           </TabsContent>
+
+          {me.user.isSuperadmin && (
+            <TabsContent value="audit" className="space-y-4">
+              <AuditLogPanel
+                scope="global"
+                apps={apps.map((a) => ({ id: a.id, name: a.name, origin: a.origin }))}
+              />
+            </TabsContent>
+          )}
 
           {me.user.isSuperadmin && (
             <TabsContent value="superadmin" className="space-y-4" data-testid="superadmin-panel">

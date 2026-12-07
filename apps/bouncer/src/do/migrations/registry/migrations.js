@@ -15,6 +15,7 @@ import m0012 from './0012_drop_auth_codes_and_rate_limits.sql';
 import m0013 from './0013_waitlist_bypass.sql';
 import m0014 from './0014_apps_client_id.sql';
 import m0015 from './0015_device_certs.sql';
+import m0016 from './0016_powerful_wolverine.sql';
 
   export default {
     journal,
@@ -34,7 +35,8 @@ m0011,
 m0012,
 m0013,
 m0014,
-m0015
+m0015,
+m0016
     }
   }
   

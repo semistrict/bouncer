@@ -1,7 +1,22 @@
 import { DurableObject } from "cloudflare:workers";
-import { type SQL, and, desc, eq, gt, inArray, isNull, lt, lte, ne, notInArray, sql } from "drizzle-orm";
+import {
+  type SQL,
+  and,
+  asc,
+  desc,
+  eq,
+  gt,
+  inArray,
+  isNull,
+  lt,
+  lte,
+  ne,
+  notInArray,
+  sql,
+} from "drizzle-orm";
 import { type DrizzleSqliteDODatabase, drizzle } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
+import { destroyAppAuditLogs, persistAuditLogEntry } from "@/lib/audit";
 import {
   BOUNCER_SIGNING_ALG,
   type PrivateJwk,
@@ -24,6 +39,7 @@ import {
   type AccessTokenClaims,
   type AccessTokenRecord,
   type AppRecord,
+  type AuditLogRecord,
   type DevOutboxRecord,
   type DeviceCodeRecord,
   type EncryptionKeyRecord,
@@ -158,6 +174,9 @@ const DEVICE_CODE_RETENTION_MS = 60 * 60 * 1000;
  * known (magic links, device codes, login transfers). Refresh tokens and authorization codes
  * live in their user's UserDO and name it themselves.
  */
+const AUDIT_CLEANUP_RETRY_BASE_MS = 5_000;
+const AUDIT_CLEANUP_RETRY_MAX_MS = 60 * 60 * 1000;
+
 export class RegistryDO extends DurableObject<Env> {
   private readonly db: DrizzleSqliteDODatabase<typeof schema>;
 
@@ -166,7 +185,62 @@ export class RegistryDO extends DurableObject<Env> {
     this.db = drizzle(ctx.storage, { schema });
     ctx.blockConcurrencyWhile(async () => {
       await migrate(this.db, migrations);
+      await this.armAuditCleanupAlarm();
     });
+  }
+
+  private async armAuditCleanupAlarm(): Promise<void> {
+    const next = this.db
+      .select({ runAfter: schema.pendingAuditCleanups.runAfter })
+      .from(schema.pendingAuditCleanups)
+      .orderBy(asc(schema.pendingAuditCleanups.runAfter))
+      .limit(1)
+      .get();
+    const current = await this.ctx.storage.getAlarm();
+    if (!next) {
+      if (current !== null) await this.ctx.storage.deleteAlarm();
+      return;
+    }
+    if (current !== next.runAfter) {
+      await this.ctx.storage.setAlarm(next.runAfter);
+    }
+  }
+
+  private async drainPendingAuditCleanups(): Promise<void> {
+    const due = this.db
+      .select()
+      .from(schema.pendingAuditCleanups)
+      .where(lte(schema.pendingAuditCleanups.runAfter, Date.now()))
+      .orderBy(asc(schema.pendingAuditCleanups.runAfter))
+      .all();
+
+    for (const job of due) {
+      const handedOff = await destroyAppAuditLogs(this.env, job.appId);
+      if (handedOff) {
+        this.db
+          .delete(schema.pendingAuditCleanups)
+          .where(eq(schema.pendingAuditCleanups.appId, job.appId))
+          .run();
+      } else {
+        const failures = job.failures + 1;
+        const delay = Math.min(
+          AUDIT_CLEANUP_RETRY_BASE_MS * 2 ** Math.min(failures - 1, 10),
+          AUDIT_CLEANUP_RETRY_MAX_MS,
+        );
+        this.db
+          .update(schema.pendingAuditCleanups)
+          .set({ failures, runAfter: Date.now() + delay })
+          .where(eq(schema.pendingAuditCleanups.appId, job.appId))
+          .run();
+      }
+    }
+
+    await this.armAuditCleanupAlarm();
+  }
+
+  /** Retries deferred per-app audit log deletion handoffs after any `AUDIT_LOG_DO` outage. */
+  async alarm(): Promise<void> {
+    await this.drainPendingAuditCleanups();
   }
 
   // --- Signing Keys ---
@@ -528,10 +602,11 @@ export class RegistryDO extends DurableObject<Env> {
       touchLogin: false,
     });
     const now = Date.now();
+    const newId = randomId("app_", 10);
     this.db
       .insert(schema.appsIndex)
       .values({
-        id: randomId("app_", 10),
+        id: newId,
         clientId: input.clientId,
         origin: input.origin,
         policyHash: "",
@@ -547,7 +622,33 @@ export class RegistryDO extends DurableObject<Env> {
     if (!created) {
       throw new Error(`Failed to create the app for ${input.clientId}`);
     }
-    return this.initAppDo(created);
+    const app = await this.initAppDo(created);
+    if (created.id === newId) {
+      const entry: AuditLogRecord = {
+        id: randomId("aud_", 12),
+        appId: app.id,
+        appName: app.name,
+        appOrigin: app.origin,
+        action: "app.created",
+        category: "app",
+        actorType: "system",
+        actorId: null,
+        actorEmail: null,
+        actorLabel: app.origin,
+        targetType: "app",
+        targetId: app.id,
+        targetLabel: app.name,
+        orgId: null,
+        ipCountry: null,
+        userAgent: null,
+        metadata: { origin: app.origin },
+        createdAt: now,
+      };
+      await persistAuditLogEntry(this.env, entry, {
+        waitUntil: (promise) => this.ctx.waitUntil(promise),
+      });
+    }
+    return app;
   }
 
   /** Creates the app with a fixed id (Bouncer's own app) unless it already exists. */
@@ -644,10 +745,27 @@ export class RegistryDO extends DurableObject<Env> {
   }
 
   async deleteApp(appId: string): Promise<void> {
+    // Destroy AppDO first: disabled private apps refuse deletion, so registry state and per-app
+    // audit shards are untouched until AppDO destruction succeeds.
     await this.env.APP_DO.getByName(appId).destroy();
-    this.db.delete(schema.appsIndex).where(eq(schema.appsIndex.id, appId)).run();
-    this.db.delete(schema.pendingInvites).where(eq(schema.pendingInvites.appId, appId)).run();
-    this.db.delete(schema.oauthClients).where(eq(schema.oauthClients.appId, appId)).run();
+    // Atomically remove registry rows and enqueue durable audit cleanup in RegistryDO itself,
+    // so even a complete AUDIT_LOG_DO namespace outage or crash resumes cleanup via RegistryDO.alarm().
+    const now = Date.now();
+    this.ctx.storage.transactionSync(() => {
+      this.db.delete(schema.appsIndex).where(eq(schema.appsIndex.id, appId)).run();
+      this.db.delete(schema.pendingInvites).where(eq(schema.pendingInvites.appId, appId)).run();
+      this.db.delete(schema.oauthClients).where(eq(schema.oauthClients.appId, appId)).run();
+      this.db
+        .insert(schema.pendingAuditCleanups)
+        .values({ appId, failures: 0, runAfter: now, createdAt: now })
+        .onConflictDoUpdate({
+          target: schema.pendingAuditCleanups.appId,
+          set: { runAfter: now },
+        })
+        .run();
+    });
+    await this.armAuditCleanupAlarm();
+    await this.drainPendingAuditCleanups();
   }
 
   // --- Session Index (routes tokenHash -> UserDO) ---

@@ -37,6 +37,10 @@
       {
         "name": "ORG_DO",
         "class_name": "OrgDO"
+      },
+      {
+        "name": "AUDIT_LOG_DO",
+        "class_name": "AuditLogDO"
       }
     ]
   },
@@ -48,6 +52,10 @@
     {
       "tag": "v2",
       "new_sqlite_classes": ["OrgDO"]
+    },
+    {
+      "tag": "v3",
+      "new_sqlite_classes": ["AuditLogDO"]
     }
   ],
   // Rate limits (lib/rate-limit-core.ts RATE_LIMITS), one binding per limit. The binding counts
@@ -88,6 +96,14 @@
       "name": "EMAIL"
     }
   ],
+  // Cold audit log archive (Cloudflare Basin Pipelines -> R2 Iceberg).
+  // Provision with `apps/bouncer/basin/README.md`, then uncomment and set the stream ID:
+  // "pipelines": [
+  //   {
+  //     "stream": "<BASIN_STREAM_ID>",
+  //     "binding": "AUDIT_LOG_STREAM"
+  //   }
+  // ],
   "observability": {
     "enabled": true,
     "traces": {

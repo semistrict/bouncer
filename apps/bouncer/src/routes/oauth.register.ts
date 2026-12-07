@@ -1,4 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { recordAuditLog } from "@/lib/audit";
 import {
   type DynamicClientRegistrationInput,
   OAuthClientError,
@@ -49,6 +50,25 @@ export const Route = createFileRoute("/oauth/register")({
           }
 
           const registered = await registerDynamicClient(body);
+          await recordAuditLog({
+            action: "client.registered",
+            category: "client",
+            actor: {
+              type: "system",
+              id: registered.client_id,
+              label: registered.client_name,
+            },
+            target: {
+              type: "client",
+              id: registered.client_id,
+              label: registered.client_name,
+            },
+            request,
+            metadata: {
+              registrationType: "dynamic",
+              tokenEndpointAuthMethod: registered.token_endpoint_auth_method,
+            },
+          });
           return jsonResponse(registered, { status: 201, headers: CORS_HEADERS });
         } catch (err) {
           if (err instanceof RateLimitError) {

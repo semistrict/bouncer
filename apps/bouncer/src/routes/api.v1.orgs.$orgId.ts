@@ -1,4 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { auditActorFromApiContext, extractRequestAuditMeta, recordAuditLog } from "@/lib/audit";
 import { getOrgStub } from "@/lib/db";
 import { CORS_HEADERS, jsonResponse } from "@/lib/oidc";
 import {
@@ -116,6 +117,18 @@ export const Route = createFileRoute("/api/v1/orgs/$orgId")({
           if (!updated) {
             throw new ApiError("not_found", "Organization not found", 404);
           }
+          await recordAuditLog({
+            action: "org.updated",
+            category: "org",
+            app: { id: ctx.app.id, name: ctx.app.name, origin: ctx.app.origin },
+            actor: auditActorFromApiContext(ctx),
+            target: { type: "org", id: updated.id, label: updated.name },
+            orgId: updated.id,
+            request,
+            metadata: {
+              fields: Object.keys(patch).join(","),
+            },
+          });
           return jsonResponse(serializeOrg(updated), { headers: CORS_HEADERS });
         } catch (err) {
           return handleApiError(err, CORS_HEADERS);
@@ -129,10 +142,49 @@ export const Route = createFileRoute("/api/v1/orgs/$orgId")({
           // A deletion whose cleanup was interrupted (the org is already gone): the app, or an app
           // admin, deletes it again to finish the cleanup.
           const deleted = ctx.isAppAdmin ? await orgStub.deletedOrg() : null;
+          let orgForAudit: { id: string; name: string; slug: string } | null = null;
           if (deleted?.appId !== ctx.app.id) {
-            await requireOrgAccess(ctx, params.orgId, "org:manage");
+            const { org } = await requireOrgAccess(ctx, params.orgId, "org:manage");
+            orgForAudit = org;
           }
-          await orgStub.destroy();
+          const actor = auditActorFromApiContext(ctx);
+          const reqMeta = extractRequestAuditMeta(request);
+          const deletion = await orgStub.destroy({
+            actorType: actor.type,
+            actorId: actor.id ?? null,
+            actorEmail: actor.email ?? null,
+            actorLabel: actor.label ?? actor.email ?? null,
+            ipCountry: reqMeta.ipCountry,
+            userAgent: reqMeta.userAgent,
+          });
+          const deletedOrgMeta = deletion.org ?? orgForAudit;
+          const deletedAudit = deletion.audit;
+          // Legacy pre-rollout tombstones carry no original actor/request attribution; skip
+          // fabricating an audit record rather than attributing historical deletion to the retrier.
+          if (deletedAudit) {
+            await recordAuditLog({
+              id: `aud_org_del_${params.orgId}`,
+              createdAt: deletion.at,
+              action: "org.deleted",
+              category: "org",
+              app: { id: ctx.app.id, name: ctx.app.name, origin: ctx.app.origin },
+              actor: {
+                type: deletedAudit.actorType,
+                id: deletedAudit.actorId,
+                email: deletedAudit.actorEmail,
+                label: deletedAudit.actorLabel,
+              },
+              target: {
+                type: "org",
+                id: deletedOrgMeta?.id ?? params.orgId,
+                label: deletedOrgMeta?.name ?? params.orgId,
+              },
+              orgId: deletedOrgMeta?.id ?? params.orgId,
+              ipCountry: deletedAudit.ipCountry,
+              userAgent: deletedAudit.userAgent,
+              metadata: deletedOrgMeta?.slug ? { slug: deletedOrgMeta.slug } : {},
+            });
+          }
           return jsonResponse({ deleted: true, id: params.orgId }, { headers: CORS_HEADERS });
         } catch (err) {
           return handleApiError(err, CORS_HEADERS);

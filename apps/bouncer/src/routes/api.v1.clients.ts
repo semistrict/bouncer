@@ -1,5 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import type { OAuthClientType, TokenEndpointAuthMethod } from "@/do";
+import { auditActorFromApiContext, recordAuditLog } from "@/lib/audit";
 import { getRegistryStub } from "@/lib/db";
 import {
   OAuthClientError,
@@ -124,6 +125,21 @@ export const Route = createFileRoute("/api/v1/clients")({
               body.metadata && typeof body.metadata === "object" && !Array.isArray(body.metadata)
                 ? (body.metadata as Record<string, unknown>)
                 : undefined,
+          });
+
+          await recordAuditLog({
+            action: "client.created",
+            category: "client",
+            app: { id: ctx.app.id, name: ctx.app.name, origin: ctx.app.origin },
+            actor: auditActorFromApiContext(ctx),
+            target: { type: "client", id: client.clientId, label: client.clientName },
+            orgId: client.orgId,
+            request,
+            metadata: {
+              clientType: client.clientType,
+              grantTypes: client.grantTypes.join(","),
+              via: "api",
+            },
           });
 
           return jsonResponse(serializeOAuthClient(client, clientSecret), {

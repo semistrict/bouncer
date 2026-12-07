@@ -1,0 +1,22 @@
+{
+  "fields": [
+    { "name": "id", "type": "string", "required": true },
+    { "name": "app_id", "type": "string", "required": false },
+    { "name": "app_name", "type": "string", "required": false },
+    { "name": "app_origin", "type": "string", "required": false },
+    { "name": "action", "type": "string", "required": true },
+    { "name": "category", "type": "string", "required": true },
+    { "name": "actor_type", "type": "string", "required": true },
+    { "name": "actor_id", "type": "string", "required": false },
+    { "name": "actor_email", "type": "string", "required": false },
+    { "name": "actor_label", "type": "string", "required": false },
+    { "name": "target_type", "type": "string", "required": false },
+    { "name": "target_id", "type": "string", "required": false },
+    { "name": "target_label", "type": "string", "required": false },
+    { "name": "org_id", "type": "string", "required": false },
+    { "name": "ip_country", "type": "string", "required": false },
+    { "name": "user_agent", "type": "string", "required": false },
+    { "name": "metadata_json", "type": "string", "required": true },
+    { "name": "created_at", "type": "int64", "required": true }
+  ]
+}
