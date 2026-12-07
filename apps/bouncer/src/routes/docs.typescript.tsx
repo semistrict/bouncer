@@ -103,7 +103,7 @@ const WEB_OPTIONS: OptionRow[] = [
     type: "string",
     defaultValue: '"/auth"',
     description:
-      "Prefix of the routes: login (?return_to, organization_id, login_hint, prompt=login), callback, logout, session, refresh, switch-org, device/start, device/poll, impersonate (?sub, organization_id, return_to), impersonate/stop.",
+      "Prefix of the routes: login (?return_to, organization_id, login_hint, prompt=login|select_account), callback, logout, session, refresh, switch-org, device/start, device/poll, impersonate (?sub, organization_id, return_to), impersonate/stop.",
   },
   {
     name: "refreshAfterSec",
@@ -186,8 +186,9 @@ const AUTH_URL_OPTIONS: OptionRow[] = [
   },
   {
     name: "prompt",
-    type: '"login"',
-    description: "Force a fresh email verification even if the user is remembered.",
+    type: '"login" | "select_account"',
+    description:
+      '"login" forces a fresh email verification even if the user is remembered; "select_account" lets the user pick another account signed in to their browser (a "Switch account" button).',
   },
   { name: "loginHint", type: "string", description: "Pre-fill the email field." },
   {

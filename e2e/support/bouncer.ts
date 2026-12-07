@@ -112,15 +112,24 @@ export async function openConsoleApp(page: Page, origin: string): Promise<void> 
   await page.waitForURL(/\/apps\//);
 }
 
-/** Signs `page` into Bouncer itself with the emailed magic link. */
+/** Bouncer's session cookie of one signed-in account (`bouncer_session_<userId>`). */
+export function isBouncerSessionCookie(cookie: { name: string }): boolean {
+  return cookie.name.startsWith("bouncer_session_");
+}
+
+/**
+ * Signs `page` into Bouncer itself with the emailed magic link. `addAccount` signs in to one more
+ * account, keeping those signed in (the account menu's "Add another account").
+ */
 export async function signInWithMagicLink(
   page: Page,
   request: APIRequestContext,
   email: string,
   rememberMe = false,
+  { addAccount = false }: { addAccount?: boolean } = {},
 ): Promise<void> {
   await clearOutbox(request);
-  await page.goto(`${BASE}/login`);
+  await page.goto(addAccount ? `${BASE}/login?add=true` : `${BASE}/login`);
   await page.locator('form[data-hydrated="true"]').waitFor({ state: "visible" });
   await page.getByTestId("email-input").fill(email);
   const checkbox = page.getByTestId("remember-me-checkbox");

@@ -245,7 +245,7 @@ function AppDetailPage() {
   if (detailQuery.isPending) {
     return (
       <div className="min-h-screen bg-background">
-        <AppHeader user={meQuery.data?.user ?? null} />
+        <AppHeader me={meQuery.data} />
         <div className="mx-auto max-w-5xl px-4 py-12 text-sm text-muted-foreground">
           Loading…
         </div>
@@ -256,7 +256,7 @@ function AppDetailPage() {
   if (detailQuery.isError || !detailQuery.data) {
     return (
       <div className="min-h-screen bg-background">
-        <AppHeader user={meQuery.data?.user ?? null} />
+        <AppHeader me={meQuery.data} />
         <div className="mx-auto max-w-2xl px-4 py-12 space-y-4">
           <Alert variant="destructive">
             {detailQuery.error instanceof Error
@@ -284,7 +284,7 @@ function AppDetailPage() {
 
   return (
     <div className="min-h-screen bg-background">
-      <AppHeader user={meQuery.data?.user ?? null} />
+      <AppHeader me={meQuery.data} />
 
       <main className="mx-auto max-w-5xl px-4 sm:px-6 py-8 space-y-6">
         <div className="space-y-3">

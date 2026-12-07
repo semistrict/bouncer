@@ -2,6 +2,7 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { Loader2, RefreshCw, Smartphone } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { CopyButton } from "@/components/CopyButton";
+import type { SignedIn } from "@/components/MagicLoginCard";
 import { ScanLoginQr } from "@/components/ScanLoginQr";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -37,7 +38,7 @@ export function ScanLoginPanel({
 }: {
   rememberMe: boolean;
   returnTo: string;
-  onAuthenticated: (returnTo: string) => void | Promise<void>;
+  onAuthenticated: (signedIn: SignedIn) => void | Promise<void>;
 }) {
   const [session, setSession] = useState<TransferSession | null>(null);
 
@@ -91,7 +92,7 @@ export function ScanLoginPanel({
 
   useEffect(() => {
     if (pollQuery.data?.status === "authenticated") {
-      void onAuthenticated(pollQuery.data.returnTo);
+      void onAuthenticated({ userId: pollQuery.data.userId, returnTo: pollQuery.data.returnTo });
     }
   }, [pollQuery.data, onAuthenticated]);
 

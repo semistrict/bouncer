@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
 import { Building2, CheckCircle2, ExternalLink, Loader2, ShieldAlert } from "lucide-react";
+import { useState } from "react";
 import { z } from "zod";
 import { AppHeader } from "@/components/AppHeader";
 import { MagicLoginCard } from "@/components/MagicLoginCard";
@@ -8,7 +9,12 @@ import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { acceptInvitationFn, getInvitationContextFn, getMeFn, logoutFn } from "@/lib/server-fns";
+import {
+  acceptInvitationFn,
+  getInvitationContextFn,
+  getMeFn,
+  switchAccountFn,
+} from "@/lib/server-fns";
 
 const inviteSearchSchema = z.object({
   token: z.string().optional().default(""),
@@ -41,19 +47,26 @@ function InviteAcceptPage() {
     },
   });
 
+  // Signing in to the invited account, keeping the one signed in.
+  const [addingAccount, setAddingAccount] = useState(false);
   const switchMutation = useMutation({
-    mutationFn: () => logoutFn(),
+    mutationFn: (userId: string) => switchAccountFn({ data: { userId } }),
     onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: ["me"] });
+      await queryClient.invalidateQueries();
     },
   });
 
   const user = meQuery.data?.authenticated ? meQuery.data.user : null;
   const inv = inviteQuery.data;
+  /** The invited account, when it is signed in to this browser too. */
+  const invitedAccount =
+    inv?.valid && meQuery.data?.authenticated
+      ? meQuery.data.accounts.find((a) => a.email.toLowerCase() === inv.email.toLowerCase())
+      : undefined;
 
   return (
     <div className="min-h-screen bg-background">
-      <AppHeader user={user} />
+      <AppHeader me={meQuery.data} />
       <main className="mx-auto max-w-md px-4 sm:px-6 py-10 sm:py-14">
         {!token ? (
           <Card data-testid="invite-invalid">
@@ -117,7 +130,7 @@ function InviteAcceptPage() {
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
-              {!user ? (
+              {!user || (addingAccount && user.email.toLowerCase() !== inv.email.toLowerCase()) ? (
                 <div className="space-y-3">
                   <Alert variant="info" className="text-xs">
                     Sign in as <strong className="font-mono">{inv.email}</strong> to accept this
@@ -127,7 +140,8 @@ function InviteAcceptPage() {
                     returnTo={`/invite?token=${encodeURIComponent(token)}`}
                     defaultEmail={inv.email}
                     onAuthenticated={async () => {
-                      await queryClient.invalidateQueries({ queryKey: ["me"] });
+                      setAddingAccount(false);
+                      await queryClient.invalidateQueries();
                     }}
                   />
                 </div>
@@ -137,14 +151,26 @@ function InviteAcceptPage() {
                     You&apos;re signed in as <strong className="font-mono">{user.email}</strong>,
                     but this invitation is for <strong className="font-mono">{inv.email}</strong>.
                   </Alert>
-                  <Button
-                    variant="outline"
-                    className="w-full"
-                    onClick={() => switchMutation.mutate()}
-                    disabled={switchMutation.isPending}
-                  >
-                    Switch account
-                  </Button>
+                  {invitedAccount ? (
+                    <Button
+                      variant="outline"
+                      className="w-full"
+                      onClick={() => switchMutation.mutate(invitedAccount.id)}
+                      disabled={switchMutation.isPending}
+                      data-testid="invite-switch-account-button"
+                    >
+                      Switch to {invitedAccount.email}
+                    </Button>
+                  ) : (
+                    <Button
+                      variant="outline"
+                      className="w-full"
+                      onClick={() => setAddingAccount(true)}
+                      data-testid="invite-add-account-button"
+                    >
+                      Sign in as {inv.email}
+                    </Button>
+                  )}
                 </div>
               ) : (
                 <div className="space-y-3">

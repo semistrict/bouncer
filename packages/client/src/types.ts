@@ -35,6 +35,7 @@ export interface OidcDiscoveryDocument {
   response_types_supported: string[];
   grant_types_supported?: string[];
   subject_types_supported: string[];
+  prompt_values_supported?: string[];
   id_token_signing_alg_values_supported: string[];
   access_token_signing_alg_values_supported?: string[];
   scopes_supported: string[];
@@ -523,7 +524,7 @@ export interface BouncerClientCache {
  * plumbing. Every route lives under `basePath` (default `"/auth"`):
  *
  * - `GET <basePath>/login`: redirects to Bouncer. Query: `return_to` (a path on the origin, or
- *   a URL on `cookieDomain`), `organization_id`, `login_hint`, `prompt=login`.
+ *   a URL on `cookieDomain`), `organization_id`, `login_hint`, `prompt` (`login` or `select_account`).
  * - `GET <basePath>/callback`: completes sign-in, sets the session cookie, redirects to `return_to`.
  * - `GET|POST <basePath>/logout`: revokes the session's refresh token, clears the cookie, and
  *   redirects through Bouncer's `/oauth/logout` (JSON `{ logout_url }` for a token-mode client).
@@ -853,10 +854,12 @@ export interface CreateAuthorizationUrlOptions {
   /** CSRF state value echoed back to your callback (random if omitted). */
   state?: string;
   /**
-   * Set `"login"` to force fresh email magic-link verification. Bouncer implements no other
-   * OIDC `prompt` value, so others are not accepted here.
+   * `"login"` forces a fresh email magic-link verification. `"select_account"` lets the user
+   * choose among the accounts signed in to their browser (or sign in to another), whichever
+   * account your app used before: a "Switch account" button. These are the OIDC `prompt` values
+   * Bouncer implements.
    */
-  prompt?: "login";
+  prompt?: "login" | "select_account";
   /** Pre-fill the email input on the Bouncer login screen. */
   loginHint?: string;
   /** Maximum Bouncer session age in seconds before forcing re-authentication. */

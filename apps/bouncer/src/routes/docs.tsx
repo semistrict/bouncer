@@ -23,7 +23,7 @@ function DocsLayout() {
 
   return (
     <div className="min-h-screen bg-background">
-      <AppHeader user={meQuery.data?.user ?? null} />
+      <AppHeader me={meQuery.data} />
       <div
         className="mx-auto max-w-5xl px-4 sm:px-6 py-6 sm:py-10 grid grid-cols-1 gap-6 sm:gap-8 md:grid-cols-[210px_minmax(0,1fr)] items-start"
         data-testid="docs-page"

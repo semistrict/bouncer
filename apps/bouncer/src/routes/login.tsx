@@ -13,6 +13,8 @@ import { getMeFn } from "@/lib/server-fns";
 const searchSchema = z.object({
   returnTo: z.string().optional(),
   logged_out: z.union([z.string(), z.number(), z.boolean()]).optional(),
+  /** Signs in to one more account, keeping those already signed in (the account menu's "Add"). */
+  add: z.boolean().optional(),
 });
 
 export const Route = createFileRoute("/login")({
@@ -21,7 +23,7 @@ export const Route = createFileRoute("/login")({
 });
 
 function LoginPage() {
-  const { returnTo, logged_out } = Route.useSearch();
+  const { returnTo, logged_out, add } = Route.useSearch();
   const showLoggedOut = Boolean(logged_out && logged_out !== "0" && logged_out !== "false");
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -32,7 +34,7 @@ function LoginPage() {
   });
 
   useEffect(() => {
-    if (meQuery.data?.authenticated) {
+    if (meQuery.data?.authenticated && !add) {
       const dest = returnTo && returnTo.startsWith("/") ? returnTo : "/";
       if (dest.startsWith("/authorize")) {
         window.location.assign(dest);
@@ -40,7 +42,7 @@ function LoginPage() {
         void navigate({ to: "/" });
       }
     }
-  }, [meQuery.data, navigate, returnTo]);
+  }, [meQuery.data, navigate, returnTo, add]);
 
   return (
     <div className="relative min-h-screen flex flex-col items-center justify-center px-4 py-12">
@@ -52,9 +54,13 @@ function LoginPage() {
           <Link to="/" className="inline-flex items-center gap-2.5">
             <BouncerLogo size="lg" />
           </Link>
-          <h1 className="font-display text-2xl tracking-tight">Sign in</h1>
+          <h1 className="font-display text-2xl tracking-tight">
+            {add ? "Add another account" : "Sign in"}
+          </h1>
           <p className="text-sm text-muted-foreground">
-            Magic-link login via email.
+            {add
+              ? "Accounts already signed in stay signed in. Switch between them from the account menu."
+              : "Magic-link login via email."}
           </p>
         </div>
 
@@ -75,8 +81,9 @@ function LoginPage() {
           <CardContent>
             <MagicLoginCard
               returnTo={returnTo || "/"}
-              onAuthenticated={async (dest) => {
-                await queryClient.invalidateQueries({ queryKey: ["me"] });
+              onAuthenticated={async ({ returnTo: dest }) => {
+                // A new account may now be the one Bouncer's pages use: every query is refetched.
+                await queryClient.invalidateQueries();
                 if (dest.startsWith("/authorize")) {
                   window.location.assign(dest);
                 } else {
@@ -86,6 +93,18 @@ function LoginPage() {
             />
           </CardContent>
         </Card>
+
+        {add && meQuery.data?.authenticated && (
+          <div className="text-center">
+            <Link
+              to="/"
+              className="text-xs font-medium underline underline-offset-2 text-muted-foreground hover:text-foreground"
+              data-testid="add-account-cancel"
+            >
+              Back to {meQuery.data.user.email}
+            </Link>
+          </div>
+        )}
       </div>
     </div>
   );

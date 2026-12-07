@@ -442,6 +442,25 @@ export function shouldReturnJsonLogoutResponse(
   return false;
 }
 
+/**
+ * The same logout as a GET, minus the tokens to revoke (revoked already): where a browser's form
+ * POST from another site is sent back, because that POST carries none of Bouncer's `SameSite=Lax`
+ * cookies and the GET, a top-level navigation, does.
+ */
+export function logoutByGetUrl(issuer: string, params: ParsedLogoutParams): string {
+  const url = new URL("/oauth/logout", issuer);
+  const carried: Array<[string, string | null]> = [
+    ["client_id", params.clientId],
+    ["id_token_hint", params.idTokenHint],
+    ["post_logout_redirect_uri", params.postLogoutRedirectUri],
+    ["state", params.state],
+  ];
+  for (const [name, value] of carried) {
+    if (value) url.searchParams.set(name, value);
+  }
+  return url.toString();
+}
+
 export function collectTokensToRevoke(params: ParsedLogoutParams): string[] {
   const seen = new Set<string>();
   for (const candidate of [params.refreshToken, params.token, params.accessToken]) {

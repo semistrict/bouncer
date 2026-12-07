@@ -122,8 +122,12 @@ describe("auth login security (IP-locked codes, bot detection, superseding, scan
       request: makeRequest("203.0.113.10"),
     });
     expect(verified.user.email).toBe(email);
-    expect(verified.cookieHeader).toContain("bouncer_session=");
-    expect(verified.knownBrowserCookieHeader).toContain(`${KNOWN_BROWSER_COOKIE_NAME}=`);
+    expect(verified.setCookies).toContainEqual(
+      expect.stringContaining(`bouncer_session_${verified.user.id}=`),
+    );
+    expect(verified.setCookies).toContainEqual(
+      expect.stringContaining(`${KNOWN_BROWSER_COOKIE_NAME}=`),
+    );
   });
 
   it("allows IPv6 /64 privacy-address rotation on the same subscriber network while rejecting another /64", async () => {

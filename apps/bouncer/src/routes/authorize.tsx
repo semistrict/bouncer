@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { z } from "zod";
+import { AccountCard, AccountChooser } from "@/components/AccountChooser";
 import { BouncerLogo } from "@/components/BouncerLogo";
 import { HostUrlDisplay } from "@/components/HostUrlDisplay";
 import { ImpersonationNotice } from "@/components/ImpersonationNotice";
@@ -47,7 +48,6 @@ import {
   approveAuthorizeFn,
   checkUsernameAvailabilityFn,
   getAuthorizeContextFn,
-  logoutFn,
 } from "@/lib/server-fns";
 
 const authorizeSearchSchema = z.object({
@@ -73,8 +73,12 @@ export const Route = createFileRoute("/authorize")({
 
 function AuthorizePage() {
   const search = Route.useSearch();
+  const navigate = Route.useNavigate();
   const queryClient = useQueryClient();
-  const [switchAccount, setSwitchAccount] = useState(false);
+  // The account the user picked on this page (or just signed in to), over the one the app uses.
+  const [requestedAccount, setRequestedAccount] = useState<string | null>(null);
+  // "choose": the account chooser, asked for; "add": signing in to another account.
+  const [view, setView] = useState<"consent" | "choose" | "add">("consent");
   // The picker's choice: an org id, or "auto_domain" for the org approving would create.
   const [selectedOrgId, setSelectedOrgId] = useState<string>("");
   const [firstName, setFirstName] = useState("");
@@ -110,8 +114,9 @@ function AuthorizePage() {
   }, [search]);
 
   const contextQuery = useQuery({
-    queryKey: ["authorize-context", search],
-    queryFn: () => getAuthorizeContextFn({ data: search }),
+    queryKey: ["authorize-context", search, requestedAccount],
+    queryFn: () =>
+      getAuthorizeContextFn({ data: { ...search, account: requestedAccount ?? undefined } }),
   });
 
   const ctx = contextQuery.data;
@@ -147,6 +152,7 @@ function AuthorizePage() {
     queryKey: [
       "username-availability",
       ctx?.valid ? ctx.client.appId : "",
+      ctx?.valid ? ctx.currentUser?.id : null,
       debouncedUsername,
     ],
     queryFn: () =>
@@ -154,6 +160,7 @@ function AuthorizePage() {
         data: {
           appId: ctx && ctx.valid ? ctx.client.appId : "",
           username: debouncedUsername,
+          account: ctx?.valid && ctx.currentUser ? ctx.currentUser.id : "",
         },
       }),
     enabled: Boolean(
@@ -161,7 +168,7 @@ function AuthorizePage() {
         ctx.client.requestUsername &&
         !hasSavedUsername &&
         ctx.currentUser &&
-        !switchAccount &&
+        view === "consent" &&
         debouncedUsername.length > 0,
     ),
     staleTime: 10_000,
@@ -172,6 +179,8 @@ function AuthorizePage() {
       approveAuthorizeFn({
         data: {
           ...search,
+          // Exactly the account this page shows, whatever another tab chose meanwhile.
+          account: ctx?.valid ? ctx.currentUser?.id : undefined,
           // A requested organization_id (in `search`) wins; otherwise the user's pick, if any.
           ...(ctx?.valid && !ctx.requestedOrgId && selectedOrgId ? { org_choice: selectedOrgId } : {}),
           // Tells Bouncer which disclosures this page showed: approval releases no more.
@@ -204,21 +213,27 @@ function AuthorizePage() {
     },
   });
 
-  const switchMutation = useMutation({
-    mutationFn: () => logoutFn(),
-    onSuccess: async () => {
-      setBlockedResult(null);
-      setFirstName("");
-      setLastName("");
-      setEditingName(false);
-      setUsername("");
-      setDebouncedUsername("");
-      setDateOfBirth("");
-      setSwitchAccount(true);
-      await queryClient.invalidateQueries({ queryKey: ["authorize-context"] });
-      await queryClient.invalidateQueries({ queryKey: ["me"] });
-    },
-  });
+  /** Continues with another account: what was entered for the previous one does not carry over. */
+  const continueWithAccount = (accountId: string) => {
+    setBlockedResult(null);
+    setSelectedOrgId("");
+    setFirstName("");
+    setLastName("");
+    setEditingName(false);
+    setUsername("");
+    setDebouncedUsername("");
+    setDateOfBirth("");
+    setRequestedAccount(accountId);
+    setView("consent");
+  };
+
+  const cancelToApp = (errorDescription?: string) => {
+    const url = new URL(search.redirect_uri);
+    url.searchParams.set("error", "access_denied");
+    if (errorDescription) url.searchParams.set("error_description", errorDescription);
+    if (search.state) url.searchParams.set("state", search.state);
+    window.location.assign(url.toString());
+  };
 
   const offlineAccess = (ctx?.valid ? ctx.effectiveScope : "").split(/\s+/).includes("offline_access");
   const targetUrl = ctx?.valid ? search.redirect_uri || ctx.client.origin : "";
@@ -337,9 +352,13 @@ function AuthorizePage() {
                 variant="ghost"
                 size="sm"
                 className="w-full"
-                onClick={() => switchMutation.mutate()}
+                onClick={() => {
+                  setBlockedResult(null);
+                  setView("choose");
+                }}
+                data-testid="blocked-switch-account-button"
               >
-                Use another email
+                Use another account
               </Button>
             </CardFooter>
           </Card>
@@ -513,28 +532,70 @@ function AuthorizePage() {
             </CardHeader>
 
             <CardContent className="space-y-4">
-              {ctx.currentUser && !switchAccount ? (
-                <div className="space-y-4" data-testid="account-chooser">
-                  <div className="rounded-md border-2 border-border bg-muted p-3.5 flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-3 min-w-0">
-                      <div className="flex size-9 shrink-0 items-center justify-center rounded-md border-2 border-border bg-highlight text-highlight-foreground font-display text-sm uppercase">
-                        {ctx.currentUser.email[0]}
-                      </div>
-                      <div className="min-w-0">
-                        <div className="text-sm font-semibold truncate">
-                          {ctx.currentUser.name || ctx.currentUser.email}
-                        </div>
-                        <div className="text-xs text-muted-foreground font-mono truncate">
-                          {ctx.currentUser.email}
-                        </div>
-                      </div>
-                    </div>
+              {view === "add" || ctx.forceReauth || ctx.accounts.length === 0 ? (
+                <div className="space-y-3">
+                  <MagicLoginCard
+                    returnTo={returnToAfterMagic}
+                    allowRememberMe={ctx.client.allowRememberMe}
+                    defaultEmail={search.login_hint || ""}
+                    onAuthenticated={async ({ userId }) => {
+                      continueWithAccount(userId);
+                      // The sign-in answered `prompt` (login, select_account): it is not asked again.
+                      if (search.prompt) {
+                        await navigate({ search: (prev) => ({ ...prev, prompt: undefined }), replace: true });
+                      }
+                      await queryClient.invalidateQueries({ queryKey: ["authorize-context"] });
+                      await queryClient.invalidateQueries({ queryKey: ["me"] });
+                    }}
+                  />
+                  {view === "add" && ctx.accounts.length > 0 && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="w-full"
+                      onClick={() => setView("choose")}
+                      data-testid="back-to-accounts-button"
+                    >
+                      Back to signed-in accounts
+                    </Button>
+                  )}
+                </div>
+              ) : view === "choose" || !ctx.currentUser ? (
+                <div className="space-y-4">
+                  <AccountChooser
+                    accounts={ctx.accounts}
+                    currentId={ctx.currentUser?.id ?? null}
+                    description={
+                      <>
+                        to continue to{" "}
+                        <span className="font-mono break-all">{hostInfo.fullHostname}</span>. Other
+                        apps keep the accounts you chose for them.
+                      </>
+                    }
+                    onChoose={continueWithAccount}
+                    onAddAccount={() => setView("add")}
+                  />
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="w-full"
+                    onClick={() =>
+                      ctx.currentUser && view === "choose" ? setView("consent") : cancelToApp()
+                    }
+                    data-testid="account-chooser-cancel"
+                  >
+                    Cancel
+                  </Button>
+                </div>
+              ) : (
+                <div className="space-y-4" data-testid="authorize-consent">
+                  <AccountCard account={ctx.currentUser}>
                     {ctx.currentUser.rememberMe && (
                       <Badge variant="outline" className="shrink-0 text-[11px]">
                         Remembered
                       </Badge>
                     )}
-                  </div>
+                  </AccountCard>
 
                   <OrgPicker
                     orgs={ctx.userOrgs}
@@ -554,16 +615,11 @@ function AuthorizePage() {
                       <Button
                         variant="outline"
                         className="w-full"
-                        onClick={() => {
-                          const url = new URL(search.redirect_uri);
-                          url.searchParams.set("error", "access_denied");
-                          url.searchParams.set(
-                            "error_description",
+                        onClick={() =>
+                          cancelToApp(
                             `You must be at least ${ctx.client.minAge} years old to access this app`,
-                          );
-                          if (search.state) url.searchParams.set("state", search.state);
-                          window.location.assign(url.toString());
-                        }}
+                          )
+                        }
                         data-testid="age-blocked-return-button"
                       >
                         Return to {hostInfo.fullHostname}
@@ -577,16 +633,9 @@ function AuthorizePage() {
                       <Button
                         variant="outline"
                         className="w-full"
-                        onClick={() => {
-                          const url = new URL(search.redirect_uri);
-                          url.searchParams.set("error", "access_denied");
-                          url.searchParams.set(
-                            "error_description",
-                            "You are not an active member of the requested organization.",
-                          );
-                          if (search.state) url.searchParams.set("state", search.state);
-                          window.location.assign(url.toString());
-                        }}
+                        onClick={() =>
+                          cancelToApp("You are not an active member of the requested organization.")
+                        }
                         data-testid="org-blocked-return-button"
                       >
                         Return to {hostInfo.fullHostname}
@@ -853,37 +902,16 @@ function AuthorizePage() {
                     <Button
                       variant="ghost"
                       size="sm"
-                      onClick={() => switchMutation.mutate()}
-                      disabled={switchMutation.isPending}
-                      data-testid="use-another-email-button"
+                      onClick={() => setView("choose")}
+                      data-testid="switch-account-button"
                     >
-                      Use another email
+                      Switch account
                     </Button>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => {
-                        const url = new URL(search.redirect_uri);
-                        url.searchParams.set("error", "access_denied");
-                        if (search.state) url.searchParams.set("state", search.state);
-                        window.location.assign(url.toString());
-                      }}
-                    >
+                    <Button variant="ghost" size="sm" onClick={() => cancelToApp()}>
                       Cancel
                     </Button>
                   </div>
                 </div>
-              ) : (
-                <MagicLoginCard
-                  returnTo={returnToAfterMagic}
-                  allowRememberMe={ctx.client.allowRememberMe}
-                  defaultEmail={search.login_hint || ""}
-                  onAuthenticated={async () => {
-                    setSwitchAccount(false);
-                    await queryClient.invalidateQueries({ queryKey: ["authorize-context"] });
-                    await queryClient.invalidateQueries({ queryKey: ["me"] });
-                  }}
-                />
               )}
             </CardContent>
           </Card>

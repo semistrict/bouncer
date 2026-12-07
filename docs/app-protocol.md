@@ -449,6 +449,27 @@ device from a user's other devices, but not from this list.
 - **Announce new devices** on existing devices (best effort), and tell users to compare fingerprints
   only against a device in front of them and to check **Your devices** on Bouncer.
 
+## Several accounts in one browser
+
+A user can be signed in to several Bouncer accounts in one browser, and each app uses its own: the
+account chosen for that app's `client_id`, independently of every other app and of Bouncer's own
+pages. Authorizing (or approving a device login) as an account chooses it for that app; a sign-in
+started from the app's authorization chooses the new account for it.
+
+- **Which account `/oauth/authorize` uses**: the one `login_hint` names, if it is signed in; else
+  the app's chosen account; else, with no choice yet, a lone signed-in account. Otherwise (several
+  accounts, or the app's account was signed out) the user picks from an account chooser, which
+  also offers signing in to another account. The consent screen always names the account and lets
+  the user switch.
+- **Switching accounts**: send `prompt=select_account` (the SDKs' `prompt: "select_account"`, the
+  web layer's `/auth/login?prompt=select_account`) to show the chooser whatever was chosen before.
+  `prompt=login` still forces a fresh email sign-in.
+- **Logout**: `/oauth/logout` naming the app (`client_id` or an `id_token_hint`) signs out only the
+  account the app uses in that browser; the user's other accounts stay signed in. A logout naming
+  no app signs every account out.
+
+The discovery document lists `prompt_values_supported: ["login", "select_account"]`.
+
 ## Tokens the app receives
 
 `id_token` (ML-DSA-65 JWT, verify with the JWKS `use: "sig"` keys) carries `sub` (pairwise per

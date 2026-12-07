@@ -84,7 +84,7 @@ All under `web.basePath` (default `/auth`):
 
 | Route | What it does |
 |---|---|
-| `GET /login` | Redirects to Bouncer (PKCE, `offline_access`). Query: `return_to` (a path on the origin, or an https URL on `web.cookieDomain`), `organization_id`, `login_hint`, `prompt=login`. |
+| `GET /login` | Redirects to Bouncer (PKCE, `offline_access`). Query: `return_to` (a path on the origin, or an https URL on `web.cookieDomain`), `organization_id`, `login_hint`, `prompt` (`login`, or `select_account` for a "Switch account" link). |
 | `GET /callback` | Exchanges the code with a client assertion, sets the session cookie, lands on `return_to`. A failure lands there with `?bouncer_error=<code>` (or on `web.errorPath` with `?bouncer_error=<code>&return_to=<url>`); an expired sign-in with `bouncer_error=invalid_state`. |
 | `GET\|POST /logout` | Revokes the refresh token, clears the cookie, redirects once through Bouncer's `/oauth/logout` (`{ logged_out, logout_url }` for a token-mode session). |
 | `GET /session` | `{ user, actor }` (`actor`: the admin, while one impersonates `user`), or `401 { user: null, actor: null }`. |
@@ -391,6 +391,13 @@ A resource server without the origin key needs `accessTokenFormat: "jwt"` and ve
 - `sealPolicy({ clientId, policy, key })` seals a policy plaintext for an app (its origin, or a private app's `urn:bouncer:private:…`) to a Bouncer JWKS encryption key (`findPolicyEncryptionKey(jwks)`).
 - `signClientAssertion({ clientId, issuer, originKey })` signs one RFC 7523 client assertion (send it with `client_assertion_type = CLIENT_ASSERTION_TYPE`).
 - `derivePrivateClientId(origin, publicKey)` and `isPrivateClientId(id)` compute and recognize a private app's `client_id`.
+
+## Changes in 0.15.0
+
+- `createAuthorizationUrl({ prompt: "select_account" })` and the web layer's
+  `/auth/login?prompt=select_account`: a "Switch account" link. Users can be signed in to several
+  Bouncer accounts in one browser; your app keeps the one chosen for it, and this lets the user
+  pick another (or sign in to one more). `OidcDiscoveryDocument` gains `prompt_values_supported`.
 
 ## Changes in 0.14.0
 

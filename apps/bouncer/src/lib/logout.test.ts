@@ -4,6 +4,7 @@ import {
   LogoutValidationError,
   buildLogoutCorsHeaders,
   collectTokensToRevoke,
+  logoutByGetUrl,
   parseLogoutRequestParams,
   shouldReturnJsonLogoutResponse,
   validatePostLogoutRedirect,
@@ -270,5 +271,26 @@ describe("RP-Initiated Logout validation & helpers", () => {
     const nullCors = buildLogoutCorsHeaders(nullOriginReq);
     expect(nullCors["Access-Control-Allow-Origin"]).toBe("*");
     expect(nullCors["Access-Control-Allow-Credentials"]).toBeUndefined();
+  });
+
+  it("sends a cookie-less form POST back as the same logout by GET, never with its tokens", () => {
+    const url = new URL(
+      logoutByGetUrl(ISSUER, {
+        clientId: "https://app.example.com",
+        idTokenHint: "eyJ.hint",
+        postLogoutRedirectUri: "https://app.example.com/bye",
+        state: "s1",
+        refreshToken: "brt_secret",
+        token: "tok_secret",
+        accessToken: "bat_secret",
+      }),
+    );
+    expect(`${url.origin}${url.pathname}`).toBe(`${ISSUER}/oauth/logout`);
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      client_id: "https://app.example.com",
+      id_token_hint: "eyJ.hint",
+      post_logout_redirect_uri: "https://app.example.com/bye",
+      state: "s1",
+    });
   });
 });

@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { z } from "zod";
+import { AccountChooser } from "@/components/AccountChooser";
 import { BouncerLogo } from "@/components/BouncerLogo";
 import { HostUrlDisplay } from "@/components/HostUrlDisplay";
 import { ImpersonationNotice } from "@/components/ImpersonationNotice";
@@ -41,7 +42,6 @@ import { parseHostDisplay } from "@/lib/host-display";
 import {
   approveDeviceCodeFn,
   getDeviceCodeContextFn,
-  getMeFn,
 } from "@/lib/server-fns";
 
 /** The shortest input looked up as a device code (codes look like ABCD-1234). */
@@ -79,20 +79,22 @@ function DevicePage() {
     | null
   >(null);
 
-  const meQuery = useQuery({
-    queryKey: ["me"],
-    queryFn: () => getMeFn(),
-  });
+  // The account the user picked here (or just signed in to), over the one the device's app uses.
+  const [requestedAccount, setRequestedAccount] = useState<string | null>(null);
+  // "choose": the account chooser, asked for; "add": signing in to another account.
+  const [view, setView] = useState<"consent" | "choose" | "add">("consent");
 
   // A code too short to be one is never looked up: the form stays, saying so.
   const lookupable = submittedCode.trim().length >= MIN_USER_CODE_LENGTH;
   const codeQuery = useQuery({
-    queryKey: ["device-context", submittedCode],
-    queryFn: () => getDeviceCodeContextFn({ data: { userCode: submittedCode } }),
+    queryKey: ["device-context", submittedCode, requestedAccount],
+    queryFn: () =>
+      getDeviceCodeContextFn({
+        data: { userCode: submittedCode, account: requestedAccount ?? undefined },
+      }),
     enabled: lookupable,
   });
 
-  const me = meQuery.data;
   const ctx = codeQuery.data;
   const shownKeys = ctx?.valid && ctx.deviceFingerprint ? `${ctx.userCode} ${ctx.deviceFingerprint}` : null;
   const fingerprintConfirmed = shownKeys !== null && confirmedKeys === shownKeys;
@@ -111,6 +113,8 @@ function DevicePage() {
         data: {
           userCode: submittedCode,
           approve,
+          // Exactly the account this page shows, whatever another tab chose meanwhile.
+          account: ctx?.valid ? ctx.currentUser?.id : undefined,
           // Tells Bouncer which disclosures this page showed: approval releases no more.
           ...(approve && ctx?.valid && ctx.requestName
             ? {
@@ -147,6 +151,18 @@ function DevicePage() {
       }
     },
   });
+
+  /** Continues with another account: what was entered for the previous one does not carry over. */
+  const continueWithAccount = (accountId: string) => {
+    setSelectedOrgId("");
+    setFirstName("");
+    setLastName("");
+    setEditingName(false);
+    setUsername("");
+    setDateOfBirth("");
+    setRequestedAccount(accountId);
+    setView("consent");
+  };
 
   useEffect(() => {
     if (!ctx?.valid) return;
@@ -264,7 +280,7 @@ function DevicePage() {
               </Button>
             </CardContent>
           </Card>
-        ) : codeQuery.isPending || meQuery.isPending ? (
+        ) : codeQuery.isPending ? (
           <Card>
             <CardContent className="flex items-center justify-center gap-2 py-12 text-sm text-muted-foreground">
               <Loader2 className="size-4 animate-spin" />
@@ -359,10 +375,65 @@ function DevicePage() {
               <PrivacyPolicyLink link={ctx.privacyPolicy} showAppHost={!ctx.sameParty} />
             </CardHeader>
             <CardContent className="space-y-4">
-              {me?.authenticated && me.user ? (
+              {view === "add" || ctx.accounts.length === 0 ? (
                 <div className="space-y-3">
-                  <div className="rounded-md border-2 border-border bg-muted px-3 py-2 text-xs font-mono break-all">
-                    Signed in as {me.user.email}
+                  <MagicLoginCard
+                    returnTo={`/device?code=${encodeURIComponent(ctx.userCode)}`}
+                    allowRememberMe={ctx.allowRememberMe}
+                    onAuthenticated={async ({ userId }) => {
+                      continueWithAccount(userId);
+                      await queryClient.invalidateQueries({ queryKey: ["me"] });
+                      await queryClient.invalidateQueries({ queryKey: ["device-context"] });
+                    }}
+                  />
+                  {view === "add" && ctx.accounts.length > 0 && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="w-full"
+                      onClick={() => setView("choose")}
+                      data-testid="back-to-accounts-button"
+                    >
+                      Back to signed-in accounts
+                    </Button>
+                  )}
+                </div>
+              ) : view === "choose" || !ctx.currentUser ? (
+                <div className="space-y-3">
+                  <AccountChooser
+                    accounts={ctx.accounts}
+                    currentId={ctx.currentUser?.id ?? null}
+                    description={<>to approve signing in {ctx.target.name}.</>}
+                    onChoose={continueWithAccount}
+                    onAddAccount={() => setView("add")}
+                  />
+                  {ctx.currentUser && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="w-full"
+                      onClick={() => setView("consent")}
+                      data-testid="account-chooser-cancel"
+                    >
+                      Cancel
+                    </Button>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <div
+                    className="rounded-md border-2 border-border bg-muted px-3 py-2 text-xs flex items-center justify-between gap-2"
+                    data-testid="device-signed-in-as"
+                  >
+                    <span className="font-mono break-all">Signed in as {ctx.currentUser.email}</span>
+                    <button
+                      type="button"
+                      onClick={() => setView("choose")}
+                      className="shrink-0 font-medium underline underline-offset-2 text-muted-foreground hover:text-foreground cursor-pointer"
+                      data-testid="switch-account-button"
+                    >
+                      Switch
+                    </button>
                   </div>
                   <OrgPicker
                     orgs={ctx.userOrgs}
@@ -569,15 +640,6 @@ function DevicePage() {
                     </>
                   )}
                 </div>
-              ) : (
-                <MagicLoginCard
-                  returnTo={`/device?code=${encodeURIComponent(ctx.userCode)}`}
-                  allowRememberMe={ctx.allowRememberMe}
-                  onAuthenticated={async () => {
-                    await queryClient.invalidateQueries({ queryKey: ["me"] });
-                    await queryClient.invalidateQueries({ queryKey: ["device-context"] });
-                  }}
-                />
               )}
             </CardContent>
           </Card>

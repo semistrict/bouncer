@@ -116,7 +116,7 @@ function ScanTransferPage() {
 
   return (
     <div className="min-h-screen bg-background">
-      <AppHeader user={user} />
+      <AppHeader me={meQuery.data} />
       <main className="mx-auto max-w-md px-4 sm:px-6 py-8 sm:py-12">
         {meQuery.isLoading || token === undefined || claimQuery.isLoading ? (
           <div className="flex items-center justify-center py-20 text-muted-foreground">

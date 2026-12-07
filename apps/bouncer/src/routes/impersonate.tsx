@@ -72,7 +72,8 @@ function ImpersonatePage() {
 
   const targetQuery = useQuery({
     queryKey: ["impersonate-target", search, targetSub],
-    queryFn: () => getImpersonationTargetFn({ data: { ...search, target_sub: targetSub! } }),
+    queryFn: () =>
+      getImpersonationTargetFn({ data: { ...search, target_sub: targetSub!, account: ready!.actor.id } }),
     enabled: Boolean(ready && targetSub && mode === "user"),
   });
   const target = targetQuery.data ?? null;
@@ -121,6 +122,8 @@ function ImpersonatePage() {
       approveImpersonationFn({
         data: {
           ...search,
+          // Exactly the admin this page shows, whatever another tab chose meanwhile.
+          account: ready?.actor.id,
           kind: mode,
           target_sub: mode === "user" ? (targetSub ?? undefined) : undefined,
           org_id: mode === "user" ? (workspace && workspace !== PERSONAL ? workspace : null) : enterOrgId || null,

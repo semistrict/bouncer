@@ -179,7 +179,7 @@ const bouncer = new BouncerClient({
 export default {
   async fetch(request: Request): Promise<Response> {
     // /.well-known/bouncer.json, /.well-known/oauth-protected-resource[/mcp], and under /auth:
-    // GET login?return_to=&organization_id=&login_hint=&prompt=login, GET callback,
+    // GET login?return_to=&organization_id=&login_hint=&prompt=login|select_account, GET callback,
     // GET|POST logout, GET session, POST refresh, POST switch-org, POST device/start, POST device/poll
     const handled = await bouncer.handleRequest(request);
     if (handled) return handled;

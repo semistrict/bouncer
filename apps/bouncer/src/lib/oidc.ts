@@ -2372,6 +2372,8 @@ export function buildDiscoveryDocument(issuer: string): Record<string, unknown> 
       "urn:ietf:params:oauth:grant-type:device_code",
     ],
     subject_types_supported: ["pairwise"],
+    // `select_account`: choose among the accounts signed in to the browser (accounts-core.ts).
+    prompt_values_supported: ["login", "select_account"],
     id_token_signing_alg_values_supported: [BOUNCER_SIGNING_ALG],
     access_token_signing_alg_values_supported: [BOUNCER_SIGNING_ALG],
     scopes_supported: ["openid", "offline_access"],
@@ -2432,14 +2434,10 @@ export const CORS_HEADERS: Record<string, string> = {
 
 export function jsonResponse(
   data: unknown,
-  init: { status?: number; headers?: Record<string, string> } = {},
+  init: { status?: number; headers?: HeadersInit } = {},
 ): Response {
-  return new Response(JSON.stringify(data), {
-    status: init.status ?? 200,
-    headers: {
-      "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "no-store",
-      ...init.headers,
-    },
-  });
+  const headers = new Headers(init.headers);
+  if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json; charset=utf-8");
+  if (!headers.has("Cache-Control")) headers.set("Cache-Control", "no-store");
+  return new Response(JSON.stringify(data), { status: init.status ?? 200, headers });
 }

@@ -6,7 +6,9 @@ import { AppManifestError, loadAppManifestFresh } from "./app-manifest";
 import { queryGlobalAuditLogs } from "./audit";
 import type { AppPolicy } from "./app-policy";
 import { getAppPolicyOrDefault, isAppAdmin } from "./apps";
-import { type AuthSession, type AuthUser, getSessionFromRequest } from "./auth";
+import { clientContext } from "./accounts-core";
+import { BrowserAccounts, getConsoleAccount } from "./accounts";
+import type { AuthSession, AuthUser } from "./sessions";
 import { getAppStub, getOrgStub, getUserStub } from "./db";
 import {
   IMPERSONATION_REFUSAL_MESSAGES,
@@ -59,7 +61,14 @@ const impersonateInputSchema = z.object({
   organization_id: z.string().max(80).optional(),
   /** Never allowed: taken only to refuse it (an impersonation's only audience is the app). */
   resource: z.string().optional(),
+  /** The signed-in account the page showed as the actor (its user id). */
+  account: z.string().max(64).optional(),
 });
+
+/** The admin acting: the account the app uses in this browser, or exactly the one the page showed. */
+function actingAccount(request: Request, data: ImpersonateInput) {
+  return BrowserAccounts.fromRequest(request).forPage(clientContext(data.client_id), data.account);
+}
 
 type ImpersonateInput = z.infer<typeof impersonateInputSchema>;
 
@@ -186,7 +195,7 @@ export const getImpersonationContextFn = createServerFn({ method: "POST" })
     if (!policy.impersonationSupported) return refuse(IMPERSONATION_REFUSAL_MESSAGES.impersonation_disabled);
     if (!isEncryptedAppOrigin(app.origin)) return refuse(IMPERSONATION_REFUSAL_MESSAGES.insecure_origin);
 
-    const current = await getSessionFromRequest(request);
+    const current = await actingAccount(request, data);
     const base = { valid: true as const, appId: app.id, party, origin: client.origin };
     if (!current || !isFreshEmailProof(current.session, Date.now())) {
       // Nothing about the app's users is shown before a fresh email proof.
@@ -220,7 +229,7 @@ export const getImpersonationContextFn = createServerFn({ method: "POST" })
 
     return {
       ...base,
-      actor: { email: actor.email, isSuperadmin: actor.isSuperadmin },
+      actor: { id: actor.id, email: actor.email, isSuperadmin: actor.isSuperadmin },
       needsReauth: false as const,
       orgsEnabled: policy.orgs,
       requestedOrgId,
@@ -236,7 +245,7 @@ export const getImpersonationTargetFn = createServerFn({ method: "POST" })
   .handler(async ({ data }) => {
     const request = getRequest();
     const client = await resolveImpersonationClient(request, data);
-    const current = await getSessionFromRequest(request);
+    const current = await actingAccount(request, data);
     if (!current || !isFreshEmailProof(current.session, Date.now())) throw new Error("Sign in again first.");
     if (!client.policy.impersonationSupported || !isAppAdmin(client.policy, current.user.email)) {
       throw new Error(IMPERSONATION_REFUSAL_MESSAGES.actor_not_admin);
@@ -256,7 +265,7 @@ export const approveImpersonationFn = createServerFn({ method: "POST" })
   )
   .handler(async ({ data }) => {
     const request = getRequest();
-    const current = await getSessionFromRequest(request);
+    const current = await actingAccount(request, data);
     // Checked on this POST itself: the page having rendered proves nothing.
     if (!current || !isFreshEmailProof(current.session, Date.now())) {
       return { status: "reauth" as const };
@@ -328,7 +337,7 @@ async function requireImpersonationAdmin(appId: string): Promise<{
   user: AuthUser;
   session: AuthSession;
 }> {
-  const current = await getSessionFromRequest(getRequest());
+  const current = await getConsoleAccount(getRequest());
   if (!current) throw new Error("Unauthorized");
   const app = await getAppStub(appId).getConfig();
   if (!app) throw new Error("App not found");
@@ -407,7 +416,7 @@ const NOTICE_LIMIT = 50;
  * who (the app's own audit log has that): every actor field stays on the server.
  */
 export const listMyImpersonationsFn = createServerFn({ method: "GET" }).handler(async () => {
-  const current = await getSessionFromRequest(getRequest());
+  const current = await getConsoleAccount(getRequest());
   if (!current) throw new Error("Unauthorized");
   const { items } = await queryGlobalAuditLogs({
     category: "impersonation",

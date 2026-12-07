@@ -417,7 +417,7 @@ GET ${base}/oauth/authorize?response_type=code
   &scope=openid offline_access                        # or just openid
   &state=<random>
   &code_challenge=<b64url(SHA-256(code_verifier))>&code_challenge_method=S256
-  [&organization_id=org_...] [&prompt=login] [&login_hint=...] [&max_age=...]
+  [&organization_id=org_...] [&prompt=login|select_account] [&login_hint=...] [&max_age=...]
 
 # 2. Code exchange (application/x-www-form-urlencoded)
 POST ${base}/oauth/token

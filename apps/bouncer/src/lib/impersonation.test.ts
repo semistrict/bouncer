@@ -5,7 +5,8 @@ import { ISSUER, type Key, assertedClientAuth, key, register } from "@/do/testin
 import { introspectAccessToken } from "./access-tokens";
 import type { AppPolicy } from "./app-policy";
 import { evaluateAccess } from "./apps";
-import { createSession, upsertUserByEmail } from "./auth";
+import { upsertUserByEmail } from "./auth";
+import { createSession } from "./sessions";
 import { base64UrlDecode, computePairwiseSub, sha256Base64Url } from "./crypto";
 import { getAppStub, getMembershipStub, getOrgMembershipStub, getOrgStub, getUserStub } from "./db";
 import { IMPERSONATION_TOKEN_TTL_SEC, IMPERSONATION_TTL_MS, type SessionAuthMethod } from "./impersonation-core";

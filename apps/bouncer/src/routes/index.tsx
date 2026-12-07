@@ -56,7 +56,7 @@ function HomePage() {
   if (meQuery.isPending) {
     return (
       <div className="min-h-screen bg-background">
-        <AppHeader user={null} />
+        <AppHeader me={me} />
         <div className="mx-auto max-w-5xl px-4 py-16 text-center text-sm text-muted-foreground">
           Loading…
         </div>
@@ -67,7 +67,7 @@ function HomePage() {
   if (!me?.authenticated || !me.user) {
     return (
       <div className="min-h-screen bg-background">
-        <AppHeader user={null} />
+        <AppHeader me={me} />
         <main className="mx-auto max-w-5xl px-4 sm:px-6 py-8 sm:py-14">
           <div className="grid grid-cols-1 gap-8 sm:gap-10 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,0.85fr)] lg:items-start">
             <HomeLandingOverview />
@@ -147,7 +147,7 @@ function DashboardView({
     const isDenied = me.consoleAccess === "denied";
     return (
       <div className="min-h-screen bg-background">
-        <AppHeader user={me.user} />
+        <AppHeader me={me} />
         <main className="mx-auto max-w-2xl px-4 sm:px-6 py-12 space-y-6">
           <Card data-testid="bouncer-waitlist-gate">
             <CardHeader className="space-y-2">
@@ -230,7 +230,7 @@ function DashboardView({
 
   return (
     <div className="min-h-screen bg-background">
-      <AppHeader user={me.user} />
+      <AppHeader me={me} />
 
       <main className="mx-auto max-w-5xl px-4 sm:px-6 py-8 space-y-6">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">

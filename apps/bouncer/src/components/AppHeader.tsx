@@ -1,27 +1,16 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate } from "@tanstack/react-router";
-import { BookOpen, LayoutGrid, LogOut, ScanLine, ShieldCheck } from "lucide-react";
+import { Link } from "@tanstack/react-router";
+import { BookOpen, LayoutGrid, ScanLine } from "lucide-react";
+import { AccountMenu } from "@/components/AccountMenu";
 import { BouncerLogo } from "@/components/BouncerLogo";
 import { ThemeToggle } from "@/components/ThemeToggle";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { logoutFn } from "@/lib/server-fns";
+import type { getMeFn } from "@/lib/server-fns";
 
-export function AppHeader({
-  user,
-}: {
-  user: { email: string; name: string | null; isSuperadmin: boolean } | null;
-}) {
-  const queryClient = useQueryClient();
-  const navigate = useNavigate();
+/** `getMeFn`'s answer, while it loads (undefined) or once known. */
+export type Me = Awaited<ReturnType<typeof getMeFn>> | undefined;
 
-  const logoutMutation = useMutation({
-    mutationFn: () => logoutFn(),
-    onSuccess: async () => {
-      await queryClient.invalidateQueries();
-      await navigate({ to: "/" });
-    },
-  });
+export function AppHeader({ me }: { me: Me }) {
+  const user = me?.authenticated ? me.user : null;
 
   return (
     <header className="sticky top-0 z-30 border-b-2 border-border bg-card">
@@ -74,29 +63,7 @@ export function AppHeader({
         <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
           <ThemeToggle />
           {user ? (
-            <>
-              <div className="hidden sm:flex items-center gap-2 text-sm">
-                {user.isSuperadmin && (
-                  <Badge variant="success" className="gap-1">
-                    <ShieldCheck className="size-3" />
-                    Superadmin
-                  </Badge>
-                )}
-                <span className="hidden md:inline text-muted-foreground font-mono text-xs max-w-[200px] truncate">
-                  {user.email}
-                </span>
-              </div>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => logoutMutation.mutate()}
-                disabled={logoutMutation.isPending}
-                data-testid="logout-button"
-              >
-                <LogOut className="size-3.5" />
-                <span className="hidden sm:inline">Sign out</span>
-              </Button>
-            </>
+            <AccountMenu user={user} accounts={me?.accounts ?? []} />
           ) : (
             <Link to="/login">
               <Button variant="outline" size="sm">

@@ -166,6 +166,13 @@ describe("sign-in routes", () => {
     ]);
   });
 
+  it("passes prompt=select_account through (a Switch account link), and no prompt Bouncer lacks", async () => {
+    const { client } = webApp();
+    const promptOf = (res: Response) => new URL(res.headers.get("Location")!).searchParams.get("prompt");
+    expect(promptOf(await handle(client, get("/auth/login?prompt=select_account")))).toBe("select_account");
+    expect(promptOf(await handle(client, get("/auth/login?prompt=none")))).toBeNull();
+  });
+
   it("exchanges the code with the sealed verifier and a client assertion, then sets the session", async () => {
     const { client, requests } = webApp({ "POST /oauth/token": () => tokens("rt_1") });
     const { login, callback, session } = await signIn(client);

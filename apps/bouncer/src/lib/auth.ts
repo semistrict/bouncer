@@ -1,3 +1,5 @@
+import { accountContextForReturnTo } from "./accounts-core";
+import { BrowserAccounts } from "./accounts";
 import { recordAuditLog } from "./audit";
 import {
   type LoginBotProof,
@@ -13,12 +15,7 @@ import {
   sha256Base64Url,
   timingSafeEqual,
 } from "./crypto";
-import {
-  getIssuer,
-  getRegistryStub,
-  getUserStub,
-  isSuperadminEmail,
-} from "./db";
+import { getIssuer, getRegistryStub } from "./db";
 import { sendMagicLinkEmail } from "./email";
 import { canonicalEmailForRateLimit, isValidEmail, normalizeEmail } from "./email-address";
 import { computeIpBindingHash, matchesIpBindingHash } from "./ip-binding";
@@ -38,42 +35,10 @@ import {
   LOGIN_TRANSFER_TTL_MS,
   isLoginTransferToken,
 } from "./login-transfer-core";
+import { type AuthSession, type AuthUser, authUserFromProfile, createSession } from "./sessions";
 
-export const SESSION_COOKIE_NAME = "bouncer_session";
-export const REMEMBER_ME_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
-export const EPHEMERAL_SESSION_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
 export const MAGIC_LINK_TTL_MS = 15 * 60 * 1000; // 15 minutes
 export const MAX_MAGIC_CODE_ATTEMPTS = 5;
-
-export interface AuthUser {
-  id: string;
-  email: string;
-  name: string | null;
-  firstName: string | null;
-  lastName: string | null;
-  dateOfBirth: string | null;
-  isSuperadmin: boolean;
-  createdAt: number;
-  lastLoginAt: number;
-}
-
-export interface AuthSession {
-  id: string;
-  userId: string;
-  rememberMe: boolean;
-  userAgent: string | null;
-  ipCountry: string | null;
-  /** How the session was created; null on sessions from before it was recorded. */
-  authMethod: SessionAuthMethod | null;
-  createdAt: number;
-  lastSeenAt: number;
-  expiresAt: number;
-}
-
-export interface SessionWithUser {
-  session: AuthSession;
-  user: AuthUser;
-}
 
 export { isValidEmail, normalizeEmail };
 
@@ -97,171 +62,46 @@ export function sanitizeReturnTo(returnTo?: string | null): string {
   return `${url.pathname}${url.search}${url.hash}`;
 }
 
-export function parseCookieHeader(cookieHeader: string | null): Record<string, string> {
-  const map: Record<string, string> = {};
-  if (!cookieHeader) return map;
-  for (const part of cookieHeader.split(";")) {
-    const idx = part.indexOf("=");
-    if (idx <= 0) continue;
-    const key = part.slice(0, idx).trim();
-    const val = part.slice(idx + 1).trim();
-    try {
-      map[key] = decodeURIComponent(val);
-    } catch {
-      map[key] = val;
-    }
-  }
-  return map;
-}
-
-export function isSecureRequest(request?: Request): boolean {
-  if (!request) return true;
-  try {
-    const url = new URL(request.url);
-    return url.protocol === "https:";
-  } catch {
-    return true;
-  }
-}
-
-export function buildSessionCookieHeader(
-  rawToken: string,
-  rememberMe: boolean,
-  request?: Request,
-): string {
-  const parts = [
-    `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}`,
-    "Path=/",
-    "HttpOnly",
-    "SameSite=Lax",
-  ];
-  if (isSecureRequest(request)) {
-    parts.push("Secure");
-  }
-  // When rememberMe is true, persist cookie for 30 days.
-  // When false, omit Max-Age so the browser treats it as a session-only cookie.
-  if (rememberMe) {
-    parts.push(`Max-Age=${Math.floor(REMEMBER_ME_TTL_MS / 1000)}`);
-  }
-  return parts.join("; ");
-}
-
-export function buildClearSessionCookieHeader(request?: Request): string {
-  const parts = [
-    `${SESSION_COOKIE_NAME}=`,
-    "Path=/",
-    "HttpOnly",
-    "SameSite=Lax",
-    "Max-Age=0",
-    "Expires=Thu, 01 Jan 1970 00:00:00 GMT",
-  ];
-  if (isSecureRequest(request)) {
-    parts.push("Secure");
-  }
-  return parts.join("; ");
-}
-
 export async function upsertUserByEmail(email: string): Promise<AuthUser> {
   const profile = await getRegistryStub().upsertUserByEmail(normalizeEmail(email), {
     touchLogin: true,
   });
-  return {
-    id: profile.id,
-    email: profile.email,
-    name: profile.name,
-    firstName: profile.firstName ?? null,
-    lastName: profile.lastName ?? null,
-    dateOfBirth: profile.dateOfBirth ?? null,
-    isSuperadmin: isSuperadminEmail(profile.email),
-    createdAt: profile.createdAt,
-    lastLoginAt: profile.lastLoginAt,
-  };
+  return authUserFromProfile(profile);
 }
 
-export async function createSession(params: {
+/** A completed sign-in: the cookies that sign the browser in, and where it continues. */
+export interface SignedIn {
+  user: AuthUser;
+  session: AuthSession;
+  setCookies: string[];
+  returnTo: string;
+}
+
+/**
+ * Signs `user` in to the browser of `request` with a new session: adds the account (chosen for
+ * where the sign-in continues, `returnTo`; accounts-core.ts) and marks the browser as returning.
+ */
+async function signInBrowser(params: {
   user: AuthUser;
   rememberMe: boolean;
-  /** How the user proved who they are (only a direct email proof can start an impersonation). */
   authMethod: SessionAuthMethod;
-  request?: Request;
-}): Promise<{ session: AuthSession; rawToken: string; cookieHeader: string }> {
-  const now = Date.now();
-  const ttl = params.rememberMe ? REMEMBER_ME_TTL_MS : EPHEMERAL_SESSION_TTL_MS;
-  const expiresAt = now + ttl;
-  const id = randomId("ses_", 12);
-  const rawToken = randomToken(32);
-  const tokenHash = await sha256Base64Url(rawToken);
-  const userAgent = params.request?.headers.get("user-agent")?.slice(0, 240) ?? null;
-  const ipCountry =
-    params.request?.headers.get("cf-ipcountry") ??
-    (params.request as { cf?: { country?: string } } | undefined)?.cf?.country ??
-    null;
-
-  const session = await getUserStub(params.user.id).createSession({
-    id,
-    tokenHash,
-    rememberMe: params.rememberMe,
-    userAgent,
-    ipCountry,
-    authMethod: params.authMethod,
-    createdAt: now,
-    expiresAt,
-  });
-
-  await getRegistryStub().registerSessionIndex({
-    tokenHash,
-    sessionId: id,
-    userId: params.user.id,
-    userEmail: params.user.email,
-    rememberMe: params.rememberMe,
-    userAgent,
-    ipCountry,
-    createdAt: now,
-    expiresAt,
-  });
-
-  return {
-    session,
-    rawToken,
-    cookieHeader: buildSessionCookieHeader(rawToken, params.rememberMe, params.request),
-  };
-}
-
-export async function getSessionFromRequest(
-  request: Request,
-): Promise<SessionWithUser | null> {
-  const cookies = parseCookieHeader(request.headers.get("cookie"));
-  const rawToken = cookies[SESSION_COOKIE_NAME];
-  if (!rawToken) return null;
-
-  const tokenHash = await sha256Base64Url(rawToken);
-  const idx = await getRegistryStub().lookupSessionByTokenHash(tokenHash);
-  if (!idx) return null;
-
-  const verified = await getUserStub(idx.userId).verifySession(tokenHash);
-  if (!verified) return null;
-
-  return {
-    session: verified.session,
-    user: {
-      id: verified.profile.id,
-      email: verified.profile.email,
-      name: verified.profile.name,
-      firstName: verified.profile.firstName ?? null,
-      lastName: verified.profile.lastName ?? null,
-      dateOfBirth: verified.profile.dateOfBirth ?? null,
-      isSuperadmin: isSuperadminEmail(verified.profile.email),
-      createdAt: verified.profile.createdAt,
-      lastLoginAt: verified.profile.lastLoginAt,
-    },
-  };
-}
-
-export async function revokeSessionById(userId: string, sessionId: string): Promise<void> {
-  await Promise.all([
-    getUserStub(userId).revokeSession(sessionId),
-    getRegistryStub().markSessionRevoked(sessionId),
+  returnTo: string;
+  request: Request;
+}): Promise<SignedIn> {
+  const [{ session, rawToken }, knownBrowserCookieHeader] = await Promise.all([
+    createSession(params),
+    buildKnownBrowserSetCookieHeader(params.request),
   ]);
+  const accountCookies = await BrowserAccounts.fromRequest(params.request).add(
+    { user: params.user, session, rawToken },
+    accountContextForReturnTo(params.returnTo),
+  );
+  return {
+    user: params.user,
+    session,
+    setCookies: [...accountCookies, knownBrowserCookieHeader],
+    returnTo: params.returnTo,
+  };
 }
 
 export async function startMagicLinkChallenge(params: {
@@ -381,13 +221,7 @@ export async function startMagicLinkChallenge(params: {
 export async function verifyMagicLinkToken(params: {
   token: string;
   request: Request;
-}): Promise<{
-  user: AuthUser;
-  session: AuthSession;
-  cookieHeader: string;
-  knownBrowserCookieHeader: string;
-  returnTo: string;
-}> {
+}): Promise<SignedIn> {
   if (isPrefetchOrScannerRequest(params.request)) {
     throw new Error("Please open this sign-in link directly in your browser.");
   }
@@ -433,32 +267,24 @@ export async function verifyMagicLinkToken(params: {
     throw new Error("This magic link has already been used.");
   }
 
-  const [{ session, cookieHeader }, knownBrowserCookieHeader] = await Promise.all([
-    createSession({
-      authMethod: "email_link",
-      user,
-      rememberMe: challenge.rememberMe,
-      request: params.request,
-    }),
-    buildKnownBrowserSetCookieHeader(params.request),
-  ]);
+  const signedIn = await signInBrowser({
+    authMethod: "email_link",
+    user,
+    rememberMe: challenge.rememberMe,
+    returnTo: sanitizeReturnTo(challenge.returnTo),
+    request: params.request,
+  });
 
   await recordAuditLog({
     action: "auth.login_magic_link",
     category: "auth",
     actor: { type: "user", id: user.id, email: user.email, label: user.email },
-    target: { type: "session", id: session.id, label: user.email },
+    target: { type: "session", id: signedIn.session.id, label: user.email },
     request: params.request,
     metadata: { rememberMe: challenge.rememberMe },
   });
 
-  return {
-    user,
-    session,
-    cookieHeader,
-    knownBrowserCookieHeader,
-    returnTo: sanitizeReturnTo(challenge.returnTo),
-  };
+  return signedIn;
 }
 
 export async function verifyMagicCode(params: {
@@ -466,13 +292,7 @@ export async function verifyMagicCode(params: {
   pollToken: string;
   code: string;
   request: Request;
-}): Promise<{
-  user: AuthUser;
-  session: AuthSession;
-  cookieHeader: string;
-  knownBrowserCookieHeader: string;
-  returnTo: string;
-}> {
+}): Promise<SignedIn> {
   if (!isSameOriginRequest(params.request, getIssuer(params.request))) {
     throw new Error("Invalid sign-in request origin.");
   }
@@ -553,32 +373,24 @@ export async function verifyMagicCode(params: {
     throw new Error("This sign-in code has already been used.");
   }
 
-  const [{ session, cookieHeader }, knownBrowserCookieHeader] = await Promise.all([
-    createSession({
-      authMethod: "email_code",
-      user,
-      rememberMe: challenge.rememberMe,
-      request: params.request,
-    }),
-    buildKnownBrowserSetCookieHeader(params.request),
-  ]);
+  const signedIn = await signInBrowser({
+    authMethod: "email_code",
+    user,
+    rememberMe: challenge.rememberMe,
+    returnTo: sanitizeReturnTo(challenge.returnTo),
+    request: params.request,
+  });
 
   await recordAuditLog({
     action: "auth.login_magic_code",
     category: "auth",
     actor: { type: "user", id: user.id, email: user.email, label: user.email },
-    target: { type: "session", id: session.id, label: user.email },
+    target: { type: "session", id: signedIn.session.id, label: user.email },
     request: params.request,
     metadata: { rememberMe: challenge.rememberMe },
   });
 
-  return {
-    user,
-    session,
-    cookieHeader,
-    knownBrowserCookieHeader,
-    returnTo: sanitizeReturnTo(challenge.returnTo),
-  };
+  return signedIn;
 }
 
 export async function pollMagicChallengeStatus(params: {
@@ -589,13 +401,7 @@ export async function pollMagicChallengeStatus(params: {
   | { status: "pending" }
   | { status: "expired" }
   | { status: "consumed" }
-  | {
-      status: "authenticated";
-      returnTo: string;
-      cookieHeader: string;
-      knownBrowserCookieHeader: string;
-      user: AuthUser;
-    }
+  | ({ status: "authenticated" } & SignedIn)
 > {
   const registry = getRegistryStub();
   const now = Date.now();
@@ -639,32 +445,24 @@ export async function pollMagicChallengeStatus(params: {
     }
 
     const user = await upsertUserByEmail(challenge.email);
-    const [{ session, cookieHeader }, knownBrowserCookieHeader] = await Promise.all([
-      createSession({
-        authMethod: "email_poll",
-        user,
-        rememberMe: challenge.rememberMe,
-        request: params.request,
-      }),
-      buildKnownBrowserSetCookieHeader(params.request),
-    ]);
+    const signedIn = await signInBrowser({
+      authMethod: "email_poll",
+      user,
+      rememberMe: challenge.rememberMe,
+      returnTo: sanitizeReturnTo(challenge.returnTo),
+      request: params.request,
+    });
 
     await recordAuditLog({
       action: "auth.login_magic_poll",
       category: "auth",
       actor: { type: "user", id: user.id, email: user.email, label: user.email },
-      target: { type: "session", id: session.id, label: user.email },
+      target: { type: "session", id: signedIn.session.id, label: user.email },
       request: params.request,
       metadata: { rememberMe: challenge.rememberMe },
     });
 
-    return {
-      status: "authenticated",
-      returnTo: sanitizeReturnTo(challenge.returnTo),
-      cookieHeader,
-      knownBrowserCookieHeader,
-      user,
-    };
+    return { status: "authenticated", ...signedIn };
   }
 
   return { status: "pending" };
@@ -945,13 +743,7 @@ export async function pollLoginTransferStatus(params: {
   | { status: "denied" }
   | { status: "expired" }
   | { status: "consumed" }
-  | {
-      status: "authenticated";
-      returnTo: string;
-      cookieHeader: string;
-      knownBrowserCookieHeader: string;
-      user: AuthUser;
-    }
+  | ({ status: "authenticated" } & SignedIn)
 > {
   const registry = getRegistryStub();
   const transfer = await loadLoginTransferForPoller(params);
@@ -980,21 +772,19 @@ export async function pollLoginTransferStatus(params: {
     }
 
     const user = await upsertUserByEmail(transfer.approvedEmail);
-    const [{ session, cookieHeader }, knownBrowserCookieHeader] = await Promise.all([
-      createSession({
-        authMethod: "transfer",
-        user,
-        rememberMe: transfer.rememberMe,
-        request: params.request,
-      }),
-      buildKnownBrowserSetCookieHeader(params.request),
-    ]);
+    const signedIn = await signInBrowser({
+      authMethod: "transfer",
+      user,
+      rememberMe: transfer.rememberMe,
+      returnTo: sanitizeReturnTo(transfer.returnTo),
+      request: params.request,
+    });
 
     await recordAuditLog({
       action: "auth.login_scan",
       category: "auth",
       actor: { type: "user", id: user.id, email: user.email, label: user.email },
-      target: { type: "session", id: session.id, label: user.email },
+      target: { type: "session", id: signedIn.session.id, label: user.email },
       request: params.request,
       metadata: {
         rememberMe: transfer.rememberMe,
@@ -1002,13 +792,7 @@ export async function pollLoginTransferStatus(params: {
       },
     });
 
-    return {
-      status: "authenticated",
-      returnTo: sanitizeReturnTo(transfer.returnTo),
-      cookieHeader,
-      knownBrowserCookieHeader,
-      user,
-    };
+    return { status: "authenticated", ...signedIn };
   }
 
   return { status: transfer.status === "scanned" ? "scanned" : "pending" };

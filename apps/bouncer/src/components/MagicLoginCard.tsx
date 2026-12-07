@@ -16,6 +16,12 @@ import {
   verifyMagicCodeFn,
 } from "@/lib/server-fns";
 
+/** A sign-in completed on this page. */
+export interface SignedIn {
+  userId: string;
+  returnTo: string;
+}
+
 interface SolvedLoginChallenge {
   challengeToken: string;
   powNonce: string;
@@ -42,7 +48,8 @@ export function MagicLoginCard({
    */
   allowPollHandoff?: boolean;
   autoFocusEmail?: boolean;
-  onAuthenticated: (returnTo: string) => void | Promise<void>;
+  /** The account just signed in (its user id) and the page the sign-in continues to. */
+  onAuthenticated: (signedIn: SignedIn) => void | Promise<void>;
 }) {
   const [mode, setMode] = useState<"email" | "scan">("email");
   const [email, setEmail] = useState(defaultEmail);
@@ -155,7 +162,7 @@ export function MagicLoginCard({
       });
     },
     onSuccess: async (res) => {
-      await onAuthenticated(res.returnTo);
+      await onAuthenticated({ userId: res.userId, returnTo: res.returnTo });
     },
   });
 
@@ -203,7 +210,7 @@ export function MagicLoginCard({
 
   useEffect(() => {
     if (pollQuery.data?.status === "authenticated") {
-      void onAuthenticated(pollQuery.data.returnTo);
+      void onAuthenticated({ userId: pollQuery.data.userId, returnTo: pollQuery.data.returnTo });
     }
   }, [pollQuery.data, onAuthenticated]);
 

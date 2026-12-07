@@ -1,5 +1,5 @@
 import { createServerFn } from "@tanstack/react-start";
-import { appendResponseHeader, getRequest, setResponseHeader } from "@tanstack/react-start/server";
+import { appendResponseHeader, getRequest } from "@tanstack/react-start/server";
 import { z } from "zod";
 import { meetsMinAge, validateDateOfBirth } from "./age";
 import {
@@ -11,17 +11,14 @@ import {
 import { issueLoginChallenge } from "./bot-guard";
 import { type ConsentForm, consentedName } from "./consent";
 import {
-  type AuthUser,
+  type SignedIn,
   approveLoginTransferByToken,
-  buildClearSessionCookieHeader,
   claimLoginTransfer,
-  getSessionFromRequest,
   isValidEmail,
   lookupLoginTransferByToken,
   normalizeEmail,
   pollLoginTransferStatus,
   pollMagicChallengeStatus,
-  revokeSessionById,
   rotateLoginTransferToken,
   startLoginTransfer,
   startMagicLinkChallenge,
@@ -29,6 +26,14 @@ import {
   verifyMagicCode,
   verifyMagicLinkToken,
 } from "./auth";
+import { CONSOLE_CONTEXT, clientContext } from "./accounts-core";
+import {
+  BrowserAccounts,
+  type SignedInAccount,
+  accountSummary,
+  recordSignOut,
+} from "./accounts";
+import { type AuthUser, revokeSessionById } from "./sessions";
 import { isLoginTransferToken } from "./login-transfer-core";
 import {
   RATE_LIMITS,
@@ -108,13 +113,41 @@ import {
   validateAuthorizeRequest,
 } from "./oidc";
 
+/** Sends `Set-Cookie` values (accounts.ts changes) with the server function's response. */
+function sendCookies(setCookies: readonly string[]): void {
+  for (const value of setCookies) appendResponseHeader("Set-Cookie", value);
+}
+
+/** Sends a completed sign-in's cookies; the page learns who signed in and where to continue. */
+function completeSignIn(signedIn: SignedIn) {
+  sendCookies(signedIn.setCookies);
+  return { email: signedIn.user.email, userId: signedIn.user.id, returnTo: signedIn.returnTo };
+}
+
+/** The account Bouncer's own pages use (accounts-core.ts), required. */
 async function requireAuth() {
   const request = getRequest();
-  const current = await getSessionFromRequest(request);
+  const current = await BrowserAccounts.fromRequest(request).resolve(CONSOLE_CONTEXT);
   if (!current) {
     throw new Error("Unauthorized");
   }
   return { ...current, request };
+}
+
+/**
+ * The account a page acting for an app uses: exactly the one the page showed (`account`, which
+ * must still be signed in here), else the one the app's context resolves to.
+ */
+async function requireAppAccount(
+  browser: BrowserAccounts,
+  clientId: string,
+  account: string | undefined,
+): Promise<SignedInAccount> {
+  const current = await browser.forPage(clientContext(clientId), account);
+  if (!current) {
+    throw new Error(account ? "That account was signed out. Choose an account again." : "Please sign in first");
+  }
+  return current;
 }
 
 async function requireSuperadmin() {
@@ -297,7 +330,8 @@ async function ensureConsentedUsername(params: {
 export const getMeFn = createServerFn({ method: "GET" }).handler(async () => {
   const request = getRequest();
   const issuer = getIssuer(request);
-  const current = await getSessionFromRequest(request);
+  const browser = BrowserAccounts.fromRequest(request);
+  const [current, accounts] = await Promise.all([browser.resolve(CONSOLE_CONTEXT), browser.all()]);
   if (!current) {
     return {
       issuer,
@@ -305,6 +339,7 @@ export const getMeFn = createServerFn({ method: "GET" }).handler(async () => {
       user: null,
       session: null,
       sessions: [],
+      accounts: [],
       consoleAccess: null,
       hasManagedApps: false,
     };
@@ -334,6 +369,8 @@ export const getMeFn = createServerFn({ method: "GET" }).handler(async () => {
       expiresAt: s.expiresAt,
       isCurrent: s.id === current.session.id,
     })),
+    // Every account signed in to this browser, for switching (accounts-core.ts).
+    accounts: accounts.map(accountSummary),
   };
 });
 
@@ -357,33 +394,49 @@ export const updateProfileFn = createServerFn({ method: "POST" })
     return { ok: true, name: nextName };
   });
 
+/** Signs the account Bouncer's own pages use out of this browser; any other stays signed in. */
 export const logoutFn = createServerFn({ method: "POST" }).handler(async () => {
   const request = getRequest();
-  const current = await getSessionFromRequest(request);
+  const browser = BrowserAccounts.fromRequest(request);
+  const current = await browser.resolve(CONSOLE_CONTEXT);
   if (current) {
-    await revokeSessionById(current.user.id, current.session.id);
-    await recordAuditLog({
-      action: "session.logout",
-      category: "session",
-      actor: {
-        type: "user",
-        id: current.user.id,
-        email: current.user.email,
-        label: current.user.email,
-      },
-      target: { type: "session", id: current.session.id, label: current.user.email },
-      request,
-      metadata: { via: "console" },
-    });
+    const { signedOut, setCookies } = await browser.signOut([current.user.id]);
+    sendCookies(setCookies);
+    await recordSignOut(signedOut, request, { via: "console" });
   }
-  setResponseHeader("Set-Cookie", buildClearSessionCookieHeader(request));
   return { ok: true };
 });
+
+/** Signs every account out of this browser. */
+export const logoutAllFn = createServerFn({ method: "POST" }).handler(async () => {
+  const request = getRequest();
+  const browser = BrowserAccounts.fromRequest(request);
+  const { signedOut, setCookies } = await browser.signOut(
+    (await browser.all()).map((a) => a.user.id),
+  );
+  sendCookies(setCookies);
+  await recordSignOut(signedOut, request, { via: "console_all" });
+  return { ok: true, signedOut: signedOut.length };
+});
+
+/** Switches Bouncer's own pages to another account signed in to this browser. */
+export const switchAccountFn = createServerFn({ method: "POST" })
+  .validator(z.object({ userId: z.string().min(1).max(64) }))
+  .handler(async ({ data }) => {
+    const browser = BrowserAccounts.fromRequest(getRequest());
+    const account = await browser.get(data.userId);
+    if (!account) {
+      throw new Error("That account is not signed in here any more.");
+    }
+    sendCookies(await browser.choose(CONSOLE_CONTEXT, account.user.id));
+    return { ok: true, email: account.user.email };
+  });
 
 export const revokeSessionFn = createServerFn({ method: "POST" })
   .validator(z.object({ sessionId: z.string().min(1) }))
   .handler(async ({ data }) => {
     const { user, session, request } = await requireAuth();
+    const browser = BrowserAccounts.fromRequest(request);
     const target = await getRegistryStub().lookupSessionById(data.sessionId);
     if (!target) {
       throw new Error("Session not found");
@@ -391,7 +444,13 @@ export const revokeSessionFn = createServerFn({ method: "POST" })
     if (!user.isSuperadmin && target.userId !== user.id) {
       throw new Error("Forbidden");
     }
-    await revokeSessionById(target.userId, target.sessionId);
+    // A session of this browser's own accounts also loses its cookie here.
+    const inBrowser = (await browser.all()).find((a) => a.session.id === target.sessionId);
+    if (inBrowser) {
+      sendCookies((await browser.signOut([inBrowser.user.id])).setCookies);
+    } else {
+      await revokeSessionById(target.userId, target.sessionId);
+    }
     const targetUser =
       target.userId === user.id ? user : await getRegistryStub().findUserById(target.userId);
     await recordAuditLog({
@@ -410,9 +469,6 @@ export const revokeSessionFn = createServerFn({ method: "POST" })
         revokedCurrent: target.sessionId === session.id,
       },
     });
-    if (target.sessionId === session.id) {
-      setResponseHeader("Set-Cookie", buildClearSessionCookieHeader(request));
-    }
     return { ok: true, revokedCurrent: target.sessionId === session.id };
   });
 
@@ -467,13 +523,7 @@ export const verifyMagicCodeFn = createServerFn({ method: "POST" })
       code: data.code,
       request,
     });
-    setResponseHeader("Set-Cookie", result.cookieHeader);
-    appendResponseHeader("Set-Cookie", result.knownBrowserCookieHeader);
-    return {
-      ok: true,
-      email: result.user.email,
-      returnTo: result.returnTo,
-    };
+    return { ok: true, ...completeSignIn(result) };
   });
 
 export const pollMagicChallengeFn = createServerFn({ method: "POST" })
@@ -491,13 +541,7 @@ export const pollMagicChallengeFn = createServerFn({ method: "POST" })
       request,
     });
     if (res.status === "authenticated") {
-      setResponseHeader("Set-Cookie", res.cookieHeader);
-      appendResponseHeader("Set-Cookie", res.knownBrowserCookieHeader);
-      return {
-        status: "authenticated" as const,
-        returnTo: res.returnTo,
-        email: res.user.email,
-      };
+      return { status: "authenticated" as const, ...completeSignIn(res) };
     }
     return { status: res.status };
   });
@@ -507,13 +551,7 @@ export const completeMagicTokenFn = createServerFn({ method: "POST" })
   .handler(async ({ data }) => {
     const request = getRequest();
     const res = await verifyMagicLinkToken({ token: data.token, request });
-    setResponseHeader("Set-Cookie", res.cookieHeader);
-    appendResponseHeader("Set-Cookie", res.knownBrowserCookieHeader);
-    return {
-      ok: true,
-      email: res.user.email,
-      returnTo: res.returnTo,
-    };
+    return { ok: true, ...completeSignIn(res) };
   });
 
 export const startLoginTransferFn = createServerFn({ method: "POST" })
@@ -563,13 +601,7 @@ export const pollLoginTransferFn = createServerFn({ method: "POST" })
       request,
     });
     if (res.status === "authenticated") {
-      setResponseHeader("Set-Cookie", res.cookieHeader);
-      appendResponseHeader("Set-Cookie", res.knownBrowserCookieHeader);
-      return {
-        status: "authenticated" as const,
-        returnTo: res.returnTo,
-        email: res.user.email,
-      };
+      return { status: "authenticated" as const, ...completeSignIn(res) };
     }
     return { status: res.status };
   });
@@ -625,7 +657,14 @@ const authorizeInputSchema = z.object({
   last_name: z.string().optional(),
   username: z.string().optional(),
   date_of_birth: z.string().optional(),
+  /** The signed-in account the page uses (its user id): the one the user picked, or was shown. */
+  account: z.string().max(64).optional(),
 });
+
+/** An authorization request's `prompt` values (space-separated, OIDC Core 3.1.2.1). */
+function promptValues(prompt: string | null): Set<string> {
+  return new Set((prompt ?? "").split(/\s+/).filter(Boolean));
+}
 
 function toOidcAuthorizeRequest(
   data: z.infer<typeof authorizeInputSchema>,
@@ -684,13 +723,25 @@ export const getAuthorizeContextFn = createServerFn({ method: "POST" })
       };
     }
 
-    const current = await getSessionFromRequest(request);
+    // The account this app uses here (accounts-core.ts). `prompt=select_account` lets the user
+    // choose, whatever the app used before, until they pick one on the page.
+    const browser = BrowserAccounts.fromRequest(request);
+    const prompts = promptValues(params.prompt);
+    const [accounts, current] = await Promise.all([
+      browser.all(),
+      prompts.has("select_account") && !data.account
+        ? null
+        : browser.resolve(clientContext(params.clientId), {
+            requested: data.account,
+            loginHint: params.loginHint,
+          }),
+    ]);
     const nowSec = Math.floor(Date.now() / 1000);
     const sessionAgeSec = current ? nowSec - Math.floor(current.session.createdAt / 1000) : Infinity;
 
     const forceReauth =
-      params.prompt === "login" ||
-      (params.maxAge !== null && sessionAgeSec > params.maxAge);
+      prompts.has("login") ||
+      (current !== null && params.maxAge !== null && sessionAgeSec > params.maxAge);
 
     const activeUser = current && !forceReauth ? current.user : null;
 
@@ -761,6 +812,8 @@ export const getAuthorizeContextFn = createServerFn({ method: "POST" })
       effectiveScope,
       scopes: effectiveScope.split(/\s+/).filter(Boolean),
       forceReauth,
+      // Every account signed in to this browser, to choose from.
+      accounts: accounts.map(accountSummary),
       requestedOrgId: effectiveRequestedOrgId,
       requestedOrgBlocked,
       userOrgs,
@@ -786,10 +839,12 @@ export const checkUsernameAvailabilityFn = createServerFn({ method: "POST" })
     z.object({
       appId: z.string().min(1).max(120),
       username: z.string(),
+      /** The signed-in account the page asks for. */
+      account: z.string().min(1).max(64),
     }),
   )
   .handler(async ({ data }) => {
-    const current = await getSessionFromRequest(getRequest());
+    const current = await BrowserAccounts.fromRequest(getRequest()).get(data.account);
     if (!current) {
       throw new Error("Please sign in first");
     }
@@ -804,12 +859,10 @@ export const approveAuthorizeFn = createServerFn({ method: "POST" })
   .validator(authorizeInputSchema)
   .handler(async ({ data }) => {
     const request = getRequest();
-    const current = await getSessionFromRequest(request);
-    if (!current) {
-      throw new Error("Please sign in first");
-    }
-
     const params = toOidcAuthorizeRequest(data);
+    const browser = BrowserAccounts.fromRequest(request);
+    const current = await requireAppAccount(browser, params.clientId, data.account);
+
     await enforceAuthorizeRateLimits(request, params);
     const client = await resolveOidcClient(params.clientId, params.redirectUri, params.resource);
     const { effectiveScope } = validateAuthorizeRequest(params, client);
@@ -922,6 +975,9 @@ export const approveAuthorizeFn = createServerFn({ method: "POST" })
         waitlisted: access.passthroughWaitlisted ? true : undefined,
       },
     });
+
+    // The app keeps using this account here until the user chooses another for it.
+    sendCookies(await browser.choose(clientContext(params.clientId), current.user.id));
 
     const redirectUrl = buildRedirectUrl(params.redirectUri, {
       code,
@@ -1052,7 +1108,13 @@ export const acceptInvitationFn = createServerFn({ method: "POST" })
   });
 
 export const getDeviceCodeContextFn = createServerFn({ method: "POST" })
-  .validator(z.object({ userCode: z.string().min(4) }))
+  .validator(
+    z.object({
+      userCode: z.string().min(4),
+      /** The signed-in account the user picked on the page (its user id). */
+      account: z.string().max(64).optional(),
+    }),
+  )
   .handler(async ({ data }) => {
     // Lookups tell live codes from guesses: budgeted per IP.
     await enforceIpRateLimit(getRequest(), RATE_LIMITS.deviceCodeIp);
@@ -1068,9 +1130,12 @@ export const getDeviceCodeContextFn = createServerFn({ method: "POST" })
         error: "This device code has expired. Start login again in your CLI.",
       };
     }
-    const [app, current] = await Promise.all([
+    // The account the device's client uses here, as on /authorize (accounts-core.ts).
+    const browser = BrowserAccounts.fromRequest(getRequest());
+    const [app, accounts, current] = await Promise.all([
       getAppStub(row.appId).getConfig(),
-      getSessionFromRequest(getRequest()),
+      browser.all(),
+      browser.resolve(clientContext(row.clientId), { requested: data.account }),
     ]);
     if (row.status !== "pending") {
       return { valid: false as const, error: "This device code has already been used." };
@@ -1130,6 +1195,8 @@ export const getDeviceCodeContextFn = createServerFn({ method: "POST" })
       requestUsername: policy.requestUsername,
       minAge: policy.minAge,
       impersonationSupported: policy.impersonationSupported,
+      accounts: accounts.map(accountSummary),
+      currentUser: current ? accountSummary(current) : null,
       userFirstName: current?.user.firstName ?? null,
       userLastName: current?.user.lastName ?? null,
       userUsername,
@@ -1161,11 +1228,13 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
       device_fingerprint: z.string().optional(),
       /** The org picker's choice (an org id, or "auto_domain"); a code bound to an org keeps it. */
       org_choice: z.string().max(80).optional(),
+      /** The signed-in account the page showed (its user id): the decision is theirs. */
+      account: z.string().max(64).optional(),
     }),
   )
   .handler(async ({ data }) => {
-    await enforceIpRateLimit(getRequest(), RATE_LIMITS.deviceCodeIp);
-    const { user, session, request } = await requireAuth();
+    const request = getRequest();
+    await enforceIpRateLimit(request, RATE_LIMITS.deviceCodeIp);
     const registry = getRegistryStub();
     const normalized = normalizeUserCode(data.userCode);
 
@@ -1173,6 +1242,8 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
     if (!row || row.expiresAt <= Date.now() || row.status !== "pending") {
       throw new Error("Device code is invalid, expired, or already used.");
     }
+    const browser = BrowserAccounts.fromRequest(request);
+    const { user, session } = await requireAppAccount(browser, row.clientId, data.account);
     /** Moves the code on; another tab may have decided it first. */
     const decide = async (
       toStatus: "approving" | "approved" | "denied" | "waitlisted",
@@ -1321,6 +1392,9 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
       request,
       metadata: { scope: row.scope, resource: row.resource ?? null },
     });
+
+    // The device's client keeps using this account here until the user chooses another for it.
+    sendCookies(await browser.choose(clientContext(row.clientId), user.id));
 
     // Back to the device's app, at the place it named from its policy (docs/app-protocol.md,
     // "Back to the app"), under the name its approval card showed.

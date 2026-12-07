@@ -1,10 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { recordAuditLog } from "@/lib/audit";
-import {
-  buildClearSessionCookieHeader,
-  getSessionFromRequest,
-  revokeSessionById,
-} from "@/lib/auth";
+import { clientContext } from "@/lib/accounts-core";
+import { BrowserAccounts, recordSignOut } from "@/lib/accounts";
 import { tryLoadAppManifest } from "@/lib/app-manifest";
 import { getIssuer } from "@/lib/db";
 import { getSigningJwks } from "@/lib/issuer-keys";
@@ -12,6 +8,7 @@ import {
   LogoutValidationError,
   buildLogoutCorsHeaders,
   collectTokensToRevoke,
+  logoutByGetUrl,
   parseLogoutRequestParams,
   shouldReturnJsonLogoutResponse,
   validatePostLogoutRedirect,
@@ -64,52 +61,54 @@ async function handleLogout(request: Request): Promise<Response> {
       privateAppOrigins: await resolvePrivateAppOrigins([params.clientId, idTokenHintAud]),
     });
 
-    const current = await getSessionFromRequest(request);
+    const browser = BrowserAccounts.fromRequest(request);
     const tokensToRevoke = collectTokensToRevoke(params);
 
-    const sideEffects: Promise<unknown>[] = [];
-    if (current) {
-      sideEffects.push(revokeSessionById(current.user.id, current.session.id));
-    }
-    for (const tok of tokensToRevoke) {
-      sideEffects.push(revokeToken(tok));
-    }
-    if (sideEffects.length > 0) {
-      await Promise.all(sideEffects);
-    }
-    if (current) {
-      await recordAuditLog({
-        action: "session.logout",
-        category: "session",
-        actor: {
-          type: "user",
-          id: current.user.id,
-          email: current.user.email,
-          label: current.user.email,
-        },
-        target: { type: "session", id: current.session.id, label: current.user.email },
-        request,
-        metadata: {
-          via: "oauth_logout",
-          tokensSubmitted: tokensToRevoke.length,
+    // An app's sign-out form posted from its own site carries none of Bouncer's SameSite=Lax
+    // cookies: revoke its tokens, then have the browser come back by GET, which carries them.
+    if (
+      request.method === "POST" &&
+      request.headers.get("sec-fetch-mode")?.toLowerCase() === "navigate" &&
+      !browser.sentSessionCookies
+    ) {
+      await Promise.all(tokensToRevoke.map((tok) => revokeToken(tok)));
+      return new Response(null, {
+        status: 303,
+        headers: {
+          ...corsHeaders,
+          "Cache-Control": "no-store",
+          Location: logoutByGetUrl(issuer, params),
         },
       });
     }
 
-    const baseHeaders: Record<string, string> = {
+    // An app signs out the account it uses in this browser (accounts-core.ts), leaving any other
+    // signed in; a logout naming no app signs every account out.
+    const logoutClientId = params.clientId?.trim() || idTokenHintAud;
+    const leaving = logoutClientId
+      ? [await browser.resolve(clientContext(logoutClientId))].filter((a) => a !== null)
+      : await browser.all();
+    const [{ signedOut, setCookies }] = await Promise.all([
+      browser.signOut(leaving.map((a) => a.user.id)),
+      ...tokensToRevoke.map((tok) => revokeToken(tok)),
+    ]);
+    await recordSignOut(signedOut, request, {
+      via: "oauth_logout",
+      tokensSubmitted: tokensToRevoke.length,
+    });
+
+    const baseHeaders = new Headers({
       ...corsHeaders,
-      "Set-Cookie": buildClearSessionCookieHeader(request),
       "Cache-Control": "no-store",
       Pragma: "no-cache",
-    };
+    });
+    for (const value of setCookies) baseHeaders.append("Set-Cookie", value);
 
     if (redirectUrl) {
+      baseHeaders.set("Location", redirectUrl);
       return new Response(null, {
         status: request.method === "POST" ? 303 : 302,
-        headers: {
-          ...baseHeaders,
-          Location: redirectUrl,
-        },
+        headers: baseHeaders,
       });
     }
 
@@ -118,20 +117,17 @@ async function handleLogout(request: Request): Promise<Response> {
         {
           logged_out: true,
           session_cleared: true,
-          session_revoked: Boolean(current),
+          session_revoked: signedOut.length > 0,
           tokens_revoked: tokensToRevoke.length,
         },
         { status: 200, headers: baseHeaders },
       );
     }
 
-    const defaultDest = new URL("/login?logged_out=1", issuer).toString();
+    baseHeaders.set("Location", new URL("/login?logged_out=1", issuer).toString());
     return new Response(null, {
       status: request.method === "POST" ? 303 : 302,
-      headers: {
-        ...baseHeaders,
-        Location: defaultDest,
-      },
+      headers: baseHeaders,
     });
   } catch (err) {
     if (err instanceof RateLimitError) {

@@ -390,7 +390,7 @@ export class BouncerWeb {
     const auth = await this.client.createAuthorizationUrl({
       redirectUri: this.redirectUri,
       offlineAccess: this.offlineAccess,
-      ...(prompt === "login" ? { prompt } : {}),
+      ...(prompt === "login" || prompt === "select_account" ? { prompt } : {}),
       ...(params.get("login_hint") ? { loginHint: params.get("login_hint")! } : {}),
       ...(params.get("organization_id") ? { organizationId: params.get("organization_id")! } : {}),
     });
