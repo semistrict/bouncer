@@ -1,0 +1,81 @@
+name: Deploy
+
+# Every push to main is typechecked and tested, then the Worker (apps/bouncer/wrangler.jsonc) is
+# deployed to bouncer.semistrict.com. Run it by hand from the Actions tab to redeploy main.
+# Only the Worker is deployed; @bouncer/client is built for the app but never published here.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One deploy at a time, in push order; a running deploy is never cancelled halfway.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+env:
+  WRANGLER_SEND_METRICS: "false"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # The build generates apps/bouncer/src/routeTree.gen.ts, which typecheck needs.
+      - name: Build
+        run: pnpm run build
+
+      - name: Typecheck
+        run: pnpm run typecheck
+
+      - name: Test
+        run: pnpm test
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://bouncer.semistrict.com
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build client package
+        run: pnpm --filter @bouncer/client build
+
+      # Worker secrets (SUPERADMIN_EMAIL, TURNSTILE_SECRET_KEY) stay as they are: wrangler deploy keeps
+      # the deployed values. Everything else comes from apps/bouncer/wrangler.jsonc.
+      - name: Deploy
+        working-directory: apps/bouncer
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          DEPLOY_MESSAGE: "${{ github.sha }}: ${{ github.event.head_commit.message || 'manual redeploy' }}"
+        run: |
+          pnpm run build
+          first_line="${DEPLOY_MESSAGE%%$'\n'*}"
+          pnpm exec wrangler deploy --message "${first_line:0:100}"
