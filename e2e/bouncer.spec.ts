@@ -735,6 +735,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     const bobCtx = await browser.newContext();
     const carolCtx = await browser.newContext();
     const danCtx = await browser.newContext();
+    const eveCtx = await browser.newContext();
     try {
       // 1) Alice signs in with 0 orgs (onboarding state: no org_id yet)
       const alicePage = await aliceCtx.newPage();
@@ -954,11 +955,82 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       expect(danAuth.user.role).toBe("admin");
       expect(danAuth.user.appRole).toBe("member");
       expect(danAuth.user.isAdmin).toBe(false);
+
+      // 14) Any app admin (Alice, not superadmin) can invite users to any org from the Bouncer Console UI
+      const eveEmail = `eve-${ts}@partner.test`;
+      const frankEmail = `frank-${ts}@partner.test`;
+      await openConsoleApp(alicePage, app.origin);
+      await alicePage.getByTestId("app-tab-orgs").click();
+      await expect(alicePage.getByTestId(`app-org-${org1.id}`)).toBeVisible();
+      await expect(alicePage.getByTestId(`app-org-${org2.id}`)).toBeVisible();
+      await expect(alicePage.getByTestId(`app-org-${carolOrg.id}`)).toBeVisible();
+
+      // Invite Eve to Carol Co (an org Alice is not even a member of) with role "editor"
+      await clearOutbox(request);
+      await alicePage.getByTestId("org-invite-org-select").selectOption(carolOrg.id);
+      await alicePage.getByTestId("org-invite-email-input").fill(eveEmail);
+      await alicePage.getByTestId("org-invite-role-checkbox-member").click();
+      await alicePage.getByTestId("org-invite-role-checkbox-editor").click();
+      await alicePage.getByTestId("org-invite-submit").click();
+
+      await expect(alicePage.getByTestId("org-invite-created-banner")).toBeVisible();
+      const eveAcceptUrl = (
+        await alicePage.getByTestId("org-invite-accept-url").textContent()
+      )!.trim();
+      expect(eveAcceptUrl).toContain("/invite?token=");
+
+      const eveInviteMail = await waitForEmail(
+        request,
+        eveEmail,
+        (m) => m.meta?.type === "org_invitation",
+      );
+      expect(eveInviteMail.text).toContain("Carol Co");
+      expect(eveInviteMail.text).toContain("Org Suite");
+
+      // Create an invite without emailing and revoke it from the UI
+      await alicePage.getByTestId("org-invite-org-select").selectOption(org2.id);
+      await alicePage.getByTestId("org-invite-email-input").fill(frankEmail);
+      await alicePage.getByTestId("org-invite-send-email").click();
+      await alicePage.getByTestId("org-invite-submit").click();
+
+      const org2Row = alicePage.getByTestId(`app-org-${org2.id}`);
+      const frankRow = org2Row.locator('[data-testid^="org-invitation-row-"]', {
+        hasText: frankEmail,
+      });
+      await expect(frankRow).toBeVisible();
+      await frankRow.getByRole("button", { name: "Revoke" }).click();
+      await expect(frankRow).toContainText("revoked");
+
+      // Eve accepts the UI-created invitation and signs in with the invited role & permissions
+      const evePage = await eveCtx.newPage();
+      await signInWithMagicLink(evePage, request, eveEmail);
+      await evePage.goto(eveAcceptUrl);
+      await expect(evePage.getByTestId("invite-card")).toContainText("Carol Co");
+      await evePage.getByTestId("accept-invitation-button").click();
+      await expect(evePage.getByTestId("invite-accepted-card")).toBeVisible();
+
+      const eveAuth = await signInToApp(evePage, app);
+      expect(eveAuth.user.orgId).toBe(carolOrg.id);
+      expect(eveAuth.user.orgName).toBe("Carol Co");
+      expect(eveAuth.user.roles).toEqual(["editor"]);
+      expect(eveAuth.user.permissions).toEqual(["posts:read", "posts:write"]);
+
+      // Reloading the console shows Eve's invitation as accepted and member count updated to 3
+      await alicePage.reload();
+      await alicePage.getByTestId("app-tab-orgs").click();
+      const carolOrgRow = alicePage.getByTestId(`app-org-${carolOrg.id}`);
+      await expect(alicePage.getByTestId(`app-org-members-${carolOrg.id}`)).toContainText(
+        "3 members",
+      );
+      await expect(
+        carolOrgRow.locator('[data-testid^="org-invitation-row-"]', { hasText: eveEmail }),
+      ).toContainText("accepted");
     } finally {
       await aliceCtx.close();
       await bobCtx.close();
       await carolCtx.close();
       await danCtx.close();
+      await eveCtx.close();
     }
   });
 

@@ -74,7 +74,14 @@ import {
   createStaticOAuthClient,
   updateStaticOAuthClient,
 } from "./oauth-clients";
-import { type PickerOrg, planOrgSelection, previewUserOrgs } from "./orgs";
+import {
+  ApiError,
+  type PickerOrg,
+  buildAllOrgRolesList,
+  createOrgInvitation,
+  planOrgSelection,
+  previewUserOrgs,
+} from "./orgs";
 import { type OrgAutoJoinCheck, checkOrgAutoJoinPage } from "./org-backfill";
 import {
   checkUsernameAvailability,
@@ -1710,16 +1717,22 @@ export const removeMemberFn = createServerFn({ method: "POST" })
 export const getAppOrgsFn = createServerFn({ method: "GET" })
   .validator(z.object({ appId: z.string().min(1) }))
   .handler(async ({ data }) => {
-    const { app, user } = await requireAppAdmin(data.appId);
+    const { app, policy, user } = await requireAppAdmin(data.appId);
     const appStub = getAppStub(app.id);
     const [refs, backfills] = await Promise.all([appStub.listOrgRefs(), appStub.listOrgBackfills()]);
     const backfillByOrg = new Map(backfills.map((b) => [b.orgId, b]));
     const orgs = await Promise.all(
       refs.map(async (ref) => {
         const orgStub = getOrgStub(ref.orgId);
-        const [org, memberCount] = await Promise.all([orgStub.getConfig(), orgStub.memberCount()]);
+        const [org, memberCount, customRoles, invitations] = await Promise.all([
+          orgStub.getConfig(),
+          orgStub.memberCount(),
+          orgStub.listCustomRoles(),
+          orgStub.listInvitations(),
+        ]);
         if (!org || org.appId !== app.id) return null;
         const backfill = backfillByOrg.get(org.id);
+        const rolesList = buildAllOrgRolesList(policy, customRoles);
         return {
           id: org.id,
           name: org.name,
@@ -1728,6 +1741,21 @@ export const getAppOrgsFn = createServerFn({ method: "GET" })
           autoDomainOrg: org.autoDomain !== null,
           autoDomain: user.isSuperadmin ? org.autoDomain : null,
           memberCount,
+          availableRoles: rolesList.roles.map((r) => ({
+            slug: r.slug,
+            name: r.name,
+            type: r.type,
+            isDefault: r.is_default,
+          })),
+          invitations: invitations.map((inv) => ({
+            id: inv.id,
+            email: inv.email,
+            roleSlugs: inv.roleSlugs,
+            state: inv.state,
+            expiresAt: inv.expiresAt,
+            createdAt: inv.createdAt,
+            acceptedAt: inv.acceptedAt,
+          })),
           backfill: backfill
             ? { failures: backfill.failures, requestedAt: backfill.requestedAt }
             : null,
@@ -1736,10 +1764,101 @@ export const getAppOrgsFn = createServerFn({ method: "GET" })
     );
     return {
       canCheck: user.isSuperadmin,
+      defaultRole: policy.defaultRole,
+      multipleRoles: policy.multipleRoles,
       orgs: orgs
         .filter((o): o is NonNullable<typeof o> => o !== null)
         .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)),
     };
+  });
+
+/** Creates an organization invitation from the app console (app admins and superadmin). */
+export const createAppOrgInvitationFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      appId: z.string().min(1),
+      orgId: z.string().min(1),
+      email: z.string().min(3),
+      roleSlugs: z.array(z.string()).default([]),
+      expiresInDays: z.number().int().min(1).max(30).default(7),
+      sendEmail: z.boolean().default(true),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { app, policy, user, request } = await requireAppAdmin(data.appId);
+    const orgStub = getOrgStub(data.orgId);
+    const [org, customRoles] = await Promise.all([
+      orgStub.getConfig(),
+      orgStub.getCustomRolesMap(),
+    ]);
+    if (!org || org.appId !== app.id) {
+      throw new Error("Organization not found");
+    }
+
+    try {
+      const { invitation, acceptUrl } = await createOrgInvitation({
+        app,
+        policy,
+        org,
+        customRoles,
+        issuer: getIssuer(request),
+        request,
+        actor: { type: "user", id: user.id, email: user.email, label: user.email },
+        email: data.email,
+        roleSlugs: data.roleSlugs.length > 0 ? data.roleSlugs : undefined,
+        expiresInDays: data.expiresInDays,
+        sendEmail: data.sendEmail,
+        invitedByUserId: user.id,
+      });
+
+      return {
+        ok: true,
+        id: invitation.id,
+        orgId: org.id,
+        orgName: org.name,
+        email: invitation.email,
+        roleSlugs: invitation.roleSlugs,
+        acceptInvitationUrl: acceptUrl,
+        emailSent: data.sendEmail,
+      };
+    } catch (err) {
+      if (err instanceof ApiError || err instanceof RateLimitError) {
+        throw new Error(err.message);
+      }
+      throw err;
+    }
+  });
+
+/** Revokes a pending organization invitation from the app console (app admins and superadmin). */
+export const revokeAppOrgInvitationFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      appId: z.string().min(1),
+      orgId: z.string().min(1),
+      invitationId: z.string().min(1),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { app, policy, user, request } = await requireAppAdmin(data.appId);
+    const orgStub = getOrgStub(data.orgId);
+    const org = await orgStub.getConfig();
+    if (!org || org.appId !== app.id) {
+      throw new Error("Organization not found");
+    }
+    const revoked = await orgStub.revokeInvitation(data.invitationId);
+    if (!revoked) {
+      throw new Error("Pending invitation not found");
+    }
+    await recordAuditLog({
+      action: "org.invitation_revoked",
+      category: "org",
+      app: { id: app.id, name: appDisplayName(app, policy), origin: app.origin },
+      actor: { type: "user", id: user.id, email: user.email, label: user.email },
+      target: { type: "org_invitation", id: data.invitationId, label: org.name },
+      orgId: org.id,
+      request,
+    });
+    return { ok: true };
   });
 
 /** Starts (or restarts) an org's auto-join backfill: the console's "Add matching members now". */

@@ -10,11 +10,13 @@ import type {
 } from "@/do";
 import type { AppPolicy } from "./app-policy";
 import { authenticateAppToken, isAppTokenRejection, readBearerToken } from "./app-token";
-import { evaluateAccess, getAppPolicy, isAppAdmin, isPrivateApp } from "./apps";
+import { appDisplayName, evaluateAccess, getAppPolicy, isAppAdmin, isPrivateApp } from "./apps";
+import { type AuditActorInput, recordAuditLog } from "./audit";
 import { meetsMinAge } from "./age";
-import { computePairwiseSub } from "./crypto";
+import { computePairwiseSub, randomId, randomToken, sha256Base64Url } from "./crypto";
 import { autoDomainOrgDomain, workEmailDomain } from "./consumer-email-domains";
-import { emailDomain, normalizeEmailDomain } from "./email-address";
+import { sendOrgInvitationEmail } from "./email";
+import { emailDomain, isValidEmail, normalizeEmail, normalizeEmailDomain } from "./email-address";
 import { parseActSubHeader } from "./grant-rules";
 import {
   getAppStub,
@@ -32,6 +34,7 @@ import {
   RATE_LIMITS,
   RateLimitError,
   enforceIpRateLimit,
+  enforcePrivateAppEmailBudget,
   rateLimitJsonResponse,
 } from "./rate-limit";
 
@@ -843,6 +846,95 @@ export async function serializeOrgMembers(
     created_at: member.createdAt,
     updated_at: member.updatedAt,
   }));
+}
+
+export const DEFAULT_INVITE_TTL_DAYS = 7;
+
+/**
+ * Creates a pending org invitation (stored in OrgDO + indexed in RegistryDO), records an
+ * audit event, and optionally sends the invitation email. Shared by the management API and
+ * the Bouncer Console UI.
+ */
+export async function createOrgInvitation(params: {
+  app: AppRecord;
+  policy: AppPolicy;
+  org: OrgRecord;
+  customRoles: Record<string, string[]>;
+  issuer: string;
+  request: Request;
+  actor: AuditActorInput;
+  email: string;
+  roleSlug?: string;
+  roleSlugs?: string[];
+  expiresInDays?: number;
+  sendEmail?: boolean;
+  invitedByUserId: string | null;
+}): Promise<{ invitation: OrgInvitationRecord; acceptUrl: string }> {
+  const email = normalizeEmail(params.email);
+  if (!email || !isValidEmail(email)) {
+    throw new ApiError("invalid_request", "A valid email address is required", 400);
+  }
+
+  const roleSlugs = validateAndResolveRoleSlugs({
+    policy: params.policy,
+    customRoles: params.customRoles,
+    roleSlug: params.roleSlug,
+    roleSlugs: params.roleSlugs,
+  });
+
+  const days =
+    typeof params.expiresInDays === "number" &&
+    params.expiresInDays >= 1 &&
+    params.expiresInDays <= 30
+      ? params.expiresInDays
+      : DEFAULT_INVITE_TTL_DAYS;
+  const expiresAt = Date.now() + days * 24 * 60 * 60 * 1000;
+
+  if (params.sendEmail !== false) {
+    await enforcePrivateAppEmailBudget(params.request, params.app);
+  }
+
+  const invitationId = randomId("inv_", 12);
+  const rawToken = randomToken(32);
+  const tokenHash = await sha256Base64Url(rawToken);
+
+  const invitation = await getOrgStub(params.org.id).createInvitation({
+    id: invitationId,
+    tokenHash,
+    email,
+    roleSlugs,
+    invitedByUserId: params.invitedByUserId,
+    expiresAt,
+  });
+
+  const acceptUrl = `${params.issuer}/invite?token=${encodeURIComponent(rawToken)}`;
+  const displayName = appDisplayName(params.app, params.policy);
+
+  await recordAuditLog({
+    action: "org.invitation_created",
+    category: "org",
+    app: { id: params.app.id, name: displayName, origin: params.app.origin },
+    actor: params.actor,
+    target: { type: "org_invitation", id: invitation.id, label: email },
+    orgId: params.org.id,
+    request: params.request,
+    metadata: {
+      orgName: params.org.name,
+      roles: roleSlugs.join(","),
+    },
+  });
+
+  if (params.sendEmail !== false) {
+    await sendOrgInvitationEmail({
+      to: email,
+      orgName: params.org.name,
+      appName: displayName,
+      roleSlugs,
+      acceptUrl,
+    });
+  }
+
+  return { invitation, acceptUrl };
 }
 
 export function serializeOrgInvitation(inv: OrgInvitationRecord, acceptUrl?: string) {
