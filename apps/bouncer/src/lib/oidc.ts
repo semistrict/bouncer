@@ -1283,9 +1283,25 @@ async function authenticateGrantClient(params: {
 /**
  * The resource a token request may mint: the one granted, or (for a grant without one) a resource
  * on the grant's own app, which must then be a public app whose verified origin it is. A private
- * app owns no URL, so its grants never gain a URL audience after authorization.
+ * app owns no URL, so its grants never gain a URL audience after authorization. Either way it must
+ * be in a registered client's current `allowed_resources`, as authorization required, so neither a
+ * later grant step nor an old grant reaches past the client's limits.
  */
 function resolveRequestedResource(params: {
+  requested: string | null | undefined;
+  granted: string | null;
+  app: AppRecord;
+  /** A registered client's `allowed_resources` (empty: unrestricted, as for app clients). */
+  allowedResources: string[];
+}): string | null {
+  const resource = requestedOrGrantedResource(params);
+  if (resource && !resourceMatchesAllowed(resource, params.allowedResources)) {
+    throw new OAuthError("invalid_target", "Requested resource is not permitted for this OAuth client");
+  }
+  return resource;
+}
+
+function requestedOrGrantedResource(params: {
   requested: string | null | undefined;
   granted: string | null;
   app: AppRecord;
@@ -1382,6 +1398,7 @@ export async function exchangeAuthorizationCode(params: {
     requested: params.resource,
     granted: codeRow.resource ?? null,
     app,
+    allowedResources: registered?.allowedResources ?? [],
   });
   // Resolve the policy the same way authorization did, before using up the code.
   const policy = await requireAppPolicy(
@@ -1503,6 +1520,7 @@ export async function exchangeRefreshToken(params: {
     requested: params.resource,
     granted: record.resource ?? null,
     app,
+    allowedResources: registered?.allowedResources ?? [],
   });
   const policy = await requireAppPolicy(
     app,
@@ -1984,6 +2002,8 @@ export async function startDeviceAuthorization(params: {
   let clientId: string;
   let orgId: string | null;
   let returnUri: string | null = null;
+  /** A registered client's `scopes` (empty: unrestricted, as for an app's native clients). */
+  let allowedScopes: string[] = [];
   if (!params.clientAuth.clientId) {
     throw new OAuthError("invalid_request", "Missing client_id");
   }
@@ -2022,6 +2042,7 @@ export async function startDeviceAuthorization(params: {
       throw new OAuthError("invalid_target", "Requested resource is not permitted for this client");
     }
     clientId = registered.clientId;
+    allowedScopes = registered.scopes;
     // An org-bound client signs users in to its organization only.
     orgId = resolveRequestedOrg(requestedOrgId, registered.orgId);
     const parent = await loadRegisteredParent(registered, resource);
@@ -2036,6 +2057,7 @@ export async function startDeviceAuthorization(params: {
 
   const scope = normalizeScopes(params.scope || "openid offline_access", {
     preserveExact: Boolean(resource),
+    allowedScopes,
   });
   const enrollment = await parseDeviceEnrollment({
     request: params.request,
