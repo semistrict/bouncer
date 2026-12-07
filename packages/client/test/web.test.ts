@@ -28,7 +28,10 @@ const NOW = Date.parse("2026-12-05T12:00:00Z");
 const NOW_SEC = NOW / 1000;
 const SESSION_MAX_AGE = 30 * 24 * 60 * 60;
 const CLEAR_SESSION = "__Host-bouncer_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure";
+const CLEAR_IMPERSONATION = "__Host-bouncer_impersonation=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure";
 
+/** A session result's fields while no impersonation is involved. */
+const NO_IMPERSONATION = { actor: null, impersonationEnded: false, sessionMismatch: false };
 const MEMBER_CLAIMS = { app_role: "admin", role: "member", roles: ["member"], permissions: ["docs:read"] };
 const MEMBER_USER: BouncerUser = {
   sub: "usr_1",
@@ -38,6 +41,7 @@ const MEMBER_USER: BouncerUser = {
   appRole: "admin",
   isAdmin: true,
   waitlisted: false,
+  act: null,
 };
 
 let keys: Awaited<ReturnType<typeof generateTestKeyPair>>;
@@ -192,7 +196,7 @@ describe("sign-in routes", () => {
         ),
       ),
     ]);
-    expect(await client.getSession(get("/", { Cookie: session }))).toEqual({ user: MEMBER_USER, sessionId: expect.any(String), ended: false, setCookie: [] });
+    expect(await client.getSession(get("/", { Cookie: session }))).toEqual({ user: MEMBER_USER, sessionId: expect.any(String), ended: false, ...NO_IMPERSONATION, setCookie: [] });
   });
 
   it("refuses a callback whose state has no matching cookie", async () => {
@@ -277,13 +281,13 @@ describe("sessions", () => {
     const tokenCalls = () => requests.filter((r) => r.url === `${ISSUER}/oauth/token`);
 
     vi.setSystemTime(NOW + 299_000);
-    expect(await client.getSession(get("/", { Cookie: session }))).toEqual({ user: MEMBER_USER, sessionId: expect.any(String), ended: false, setCookie: [] });
+    expect(await client.getSession(get("/", { Cookie: session }))).toEqual({ user: MEMBER_USER, sessionId: expect.any(String), ended: false, ...NO_IMPERSONATION, setCookie: [] });
     expect(tokenCalls()).toHaveLength(1);
 
     vi.setSystemTime(NOW + 300_000);
     expect(await client.getSession(get("/", { Cookie: session }))).toEqual({
       user: { ...MEMBER_USER, appRole: "member", isAdmin: false },
-      sessionId: expect.any(String), ended: false,
+      sessionId: expect.any(String), ended: false, ...NO_IMPERSONATION,
       setCookie: [expect.stringMatching(/^__Host-bouncer_session=bws1\./)],
     });
     expect(formOf(tokenCalls()[1])).toEqual({
@@ -301,7 +305,7 @@ describe("sessions", () => {
     });
     const { session } = await signIn(client);
     vi.setSystemTime(NOW + 300_000);
-    expect(await client.getSession(get("/", { Cookie: session }))).toEqual({ user: null, sessionId: null, ended: true, setCookie: [CLEAR_SESSION] });
+    expect(await client.getSession(get("/", { Cookie: session }))).toEqual({ user: null, sessionId: null, ended: true, ...NO_IMPERSONATION, setCookie: [CLEAR_SESSION] });
   });
 
   it("keeps the session while Bouncer is unavailable and its claims are unexpired, then fails", async () => {
@@ -311,7 +315,7 @@ describe("sessions", () => {
     const { session } = await signIn(client);
 
     vi.setSystemTime(NOW + 3_599_000);
-    expect(await client.getSession(get("/", { Cookie: session }))).toEqual({ user: MEMBER_USER, sessionId: expect.any(String), ended: false, setCookie: [] });
+    expect(await client.getSession(get("/", { Cookie: session }))).toEqual({ user: MEMBER_USER, sessionId: expect.any(String), ended: false, ...NO_IMPERSONATION, setCookie: [] });
 
     vi.setSystemTime(NOW + 3_600_000);
     await expect(client.getSession(get("/", { Cookie: session }))).rejects.toMatchObject({
@@ -340,7 +344,7 @@ describe("sessions", () => {
     });
     const { session } = await signIn(client);
     vi.setSystemTime(NOW + 300_000);
-    expect(await client.getSession(get("/", { Cookie: session }))).toEqual({ user: MEMBER_USER, sessionId: expect.any(String), ended: false, setCookie: [] });
+    expect(await client.getSession(get("/", { Cookie: session }))).toEqual({ user: MEMBER_USER, sessionId: expect.any(String), ended: false, ...NO_IMPERSONATION, setCookie: [] });
     vi.setSystemTime(NOW + 3_600_000);
     const res = await handle(client, get("/auth/session", { Cookie: session }));
     expect(res.status).toBe(503);
@@ -353,13 +357,13 @@ describe("sessions", () => {
     vi.setSystemTime(NOW + 3_599_000);
     expect(await client.getSession(get("/", { Cookie: session }), { refresh: false })).toEqual({
       user: MEMBER_USER,
-      sessionId: expect.any(String), ended: false,
+      sessionId: expect.any(String), ended: false, ...NO_IMPERSONATION,
       setCookie: [],
     });
     vi.setSystemTime(NOW + 3_600_000);
     expect(await client.getSession(get("/", { Cookie: session }), { refresh: false })).toEqual({
       user: null,
-      sessionId: null, ended: false,
+      sessionId: null, ended: false, ...NO_IMPERSONATION,
       setCookie: [],
     });
     expect(requests.filter((r) => r.url === `${ISSUER}/oauth/token`)).toHaveLength(1);
@@ -375,7 +379,7 @@ describe("sessions", () => {
     expect(await client.getSession(get("/", { Cookie: session }))).toEqual({
       user: null,
       sessionId: null,
-      ended: false,
+      ended: false, ...NO_IMPERSONATION,
       setCookie: [CLEAR_SESSION],
     });
     expect(requests.filter((r) => r.url === `${ISSUER}/oauth/token`)).toHaveLength(1);
@@ -391,7 +395,7 @@ describe("sessions", () => {
     expect(await client.getSession(get("/", { Cookie: `__Host-bouncer_session=${legacy}` }))).toEqual({
       user: null,
       sessionId: null,
-      ended: false,
+      ended: false, ...NO_IMPERSONATION,
       setCookie: [CLEAR_SESSION],
     });
   });
@@ -404,17 +408,17 @@ describe("sessions", () => {
     const flipped = `${value.slice(0, 10)}${value[10] === "A" ? "B" : "A"}${value.slice(11)}`;
     expect(await client.getSession(get("/", { Cookie: `__Host-bouncer_session=${flipped}` }))).toEqual({
       user: null,
-      sessionId: null, ended: false,
+      sessionId: null, ended: false, ...NO_IMPERSONATION,
       setCookie: [CLEAR_SESSION],
     });
 
     const stateValue = cookiePair(setCookies(login)[0]).split("=")[1];
     expect(await client.getSession(get("/", { Cookie: `__Host-bouncer_session=${stateValue}` }))).toEqual({
       user: null,
-      sessionId: null, ended: false,
+      sessionId: null, ended: false, ...NO_IMPERSONATION,
       setCookie: [CLEAR_SESSION],
     });
-    expect(await client.getSession(get("/"))).toEqual({ user: null, sessionId: null, ended: false, setCookie: [] });
+    expect(await client.getSession(get("/"))).toEqual({ user: null, sessionId: null, ended: false, ...NO_IMPERSONATION, setCookie: [] });
   });
 
   it("serves the user at /auth/session, 401 when signed out", async () => {
@@ -423,10 +427,10 @@ describe("sessions", () => {
     const signedIn = await handle(client, get("/auth/session", { Cookie: session }));
     expect(signedIn.status).toBe(200);
     expect(signedIn.headers.get("Cache-Control")).toBe("no-store");
-    expect(await signedIn.json()).toEqual({ user: MEMBER_USER });
+    expect(await signedIn.json()).toEqual({ user: MEMBER_USER, actor: null });
     const signedOut = await handle(client, get("/auth/session"));
     expect(signedOut.status).toBe(401);
-    expect(await signedOut.json()).toEqual({ user: null });
+    expect(await signedOut.json()).toEqual({ user: null, actor: null });
   });
 
   it("refuses a session cookie over the 4096-byte limit", async () => {
@@ -456,7 +460,8 @@ describe("sign-out and org switching", () => {
     expect(res.headers.get("Location")).toBe(
       `${ISSUER}/oauth/logout?client_id=${encodeURIComponent(ORIGIN)}&post_logout_redirect_uri=${encodeURIComponent(`${ORIGIN}/`)}`,
     );
-    expect(setCookies(res)).toEqual([CLEAR_SESSION]);
+    // Sign-out clears everything: the session and any impersonation.
+    expect(setCookies(res)).toEqual([CLEAR_SESSION, CLEAR_IMPERSONATION]);
     expect(formOf(requests.find((r) => r.url === `${ISSUER}/oauth/revoke`)!)).toEqual({ token: "rt_1" });
   });
 
@@ -509,7 +514,7 @@ describe("sign-out and org switching", () => {
     expect(switched).toEqual({
       user: { ...MEMBER_USER, orgId: "org_2" },
       sessionId: before.sessionId,
-      ended: false,
+      ended: false, ...NO_IMPERSONATION,
       setCookie: [expect.stringMatching(/^__Host-bouncer_session=bws1\./)],
     });
     expect(formOf(requests.filter((r) => r.url === `${ISSUER}/oauth/token`)[1])).toMatchObject({ organization_id: "org_2" });
@@ -557,7 +562,7 @@ describe("sign-out and org switching", () => {
     });
     expect(await client.getSession(get("/", { Cookie: cookiePair(setCookies(res)[0]) }))).toEqual({
       user: { ...MEMBER_USER, orgId: "org_2", role: "admin", roles: ["admin"] },
-      sessionId: expect.any(String), ended: false,
+      sessionId: expect.any(String), ended: false, ...NO_IMPERSONATION,
       setCookie: [],
     });
   });
@@ -629,13 +634,13 @@ describe("device login proxy", () => {
     });
 
     const bearer = { Authorization: `Bearer ${approved.session}` };
-    expect(await client.getSession(get("/", bearer))).toEqual({ user: MEMBER_USER, sessionId: expect.any(String), ended: false, setCookie: [] });
+    expect(await client.getSession(get("/", bearer))).toEqual({ user: MEMBER_USER, sessionId: expect.any(String), ended: false, ...NO_IMPERSONATION, setCookie: [] });
     expect(
       await client.getSession(get(`/ws?session_token=${encodeURIComponent(approved.session)}`), { allowQueryToken: true }),
-    ).toEqual({ user: MEMBER_USER, sessionId: expect.any(String), ended: false, setCookie: [] });
+    ).toEqual({ user: MEMBER_USER, sessionId: expect.any(String), ended: false, ...NO_IMPERSONATION, setCookie: [] });
     expect(await client.getSession(get(`/ws?session_token=${encodeURIComponent(approved.session)}`))).toEqual({
       user: null,
-      sessionId: null, ended: false,
+      sessionId: null, ended: false, ...NO_IMPERSONATION,
       setCookie: [],
     });
     // A bad query token says nothing about the browser's cookie: it is not cleared
@@ -643,9 +648,9 @@ describe("device login proxy", () => {
       await client.getSession(get("/ws?session_token=bws1.forged", { Cookie: "__Host-bouncer_session=whatever" }), {
         allowQueryToken: true,
       }),
-    ).toEqual({ user: null, sessionId: null, ended: false, setCookie: [] });
+    ).toEqual({ user: null, sessionId: null, ended: false, ...NO_IMPERSONATION, setCookie: [] });
     vi.setSystemTime(NOW + 300_000);
-    expect(await client.getSession(get("/", bearer))).toEqual({ user: null, sessionId: null, ended: false, setCookie: [] });
+    expect(await client.getSession(get("/", bearer))).toEqual({ user: null, sessionId: null, ended: false, ...NO_IMPERSONATION, setCookie: [] });
   });
 
   it("rotates a token-mode session at /auth/refresh, and reports a refused refresh as session_ended", async () => {
@@ -887,7 +892,7 @@ describe("token-mode client", () => {
     expect(await client.handleRequest(get("/auth/login"))).toBeNull();
     expect(await client.handleRequest(get("/auth/callback?code=c&state=s"))).toBeNull();
     // Same origin key, so the cookie would open: it is simply not read
-    expect(await client.getSession(get("/", { Cookie: cookie }))).toEqual({ user: null, sessionId: null, ended: false, setCookie: [] });
+    expect(await client.getSession(get("/", { Cookie: cookie }))).toEqual({ user: null, sessionId: null, ended: false, ...NO_IMPERSONATION, setCookie: [] });
 
     const deviceToken = (await new BouncerTokenClient({ appOrigin: ORIGIN, fetch: viaApp(client) }).startDeviceLogin())
       .deviceToken;
@@ -1059,6 +1064,7 @@ describe("configuration", () => {
     expect(logout.status).toBe(303);
     expect(setCookies(logout)).toEqual([
       "__Secure-bouncer_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure; Domain=app.example.com",
+      "__Secure-bouncer_impersonation=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure; Domain=app.example.com",
     ]);
   });
 
@@ -1105,5 +1111,356 @@ describe("WebSealer", () => {
     expect(await new WebSealer(new Uint8Array(32).fill(8), Promise.resolve(ORIGIN)).open("session", sealed, NOW_SEC)).toBeNull();
     expect(await sealer.open("session", "bws1.!!!", NOW_SEC)).toBeNull();
     expect(await sealer.open("session", `bws2.${sealed.slice(5)}`, NOW_SEC)).toBeNull();
+  });
+});
+
+describe("impersonation", () => {
+  it("seals impersonationSupported into the policy only when it is on", () => {
+    expect(isolatedClient({ issuer: ISSUER, origin: ORIGIN, impersonationSupported: true }).policy).toMatchObject({
+      impersonation_supported: true,
+    });
+    expect(isolatedClient({ issuer: ISSUER, origin: ORIGIN }).policy).not.toHaveProperty("impersonation_supported");
+  });
+
+  const TARGET_CLAIMS = {
+    sub: "usr_target",
+    app_role: "member",
+    role: "editor",
+    roles: ["editor"],
+    permissions: ["docs:write"],
+    org_id: "org_1",
+    org_name: "Acme",
+    act: { sub: "usr_1", app_role: "admin" },
+  };
+  const CLEAR_IMPERSONATION_COOKIE =
+    "__Host-bouncer_impersonation=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure";
+
+  /**
+   * An app whose admin (usr_1) signs in with code_1, and whose impersonation codes yield
+   * `impersonated` claims (the nonce sent is echoed unless `wrongNonce`). Refreshing the
+   * impersonation answers `impersonationRefresh`.
+   */
+  function impersonationApp(
+    options: {
+      impersonated?: Record<string, unknown>;
+      wrongNonce?: boolean;
+      /** The impersonation's ID token does not verify (signed by a key Bouncer does not publish). */
+      badIdToken?: boolean;
+      impersonationRefresh?: () => Response | Promise<Response>;
+      revoke?: () => Response | Promise<Response>;
+    } = {},
+  ) {
+    let nonce = "";
+    const app = webApp({
+      "POST /oauth/token": async (request) => {
+        const form = formOf(request);
+        if (form.grant_type === "authorization_code" && form.code === "code_imp") {
+          if (options.badIdToken) {
+            const forged = await idToken({ ...TARGET_CLAIMS, nonce });
+            return json({ access_token: "at", token_type: "Bearer", expires_in: 600, scope: "openid offline_access", id_token: `${forged.slice(0, -4)}AAAA`, refresh_token: "rt_imp" });
+          }
+          return tokens("rt_imp", { ...(options.impersonated ?? TARGET_CLAIMS), nonce: options.wrongNonce ? "other" : nonce });
+        }
+        if (form.grant_type === "refresh_token" && form.refresh_token.startsWith("rt_imp")) {
+          return options.impersonationRefresh ? options.impersonationRefresh() : tokens("rt_imp_next", TARGET_CLAIMS);
+        }
+        if (form.grant_type === "refresh_token") return tokens("rt_admin_next");
+        return tokens("rt_admin");
+      },
+      "POST /oauth/revoke": () => (options.revoke ? options.revoke() : new Response(null, { status: 200 })),
+      "GET /.well-known/openid-configuration": () => json({}),
+    });
+    return {
+      ...app,
+      /** Signs the admin in, then starts and finishes an impersonation; returns both cookies. */
+      async impersonate(query = "?sub=usr_target&organization_id=org_1&return_to=%2Fadmin") {
+        const { session } = await signIn(app.client);
+        const start = await handle(app.client, get(`/auth/impersonate${query}`, { Cookie: session, "Sec-Fetch-Site": "same-origin" }));
+        const location = new URL(start.headers.get("Location")!);
+        nonce = location.searchParams.get("nonce") ?? "";
+        const callback = await handle(
+          app.client,
+          get(`/auth/callback?code=code_imp&state=${location.searchParams.get("state")}`, {
+            Cookie: `${session}; ${cookiePair(setCookies(start)[0])}`,
+          }),
+        );
+        const impersonation = setCookies(callback).find((c) => c.startsWith("__Host-bouncer_impersonation="));
+        return {
+          session,
+          start,
+          callback,
+          impersonation: impersonation ? cookiePair(impersonation) : null,
+          both: impersonation ? `${session}; ${cookiePair(impersonation)}` : session,
+        };
+      },
+      revoked: () =>
+        app.requests.filter((r) => r.url === `${ISSUER}/oauth/revoke`).map((r) => formOf(r).token),
+    };
+  }
+
+  it("sends a signed-in admin to Bouncer's page with PKCE, a nonce and the chosen user, changing nothing else", async () => {
+    const app = impersonationApp();
+    const { session } = await signIn(app.client);
+    const res = await handle(
+      app.client,
+      get("/auth/impersonate?sub=usr_target&organization_id=org_1", { Cookie: session, "Sec-Fetch-Site": "same-origin" }),
+    );
+    expect(res.status).toBe(302);
+    const location = new URL(res.headers.get("Location")!);
+    expect(`${location.origin}${location.pathname}`).toBe(`${ISSUER}/impersonate`);
+    expect(Object.fromEntries(location.searchParams)).toEqual({
+      response_type: "code",
+      client_id: ORIGIN,
+      redirect_uri: `${ORIGIN}/auth/callback`,
+      scope: "openid offline_access",
+      state: expect.any(String),
+      nonce: expect.stringMatching(/^[A-Za-z0-9_-]{20,}$/),
+      code_challenge: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
+      code_challenge_method: "S256",
+      target_sub: "usr_target",
+      organization_id: "org_1",
+    });
+    // Only the flow's state cookie: no live impersonation is touched before Bouncer issues a new one.
+    expect(setCookies(res)).toEqual([expect.stringMatching(/^__Host-bouncer_state_/)]);
+    expect(app.revoked()).toEqual([]);
+
+    expect((await handle(app.client, get("/auth/impersonate", { Cookie: session, "Sec-Fetch-Site": "cross-site" }))).status).toBe(403);
+    const signedOut = await handle(app.client, get("/auth/impersonate?sub=usr_target"));
+    expect(signedOut.headers.get("Location")).toBe(`/auth/login?return_to=${encodeURIComponent("/auth/impersonate?sub=usr_target")}`);
+  });
+
+  it("acts as the user while the admin's own session stays, with its own session id", async () => {
+    const app = impersonationApp();
+    const { session, both, callback } = await app.impersonate();
+    expect(callback.headers.get("Location")).toBe(`${ORIGIN}/admin`);
+    const admin = await app.client.getSession(get("/", { Cookie: session }));
+
+    const result = await app.client.getSession(get("/", { Cookie: both }));
+    expect(result.user).toMatchObject({
+      sub: "usr_target",
+      orgId: "org_1",
+      role: "editor",
+      appRole: "member",
+      isAdmin: false,
+      act: { sub: "usr_1", appRole: "admin" },
+    });
+    expect(result.actor).toEqual(MEMBER_USER);
+    expect(result.sessionId).not.toBe(admin.sessionId);
+    expect(result.impersonationEnded).toBe(false);
+
+    const route = await handle(app.client, get("/auth/session", { Cookie: both }));
+    expect(await route.json()).toMatchObject({ user: { sub: "usr_target" }, actor: { sub: "usr_1" } });
+  });
+
+  it("re-checks the impersonation with Bouncer every minute", async () => {
+    const app = impersonationApp();
+    const { both } = await app.impersonate();
+    vi.setSystemTime(NOW + 59_000);
+    await app.client.getSession(get("/", { Cookie: both }));
+    const refreshes = () =>
+      app.requests.filter((r) => r.url === `${ISSUER}/oauth/token` && formOf(r).refresh_token?.startsWith("rt_imp"));
+    expect(refreshes()).toHaveLength(0);
+    vi.setSystemTime(NOW + 60_000);
+    const result = await app.client.getSession(get("/", { Cookie: both }));
+    expect(refreshes()).toHaveLength(1);
+    expect(result.setCookie).toEqual([expect.stringMatching(/^__Host-bouncer_impersonation=bws1\./)]);
+  });
+
+  it("finishes only for the admin session that started it, with the nonce it sent, and revokes anything else", async () => {
+    const otherAdmin = impersonationApp({ impersonated: { ...TARGET_CLAIMS, act: { sub: "usr_other", app_role: "admin" } } });
+    const mismatch = await otherAdmin.impersonate();
+    expect(mismatch.impersonation).toBeNull();
+    expect(mismatch.callback.headers.get("Location")).toContain("bouncer_error=impersonation_actor_mismatch");
+    expect(otherAdmin.revoked()).toEqual(["rt_imp"]);
+
+    const wrongNonce = impersonationApp({ wrongNonce: true });
+    const result = await wrongNonce.impersonate();
+    expect(result.impersonation).toBeNull();
+    expect(result.callback.headers.get("Location")).toContain("bouncer_error=invalid_nonce");
+    // Bouncer had issued (and activated) it: it is revoked, not left live.
+    expect(wrongNonce.revoked()).toEqual(["rt_imp"]);
+
+    const forged = impersonationApp({ badIdToken: true });
+    expect((await forged.impersonate()).impersonation).toBeNull();
+    expect(forged.revoked()).toEqual(["rt_imp"]);
+
+    const noAct = impersonationApp({ impersonated: { ...TARGET_CLAIMS, act: undefined } });
+    expect((await noAct.impersonate()).impersonation).toBeNull();
+    expect(noAct.revoked()).toEqual(["rt_imp"]);
+  });
+
+  it("refuses an ordinary sign-in that yields an impersonated identity", async () => {
+    const { client, requests } = webApp({
+      "POST /oauth/token": () => tokens("rt_x", TARGET_CLAIMS),
+      "POST /oauth/revoke": () => new Response(null, { status: 200 }),
+    });
+    const { callback, session } = await signIn(client);
+    expect(session).toBe("");
+    expect(callback.headers.get("Location")).toContain("bouncer_error=unexpected_impersonation");
+    expect(requests.some((r) => r.url === `${ISSUER}/oauth/revoke` && formOf(r).token === "rt_x")).toBe(true);
+  });
+
+  it("falls back to the admin on a safe request when Bouncer ends it, and runs no write as the admin", async () => {
+    const app = impersonationApp({
+      impersonationRefresh: () => json({ error: "invalid_grant", error_description: "ended" }, 400),
+    });
+    const { both } = await app.impersonate();
+    vi.setSystemTime(NOW + 61_000);
+
+    const read = await app.client.getSession(get("/", { Cookie: both }));
+    expect(read).toMatchObject({ user: { sub: "usr_1" }, actor: null, impersonationEnded: true });
+    expect(read.setCookie).toContain(CLEAR_IMPERSONATION_COOKIE);
+
+    const write = await app.client.getSession(post("/docs", {}, { Cookie: both }));
+    expect(write).toMatchObject({ user: null, sessionId: null, ended: true, impersonationEnded: true });
+  });
+
+  it("ends at its deadline, without asking Bouncer (its family expires there too)", async () => {
+    const app = impersonationApp();
+    const { both } = await app.impersonate();
+    vi.setSystemTime(NOW + 3_600_000);
+    const result = await app.client.getSession(get("/", { Cookie: both }));
+    expect(
+      app.requests.filter((r) => r.url === `${ISSUER}/oauth/token` && formOf(r).refresh_token?.startsWith("rt_imp")),
+    ).toHaveLength(0);
+    expect(result).toMatchObject({ user: { sub: "usr_1" }, impersonationEnded: true });
+    expect(result.setCookie).toContain(CLEAR_IMPERSONATION_COOKIE);
+    expect(app.revoked()).toEqual([]);
+  });
+
+  it("never ends or revokes anything on a refresh: false read it cannot verify", async () => {
+    const app = impersonationApp();
+    const { both } = await app.impersonate();
+    // Idle past the impersonated ID token (10 minutes in production, an hour here).
+    vi.setSystemTime(NOW + 3_599_000);
+    const quiet = await app.client.getSession(get("/", { Cookie: both }), { refresh: false });
+    expect(quiet).toMatchObject({ user: { sub: "usr_target" } });
+    vi.setSystemTime(NOW + 3_600_500);
+    const stale = await app.client.getSession(post("/docs", {}, { Cookie: both }), { refresh: false });
+    expect(stale).toMatchObject({ user: null, impersonationEnded: false, setCookie: [] });
+    expect(app.revoked()).toEqual([]);
+  });
+
+  it("drops an impersonation that is not this admin session's", async () => {
+    const app = impersonationApp();
+    const { impersonation } = await app.impersonate();
+    const another = await signIn(app.client);
+    const result = await app.client.getSession(get("/", { Cookie: `${another.session}; ${impersonation}` }));
+    expect(result).toMatchObject({ user: { sub: "usr_1" }, actor: null, impersonationEnded: false });
+    expect(result.setCookie).toEqual([CLEAR_IMPERSONATION_COOKIE]);
+    expect(app.revoked()).toEqual(["rt_imp"]);
+    // A write that arrives with it (a form rendered for the impersonated user) runs as nobody.
+    const write = await app.client.getSession(post("/docs", {}, { Cookie: `${another.session}; ${impersonation}` }));
+    expect(write).toMatchObject({ user: null, sessionId: null });
+  });
+
+  it("never calls Bouncer for a refresh: false read of an impersonation bound elsewhere", async () => {
+    const app = impersonationApp();
+    const { impersonation } = await app.impersonate();
+    const another = await signIn(app.client);
+    const before = app.requests.length;
+    const read = await app.client.getSession(get("/", { Cookie: `${another.session}; ${impersonation}` }), { refresh: false });
+    expect(read).toMatchObject({ user: null, setCookie: [] });
+    expect(app.requests.length).toBe(before);
+  });
+
+  it("refuses a write carrying an impersonation cookie that no longer opens", async () => {
+    const app = impersonationApp();
+    const { session } = await app.impersonate();
+    const stale = `${session}; __Host-bouncer_impersonation=bws1.unreadable`;
+    expect(await app.client.getSession(post("/docs", {}, { Cookie: stale }))).toMatchObject({ user: null });
+    const read = await app.client.getSession(get("/", { Cookie: stale }));
+    expect(read).toMatchObject({ user: { sub: "usr_1" } });
+    expect(read.setCookie).toContain(CLEAR_IMPERSONATION_COOKIE);
+  });
+
+  it("keeps the admin's rotated cookie when the impersonation cannot be re-checked", async () => {
+    const app = impersonationApp({
+      // Impersonated ID tokens live 10 minutes.
+      impersonated: { ...TARGET_CLAIMS, exp: NOW_SEC + 600 },
+      impersonationRefresh: () => json({ error: "temporarily_unavailable" }, 503),
+    });
+    const { both } = await app.impersonate();
+    // Both sessions are due, and the impersonated claims have expired (long before the deadline).
+    vi.setSystemTime(NOW + 601_000);
+    const result = await app.client.getSession(get("/", { Cookie: both }));
+    expect(result).toMatchObject({ user: null, impersonationEnded: false });
+    expect(result.setCookie).toEqual([expect.stringMatching(/^__Host-bouncer_session=bws1\./)]);
+    expect(app.revoked()).toEqual([]);
+  });
+
+  it("stops from the app's own pages only, back to the admin's own session", async () => {
+    const app = impersonationApp();
+    const { both } = await app.impersonate();
+    const forged = await handle(
+      app.client,
+      new Request(`${ORIGIN}/auth/impersonate/stop`, { method: "POST", headers: { Cookie: both, Origin: "https://evil.example.com" } }),
+    );
+    expect(forged.status).toBe(403);
+    expect(app.revoked()).toEqual([]);
+
+    const stop = await handle(app.client, post("/auth/impersonate/stop", {}, { Cookie: both, Origin: ORIGIN }));
+    expect(await stop.json()).toEqual({ user: MEMBER_USER });
+    expect(setCookies(stop)).toContain(CLEAR_IMPERSONATION_COOKIE);
+    expect(app.revoked()).toEqual(["rt_imp"]);
+
+    const server = await app.impersonate();
+    const stopped = await app.client.stopImpersonation(get("/", { Cookie: server.both }));
+    expect(stopped).toMatchObject({ user: { sub: "usr_1" }, impersonationEnded: true });
+  });
+
+  it("keeps the impersonation, so stopping can be retried, when Bouncer cannot revoke it", async () => {
+    const app = impersonationApp({ revoke: () => json({ error: "temporarily_unavailable" }, 503) });
+    const { both } = await app.impersonate();
+    const stop = await handle(app.client, post("/auth/impersonate/stop", {}, { Cookie: both, Origin: ORIGIN }));
+    expect(stop.status).toBe(503);
+    expect(setCookies(stop)).toEqual([]);
+    expect((await app.client.getSession(get("/", { Cookie: both }))).user?.sub).toBe("usr_target");
+  });
+
+  it("revokes a refreshed impersonation whose claims no longer fit a cookie", async () => {
+    const many = Array.from({ length: 400 }, (_, i) => `perm:${i}:${"x".repeat(12)}`);
+    const app = impersonationApp({ impersonationRefresh: () => tokens("rt_imp_big", { ...TARGET_CLAIMS, permissions: many }) });
+    const { both } = await app.impersonate();
+    vi.setSystemTime(NOW + 61_000);
+    const write = await app.client.getSession(post("/docs", {}, { Cookie: both }));
+    expect(write).toMatchObject({ user: null, impersonationEnded: true });
+    expect(app.revoked()).toEqual(["rt_imp_big"]);
+  });
+
+  it("signs out of both, and never switches organization while impersonating", async () => {
+    const app = impersonationApp();
+    const { both } = await app.impersonate();
+    const switched = await handle(app.client, post("/auth/switch-org", { organization_id: "org_2" }, { Cookie: both, Origin: ORIGIN }));
+    expect(switched.status).toBe(409);
+    await expect(app.client.switchOrganization(get("/", { Cookie: both }), "org_2")).rejects.toMatchObject({ code: "impersonating" });
+
+    const logout = await handle(app.client, new Request(`${ORIGIN}/auth/logout`, { method: "POST", headers: { Cookie: both, Origin: ORIGIN } }));
+    expect(setCookies(logout)).toEqual([CLEAR_SESSION, CLEAR_IMPERSONATION_COOKIE]);
+    expect(app.revoked().sort()).toEqual(["rt_admin", "rt_imp"]);
+  });
+
+  it("refuses a write from a page rendered for another session", async () => {
+    const app = impersonationApp();
+    const { session, both } = await app.impersonate();
+    const admin = await app.client.getSession(get("/", { Cookie: session }));
+    const asTarget = await app.client.getSession(get("/", { Cookie: both }));
+    expect(
+      await app.client.getSession(post("/docs", {}, { Cookie: both }), { expectSessionId: admin.sessionId! }),
+    ).toMatchObject({ user: null, sessionMismatch: true });
+    expect(
+      (await app.client.getSession(post("/docs", {}, { Cookie: both }), { expectSessionId: asTarget.sessionId! })).user,
+    ).toMatchObject({ sub: "usr_target" });
+  });
+
+  it("reads act as null on sessions sealed before it existed", async () => {
+    const { client } = webApp();
+    const { act: _act, ...olderUser } = MEMBER_USER;
+    const older = await new WebSealer(SEED, Promise.resolve(ORIGIN)).seal(
+      "session",
+      { sessionId: "s_1", user: olderUser, verifiedAt: NOW_SEC, claimsExp: NOW_SEC + 3600 },
+      NOW_SEC + 3600,
+    );
+    expect((await client.getSession(get("/", { Cookie: `__Host-bouncer_session=${older}` }))).user).toEqual(MEMBER_USER);
   });
 });

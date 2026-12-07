@@ -1036,6 +1036,7 @@ export class RegistryDO extends DurableObject<Env> {
         userId: input.userId,
         scope: input.scope,
         claimsJson: input.claims ? JSON.stringify(input.claims) : null,
+        impersonationId: input.impersonationId ?? null,
         expiresAt: input.expiresAt,
         revokedAt: null,
         createdAt: input.createdAt,
@@ -1066,6 +1067,7 @@ export class RegistryDO extends DurableObject<Env> {
       grantType: row.grantType ?? null,
       shareName: row.shareName === 1,
       claims: claimsJson ? (JSON.parse(claimsJson) as AccessTokenClaims) : null,
+      impersonationId: row.impersonationId ?? null,
     };
   }
 

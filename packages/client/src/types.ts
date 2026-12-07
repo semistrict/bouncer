@@ -86,7 +86,22 @@ export interface BouncerIdTokenClaims {
   client_auth?: string;
   /** The certified device this sign-in was issued to (see `deviceCert`). */
   device_id?: string;
+  /**
+   * RFC 8693 actor: present only while an admin impersonates this user, or enters this
+   * organization as themselves (then `act.sub === sub`). `act.sub` is the admin's pairwise sub for
+   * this app. Such tokens always carry `app_role: "member"`: data-plane rights are `sub`'s, admin
+   * rights only the actor's. Show a banner whenever it is present.
+   */
+  act?: BouncerActorClaim;
   [key: string]: unknown;
+}
+
+/** The `act` claim of an impersonated token (RFC 8693 §4.1). */
+export interface BouncerActorClaim {
+  /** The admin's pairwise sub for this app. */
+  sub: string;
+  /** Why they may act: always `"admin"` (the app's policy admins, or Bouncer's superadmin). */
+  app_role: "admin";
 }
 
 /**
@@ -143,6 +158,13 @@ export interface BouncerAccessTokenClaims {
    * so it does not prove which device is calling.
    */
   device_id?: string;
+  /**
+   * RFC 8693 actor: present only while an admin impersonates this user, or enters this
+   * organization as themselves (then `act.sub === sub`). `act.sub` is the admin's pairwise sub for
+   * this app. Such tokens always carry `app_role: "member"`: data-plane rights are `sub`'s, admin
+   * rights only the actor's. Show a banner whenever it is present.
+   */
+  act?: BouncerActorClaim;
   [key: string]: unknown;
 }
 
@@ -269,6 +291,7 @@ export interface BouncerPolicy {
   min_age?: number;
   native_clients?: boolean;
   access_token_format?: AccessTokenFormat;
+  impersonation_supported?: boolean;
 }
 
 export type WaitlistMode = "bouncer" | "app";
@@ -368,6 +391,19 @@ export interface BouncerUser {
   ageVerified?: boolean;
   /** Minimum age threshold verified by Bouncer (e.g. `18`). */
   minAgeVerified?: number;
+  /**
+   * The admin acting as this user (the `act` claim), or `null` for the user themselves. While it
+   * is set, show an unmistakable banner, enforce permissions as `sub`, and attribute audit entries
+   * to `act.sub`. `act.sub === sub` means an admin entered this organization as themselves.
+   */
+  act: BouncerActor | null;
+}
+
+/** An admin acting through Bouncer (`BouncerUser.act`). */
+export interface BouncerActor {
+  /** The admin's pairwise sub for this app. */
+  sub: string;
+  appRole: "admin";
 }
 
 export interface TokenResponse {
@@ -495,6 +531,9 @@ export interface BouncerClientCache {
  * - `POST <basePath>/switch-org`: re-scopes the session to `organization_id` (`orgs: true`).
  * - `POST <basePath>/device/start` and `/device/poll` (with `deviceLogin: true`): device login
  *   proxied for a browser or extension, so the device code never reaches it.
+ * - `GET <basePath>/impersonate` (with `impersonationSupported`): sends an admin to Bouncer to act as
+ *   one of the app's users. Query: `sub`, `organization_id`, `return_to`. Cookie sessions only.
+ * - `POST <basePath>/impersonate/stop`: ends the impersonation, back to the admin's own session.
  */
 export interface BouncerWebOptions {
   /** Path prefix of the routes (default `"/auth"`). */
@@ -599,6 +638,20 @@ export interface BouncerSessionResult {
    */
   ended: boolean;
   /**
+   * While an admin impersonates `user` (`user.act` is set): the admin's own session user, for the
+   * banner ("You are acting as … Stop"). `null` otherwise.
+   */
+  actor: BouncerUser | null;
+  /**
+   * `true` when an impersonation ended with this request (its 60 minutes are up, or Bouncer ended
+   * it). A safe request (GET, HEAD, OPTIONS) then gets the admin's own session back as `user`; any
+   * other request gets `user: null`, so a write rendered for the impersonated user never runs as
+   * the admin.
+   */
+  impersonationEnded: boolean;
+  /** `true` when `expectSessionId` was given and the request's session is another one (`user` is `null`). */
+  sessionMismatch: boolean;
+  /**
    * `Set-Cookie` header values to append to the response: the refreshed session cookie, or one
    * that clears it when the session has ended. Empty when nothing changed.
    */
@@ -616,6 +669,14 @@ export interface GetSessionOptions {
    * which cannot set headers). Default `false`.
    */
   allowQueryToken?: boolean;
+  /**
+   * The `sessionId` the page that sent this request was rendered for (e.g. from a hidden form
+   * field). When the request's session is another one, `user` is `null` and `sessionMismatch`
+   * is `true`: starting or stopping an impersonation in another tab changes the session, and a
+   * stale form must not run as whoever the browser is now. Apps with `impersonationSupported`
+   * should pass it on every write.
+   */
+  expectSessionId?: string;
 }
 
 export interface VerifyBearerRequestOptions {
@@ -751,6 +812,14 @@ export interface BouncerClientConfig {
    * ML-DSA-65 `at+jwt` tokens (~4.6KB) verified offline.
    */
   accessTokenFormat?: AccessTokenFormat;
+  /**
+   * Let this app's `admins` (and Bouncer's superadmin) impersonate its users, and enter its
+   * organizations without being members, after confirming at Bouncer (default `false`). Their
+   * tokens carry `act` (`user.act`) and `app_role: "member"`. Without it impersonation is
+   * impossible by every path. Users are told on Bouncer's sign-in pages, and see every
+   * impersonation of their account on their Bouncer home page.
+   */
+  impersonationSupported?: boolean;
   /** Request rotating 30-day refresh tokens (`offline_access` scope) by default. */
   offlineAccess?: boolean;
   /** @internal Override issuer URL (defaults to `https://bouncer.semistrict.com`). */
@@ -798,6 +867,22 @@ export interface ExchangeCodeParams {
   redirectUri?: string;
   maxAge?: number;
   clockSkewSec?: number;
+  /** The `nonce` the authorization request sent (`createImpersonationUrl` does): the ID token must carry it. */
+  nonce?: string;
+}
+
+export interface CreateImpersonationUrlOptions {
+  redirectUri?: string;
+  /** The user to act as (their `sub`); without it the admin picks on Bouncer's page. */
+  targetSub?: string;
+  /** The organization to act in, or (without `targetSub`) to enter as the admin themselves. */
+  organizationId?: string;
+  state?: string;
+}
+
+/** `createImpersonationUrl`'s result: keep `state`, `codeVerifier` and `nonce` for the callback. */
+export interface ImpersonationUrlResult extends AuthorizationUrlResult {
+  nonce: string;
 }
 
 export interface RefreshTokenParams {

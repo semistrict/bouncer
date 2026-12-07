@@ -87,10 +87,12 @@ All under `web.basePath` (default `/auth`):
 | `GET /login` | Redirects to Bouncer (PKCE, `offline_access`). Query: `return_to` (a path on the origin, or an https URL on `web.cookieDomain`), `organization_id`, `login_hint`, `prompt=login`. |
 | `GET /callback` | Exchanges the code with a client assertion, sets the session cookie, lands on `return_to`. A failure lands there with `?bouncer_error=<code>` (or on `web.errorPath` with `?bouncer_error=<code>&return_to=<url>`); an expired sign-in with `bouncer_error=invalid_state`. |
 | `GET\|POST /logout` | Revokes the refresh token, clears the cookie, redirects once through Bouncer's `/oauth/logout` (`{ logged_out, logout_url }` for a token-mode session). |
-| `GET /session` | `{ user }`, or `401 { user: null }`. |
+| `GET /session` | `{ user, actor }` (`actor`: the admin, while one impersonates `user`), or `401 { user: null, actor: null }`. |
 | `POST /refresh` | Token mode: rotates `Authorization: Bearer <session>` into `{ user, session, refresh_at }` (`401 { error: "session_ended" }` once Bouncer refuses). |
 | `POST /switch-org` | `organization_id` (+ optional `return_to`): re-scopes the session to that organization. |
 | `POST /device/start`, `/device/poll` | With `web.deviceLogin: true`: device login through your backend (see below). |
+| `GET /impersonate` | With `impersonationSupported`: sends a signed-in admin to Bouncer to act as a user. Query: `sub`, `organization_id`, `return_to`. Changes nothing until Bouncer returns (see below). |
+| `POST /impersonate/stop` | Ends the impersonation (from your own pages only), back to the admin's own session. `return_to` → `303`, else `{ user }`. |
 
 It also serves `/.well-known/bouncer.json`, and with `web.protectedResource` the RFC 9728
 metadata at `/.well-known/oauth-protected-resource` and `/.well-known/oauth-protected-resource<path>`.
@@ -163,6 +165,43 @@ const { url: logoutUrl } = await bouncer.logout({ refreshToken: next.refreshToke
 
 `getWellKnownBouncerJson()` returns the `bouncer.json` document if you serve it yourself. The
 policy is sealed to the ML-KEM-768 key in Bouncer's JWKS and re-sealed when that key changes.
+
+### Admin impersonation
+
+With `impersonationSupported: true`, your `admins` (and Bouncer's administrator) can use the app as
+one of its users, to see what they see, or enter one of its organizations without being a member.
+
+```ts
+// An admin's "Act as" link (by the user's sub, optionally in one of their orgs); without `sub`
+// the admin picks the user on Bouncer's page.
+const href = bouncer.impersonationPath({ sub: member.user_sub, organizationId: org.id, returnTo: "/" });
+
+const { user, actor, sessionId, setCookie } = await bouncer.getSession(request);
+if (user?.act) {
+  // `actor` (the admin) is acting as `user`: show an unmistakable banner with a Stop button
+  // (<form method="post" action="/auth/impersonate/stop">). Enforce permissions as user.sub;
+  // attribute audit entries to user.act.sub. user.isAdmin is false while impersonating.
+}
+```
+
+- Bouncer asks the admin for a sign-in by emailed link or code from the last 10 minutes, shows who
+  and where, and needs an explicit confirm. Your app's key alone can never start one.
+- Tokens carry the user's exact claims plus `act: { sub: <admin's sub>, app_role: "admin" }` and
+  `app_role: "member"`. An impersonation lasts at most 60 minutes and is re-checked with Bouncer
+  every minute: the admin losing admin, your policy turning it off, or the user leaving the org
+  ends it. `user.act.sub === user.sub` means the admin entered an organization as themselves.
+- The admin's own session stays in its cookie; the impersonation is a second cookie bound to it.
+  Stop or sign-out revokes it at Bouncer. Org switching is refused while impersonating (`409
+  impersonating`).
+- **Bind writes to the session that rendered them.** Starting or stopping in another tab changes the
+  session for the whole browser. Put `sessionId` in your forms and check it:
+  `getSession(request, { expectSessionId })` returns `user: null` (`sessionMismatch: true`) for a
+  form rendered for the other side. A write that arrives just as an impersonation ends gets
+  `user: null` too (`impersonationEnded: true`); a read gets the admin back.
+- Users are told on Bouncer's sign-in pages that the app's admins can sign in as them, and see each
+  impersonation on their Bouncer home page. Every start and end is in the audit log.
+- `Bouncer-Act-Sub` on the management API acts as the user with all their rights: scope forwarded
+  calls to `user.orgId` yourself. Token mode (extensions) does not support impersonation.
 
 ## Private apps (localhost, LAN, VPC, tailnet)
 
@@ -328,6 +367,14 @@ A resource server without the origin key needs `accessTokenFormat: "jwt"` and ve
 - `sealPolicy({ clientId, policy, key })` seals a policy plaintext for an app (its origin, or a private app's `urn:bouncer:private:…`) to a Bouncer JWKS encryption key (`findPolicyEncryptionKey(jwks)`).
 - `signClientAssertion({ clientId, issuer, originKey })` signs one RFC 7523 client assertion (send it with `client_assertion_type = CLIENT_ASSERTION_TYPE`).
 - `derivePrivateClientId(origin, publicKey)` and `isPrivateClientId(id)` compute and recognize a private app's `client_id`.
+
+## Changes in 0.13.0
+
+- `impersonationSupported`: admin impersonation (above). `BouncerUser` gains `act` (`null` for the
+  user themselves; sessions sealed by an older SDK read as `null`), `getSession`'s result gains
+  `actor`, `impersonationEnded` and `sessionMismatch`, and it takes `expectSessionId`.
+  `/auth/session` answers `{ user, actor }`; `/auth/logout` also clears the impersonation cookie.
+- `createImpersonationUrl` and `exchangeCode({ nonce })` for apps that drive the flow themselves.
 
 ## Changes in 0.11.0
 

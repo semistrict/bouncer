@@ -99,7 +99,53 @@ export const subjects = sqliteTable("subjects", {
   sub: text("sub").primaryKey(),
   userId: text("user_id").notNull(),
   createdAt: integer("created_at").notNull(),
+  /**
+   * When Bouncer last minted the user a grant of their own for this app (never an impersonated
+   * one, never the management API listing them): only such users can be impersonated.
+   */
+  signedInAt: integer("signed_in_at"),
+  /**
+   * The user's latest decision, at an approval (`/authorize`, `/device`), to share their name with
+   * this app: 1 with the names as approved (`shared_given_name`, `shared_family_name`), which an
+   * impersonation of them carries, never their current profile. `name_consent_at` is when (ms).
+   */
+  nameConsent: integer("name_consent").notNull().default(0),
+  nameConsentAt: integer("name_consent_at"),
+  sharedGivenName: text("shared_given_name"),
+  sharedFamilyName: text("shared_family_name"),
 });
+
+/**
+ * Admin impersonations of this app (docs/impersonation-design.md): the live state each grant and
+ * token of one is checked against. The log of starts and ends is the audit log.
+ */
+export const impersonations = sqliteTable(
+  "impersonations",
+  {
+    id: text("id").primaryKey(),
+    /** `user`: acting as `subject_user_id`; `org`: the actor entering `org_id` as themselves. */
+    kind: text("kind").notNull(),
+    actorUserId: text("actor_user_id").notNull(),
+    actorEmail: text("actor_email").notNull(),
+    /** The actor's Bouncer session that confirmed it: it ends when that session does. */
+    actorSessionId: text("actor_session_id").notNull(),
+    /** Whose tokens it mints: the target, or the actor for an org entry. */
+    subjectUserId: text("subject_user_id").notNull(),
+    subjectEmail: text("subject_email").notNull(),
+    orgId: text("org_id"),
+    startedAt: integer("started_at").notNull(),
+    expiresAt: integer("expires_at").notNull(),
+    /** The refresh family the code exchange started (in the subject's UserDO), once it has. */
+    familyId: text("family_id"),
+    endedAt: integer("ended_at"),
+    endReason: text("end_reason"),
+    /** Who ended it: a user (the actor stopping, an admin in the console), or NULL for Bouncer itself. */
+    endedByUserId: text("ended_by_user_id"),
+    /** When its `impersonation.ended` audit event was written; null while that is still owed. */
+    endAuditedAt: integer("end_audited_at"),
+  },
+  (table) => [index("idx_impersonations_live").on(table.endedAt, table.expiresAt)],
+);
 
 /**
  * Client-assertion `jti`s this app has used (hashed), kept until the assertion could no longer be

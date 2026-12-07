@@ -69,6 +69,7 @@ import {
   type ClientCredentialsTokenParams,
   type ClientCredentialsTokenResult,
   type CreateAuthorizationUrlOptions,
+  type CreateImpersonationUrlOptions,
   type CreateLogoutUrlOptions,
   type CreateOrgInvitationParams,
   type CreateOrgParams,
@@ -79,6 +80,7 @@ import {
   type DeviceLoginPollResult,
   type ExchangeCodeParams,
   type GetSessionOptions,
+  type ImpersonationUrlResult,
   type JwksDocument,
   type LogoutOptions,
   type LogoutResult,
@@ -651,8 +653,42 @@ export class BouncerClient {
   }
 
   /**
+   * Builds the URL that sends an app admin to Bouncer to start an impersonation (PKCE S256, a
+   * `nonce`, `openid offline_access`): Bouncer checks they may, asks for a fresh email sign-in,
+   * lets them pick the user and workspace (or takes `targetSub` / `organizationId`), and returns a
+   * code to `redirectUri`. Exchange it with `exchangeCode({ ..., nonce })`. The web layer's
+   * `<basePath>/impersonate` route does all of this.
+   */
+  async createImpersonationUrl(options: CreateImpersonationUrlOptions = {}): Promise<ImpersonationUrlResult> {
+    const redirectUri = options.redirectUri ?? this.redirectUri;
+    if (!redirectUri) {
+      throw new BouncerError(
+        "missing_redirect_uri",
+        "redirectUri must be set in BouncerClient config or createImpersonationUrl options",
+      );
+    }
+    const pkce = await generatePkcePair();
+    const state = options.state ?? generateRandomString(24);
+    const nonce = generateRandomString(24);
+    const [clientId] = await Promise.all([this.getClientId(), this.ensureRegistered()]);
+
+    const url = new URL(`${this.issuer}/impersonate`);
+    url.searchParams.set("response_type", "code");
+    url.searchParams.set("client_id", clientId);
+    url.searchParams.set("redirect_uri", redirectUri);
+    url.searchParams.set("scope", "openid offline_access");
+    url.searchParams.set("state", state);
+    url.searchParams.set("nonce", nonce);
+    url.searchParams.set("code_challenge", pkce.codeChallenge);
+    url.searchParams.set("code_challenge_method", pkce.codeChallengeMethod);
+    if (options.targetSub) url.searchParams.set("target_sub", options.targetSub);
+    if (options.organizationId) url.searchParams.set("organization_id", options.organizationId);
+    return { url: url.toString(), state, nonce, codeVerifier: pkce.codeVerifier, codeChallenge: pkce.codeChallenge };
+  }
+
+  /**
    * Exchanges an authorization code (with the client assertion for the web app, PKCE only for a
-   * native client) AND verifies the returned ML-DSA-65 `id_token`.
+   * native client) AND verifies the returned ML-DSA-65 `id_token` (and its `nonce`, when given).
    */
   async exchangeCode(params: ExchangeCodeParams): Promise<BouncerAuthResult> {
     const redirectUri = params.redirectUri ?? this.redirectUri;
@@ -669,10 +705,23 @@ export class BouncerClient {
       redirect_uri: redirectUri,
       code_verifier: params.codeVerifier,
     });
-    return this.verifyAndBuildAuthResult(await this.postAuthenticatedToken(body), {
-      maxAge: params.maxAge,
-      clockSkewSec: params.clockSkewSec,
-    });
+    const tokenRes = await this.postAuthenticatedToken(body);
+    // Bouncer has issued (and, for an impersonation, activated) this grant: one this client cannot
+    // accept is revoked, never left live with nobody holding it.
+    const discard = async (err: unknown): Promise<never> => {
+      if (typeof tokenRes.refresh_token === "string") await this.revokeToken(tokenRes.refresh_token).catch(() => undefined);
+      throw err;
+    };
+    let auth: BouncerAuthResult;
+    try {
+      auth = await this.verifyAndBuildAuthResult(tokenRes, { maxAge: params.maxAge, clockSkewSec: params.clockSkewSec });
+    } catch (err) {
+      return discard(err);
+    }
+    if (params.nonce !== undefined && auth.claims.nonce !== params.nonce) {
+      return discard(new BouncerError("invalid_nonce", "The ID token's nonce is not the one the sign-in sent"));
+    }
+    return auth;
   }
 
   /** Rotates a single-use refresh token AND verifies the freshly minted ML-DSA-65 `id_token`. */
@@ -1070,6 +1119,24 @@ export class BouncerClient {
    */
   async switchOrganization(request: Request, organizationId: string): Promise<BouncerSessionResult> {
     return this.webLayer().switchOrganization(request, organizationId);
+  }
+
+  /**
+   * The path that starts an impersonation (`GET <basePath>/impersonate`), for an admin's "Act as"
+   * link or button: by the user's `sub`, optionally in `organizationId`; or, without `sub`, letting
+   * the admin pick on Bouncer's page (or enter `organizationId` as themselves).
+   */
+  impersonationPath(options: { sub?: string; organizationId?: string; returnTo?: string } = {}): string {
+    return this.webLayer().impersonationPath(options);
+  }
+
+  /**
+   * Ends the request's impersonation from server code (the HTTP form is
+   * `POST <basePath>/impersonate/stop`): revokes it at Bouncer and returns the admin's own session.
+   * Append `setCookie` to the response.
+   */
+  async stopImpersonation(request: Request): Promise<BouncerSessionResult> {
+    return this.webLayer().stopImpersonation(request);
   }
 
   /**

@@ -435,6 +435,7 @@ describe("refresh selects the sole org", () => {
       expiresAt: now + 3_600_000,
       createdAt: now,
       device: null,
+      impersonationId: null,
     });
     return raw;
   }

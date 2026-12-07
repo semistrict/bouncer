@@ -178,6 +178,7 @@ describe("claimsToUser", () => {
       waitlisted: false,
       orgId: "org_1",
       orgName: "Acme",
+      act: null,
     });
   });
 

@@ -21,6 +21,7 @@ function token(tokenHash: string, familyId: string): Omit<RefreshTokenRecord, "r
     expiresAt: NOW + 3_600_000,
     createdAt: NOW,
     device: null,
+    impersonationId: null,
   };
 }
 
@@ -100,6 +101,7 @@ function code(codeHash: string, expiresAt = NOW + 120_000): Omit<AuthCodeRecord,
     codeChallenge: "challenge",
     authTime: NOW / 1000,
     shareName: true,
+    impersonationId: null,
     expiresAt,
   };
 }

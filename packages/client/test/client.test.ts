@@ -197,6 +197,7 @@ describe("sign-in", () => {
       appRole: "admin",
       isAdmin: true,
       waitlisted: false,
+      act: null,
     });
     expect(auth.refreshToken).toBe("rt_initial");
 

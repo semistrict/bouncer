@@ -134,7 +134,28 @@ export const POLICY_FIELDS: PolicyField[] = [
     description:
       'Format of access tokens minted for this origin\'s resources (RFC 8707, e.g. an MCP server) and its agents. "opaque": ~47-character bat_ strings that verifyAccessToken introspects with your app token; "jwt": ~4.6KB ML-DSA-65 at+jwt verified offline. Tokens without a resource are always opaque.',
   },
+  {
+    field: "impersonation_supported",
+    option: "impersonationSupported",
+    type: "boolean",
+    defaultValue: "false",
+    description:
+      "Let your admins (and Bouncer's administrator) act as your users, or enter your organizations, after confirming on Bouncer with a fresh email sign-in. Tokens carry act and app_role member; each impersonation lasts at most 60 minutes, is in the audit log, and is shown to the user. Off: impossible by every path.",
+  },
 ];
+
+export const TS_IMPERSONATION = `// Policy: impersonationSupported: true (admins as usual). Then, on an admin page:
+//   <a href={bouncer.impersonationPath({ sub: user.sub, organizationId: user.orgId })}>Act as</a>
+// GET /auth/impersonate sends the admin to Bouncer to confirm (fresh email sign-in), and back.
+const { user, actor, sessionId, setCookie } = await bouncer.getSession(request);
+if (user?.act) {
+  // An admin acting as this user: show a banner, enforce permissions as user.sub,
+  // attribute audit entries to user.act.sub. actor is the admin's own session user.
+  // <form method="post" action="/auth/impersonate/stop"><button>Stop</button></form>
+}
+// Writes: bind forms to sessionId; a form rendered for the other side is refused.
+const write = await bouncer.getSession(request, { expectSessionId: form.get("session_id") });
+if (!write.user) return new Response("Forbidden", { status: 403 });`;
 
 // ---------------------------------------------------------------------------
 // TypeScript (@bouncer/client)

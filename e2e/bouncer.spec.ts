@@ -2546,7 +2546,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     expect(signedIn.user.sub).toMatch(/^usr_/);
     expect(await sessionCookie(app.origin)).toMatch(/^bws1\./);
     await page.goto(`${app.origin}/auth/session`);
-    expect(JSON.parse((await page.locator("body").textContent()) ?? "")).toEqual({ user: signedIn.user });
+    expect(JSON.parse((await page.locator("body").textContent()) ?? "")).toEqual({ user: signedIn.user, actor: null });
 
     // 20b. Every getSession on `fresh` rotates the refresh token with Bouncer (signed assertion)
     await page.goto(`${fresh.origin}/auth/login?return_to=%2Fme`);
@@ -2603,7 +2603,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     expect(approved.user?.sub).toBe(signedIn.user.sub);
     const bearer = { Authorization: `Bearer ${approved.session}` };
     const meRes = await request.get(`${app.origin}/me`, { headers: bearer });
-    expect(await meRes.json()).toEqual({ user: approved.user });
+    expect(await meRes.json()).toEqual({ user: approved.user, actor: null });
 
     const refreshRes = await request.post(`${app.origin}/auth/refresh`, { headers: bearer });
     expect(refreshRes.status()).toBe(200);

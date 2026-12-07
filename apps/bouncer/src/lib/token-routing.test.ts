@@ -30,6 +30,7 @@ function refreshRecord(tokenHash: string): Omit<RefreshTokenRecord, "rotatedAt">
     expiresAt: NOW + 3_600_000,
     createdAt: NOW,
     device: null,
+    impersonationId: null,
   };
 }
 
@@ -105,6 +106,7 @@ describe("authorization codes route to their UserDO", () => {
       codeChallenge: "challenge",
       authTime: Math.floor(NOW / 1000),
       shareName: false,
+      impersonationId: null,
       expiresAt: overrides.expiresAt ?? Date.now() + AUTH_CODE_TTL_MS,
     });
     return { raw, codeHash };

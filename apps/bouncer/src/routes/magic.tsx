@@ -28,7 +28,9 @@ function MagicVerifyPage() {
     mutationFn: (rawToken: string) => completeMagicTokenFn({ data: { token: rawToken } }),
     onSuccess: async (res) => {
       await queryClient.invalidateQueries({ queryKey: ["me"] });
-      if (res.returnTo.startsWith("/authorize")) {
+      // Resume the flow that asked for the sign-in: an authorization, or an admin's impersonation
+      // confirmation (which needs this direct email proof).
+      if (res.returnTo.startsWith("/authorize") || res.returnTo.startsWith("/impersonate")) {
         window.location.assign(res.returnTo);
       } else {
         await navigate({ to: "/" });

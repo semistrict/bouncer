@@ -17,6 +17,7 @@ import { useEffect, useState } from "react";
 import { z } from "zod";
 import { BouncerLogo } from "@/components/BouncerLogo";
 import { HostUrlDisplay } from "@/components/HostUrlDisplay";
+import { ImpersonationNotice } from "@/components/ImpersonationNotice";
 import { UnverifiedAppNotice, UnverifiedBadge } from "@/components/UnverifiedAppNotice";
 import { MagicLoginCard } from "@/components/MagicLoginCard";
 import { OrgPicker, initialOrgChoice } from "@/components/OrgPicker";
@@ -324,6 +325,7 @@ function DevicePage() {
               {!ctx.sameParty && (
                 <UnverifiedAppNotice party={ctx.target} testId="device-target-notice" />
               )}
+              {ctx.impersonationSupported && <ImpersonationNotice appName={ctx.target.name} />}
               <Alert variant="info" className="text-xs">
                 <EyeOff className="size-4 shrink-0 mt-0.5 text-muted-foreground" />
                 <span>

@@ -9,6 +9,7 @@ import m0006 from './0006_private_apps.sql';
 import m0007 from './0007_auto_domain_orgs.sql';
 import m0008 from './0008_member_ref_disclosures.sql';
 import m0009 from './0009_org_backfills.sql';
+import m0010 from './0010_funny_nick_fury.sql';
 
   export default {
     journal,
@@ -22,7 +23,8 @@ m0005,
 m0006,
 m0007,
 m0008,
-m0009
+m0009,
+m0010
     }
   }
   

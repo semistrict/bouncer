@@ -14,6 +14,7 @@ import { AppHeader } from "@/components/AppHeader";
 import { AuditLogPanel } from "@/components/AuditLogPanel";
 import { BouncerLogo } from "@/components/BouncerLogo";
 import { DevicesCard } from "@/components/DevicesCard";
+import { MyImpersonationsCard } from "@/components/MyImpersonationsCard";
 import { HomeLandingOverview } from "@/components/DocsContent";
 import { MagicLoginCard } from "@/components/MagicLoginCard";
 import { WaitlistBypassCard } from "@/components/WaitlistBypassCard";
@@ -221,6 +222,7 @@ function DashboardView({
             </CardContent>
           </Card>
           <DevicesCard userId={me.user.id} />
+          <MyImpersonationsCard userId={me.user.id} />
         </main>
       </div>
     );
@@ -411,6 +413,7 @@ function DashboardView({
               </CardContent>
             </Card>
             <DevicesCard userId={me.user.id} />
+            <MyImpersonationsCard userId={me.user.id} />
           </TabsContent>
 
           {me.user.isSuperadmin && (

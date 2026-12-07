@@ -20,6 +20,7 @@ import {
   enforceRateLimit,
 } from "./rate-limit";
 import type { LoginTransferRecord } from "@/do/types";
+import type { SessionAuthMethod } from "./impersonation-core";
 import {
   type ClaimOutcome,
   type LoginTransferCode,
@@ -53,6 +54,8 @@ export interface AuthSession {
   rememberMe: boolean;
   userAgent: string | null;
   ipCountry: string | null;
+  /** How the session was created; null on sessions from before it was recorded. */
+  authMethod: SessionAuthMethod | null;
   createdAt: number;
   lastSeenAt: number;
   expiresAt: number;
@@ -169,6 +172,8 @@ export async function upsertUserByEmail(email: string): Promise<AuthUser> {
 export async function createSession(params: {
   user: AuthUser;
   rememberMe: boolean;
+  /** How the user proved who they are (only a direct email proof can start an impersonation). */
+  authMethod: SessionAuthMethod;
   request?: Request;
 }): Promise<{ session: AuthSession; rawToken: string; cookieHeader: string }> {
   const now = Date.now();
@@ -189,6 +194,7 @@ export async function createSession(params: {
     rememberMe: params.rememberMe,
     userAgent,
     ipCountry,
+    authMethod: params.authMethod,
     createdAt: now,
     expiresAt,
   });
@@ -382,6 +388,7 @@ export async function verifyMagicLinkToken(params: {
   }
 
   const { session, cookieHeader } = await createSession({
+    authMethod: "email_link",
     user,
     rememberMe: challenge.rememberMe,
     request: params.request,
@@ -472,6 +479,7 @@ export async function verifyMagicCode(params: {
   }
 
   const { session, cookieHeader } = await createSession({
+    authMethod: "email_code",
     user,
     rememberMe: challenge.rememberMe,
     request: params.request,
@@ -537,6 +545,7 @@ export async function pollMagicChallengeStatus(params: {
 
     const user = await upsertUserByEmail(challenge.email);
     const { session, cookieHeader } = await createSession({
+      authMethod: "email_poll",
       user,
       rememberMe: challenge.rememberMe,
       request: params.request,
@@ -853,6 +862,7 @@ export async function pollLoginTransferStatus(params: {
 
     const user = await upsertUserByEmail(transfer.approvedEmail);
     const { session, cookieHeader } = await createSession({
+      authMethod: "transfer",
       user,
       rememberMe: transfer.rememberMe,
       request: params.request,

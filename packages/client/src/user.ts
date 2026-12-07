@@ -1,4 +1,4 @@
-import type { BouncerAccessTokenClaims, BouncerIdTokenClaims, BouncerUser } from "./types.js";
+import type { BouncerAccessTokenClaims, BouncerActor, BouncerIdTokenClaims, BouncerUser } from "./types.js";
 
 function nonEmptyString(value: unknown): string | undefined {
   return typeof value === "string" && value ? value : undefined;
@@ -8,16 +8,26 @@ function stringList(value: unknown): string[] | undefined {
   return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : undefined;
 }
 
+/** The admin acting through Bouncer, from a verified `act` claim (only `app_role: "admin"` is one). */
+function actorOf(value: unknown): BouncerActor | null {
+  if (!value || typeof value !== "object") return null;
+  const act = value as { sub?: unknown; app_role?: unknown };
+  const sub = nonEmptyString(act.sub);
+  return sub && act.app_role === "admin" ? { sub, appRole: "admin" } : null;
+}
+
 /**
  * Maps verified ID-token or `at+jwt` access-token claims to a `BouncerUser`
  * (role defaults to `"member"`, `roles` to `[role]`; `isAdmin` comes only from `app_role`, never
- * from an org role). Only pass claims you have verified.
+ * from an org role, and never while an admin acts through `act`). Only pass claims you have verified.
  */
 export function claimsToUser(claims: BouncerIdTokenClaims | BouncerAccessTokenClaims): BouncerUser {
   const fields = claims as Partial<BouncerIdTokenClaims> & Partial<BouncerAccessTokenClaims>;
   const role = nonEmptyString(fields.role) ?? "member";
   const roles = stringList(fields.roles) ?? [role];
-  const appRole = fields.app_role === "admin" ? "admin" : "member";
+  const act = actorOf(fields.act);
+  // An impersonated token never carries admin rights as its subject (Bouncer mints it so).
+  const appRole = fields.app_role === "admin" && !act ? "admin" : "member";
   const orgId = nonEmptyString(fields.org_id);
   const orgName = nonEmptyString(fields.org_name);
   const firstName = nonEmptyString(fields.given_name);
@@ -44,5 +54,6 @@ export function claimsToUser(claims: BouncerIdTokenClaims | BouncerAccessTokenCl
     ...(username ? { username } : {}),
     ...(ageVerified !== undefined ? { ageVerified } : {}),
     ...(minAgeVerified !== undefined ? { minAgeVerified } : {}),
+    act,
   };
 }

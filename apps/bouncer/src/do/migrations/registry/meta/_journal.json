@@ -120,6 +120,13 @@
       "when": 1796601246158,
       "tag": "0016_powerful_wolverine",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "6",
+      "when": 1796602020013,
+      "tag": "0017_light_joshua_kane",
+      "breakpoints": true
     }
   ]
 }

@@ -77,6 +77,15 @@ import { type ResolvedOrgClaims, listUserOrgsInApp, resolveOrgClaimsForToken } f
 import { resolvePermissionsForRoles } from "./policy";
 import { isPrivateClientId } from "./private-app-core";
 import { isRoutedToken, mintUserToken, userOfToken } from "./routed-token";
+import {
+  ImpersonationRefused,
+  type LiveImpersonation,
+  activateImpersonation,
+  endImpersonation,
+  requireLiveImpersonation,
+  settleRefusedImpersonation,
+} from "./impersonation";
+import { impersonatedTokenExp } from "./impersonation-core";
 
 export { OAuthError, resolveRequestedOrg };
 
@@ -694,6 +703,8 @@ export async function issueAuthorizationCode(params: {
   authTimeSec: number;
   /** The user agreed to share their name (`consentedName` in lib/consent.ts). */
   shareName: boolean;
+  /** The admin impersonation this code starts (lib/impersonation.ts); `user` is its subject. */
+  impersonationId?: string | null;
 }): Promise<string> {
   // Stored in the user's UserDO, which the code names (sealed), so redemption needs no index.
   const rawCode = await mintUserToken("code", params.user.id);
@@ -709,6 +720,7 @@ export async function issueAuthorizationCode(params: {
     codeChallenge: params.codeChallenge,
     authTime: params.authTimeSec,
     shareName: params.shareName,
+    impersonationId: params.impersonationId ?? null,
     expiresAt: Date.now() + AUTH_CODE_TTL_MS,
   });
   return rawCode;
@@ -778,7 +790,13 @@ async function mintTokens(params: {
    * one (a refresh of a session that signed in before they joined it). Read only.
    */
   selectSoleOrg?: boolean;
+  /**
+   * The live admin impersonation this grant belongs to (lib/impersonation.ts), checked by the
+   * caller: its claims replace the subject's own, `act` included, and its end bounds every token.
+   */
+  impersonation?: LiveImpersonation;
 }): Promise<TokenResponsePayload> {
+  if (params.impersonation) return mintImpersonatedTokens({ ...params, impersonation: params.impersonation });
   const { app, policy, user } = params;
   const now = Date.now();
   const issuer = getIssuer(params.request);
@@ -968,6 +986,7 @@ async function mintTokens(params: {
         expiresAt: refresh.expiresAt,
         createdAt: now,
         device: params.device ?? null,
+        impersonationId: null,
       },
       { deviceEnrolledAt: params.deviceEnrolledAt },
     );
@@ -1003,8 +1022,9 @@ async function mintTokens(params: {
   });
   const [resolvedAccessToken] = await Promise.all([
     accessToken,
-    // Lets the management API resolve this sub for `Bouncer-Act-Sub`, and org member listings show
-    // the name these tokens share.
+    // Lets the management API resolve this sub for `Bouncer-Act-Sub`, org member listings show the
+    // name these tokens share, and records that the user signed in themselves (an impersonation
+    // target must have). Their name decision was recorded when they approved.
     getAppStub(app.id).recordSubjects([
       {
         sub,
@@ -1018,6 +1038,7 @@ async function mintTokens(params: {
               },
             }
           : {}),
+        signedIn: true,
       },
     ]),
   ]);
@@ -1060,6 +1081,145 @@ async function mintTokens(params: {
     ...(refresh ? { refresh_token: refresh.raw } : {}),
     ...(deviceCert ? { device_cert: deviceCert } : {}),
   };
+}
+
+/**
+ * `mintTokens` for an admin impersonation: the subject's claims as the live impersonation computed
+ * them (`act`, `app_role: "member"`), tokens of at most 10 minutes, and a refresh family that
+ * expires with the impersonation. Never a resource, a device, or the subject's own grant record.
+ */
+async function mintImpersonatedTokens(
+  params: Parameters<typeof mintTokens>[0] & { impersonation: LiveImpersonation },
+): Promise<TokenResponsePayload> {
+  const { app, policy, impersonation } = params;
+  const { record, claims } = impersonation;
+  if (params.resource || params.device || params.publicClient) {
+    throw new OAuthError("invalid_grant", "An impersonation has no resource, device or public client");
+  }
+  const now = Date.now();
+  const issuer = getIssuer(params.request);
+  const iat = Math.floor(now / 1000);
+  const exp = impersonatedTokenExp(iat, record.expiresAt);
+  if (exp <= iat) throw new OAuthError("invalid_grant", "This impersonation has ended");
+  const signingKey = await getSigningKey();
+  const scopes = new Set(params.scope.split(/\s+/).filter(Boolean));
+
+  let idToken: string | undefined;
+  if (scopes.has("openid")) {
+    idToken = await signJwt(
+      {
+        iss: issuer,
+        sub: impersonation.sub,
+        aud: params.clientId,
+        iat,
+        exp,
+        auth_time: params.authTime,
+        ...claims,
+        ...(params.nonce ? { nonce: params.nonce } : {}),
+      },
+      signingKey.privateJwk,
+      "JWT",
+    );
+  }
+
+  const accessClaims: AccessTokenClaims = {
+    iss: issuer,
+    sub: impersonation.sub,
+    aud: params.clientId,
+    client_id: params.clientId,
+    scope: params.scope,
+    iat,
+    exp,
+    jti: randomId("at_", 12),
+    actor_type: "user",
+    ...accessTokenClaimsOf(claims),
+  };
+
+  let refresh: { raw: string; hash: string } | undefined;
+  if (scopes.has("offline_access")) {
+    const raw = await mintUserToken("refresh", impersonation.subject.id);
+    refresh = { raw, hash: await sha256Base64Url(raw) };
+    const familyId = params.refreshFamilyId ?? refresh.hash;
+    const created = await getUserStub(impersonation.subject.id).createRefreshToken({
+      tokenHash: refresh.hash,
+      clientId: params.clientId,
+      appId: app.id,
+      orgId: record.orgId,
+      resource: null,
+      publicClient: false,
+      nameConsent: false,
+      authTime: params.authTime,
+      familyId,
+      scope: params.scope,
+      // Never past the impersonation: the family cannot outlive it.
+      expiresAt: record.expiresAt,
+      createdAt: now,
+      device: null,
+      impersonationId: record.id,
+    });
+    if (!created) throw new OAuthError("invalid_grant", "Refresh token is invalid or expired");
+    if (!params.refreshFamilyId) {
+      // The code exchange: this family is the impersonation's, and it replaces the actor's others.
+      try {
+        await activateImpersonation({ app, live: impersonation, familyId, request: params.request });
+      } catch (err) {
+        if (err instanceof ImpersonationRefused) {
+          throw new OAuthError("invalid_grant", "This impersonation has ended");
+        }
+        throw err;
+      }
+    }
+  }
+
+  const accessToken = await issueAccessToken({
+    claims: accessClaims,
+    format: accessTokenFormatFor(policy, null),
+    app,
+    signingJwk: signingKey.privateJwk,
+    grant: {
+      clientId: params.clientId,
+      orgId: record.orgId,
+      resource: null,
+      grantType: params.grantType,
+      shareName: false,
+      userId: impersonation.subject.id,
+      scope: params.scope,
+      impersonationId: record.id,
+    },
+  });
+
+  return {
+    access_token: accessToken,
+    token_type: "Bearer",
+    expires_in: exp - iat,
+    scope: params.scope,
+    ...(idToken ? { id_token: idToken } : {}),
+    ...(refresh ? { refresh_token: refresh.raw } : {}),
+  };
+}
+
+/** An impersonation's claims as an access token carries them: no age claims (the ID token has them). */
+function accessTokenClaimsOf(claims: LiveImpersonation["claims"]) {
+  const { age_verified: _age, min_age_verified: _minAge, ...rest } = claims;
+  return rest;
+}
+
+/** The live impersonation a grant belongs to, or `invalid_grant` (it ended, or may not go on). */
+async function requireLiveGrantImpersonation(params: {
+  request: Request;
+  app: AppRecord;
+  policy: AppPolicy;
+  impersonationId: string;
+  familyId?: string;
+}): Promise<LiveImpersonation> {
+  try {
+    return await requireLiveImpersonation(params);
+  } catch (err) {
+    if (err instanceof ImpersonationRefused) {
+      throw new OAuthError("invalid_grant", "This impersonation has ended");
+    }
+    throw err;
+  }
 }
 
 /**
@@ -1209,6 +1369,15 @@ export async function exchangeAuthorizationCode(params: {
   }
 
   const app = await requireGrantApp(codeRow.appId);
+  if (codeRow.impersonationId) {
+    // Only the app itself, proving its key, ever redeems an impersonation, and only for itself.
+    if (!appClient || !assertedOrigin) {
+      throw new OAuthError("invalid_grant", "An impersonation is redeemed by its app, with its client assertion");
+    }
+    if (params.resource?.trim()) {
+      throw new OAuthError("invalid_target", "An impersonation's only audience is its app's client_id");
+    }
+  }
   const resource = resolveRequestedResource({
     requested: params.resource,
     granted: codeRow.resource ?? null,
@@ -1219,6 +1388,14 @@ export async function exchangeAuthorizationCode(params: {
     app,
     grantManifestRequirement(codeRow.clientId, app.clientId, resource),
   );
+  const impersonation = codeRow.impersonationId
+    ? await requireLiveGrantImpersonation({
+        request: params.request,
+        app,
+        policy,
+        impersonationId: codeRow.impersonationId,
+      })
+    : undefined;
 
   if (!(await userStub.consumeAuthCode(codeHash))) {
     throw new OAuthError("invalid_grant", "Authorization code has already been used");
@@ -1248,6 +1425,7 @@ export async function exchangeAuthorizationCode(params: {
     scope: codeRow.scope,
     authTime: codeRow.authTime,
     nonce: codeRow.nonce,
+    impersonation,
   });
 }
 
@@ -1271,6 +1449,9 @@ export async function exchangeRefreshToken(params: {
   // cannot burn a legitimate client's token.
   const record = await userStub.getRefreshToken(tokenHash);
   if (!record) {
+    // A refused impersonation family still finishes its end (an audit event that failed earlier).
+    const impersonation = await userStub.refreshTokenImpersonation(tokenHash);
+    if (impersonation) await settleRefusedImpersonation(impersonation.appId, impersonation.impersonationId);
     throw new OAuthError("invalid_grant", "Refresh token is invalid or expired");
   }
   const appClient = isAppClientId(record.clientId);
@@ -1302,6 +1483,15 @@ export async function exchangeRefreshToken(params: {
   if (record.publicClient && appClient) {
     await requireNativeClientsEnabled(record.clientId);
   }
+  if (record.impersonationId) {
+    // An impersonation stays in its org and its app's own audience: stop and start another.
+    if (requestedOrg) {
+      throw new OAuthError("invalid_request", "An impersonation cannot switch organization: stop it and start another");
+    }
+    if (params.resource?.trim()) {
+      throw new OAuthError("invalid_target", "An impersonation's only audience is its app's client_id");
+    }
+  }
   // Org-bound clients stay in their org, whatever the refresh asks for.
   const requestedOrgId = resolveRequestedOrg(requestedOrg, registered?.orgId);
 
@@ -1331,6 +1521,16 @@ export async function exchangeRefreshToken(params: {
     );
   }
 
+  const impersonation = record.impersonationId
+    ? await requireLiveGrantImpersonation({
+        request: params.request,
+        app,
+        policy,
+        impersonationId: record.impersonationId,
+        familyId: record.familyId,
+      })
+    : undefined;
+
   // Rotation, with a short overlap for concurrent refreshes (lib/refresh-rotation.ts).
   const consumed = await userStub.consumeRefreshToken(tokenHash, record.clientId);
   if (!consumed.ok) {
@@ -1344,6 +1544,16 @@ export async function exchangeRefreshToken(params: {
         orgId: record.orgId,
         request: params.request,
         metadata: { familyId: record.familyId },
+      });
+    }
+    if (consumed.revokedImpersonationId) {
+      // Reuse revoked the family, and with it the impersonation.
+      await endImpersonation({
+        app,
+        impersonationId: consumed.revokedImpersonationId,
+        reason: "revoked",
+        endedByUserId: null,
+        request: params.request,
       });
     }
     throw new OAuthError(consumed.error, consumed.description);
@@ -1374,6 +1584,7 @@ export async function exchangeRefreshToken(params: {
     authTime,
     refreshFamilyId: record.familyId,
     device: record.device,
+    impersonation,
   });
 }
 
@@ -1951,6 +2162,8 @@ export type AppRole = "admin" | "member";
 export interface UserInfoClaims {
   sub: string;
   app_role: AppRole;
+  /** The admin acting through an impersonation (lib/impersonation.ts). */
+  act?: { sub: string; app_role: "admin" };
   role: string;
   roles: string[];
   permissions: string[];
@@ -1990,6 +2203,17 @@ export async function resolveUserInfoFromAccessToken(
   } catch (err) {
     if (err instanceof AppManifestError) return null;
     throw err;
+  }
+  if (row.impersonationId) {
+    // The claims a live impersonation carries now, `act` included; none once it has ended.
+    try {
+      const live = await requireLiveImpersonation({ app, policy, impersonationId: row.impersonationId });
+      const { act, ...claims } = live.claims;
+      return { sub: live.sub, waitlisted: false, ...claims, act };
+    } catch (err) {
+      if (err instanceof ImpersonationRefused) return null;
+      throw err;
+    }
   }
 
   if (policy.minAge && !meetsMinAge(user.dateOfBirth, policy.minAge)) {
@@ -2070,11 +2294,24 @@ async function refreshTokenOwner(rawToken: string, tokenHash: string): Promise<s
 export async function revokeToken(rawToken: string): Promise<void> {
   const tokenHash = await sha256Base64Url(rawToken);
   const refreshOwner = await refreshTokenOwner(rawToken, tokenHash);
-  await Promise.all([
+  const [family] = await Promise.all([
     refreshOwner ? getUserStub(refreshOwner).revokeRefreshToken(tokenHash) : null,
     // A routed refresh token is never an access token.
     isRoutedToken("refresh", rawToken) ? null : revokeAccessToken(tokenHash),
   ]);
+  if (family?.impersonationId) {
+    // Revoking an impersonation's family stops it (the SDK's stop and sign-out), by its actor.
+    const app = await getAppStub(family.appId).getConfig();
+    const record = app ? await getAppStub(app.id).getImpersonation(family.impersonationId) : null;
+    if (app && record) {
+      await endImpersonation({
+        app,
+        impersonationId: record.id,
+        reason: "stopped",
+        endedByUserId: record.actorUserId,
+      });
+    }
+  }
 }
 
 export function buildDiscoveryDocument(issuer: string): Record<string, unknown> {
@@ -2091,6 +2328,8 @@ export function buildDiscoveryDocument(issuer: string): Record<string, unknown> 
     // RFC 8414 allows access token types here: the caller presents its app token.
     introspection_endpoint_auth_methods_supported: ["Bearer"],
     end_session_endpoint: `${issuer}/oauth/logout`,
+    // Where an app sends an admin to confirm an impersonation (docs/app-protocol.md).
+    impersonation_endpoint: `${issuer}/impersonate`,
     response_types_supported: ["code"],
     grant_types_supported: [
       "authorization_code",
@@ -2140,6 +2379,7 @@ export function buildDiscoveryDocument(issuer: string): Record<string, unknown> 
       "age_verified",
       "min_age_verified",
       "device_id",
+      "act",
     ],
   };
 }

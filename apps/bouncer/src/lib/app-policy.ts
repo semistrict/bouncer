@@ -35,6 +35,11 @@ export interface AppPolicy {
    * it publishes none.
    */
   privacyPolicyUri: string | null;
+  /**
+   * The app's admins (and Bouncer's superadmin) may impersonate its users and enter its
+   * organizations (lib/impersonation.ts). Off unless the policy says `impersonation_supported: true`.
+   */
+  impersonationSupported: boolean;
 }
 
 export const DEFAULT_APP_POLICY: AppPolicy = Object.freeze({
@@ -53,6 +58,7 @@ export const DEFAULT_APP_POLICY: AppPolicy = Object.freeze({
   nativeClients: false,
   accessTokenFormat: "opaque",
   privacyPolicyUri: null,
+  impersonationSupported: false,
 }) as AppPolicy;
 
 const MAX_ADMINS = 50;
@@ -274,6 +280,7 @@ export function parseAppPolicy(raw: unknown, appOrigin: string): AppPolicy {
     nativeClients: optionalBoolean(obj, "native_clients"),
     accessTokenFormat,
     privacyPolicyUri,
+    impersonationSupported: optionalBoolean(obj, "impersonation_supported"),
   };
 }
 

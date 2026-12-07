@@ -48,6 +48,9 @@ export const sessions = sqliteTable(
     lastSeenAt: integer("last_seen_at").notNull(),
     expiresAt: integer("expires_at").notNull(),
     revokedAt: integer("revoked_at"),
+    // How the session was created (lib/impersonation-core.ts `SessionAuthMethod`); NULL on
+    // sessions from before it was recorded.
+    authMethod: text("auth_method"),
   },
   (table) => [index("idx_user_sessions_active").on(table.revokedAt, table.expiresAt)],
 );
@@ -76,6 +79,8 @@ export const refreshTokens = sqliteTable(
     // Every token descended from one authorization shares a family; reuse of a rotated token
     // after the overlap, and explicit revocation, revoke the whole family. NULL = its own hash.
     familyId: text("family_id"),
+    // The admin impersonation this family belongs to (AppDO `impersonations`), or NULL.
+    impersonationId: text("impersonation_id"),
     createdAt: integer("created_at").notNull(),
   },
   (table) => [
@@ -140,6 +145,8 @@ export const authCodes = sqliteTable(
     authTime: integer("auth_time").notNull(),
     // 1 when the user agreed, at authorization, to share their name with this app.
     shareName: integer("share_name").notNull().default(0),
+    // The admin impersonation this code starts (AppDO `impersonations`), or NULL.
+    impersonationId: text("impersonation_id"),
     expiresAt: integer("expires_at").notNull(),
     consumedAt: integer("consumed_at"),
   },

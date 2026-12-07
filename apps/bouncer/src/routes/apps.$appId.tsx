@@ -18,6 +18,7 @@ import { AppHeader } from "@/components/AppHeader";
 import { AppOrgsCard } from "@/components/AppOrgsCard";
 import { AuditLogPanel } from "@/components/AuditLogPanel";
 import { QueryStatus } from "@/components/QueryStatus";
+import { ImpersonationsCard } from "@/components/ImpersonationsCard";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -362,10 +363,21 @@ function AppDetailPage() {
               <ScrollText className="size-3.5 mr-1.5" />
               Audit Log
             </TabsTrigger>
+            {(app!.impersonationSupported || app!.liveImpersonations > 0) && (
+              <TabsTrigger value="impersonation" data-testid="app-tab-impersonation">
+                Impersonation
+              </TabsTrigger>
+            )}
             <TabsTrigger value="settings" data-testid="app-tab-settings">
               Settings
             </TabsTrigger>
           </TabsList>
+
+          {(app!.impersonationSupported || app!.liveImpersonations > 0) && (
+            <TabsContent value="impersonation" className="space-y-4">
+              <ImpersonationsCard appId={app!.id} />
+            </TabsContent>
+          )}
 
           <TabsContent value="members" className="space-y-4">
             <Card>

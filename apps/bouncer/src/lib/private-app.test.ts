@@ -1,95 +1,21 @@
-import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 import { beforeEach, describe, expect, it } from "vitest";
 import { type TestEnv, installTestEnv } from "@/do/testing/harness";
+import { ISSUER, KID, type Key, claims, document, jws, key, register } from "@/do/testing/private-apps";
 import { REGISTRY_DO_NAME } from "@/do/types";
 import { forgetAppManifest } from "./app-manifest";
 import { authenticateAppToken } from "./app-token";
-import { base64UrlDecode, base64UrlEncode } from "./crypto";
 import { createStaticOAuthClient } from "./oauth-clients";
 import { exchangeClientCredentials, resolveOidcClient } from "./oidc";
-import { sealPolicy } from "./policy-seal";
 import { PRIVATE_APP_PATH, registerPrivateApp } from "./private-app";
 import { derivePrivateClientId } from "./private-app-core";
 
-const ISSUER = "https://bouncer.semistrict.com";
 const LOCAL = "http://localhost:8787";
-const KID = "pq_test";
-const encoder = new TextEncoder();
 
 let t: TestEnv;
 
 beforeEach(() => {
   t = installTestEnv();
 });
-
-interface Key {
-  publicKey: Uint8Array;
-  secretKey: Uint8Array;
-}
-
-/**
- * A key no other test used: lib/ caches apps and documents per isolate by client_id, so reusing a
- * key across tests (each with a fresh registry) would read another test's app.
- */
-let nextKeyByte = 1;
-function key(): Key {
-  return ml_dsa65.keygen(new Uint8Array(32).fill(nextKeyByte++));
-}
-
-function jws(secret: Uint8Array, kid: string, payload: Record<string, unknown>): string {
-  const segment = (value: unknown) => base64UrlEncode(encoder.encode(JSON.stringify(value)));
-  const input = `${segment({ alg: "ML-DSA-65", typ: "JWT", kid })}.${segment(payload)}`;
-  return `${input}.${base64UrlEncode(ml_dsa65.sign(encoder.encode(input), secret))}`;
-}
-
-function claims(clientId: string, aud: string, extra: Record<string, unknown> = {}) {
-  const iat = Math.floor(Date.now() / 1000);
-  return {
-    iss: clientId,
-    sub: clientId,
-    aud,
-    iat,
-    exp: iat + 60,
-    jti: crypto.randomUUID(),
-    ...extra,
-  };
-}
-
-/** Seals `policy` to Bouncer's current encryption key for `clientId`. */
-async function sealed(clientId: string, policy: Record<string, unknown>) {
-  const kem = await t.REGISTRY.getByName(REGISTRY_DO_NAME).ensureEncryptionKey();
-  return sealPolicy({
-    clientId,
-    plaintext: JSON.stringify({ v: 1, ...policy }),
-    kid: kem.kid,
-    publicKey: base64UrlDecode(kem.publicKey),
-  });
-}
-
-async function document(origin: string, k: Key, policy?: Record<string, unknown>, sealFor?: string) {
-  const clientId = await derivePrivateClientId(origin, k.publicKey);
-  return {
-    clientId,
-    bouncer_json: {
-      origin,
-      keys: [{ kid: KID, alg: "ML-DSA-65", public_key: base64UrlEncode(k.publicKey) }],
-      ...(policy ? { policy: await sealed(sealFor ?? clientId, policy) } : {}),
-    },
-  };
-}
-
-async function register(origin: string, k: Key, policy?: Record<string, unknown>) {
-  const doc = await document(origin, k, policy);
-  return registerPrivateApp({
-    issuer: ISSUER,
-    clientId: null,
-    clientAssertion: jws(
-      k.secretKey,
-      KID,
-      claims(doc.clientId, `${ISSUER}${PRIVATE_APP_PATH}`, { bouncer_json: doc.bouncer_json }),
-    ),
-  });
-}
 
 describe("private app registration", () => {
   it("registers an app by its origin and key, and resolves it as unverified", async () => {

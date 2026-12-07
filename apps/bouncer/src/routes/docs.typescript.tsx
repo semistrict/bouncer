@@ -11,6 +11,7 @@ import {
 import {
   DEFAULT_DOCS_ISSUER,
   TS_GENERATE_KEY,
+  TS_IMPERSONATION,
   TS_LOW_LEVEL_SIGN_IN,
   TS_MANAGEMENT,
   TS_SERVER_QUICKSTART,
@@ -102,7 +103,7 @@ const WEB_OPTIONS: OptionRow[] = [
     type: "string",
     defaultValue: '"/auth"',
     description:
-      "Prefix of the routes: login (?return_to, organization_id, login_hint, prompt=login), callback, logout, session, refresh, switch-org, device/start, device/poll.",
+      "Prefix of the routes: login (?return_to, organization_id, login_hint, prompt=login), callback, logout, session, refresh, switch-org, device/start, device/poll, impersonate (?sub, organization_id, return_to), impersonate/stop.",
   },
   {
     name: "refreshAfterSec",
@@ -209,10 +210,22 @@ const METHODS: OptionRow[] = [
       "Serves everything Bouncer needs from the web app: bouncer.json, protected resource metadata, and the sign-in, session and device-login routes under web.basePath; null for other requests. Sessions are sealed (AES-256-GCM, keys derived from the origin seed) and hold the refresh token and verified claims, never raw tokens. Rotating the seed signs everyone out.",
   },
   {
-    name: "getSession(request, { refresh?, allowQueryToken? })",
+    name: "getSession(request, { refresh?, allowQueryToken?, expectSessionId? })",
+    type: "Promise<{ user, sessionId, ended, actor, impersonationEnded, sessionMismatch, setCookie }>",
+    description:
+      "The signed-in user (or null) from the session cookie or a token-mode bearer session. Refreshes with Bouncer once claims are refreshAfterSec old; append setCookie to your response. refresh: false never calls Bouncer. While an admin impersonates, user is the impersonated user (user.act set) and actor the admin; expectSessionId refuses a write rendered for another session.",
+  },
+  {
+    name: "impersonationPath({ sub?, organizationId?, returnTo? })",
+    type: "string",
+    description:
+      "The link that starts an impersonation (GET <basePath>/impersonate): Bouncer asks the admin to confirm with a fresh email sign-in, then returns them acting as that user (or lets them pick one). Needs impersonationSupported.",
+  },
+  {
+    name: "stopImpersonation(request)",
     type: "Promise<{ user, sessionId, ended, setCookie }>",
     description:
-      "The signed-in user (or null) from the session cookie or a token-mode bearer session. Refreshes with Bouncer once claims are refreshAfterSec old; append setCookie to your response. refresh: false never calls Bouncer.",
+      "Ends the request's impersonation from server code (POST <basePath>/impersonate/stop is the HTTP form) and returns the admin's own session.",
   },
   {
     name: "switchOrganization(request, organizationId)",
@@ -447,6 +460,11 @@ function DocsTypeScriptPage() {
         title="Extensions and native apps (token mode)"
         description="The same sealed session, carried as a bearer token instead of a cookie."
         code={TS_TOKEN_MODE}
+      />
+      <CodeCard
+        title="Admin impersonation"
+        description="With impersonationSupported: your admins act as a user after confirming on Bouncer. Tokens carry act and app_role member; it lasts at most 60 minutes and the user sees it on Bouncer."
+        code={TS_IMPERSONATION}
       />
       <CodeCard
         title="Lower-level sign-in"

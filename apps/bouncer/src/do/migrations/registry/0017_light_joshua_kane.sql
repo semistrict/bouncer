@@ -1,0 +1,1 @@
+ALTER TABLE `access_tokens` ADD `impersonation_id` text;

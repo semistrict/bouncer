@@ -22,6 +22,7 @@ import { useEffect, useMemo, useState } from "react";
 import { z } from "zod";
 import { BouncerLogo } from "@/components/BouncerLogo";
 import { HostUrlDisplay } from "@/components/HostUrlDisplay";
+import { ImpersonationNotice } from "@/components/ImpersonationNotice";
 import { UnverifiedAppNotice, UnverifiedBadge } from "@/components/UnverifiedAppNotice";
 import { MagicLoginCard } from "@/components/MagicLoginCard";
 import { OrgPicker, initialOrgChoice } from "@/components/OrgPicker";
@@ -487,6 +488,7 @@ function AuthorizePage() {
               <UnverifiedAppNotice
                 party={ctx.client.party}
               />
+              {ctx.client.impersonationApp && <ImpersonationNotice appName={ctx.client.impersonationApp} />}
 
               <Alert variant="info" className="text-xs" data-testid="privacy-notice">
                 <EyeOff className="size-4 shrink-0 mt-0.5 text-muted-foreground" />

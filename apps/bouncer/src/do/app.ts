@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { and, asc, eq, gt, inArray, lte, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { type DrizzleSqliteDODatabase, drizzle } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import { isWithinAcceptance } from "@/lib/client-assertion-core";
@@ -9,12 +9,38 @@ import migrations from "./migrations/app/migrations.js";
 import * as schema from "./schema/app";
 import {
   type AppRecord,
+  type ImpersonationRecord,
   type MemberDisclosure,
   type MembershipRecord,
   type MembershipStatus,
   REGISTRY_DO_NAME,
+  type SharedName,
+  type SubjectRecord,
   orgMembershipDoKey,
 } from "./types";
+
+function toImpersonation(row: typeof schema.impersonations.$inferSelect): ImpersonationRecord {
+  return {
+    id: row.id,
+    kind: row.kind === "org" ? "org" : "user",
+    actorUserId: row.actorUserId,
+    actorEmail: row.actorEmail,
+    actorSessionId: row.actorSessionId,
+    subjectUserId: row.subjectUserId,
+    subjectEmail: row.subjectEmail,
+    orgId: row.orgId ?? null,
+    startedAt: row.startedAt,
+    expiresAt: row.expiresAt,
+    familyId: row.familyId ?? null,
+    endedAt: row.endedAt ?? null,
+    endReason: row.endReason ?? null,
+    endedByUserId: row.endedByUserId ?? null,
+    endAuditedAt: row.endAuditedAt ?? null,
+  };
+}
+
+/** How many impersonations the console lists (newest first). */
+const IMPERSONATION_LIST_LIMIT = 100;
 
 function toAppRecord(row: typeof schema.appConfig.$inferSelect): AppRecord {
   return {
@@ -46,6 +72,11 @@ export interface SubjectEntry {
   userId: string;
   /** The name a token minted for this subject shares, and the membership it was minted on. */
   sharedName?: { email: string; membershipId: string; name: string };
+  /**
+   * Bouncer minted the user a grant of their own (never an impersonated one, never the management
+   * API listing them): they signed in to the app themselves.
+   */
+  signedIn?: true;
 }
 
 
@@ -353,6 +384,9 @@ export class AppDO extends DurableObject<Env> {
         .values({ sub: entry.sub, userId: entry.userId, createdAt: now })
         .onConflictDoNothing()
         .run();
+      if (entry.signedIn) {
+        this.db.update(schema.subjects).set({ signedInAt: now }).where(eq(schema.subjects.sub, entry.sub)).run();
+      }
       const shared = entry.sharedName;
       if (!shared) continue;
       this.db
@@ -380,6 +414,71 @@ export class AppDO extends DurableObject<Env> {
   }
 
   /**
+   * Records the user's decision, at an approval (`/authorize`, `/device`), to share a name with this
+   * app or not: the names as approved (null: none). It is what an impersonation of them may carry,
+   * never their current profile. A decision older than the one recorded is ignored.
+   */
+  async recordNameDecision(input: {
+    sub: string;
+    userId: string;
+    sharedName: SharedName | null;
+    /** When they approved (ms). */
+    decidedAt: number;
+  }): Promise<void> {
+    this.db
+      .insert(schema.subjects)
+      .values({ sub: input.sub, userId: input.userId, createdAt: input.decidedAt })
+      .onConflictDoNothing()
+      .run();
+    const shared = input.sharedName;
+    this.db
+      .update(schema.subjects)
+      .set({
+        nameConsent: shared ? 1 : 0,
+        sharedGivenName: shared?.givenName ?? null,
+        sharedFamilyName: shared?.familyName ?? null,
+        nameConsentAt: input.decidedAt,
+      })
+      .where(
+        and(
+          eq(schema.subjects.sub, input.sub),
+          or(isNull(schema.subjects.nameConsentAt), lte(schema.subjects.nameConsentAt, input.decidedAt)),
+        ),
+      )
+      .run();
+  }
+
+  /** What this app knows of the user behind `sub`, or null for a sub it never issued. */
+  async getSubject(sub: string): Promise<SubjectRecord | null> {
+    const row = this.db.select().from(schema.subjects).where(eq(schema.subjects.sub, sub)).limit(1).get();
+    return row
+      ? {
+          sub: row.sub,
+          userId: row.userId,
+          signedInAt: row.signedInAt ?? null,
+          sharedName:
+            row.nameConsent === 1 && row.sharedGivenName && row.sharedFamilyName
+              ? { givenName: row.sharedGivenName, familyName: row.sharedFamilyName }
+              : null,
+        }
+      : null;
+  }
+
+  /**
+   * The app's members who signed in to it themselves (impersonation targets, for the picker on
+   * Bouncer's page), with their emails.
+   */
+  async listSignedInMembers(): Promise<Array<{ sub: string; userId: string; email: string }>> {
+    return this.db
+      .select({ sub: schema.subjects.sub, userId: schema.subjects.userId, email: schema.memberRefs.email })
+      .from(schema.subjects)
+      .innerJoin(schema.memberRefs, eq(schema.memberRefs.userId, schema.subjects.userId))
+      .where(isNotNull(schema.subjects.signedInAt))
+      .orderBy(schema.memberRefs.email)
+      .all();
+  }
+
+  /**
    * The users this app's existing members signed in as, for a one-time backfill of the subject
    * index (subjects issued before the index existed). Null once the backfill has run.
    */
@@ -402,6 +501,117 @@ export class AppDO extends DurableObject<Env> {
       .values({ key: SUBJECT_BACKFILL_KEY, value: String(Date.now()) })
       .onConflictDoNothing()
       .run();
+  }
+
+  // --- Admin impersonations (docs/impersonation-design.md) ---
+
+  async createImpersonation(
+    input: Omit<ImpersonationRecord, "familyId" | "endedAt" | "endReason" | "endedByUserId" | "endAuditedAt">,
+  ): Promise<ImpersonationRecord> {
+    this.db.insert(schema.impersonations).values({ ...input }).run();
+    return { ...input, familyId: null, endedAt: null, endReason: null, endedByUserId: null, endAuditedAt: null };
+  }
+
+  async getImpersonation(id: string): Promise<ImpersonationRecord | null> {
+    const row = this.db.select().from(schema.impersonations).where(eq(schema.impersonations.id, id)).get();
+    return row ? toImpersonation(row) : null;
+  }
+
+  /**
+   * Binds a live impersonation to the refresh family its code exchange started, once, and ends every
+   * other live impersonation of the same actor in this app (`replaced`): at most one is ever live
+   * per actor and app. Returns the impersonations it ended (their families are the caller's to
+   * revoke), or null when this one can no longer be activated (ended, expired, or bound already).
+   */
+  async activateImpersonation(id: string, familyId: string): Promise<ImpersonationRecord[] | null> {
+    const now = Date.now();
+    const activated = this.db
+      .update(schema.impersonations)
+      .set({ familyId })
+      .where(
+        and(
+          eq(schema.impersonations.id, id),
+          isNull(schema.impersonations.familyId),
+          isNull(schema.impersonations.endedAt),
+          gt(schema.impersonations.expiresAt, now),
+        ),
+      )
+      .returning({ actorUserId: schema.impersonations.actorUserId })
+      .get();
+    if (!activated) return null;
+    return this.db
+      .update(schema.impersonations)
+      .set({ endedAt: now, endReason: "replaced", endedByUserId: activated.actorUserId })
+      .where(
+        and(
+          eq(schema.impersonations.actorUserId, activated.actorUserId),
+          ne(schema.impersonations.id, id),
+          isNull(schema.impersonations.endedAt),
+          gt(schema.impersonations.expiresAt, now),
+        ),
+      )
+      .returning()
+      .all()
+      .map(toImpersonation);
+  }
+
+  /**
+   * Ends a live impersonation. Returns it as ended when this call ended it, or when an earlier end
+   * still owes its audit event (so the caller finishes that end); null when there is nothing left
+   * to do.
+   */
+  async endImpersonation(
+    id: string,
+    reason: string,
+    endedByUserId: string | null,
+  ): Promise<ImpersonationRecord | null> {
+    this.db
+      .update(schema.impersonations)
+      .set({ endedAt: Date.now(), endReason: reason, endedByUserId })
+      .where(and(eq(schema.impersonations.id, id), isNull(schema.impersonations.endedAt)))
+      .run();
+    const row = await this.getImpersonation(id);
+    return row && row.endAuditedAt === null ? row : null;
+  }
+
+  /** Records that an ended impersonation's audit event was written. */
+  async markImpersonationEndAudited(id: string): Promise<void> {
+    this.db
+      .update(schema.impersonations)
+      .set({ endAuditedAt: Date.now() })
+      .where(and(eq(schema.impersonations.id, id), isNotNull(schema.impersonations.endedAt)))
+      .run();
+  }
+
+  /** Ended impersonations whose audit event is still owed. */
+  async listUnauditedEndedImpersonations(): Promise<ImpersonationRecord[]> {
+    return this.db
+      .select()
+      .from(schema.impersonations)
+      .where(and(isNotNull(schema.impersonations.endedAt), isNull(schema.impersonations.endAuditedAt)))
+      .all()
+      .map(toImpersonation);
+  }
+
+  /** The app's impersonations, newest first: live ones and recent ended ones, for the console. */
+  async listImpersonations(): Promise<ImpersonationRecord[]> {
+    return this.db
+      .select()
+      .from(schema.impersonations)
+      .orderBy(desc(schema.impersonations.startedAt))
+      .limit(IMPERSONATION_LIST_LIMIT)
+      .all()
+      .map(toImpersonation);
+  }
+
+  /** The app's live impersonations (not ended, not expired). */
+  async listLiveImpersonations(): Promise<ImpersonationRecord[]> {
+    return this.db
+      .select()
+      .from(schema.impersonations)
+      .where(and(isNull(schema.impersonations.endedAt), gt(schema.impersonations.expiresAt, Date.now())))
+      .all()
+      .map(toImpersonation);
   }
 
   // --- Single-use client assertions ---

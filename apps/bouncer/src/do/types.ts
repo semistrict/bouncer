@@ -1,4 +1,5 @@
 import type { PrivateJwk, PublicJwk } from "@/lib/crypto";
+import type { ImpersonationKind, SessionAuthMethod } from "@/lib/impersonation-core";
 import type { LoginTransferStatus } from "@/lib/login-transfer-core";
 
 export const REGISTRY_DO_NAME = "global";
@@ -177,6 +178,8 @@ export interface SessionRecord {
   rememberMe: boolean;
   userAgent: string | null;
   ipCountry: string | null;
+  /** How the session was created (lib/impersonation-core.ts `SessionAuthMethod`); null on older ones. */
+  authMethod: SessionAuthMethod | null;
   createdAt: number;
   lastSeenAt: number;
   expiresAt: number;
@@ -203,6 +206,8 @@ export interface RefreshTokenRecord {
   createdAt: number;
   /** The device whose keys the family certifies (docs/app-protocol.md, "Device certificates"). */
   device: DeviceBinding | null;
+  /** The admin impersonation the family belongs to (AppDO `impersonations`), or null. */
+  impersonationId: string | null;
 }
 
 /** A certified device, fixed for its refresh family's lifetime. */
@@ -254,6 +259,8 @@ export interface AuthCodeRecord {
   authTime: number;
   /** The user agreed at authorization to share their name with the app. */
   shareName: boolean;
+  /** The admin impersonation this code starts (AppDO `impersonations`), or null. */
+  impersonationId: string | null;
   expiresAt: number;
   consumedAt: number | null;
 }
@@ -299,6 +306,14 @@ export interface AccessTokenClaims {
   agent_kind?: string;
   /** The certified device the grant was issued to (provenance, not proof of the caller). */
   device_id?: string;
+  /** RFC 8693 actor: the admin acting through an impersonation (lib/impersonation.ts). */
+  act?: ActorClaim;
+}
+
+/** The `act` claim of an impersonated grant: the admin's pairwise sub for the app. */
+export interface ActorClaim {
+  sub: string;
+  app_role: "admin";
 }
 
 export interface AccessTokenRecord {
@@ -315,6 +330,8 @@ export interface AccessTokenRecord {
   scope: string;
   /** Null for tokens minted before claims were recorded; those never introspect as active. */
   claims: AccessTokenClaims | null;
+  /** The admin impersonation the grant belongs to (never in `claims`), or null. */
+  impersonationId?: string | null;
   expiresAt: number;
   revokedAt: number | null;
   createdAt: number;
@@ -466,4 +483,42 @@ export interface AuditLogQuery {
 export interface AuditLogPage {
   items: AuditLogRecord[];
   nextCursor: AuditLogCursor | null;
+}
+
+/** An admin impersonation's live state (AppDO `impersonations`, docs/impersonation-design.md). */
+export interface ImpersonationRecord {
+  id: string;
+  kind: ImpersonationKind;
+  actorUserId: string;
+  actorEmail: string;
+  /** The actor's Bouncer session that confirmed it. */
+  actorSessionId: string;
+  /** Whose tokens it mints: the target, or the actor for an org entry. */
+  subjectUserId: string;
+  subjectEmail: string;
+  orgId: string | null;
+  startedAt: number;
+  expiresAt: number;
+  familyId: string | null;
+  endedAt: number | null;
+  endReason: string | null;
+  /** Who ended it (a user id), or null when Bouncer did. */
+  endedByUserId: string | null;
+  /** When the end's audit event was written; null while it is owed (or the row is live). */
+  endAuditedAt: number | null;
+}
+
+/** A user's own standing with an app (AppDO `subjects`): whether, and how, they signed in themselves. */
+export interface SubjectRecord {
+  sub: string;
+  userId: string;
+  signedInAt: number | null;
+  /** The names their latest approval shared with this app, or null when it shared none. */
+  sharedName: SharedName | null;
+}
+
+/** A name a user shared with an app, as they shared it. */
+export interface SharedName {
+  givenName: string;
+  familyName: string;
 }

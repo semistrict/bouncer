@@ -142,6 +142,8 @@ export const accessTokens = sqliteTable(
     userId: text("user_id").notNull(),
     scope: text("scope").notNull(),
     claimsJson: text("claims_json"),
+    // The admin impersonation the token's grant belongs to (AppDO `impersonations`), or NULL.
+    impersonationId: text("impersonation_id"),
     expiresAt: integer("expires_at").notNull(),
     revokedAt: integer("revoked_at"),
     createdAt: integer("created_at").notNull(),

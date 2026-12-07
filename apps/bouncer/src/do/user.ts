@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { and, desc, eq, gt, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import { type DrizzleSqliteDODatabase, drizzle } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
+import type { SessionAuthMethod } from "@/lib/impersonation-core";
 import { decideRefreshRotation } from "@/lib/refresh-rotation";
 import migrations from "./migrations/user/migrations.js";
 import * as schema from "./schema/user";
@@ -39,6 +40,7 @@ function toSession(
     rememberMe: row.rememberMe === 1,
     userAgent: row.userAgent,
     ipCountry: row.ipCountry,
+    authMethod: (row.authMethod as SessionAuthMethod | null) ?? null,
     createdAt: row.createdAt,
     lastSeenAt: row.lastSeenAt,
     expiresAt: row.expiresAt,
@@ -64,6 +66,7 @@ function toRefreshTokenRecord(
     expiresAt: row.expiresAt,
     createdAt: row.createdAt,
     device,
+    impersonationId: row.impersonationId ?? null,
   };
 }
 
@@ -80,6 +83,7 @@ function toAuthCodeRecord(row: typeof schema.authCodes.$inferSelect): AuthCodeRe
     codeChallenge: row.codeChallenge,
     authTime: row.authTime,
     shareName: row.shareName === 1,
+    impersonationId: row.impersonationId ?? null,
     expiresAt: row.expiresAt,
     consumedAt: row.consumedAt ?? null,
   };
@@ -342,6 +346,7 @@ export class UserDO extends DurableObject<Env> {
     rememberMe: boolean;
     userAgent: string | null;
     ipCountry: string | null;
+    authMethod: SessionAuthMethod;
     createdAt: number;
     expiresAt: number;
   }): Promise<SessionRecord> {
@@ -362,6 +367,7 @@ export class UserDO extends DurableObject<Env> {
         lastSeenAt: input.createdAt,
         expiresAt: input.expiresAt,
         revokedAt: null,
+        authMethod: input.authMethod,
       })
       .run();
 
@@ -371,6 +377,7 @@ export class UserDO extends DurableObject<Env> {
       rememberMe: input.rememberMe,
       userAgent: input.userAgent,
       ipCountry: input.ipCountry,
+      authMethod: input.authMethod,
       createdAt: input.createdAt,
       lastSeenAt: input.createdAt,
       expiresAt: input.expiresAt,
@@ -429,6 +436,23 @@ export class UserDO extends DurableObject<Env> {
     return rows.map((row) => toSession(prof.id, row));
   }
 
+  /** Whether the session `sessionId` is still live: neither revoked nor expired. */
+  async isSessionLive(sessionId: string): Promise<boolean> {
+    const row = this.db
+      .select({ id: schema.sessions.id })
+      .from(schema.sessions)
+      .where(
+        and(
+          eq(schema.sessions.id, sessionId),
+          isNull(schema.sessions.revokedAt),
+          gt(schema.sessions.expiresAt, Date.now()),
+        ),
+      )
+      .limit(1)
+      .get();
+    return row !== undefined;
+  }
+
   async revokeSession(sessionId: string): Promise<boolean> {
     const existing = this.db
       .select()
@@ -465,6 +489,7 @@ export class UserDO extends DurableObject<Env> {
         codeChallenge: input.codeChallenge,
         authTime: input.authTime,
         shareName: input.shareName ? 1 : 0,
+        impersonationId: input.impersonationId,
         expiresAt: input.expiresAt,
         consumedAt: null,
       })
@@ -558,6 +583,7 @@ export class UserDO extends DurableObject<Env> {
         scope: input.scope,
         expiresAt: input.expiresAt,
         revokedAt: null,
+        impersonationId: input.impersonationId,
         createdAt: input.createdAt,
       })
       .run();
@@ -689,7 +715,13 @@ export class UserDO extends DurableObject<Env> {
     clientId: string,
   ): Promise<
     | { ok: true; record: RefreshTokenRecord }
-    | { ok: false; error: "invalid_grant"; description: string }
+    | {
+        ok: false;
+        error: "invalid_grant";
+        description: string;
+        /** Reuse revoked this impersonation's family: the caller ends the impersonation. */
+        revokedImpersonationId?: string;
+      }
   > {
     const record = await this.getRefreshToken(tokenHash);
     if (!record) {
@@ -724,20 +756,71 @@ export class UserDO extends DurableObject<Env> {
           ok: false,
           error: "invalid_grant",
           description: "Refresh token was already used; the session was revoked — sign in again",
+          ...(record.impersonationId ? { revokedImpersonationId: record.impersonationId } : {}),
         };
     }
   }
 
-  /** Revokes the token and every token in its family (siblings minted during an overlap too). */
-  async revokeRefreshToken(tokenHash: string): Promise<void> {
+  /**
+   * Revokes the token and every token in its family (siblings minted during an overlap too).
+   * Returns the family's app and impersonation, also when it was revoked already (so a retry
+   * still ends the impersonation), or null for an unknown token.
+   */
+  async revokeRefreshToken(
+    tokenHash: string,
+  ): Promise<{ appId: string; impersonationId: string | null } | null> {
     const row = this.db
-      .select({ tokenHash: schema.refreshTokens.tokenHash, familyId: schema.refreshTokens.familyId })
+      .select({
+        tokenHash: schema.refreshTokens.tokenHash,
+        familyId: schema.refreshTokens.familyId,
+        appId: schema.refreshTokens.appId,
+        impersonationId: schema.refreshTokens.impersonationId,
+      })
       .from(schema.refreshTokens)
       .where(eq(schema.refreshTokens.tokenHash, tokenHash))
       .limit(1)
       .get();
-    if (!row) return;
+    if (!row) return null;
     this.revokeRefreshFamily(row.familyId ?? row.tokenHash, Date.now());
+    return { appId: row.appId, impersonationId: row.impersonationId ?? null };
+  }
+
+  /**
+   * The app and impersonation of a refresh token, whatever its state (revoked or expired too), so a
+   * refused refresh can still finish what ending its impersonation owes. Null for an unknown token.
+   */
+  async refreshTokenImpersonation(
+    tokenHash: string,
+  ): Promise<{ appId: string; impersonationId: string } | null> {
+    const row = this.db
+      .select({ appId: schema.refreshTokens.appId, impersonationId: schema.refreshTokens.impersonationId })
+      .from(schema.refreshTokens)
+      .where(eq(schema.refreshTokens.tokenHash, tokenHash))
+      .limit(1)
+      .get();
+    return row?.impersonationId ? { appId: row.appId, impersonationId: row.impersonationId } : null;
+  }
+
+  /** Revokes a whole refresh family by its id (ending an impersonation). */
+  async revokeRefreshFamilyById(familyId: string): Promise<void> {
+    this.revokeRefreshFamily(familyId, Date.now());
+  }
+
+  /** Whether the family still has a live (unrevoked, unexpired) token, so it can still refresh. */
+  async isRefreshFamilyLive(familyId: string): Promise<boolean> {
+    const row = this.db
+      .select({ tokenHash: schema.refreshTokens.tokenHash })
+      .from(schema.refreshTokens)
+      .where(
+        and(
+          this.inRefreshFamily(familyId),
+          isNull(schema.refreshTokens.revokedAt),
+          gt(schema.refreshTokens.expiresAt, Date.now()),
+        ),
+      )
+      .limit(1)
+      .get();
+    return row !== undefined;
   }
 
   private revokeRefreshFamily(familyId: string, now: number): void {

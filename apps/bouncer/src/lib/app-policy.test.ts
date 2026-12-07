@@ -53,6 +53,7 @@ describe("app policy (v1)", () => {
         native_clients: true,
         access_token_format: "jwt",
         privacy_policy_uri: "https://APP.example.com/privacy",
+        impersonation_supported: true,
       }),
     ).toEqual({
       name: "Flamingo",
@@ -70,7 +71,13 @@ describe("app policy (v1)", () => {
       nativeClients: true,
       accessTokenFormat: "jwt",
       privacyPolicyUri: "https://app.example.com/privacy",
+      impersonationSupported: true,
     });
+  });
+
+  it("keeps impersonation off unless the policy turns it on", () => {
+    expect(parse({ v: 1 }).impersonationSupported).toBe(false);
+    expect(() => parse({ v: 1, impersonation_supported: "yes" })).toThrow('"impersonation_supported" must be a boolean');
   });
 
   it("keeps auto domain orgs off unless the policy turns them on", () => {

@@ -182,6 +182,16 @@ export async function loadAppManifest(clientId: string): Promise<AppManifest> {
 }
 
 /**
+ * Like {@link loadAppManifest}, read from the source (the origin, or a private app's registered
+ * document) now, never from a cache: for decisions that must see the current policy.
+ */
+export async function loadAppManifestFresh(clientId: string): Promise<AppManifest> {
+  const outcome = await store.loadFresh(clientId);
+  if (!outcome.ok) throw manifestError(clientId, outcome);
+  return outcome.manifest;
+}
+
+/**
  * For origins whose bouncer.json is optional (a client metadata document's own origin): null when
  * the origin publishes none (HTTP 404/410), but a published-yet-unusable one is an error, never a
  * silent fallback to the default policy.

@@ -97,7 +97,8 @@ rotation; SDKs should re-seal when the JWKS `enc` key changes.
   "request_username": false,
   "min_age": 18,
   "native_clients": false,
-  "access_token_format": "opaque"
+  "access_token_format": "opaque",
+  "impersonation_supported": false
 }
 ```
 
@@ -117,6 +118,7 @@ error naming the field and rule, never its value).
 | `min_age` | Minimum age (1–120); Bouncer asks for date of birth privately. |
 | `native_clients` | Allow public native clients (see below) for this origin. |
 | `access_token_format` | `"opaque"` (default) or `"jwt"`: the format of access tokens minted for this origin's RFC 8707 resources and its agents (see below). |
+| `impersonation_supported` | The app's `admins` and Bouncer's superadmin may act as its users, or enter its organizations (see [Admin impersonation](#admin-impersonation)). Off when absent: then impossible by every path. |
 
 **Skipping the waitlist.** Apart from its `admins`, nobody skips an invite-only app's waitlist
 without an admin's approval, except people on Bouncer's **global waitlist bypass**: emails and
@@ -405,6 +407,9 @@ app the app's own `client_id`, so the app can introspect it), `client_id`,
 `waitlisted`, the names only with the consent the grant carried, `preferred_username`, and
 `agent_name`/`agent_kind` for agents.
 
+While an admin impersonates (below), every token also carries `act`, and `app_role` is always
+`"member"`.
+
 `app_role` is the user's role in the app itself, `"admin"` (exactly the policy's `admins`, plus
 Bouncer's superadmin) or `"member"`, and never depends on `org_id`. `role`/`roles`/`permissions` are the org
 role whenever `org_id` is present, so anyone who creates an organization is `role: "admin"` in
@@ -425,6 +430,75 @@ Rate limits are counted per 60-second window; a `429 rate_limit_exceeded` respon
 `Retry-After: 60`. There are no `config_id`, `policy_hash` or `admin_hash`
 claims: the policy reaches Bouncer only from the app itself (its origin, or its own signed
 registration), so there is nothing for the app to re-check.
+
+## Admin impersonation
+
+With `impersonation_supported: true`, an admin can use the app as one of its users (to see what they
+see), or enter one of its organizations as themselves. Who may act: Bouncer's superadmin, and the
+policy's `admins` (in this app only). Org admins, members, agents and app credentials never can.
+
+### Starting one
+
+Only at Bouncer, from the admin's browser. The app sends it to
+
+```
+GET <issuer>/impersonate?response_type=code&client_id=C&redirect_uri=<on the app's origin>
+    &scope=openid offline_access&state=…&nonce=…&code_challenge=…&code_challenge_method=S256
+    [&target_sub=<the user's sub>][&organization_id=<org id>]
+```
+
+(`impersonation_endpoint` in the discovery document). Bouncer:
+
+- requires a sign-in **in that browser by an emailed link or code within the last 10 minutes**
+  (scan-to-sign-in and a link opened elsewhere don't count), asking again otherwise;
+- lets the admin pick the user (by email, among users who signed in to the app themselves and are
+  not its admins) and where. The choices are one of that user's active organizations, or their
+  personal workspace when they could use the app without one (no `orgs`, or no active org). Or the
+  admin enters any organization as themselves. `target_sub` and `organization_id` preselect;
+- issues a code only after the admin confirms. The app redeems it at `/oauth/token` as any code,
+  with its **client assertion** and PKCE. No `resource`, no native client, no device flow.
+
+It requires an `https` app (or loopback `http`). The admin must meet the app's `min_age`; the user
+must be allowed in the app (approved, old enough).
+
+### Its tokens
+
+| Claim | Acting as a user | Entering an organization |
+|---|---|---|
+| `sub` | the user's | the admin's |
+| `act` | `{ "sub": <the admin's sub>, "app_role": "admin" }` | same (`act.sub === sub`) |
+| `app_role` | `"member"` | `"member"` |
+| `org_id`, `org_name`, `role`, `roles`, `permissions` | exactly the user's in that org, or their personal ones | that org, `role: "admin"` |
+| names, `preferred_username` | the user's: names only with the consent of their latest own sign-in | the admin's |
+
+Enforce permissions as `sub`, show a banner while `act` is present, and attribute audit entries to
+`act.sub`. ID and access tokens live 10 minutes. The impersonation lasts **at most 60 minutes** from
+its start and never extends: its refresh tokens expire then, refresh refuses `organization_id` and
+`resource`, and nothing turns it into a normal session. An admin has at most one live impersonation
+per app: a new one ends the previous.
+
+### Ending
+
+Bouncer checks every impersonation whenever it answers for it (code exchange, refresh, userinfo,
+introspection). It ends when:
+
+- its refresh token is revoked (the SDK's stop and sign-out);
+- the admin's Bouncer session ends;
+- the admin is no longer an admin, or the app turns `impersonation_supported` off;
+- the user is no longer allowed, leaves the organization, or becomes an admin;
+- an admin ends it in Bouncer's console.
+
+Its tokens then stop working: refresh is `invalid_grant`, userinfo `401`, introspection
+`{ "active": false }`. A policy change reaches Bouncer within the manifest's cache lifetime.
+
+### Audit and transparency
+
+Every start and end is in the audit log (app admins see their app's). The user sees each one on
+their Bouncer home page as "an administrator of <app>". `/authorize` and `/device` tell users of an
+app with `impersonation_supported` that its admins can sign in as them.
+
+The management API is unchanged: `Bouncer-Act-Sub: <user.sub>` acts as that user with all their
+rights, so scope such calls to the session's `org_id` yourself.
 
 ## Introspection (resource servers)
 

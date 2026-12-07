@@ -105,6 +105,7 @@ export function policyFromConfig(config: BouncerClientConfig, origin: string): B
     }
     policy.access_token_format = "jwt";
   }
+  if (config.impersonationSupported) policy.impersonation_supported = true;
   return policy;
 }
 

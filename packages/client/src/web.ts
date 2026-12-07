@@ -33,6 +33,17 @@ const ERROR_QUERY_PARAM = "bouncer_error";
 const SEALED_PREFIX = "bws1.";
 /** Query parameter carrying the sign-in's intended landing when it fails on `errorPath`. */
 const RETURN_TO_QUERY_PARAM = "return_to";
+/** The longest an impersonation lasts (docs/app-protocol.md); Bouncer refuses it after that anyway. */
+const IMPERSONATION_MAX_SEC = 60 * 60;
+/** How often a live impersonation is re-checked with Bouncer while requests come in. */
+const IMPERSONATION_REFRESH_AFTER_SEC = 60;
+/**
+ * How long the impersonation cookie outlives the impersonation itself: a request that arrives after
+ * it ended still says it came from a page rendered for the impersonated user.
+ */
+const IMPERSONATION_COOKIE_GRACE_SEC = 60 * 60;
+/** Methods that change nothing: an ended impersonation hands them the admin's own session. */
+const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
 /**
  * OAuth errors that are Bouncer's verdict on the user's grant: they end a session. Anything
@@ -54,6 +65,8 @@ interface StatePayload {
   codeVerifier: string;
   returnTo: string;
   exp: number;
+  /** An impersonation's start: the admin's own session it is for, and the `nonce` sent. */
+  impersonate?: { actorSessionId: string; nonce: string };
 }
 
 /** What a session holds: never raw JWTs (an ML-DSA-65 JWT alone is ~4.5 KB, over a cookie's limit). */
@@ -68,6 +81,35 @@ interface SessionPayload {
   /** When the ID token they came from expires (Unix seconds). */
   claimsExp: number;
   exp: number;
+}
+
+/**
+ * What the impersonation cookie holds: the impersonated session, bound to the admin's own session
+ * (its `sessionId` and `sub`), which stays in the session cookie untouched.
+ */
+interface ImpersonationPayload {
+  actorSessionId: string;
+  actorSub: string;
+  /** When the impersonation ends at the latest (Unix seconds). */
+  deadline: number;
+  /** The impersonated session, with its own `sessionId`. */
+  session: SessionPayload;
+}
+
+/** An impersonation as sealed: until its cookie expires (`deadline` plus a grace period). */
+type SealedImpersonation = ImpersonationPayload & { exp: number };
+
+/** The request's own session, resolved (and refreshed when due) before any impersonation is applied. */
+interface ResolvedSession {
+  source: SessionSource | null;
+  setCookie: string[];
+  /** The session the request carried has just ended. */
+  ended: boolean;
+  /**
+   * The request carries a session whose claims expired, read with `refresh: false`: it is not
+   * signed in for this read, but nothing ended (a normal read would refresh it).
+   */
+  unverified?: boolean;
 }
 
 interface DevicePayload {
@@ -153,6 +195,7 @@ export class BouncerWeb {
   private readonly secure: boolean;
   private readonly cookieDomain?: string;
   private readonly sessionCookieName: string;
+  private readonly impersonationCookieName: string;
   private readonly sessionMaxAgeSec: number;
   private readonly refreshAfterSec: number;
   private readonly afterLoginPath: string;
@@ -199,6 +242,11 @@ export class BouncerWeb {
       : this.cookieDomain
         ? "__Secure-bouncer_session"
         : "__Host-bouncer_session";
+    this.impersonationCookieName = !this.secure
+      ? "bouncer_impersonation"
+      : this.cookieDomain
+        ? "__Secure-bouncer_impersonation"
+        : "__Host-bouncer_impersonation";
     this.sessionMaxAgeSec = options.sessionMaxAgeSec ?? DEFAULT_SESSION_MAX_AGE_SEC;
     this.refreshAfterSec = options.refreshAfterSec ?? DEFAULT_REFRESH_AFTER_SEC;
     this.afterLoginPath = options.afterLoginPath ?? "/";
@@ -272,6 +320,10 @@ export class BouncerWeb {
         return { methods: ["POST"], run: (r) => this.refreshRoute(r) };
       case "/switch-org":
         return { methods: ["POST"], run: (r) => this.switchOrg(r) };
+      case "/impersonate":
+        return this.cookieSessions ? { methods: ["GET"], run: (r) => this.impersonate(r) } : null;
+      case "/impersonate/stop":
+        return this.cookieSessions ? { methods: ["POST"], run: (r) => this.stopImpersonationRoute(r) } : null;
       case "/device/start":
         return this.options.deviceLogin ? { methods: ["POST"], run: () => this.deviceStart() } : null;
       case "/device/poll":
@@ -359,21 +411,63 @@ export class BouncerWeb {
     if (error || !code) {
       return redirect(this.withError(signIn.returnTo, error ?? "invalid_request"), 302, [clearState]);
     }
+    const fail = async (reason: string, refreshToken?: string) => {
+      if (refreshToken) await this.revokeQuietly(refreshToken);
+      return redirect(this.withError(signIn.returnTo, reason), 302, [clearState]);
+    };
+    // An impersonation finishes only for the admin session that started it.
+    const actor = signIn.impersonate ? await this.boundActorSession(request, signIn.impersonate.actorSessionId) : null;
+    if (signIn.impersonate && !actor) return fail("impersonation_actor_mismatch");
+
     let auth: BouncerAuthResult;
     try {
       auth = await this.client.exchangeCode({
         code,
         codeVerifier: signIn.codeVerifier,
         redirectUri: this.redirectUri,
+        ...(signIn.impersonate ? { nonce: signIn.impersonate.nonce } : {}),
       });
     } catch (err) {
       // A BouncerError is Bouncer's answer; a TypeError is fetch failing to reach it at all.
       if (!(err instanceof BouncerError) && !(err instanceof TypeError)) throw err;
-      const code = err instanceof BouncerError ? err.code : "temporarily_unavailable";
-      return redirect(this.withError(signIn.returnTo, code), 302, [clearState]);
+      return fail(err instanceof BouncerError ? err.code : "temporarily_unavailable");
     }
-    const session = this.sessionFromAuth(auth);
-    return redirect(signIn.returnTo, 302, [clearState, await this.sessionCookie(session)]);
+    if (!actor) {
+      // An ordinary sign-in never yields an impersonated identity.
+      if (auth.user.act) return fail("unexpected_impersonation", auth.refreshToken);
+      const session = this.sessionFromAuth(auth);
+      return redirect(signIn.returnTo, 302, [clearState, await this.sessionCookie(session)]);
+    }
+    if (auth.user.act?.sub !== actor.user.sub || !auth.refreshToken) {
+      return fail("impersonation_actor_mismatch", auth.refreshToken);
+    }
+    let cookie: string;
+    try {
+      cookie = await this.impersonationCookie({
+        actorSessionId: actor.sessionId,
+        actorSub: actor.user.sub,
+        deadline: nowSec() + IMPERSONATION_MAX_SEC,
+        session: this.sessionFromAuth(auth),
+      });
+    } catch (err) {
+      if (err instanceof BouncerError && err.code === "session_too_large") return fail(err.code, auth.refreshToken);
+      throw err;
+    }
+    // Bouncer ended the admin's previous impersonation in this app when it issued this one.
+    const previous = await this.readImpersonation(request);
+    if (previous?.session.refreshToken) await this.revokeQuietly(previous.session.refreshToken);
+    return redirect(signIn.returnTo, 302, [clearState, cookie]);
+  }
+
+  /** The request's admin session (the cookie, as is) when it is still `sessionId`, else null. */
+  private async boundActorSession(request: Request, sessionId: string): Promise<SessionPayload | null> {
+    const { source } = await this.readSession(request, {});
+    return source?.mode === "cookie" && source.session.sessionId === sessionId ? source.session : null;
+  }
+
+  /** Revokes a refresh token, ignoring failure: the cookie holding it goes either way. */
+  private async revokeQuietly(refreshToken: string): Promise<void> {
+    await this.client.revokeToken(refreshToken).catch(() => undefined);
   }
 
   /** Sign-in state cookies are per sign-in, so two tabs signing in at once do not collide. */
@@ -427,9 +521,13 @@ export class BouncerWeb {
     };
   }
 
-  /** A session sealed before it carried an id does not open, so no two users share an undefined id. */
+  /**
+   * A session sealed before it carried an id does not open, so no two users share an undefined id.
+   * One sealed before users carried `act` gets `act: null`.
+   */
   private validSession(session: SessionPayload | null): SessionPayload | null {
-    return session && typeof session.sessionId === "string" && session.sessionId ? session : null;
+    if (!session || typeof session.sessionId !== "string" || !session.sessionId) return null;
+    return session.user.act === undefined ? { ...session, user: { ...session.user, act: null } } : session;
   }
 
   /** When verified claims are due for a refresh: never past their ID token, nor (with no refresh token to use) before it. */
@@ -485,35 +583,157 @@ export class BouncerWeb {
     }
   }
 
+  /** The request's own session, refreshed when due: a token-mode client refreshes its own. */
+  private async resolveSession(request: Request, options: GetSessionOptions): Promise<ResolvedSession> {
+    const { source, badCookie } = await this.readSession(request, options);
+    if (!source) return { source: null, setCookie: badCookie ? [this.clearSessionCookie()] : [], ended: false };
+    const { mode, session } = source;
+    const now = nowSec();
+    const none: ResolvedSession = { source: null, setCookie: [], ended: false };
+    if (this.isFresh(session, now)) return { source, setCookie: [], ended: false };
+    if (options.refresh === false) {
+      return now < session.claimsExp ? { source, setCookie: [], ended: false } : { ...none, unverified: true };
+    }
+    if (mode === "token") return none;
+
+    const outcome = await this.refreshSession(session);
+    if (outcome.status === "ok") {
+      return { source: { mode, session: outcome.session }, setCookie: [await this.sessionCookie(outcome.session)], ended: false };
+    }
+    if (outcome.status === "ended") return { source: null, setCookie: [this.clearSessionCookie()], ended: true };
+    // The refresh may have taken long enough for the claims to expire meanwhile.
+    if (nowSec() < session.claimsExp) return { source, setCookie: [], ended: false };
+    throw outcome.error;
+  }
+
   async getSession(request: Request, options: GetSessionOptions = {}): Promise<BouncerSessionResult> {
-    const signedOut = (setCookie: string[] = [], ended = false): BouncerSessionResult => ({
-      user: null,
-      sessionId: null,
-      ended,
+    this.sealerFor("getSession");
+    const own = await this.resolveSession(request, options);
+    const result = await this.applyImpersonation(request, own, options);
+    if (options.expectSessionId !== undefined && result.sessionId !== options.expectSessionId) {
+      // A form rendered for another session (another user, or the other side of an impersonation).
+      return { ...result, user: null, actor: null, sessionMismatch: true };
+    }
+    return result;
+  }
+
+  /** The impersonation cookie's contents (sealed, unexpired), whatever session it is bound to. */
+  private async readImpersonation(request: Request): Promise<ImpersonationPayload | null> {
+    const cookie = this.cookieSessions ? readCookie(request, this.impersonationCookieName) : null;
+    if (!cookie) return null;
+    const payload = await this.sealer.open<SealedImpersonation>("impersonation", cookie, nowSec());
+    const session = payload && typeof payload.actorSessionId === "string" ? this.validSession(payload.session) : null;
+    return payload && session
+      ? { actorSessionId: payload.actorSessionId, actorSub: payload.actorSub, deadline: payload.deadline, session }
+      : null;
+  }
+
+  /** Whether `impersonation` belongs to the admin session `own`. */
+  private isBound(impersonation: ImpersonationPayload, own: SessionSource | null): boolean {
+    return (
+      own?.mode === "cookie" &&
+      impersonation.actorSessionId === own.session.sessionId &&
+      impersonation.actorSub === own.session.user.sub
+    );
+  }
+
+  /**
+   * The result for the request's own session, or, while an impersonation bound to it is live, for
+   * the impersonated one (re-checked with Bouncer every minute). An impersonation that ended, or no
+   * longer belongs to this session, is cleared and revoked.
+   */
+  private async applyImpersonation(
+    request: Request,
+    own: ResolvedSession,
+    options: GetSessionOptions,
+  ): Promise<BouncerSessionResult> {
+    const plain = (setCookie: string[], extra: Partial<BouncerSessionResult> = {}): BouncerSessionResult => ({
+      user: own.source?.session.user ?? null,
+      sessionId: own.source?.session.sessionId ?? null,
+      ended: own.ended,
+      actor: null,
+      impersonationEnded: false,
+      sessionMismatch: false,
       setCookie,
+      ...extra,
     });
-    const signedIn = (session: SessionPayload, setCookie: string[] = []): BouncerSessionResult => ({
+    /** Signed out for this request only: nothing is cleared, revoked or ended. */
+    const unverified = () => plain(own.setCookie, { user: null, sessionId: null });
+    // Token-mode sessions never carry an impersonation; a read that cannot verify the admin's own
+    // session (refresh: false, claims expired) leaves the impersonation as it is.
+    if (own.source?.mode === "token") return plain(own.setCookie);
+    if (own.unverified) return unverified();
+    const impersonation = await this.readImpersonation(request);
+    const hasCookie = this.cookieSessions && readCookie(request, this.impersonationCookieName) !== null;
+    if (!impersonation && !hasCookie) return plain(own.setCookie);
+
+    /**
+     * The impersonation is over for this browser: its cookie goes, and the request falls back to the
+     * admin's own session on a safe method only. A write rendered for the impersonated user (or for
+     * a session this browser no longer has) never runs as whoever the browser is now.
+     */
+    const over = (extra: Partial<BouncerSessionResult>): BouncerSessionResult => {
+      const setCookie = [...own.setCookie, this.clearImpersonationCookie()];
+      if (!SAFE_METHODS.has(request.method)) return plain(setCookie, { user: null, sessionId: null, ended: true, ...extra });
+      return plain(setCookie, extra);
+    };
+    // A cookie that no longer opens (expired, or sealed under another key) still says the page that
+    // sent this request was rendered for an impersonation.
+    if (!impersonation) return over({});
+    if (!this.isBound(impersonation, own.source)) {
+      // Not this admin session's (signed in as someone else, or its own session ended). A read that
+      // must not call Bouncer leaves it for a normal one to revoke.
+      if (options.refresh === false) return unverified();
+      if (impersonation.session.refreshToken) await this.revokeQuietly(impersonation.session.refreshToken);
+      return over({});
+    }
+    const now = nowSec();
+    // Past its deadline its family has expired at Bouncer too: nothing to revoke.
+    if (now >= impersonation.deadline) return over({ impersonationEnded: true });
+
+    let session = impersonation.session;
+    const setCookie = [...own.setCookie];
+    const due = Math.min(session.verifiedAt + IMPERSONATION_REFRESH_AFTER_SEC, session.claimsExp);
+    if (now >= due) {
+      if (options.refresh === false) {
+        // Cannot verify it without Bouncer: signed out for this read, ended by nothing.
+        if (now >= session.claimsExp) return unverified();
+      } else {
+        const outcome = await this.refreshSession(session);
+        // Bouncer ended it (its family is revoked there already).
+        if (outcome.status === "ended") return over({ impersonationEnded: true });
+        if (outcome.status === "unavailable") {
+          // Signed out for this request, the impersonation kept for a retry, and the admin's own
+          // session (perhaps just rotated) still saved: losing its cookie would replay a spent token.
+          if (nowSec() >= session.claimsExp) return unverified();
+        } else {
+          const refreshed = outcome.session;
+          const discard = async () => {
+            if (refreshed.refreshToken) await this.revokeQuietly(refreshed.refreshToken);
+            return over({ impersonationEnded: true });
+          };
+          // Still the same admin acting, or nothing at all.
+          if (refreshed.user.act?.sub !== impersonation.actorSub) return discard();
+          try {
+            setCookie.push(await this.impersonationCookie({ ...impersonation, session: refreshed }));
+          } catch (err) {
+            // Its claims grew past what a cookie holds: the rotated family cannot be kept.
+            if (err instanceof BouncerError && err.code === "session_too_large") return discard();
+            throw err;
+          }
+          session = refreshed;
+        }
+      }
+    }
+    return {
       user: session.user,
       sessionId: session.sessionId,
       ended: false,
+      actor: own.source!.session.user,
+      impersonationEnded: false,
+      sessionMismatch: false,
       setCookie,
-    });
-    this.sealerFor("getSession");
-    const { source, badCookie } = await this.readSession(request, options);
-    if (!source) return signedOut(badCookie ? [this.clearSessionCookie()] : []);
-    const { mode, session } = source;
-    const now = nowSec();
-    if (this.isFresh(session, now)) return signedIn(session);
-    if (options.refresh === false) return now < session.claimsExp ? signedIn(session) : signedOut();
-    // A token-mode client refreshes its own session with `<basePath>/refresh`.
-    if (mode === "token") return signedOut();
-
-    const outcome = await this.refreshSession(session);
-    if (outcome.status === "ok") return signedIn(outcome.session, [await this.sessionCookie(outcome.session)]);
-    if (outcome.status === "ended") return signedOut([this.clearSessionCookie()], true);
-    // The refresh may have taken long enough for the claims to expire meanwhile.
-    if (nowSec() < session.claimsExp) return signedIn(session);
-    throw outcome.error;
+    };
   }
 
   /**
@@ -524,12 +744,15 @@ export class BouncerWeb {
   async switchOrganization(request: Request, organizationId: string): Promise<BouncerSessionResult> {
     this.sealerFor("switchOrganization");
     const { source } = await this.readSession(request, {});
-    if (!source) return { user: null, sessionId: null, ended: false, setCookie: [] };
+    if (!source) return this.noSession();
     if (source.mode === "token") {
       throw new BouncerError(
         "invalid_request",
         `A token-mode session switches organization with POST ${this.basePath}/switch-org`,
       );
+    }
+    if (await this.isImpersonating(request, source)) {
+      throw new BouncerError("impersonating", "An impersonation stays in its organization: stop it first", 409);
     }
     const outcome = await this.refreshSession(source.session, organizationId);
     if (outcome.status === "unavailable") throw outcome.error;
@@ -538,8 +761,21 @@ export class BouncerWeb {
       user: outcome.session.user,
       sessionId: outcome.session.sessionId,
       ended: false,
+      actor: null,
+      impersonationEnded: false,
+      sessionMismatch: false,
       setCookie: [await this.sessionCookie(outcome.session)],
     };
+  }
+
+  private noSession(): BouncerSessionResult {
+    return { user: null, sessionId: null, ended: false, actor: null, impersonationEnded: false, sessionMismatch: false, setCookie: [] };
+  }
+
+  /** Whether the request carries a live-looking impersonation of its own admin session. */
+  private async isImpersonating(request: Request, own: SessionSource): Promise<boolean> {
+    const impersonation = await this.readImpersonation(request);
+    return impersonation !== null && this.isBound(impersonation, own) && nowSec() < impersonation.deadline;
   }
 
   private async sessionRoute(request: Request): Promise<Response> {
@@ -550,7 +786,7 @@ export class BouncerWeb {
       if (!(err instanceof BouncerError) && !(err instanceof TypeError)) throw err;
       return json({ error: "temporarily_unavailable" }, 503);
     }
-    return withCookies(json({ user: result.user }, result.user ? 200 : 401), result.setCookie);
+    return withCookies(json({ user: result.user, actor: result.actor }, result.user ? 200 : 401), result.setCookie);
   }
 
   /** `{ user, session, refresh_at }` for a token-mode client. */
@@ -581,6 +817,9 @@ export class BouncerWeb {
     const organizationId = fields.organization_id?.trim();
     if (!organizationId) return json({ error: "invalid_request", error_description: "organization_id is required" }, 400);
     if (!source) return json({ error: "session_ended" }, 401);
+    if (source.mode === "cookie" && (await this.isImpersonating(request, source))) {
+      return json({ error: "impersonating", error_description: "An impersonation stays in its organization: stop it first" }, 409);
+    }
 
     const outcome = await this.refreshSession(source.session, organizationId);
     if (outcome.status === "unavailable") return json({ error: "temporarily_unavailable" }, 503);
@@ -601,11 +840,13 @@ export class BouncerWeb {
     if (source?.mode !== "token" && !this.fromOwnPage(request, request.method === "GET")) {
       return json({ error: "forbidden" }, 403);
     }
-    if (source?.session.refreshToken) {
-      // Sign-out completes locally even when the revocation call fails: the cookie is cleared
-      // and Bouncer's /oauth/logout below ends the Bouncer session either way.
-      await this.client.revokeToken(source.session.refreshToken).catch(() => undefined);
-    }
+    // Sign-out completes locally even when a revocation call fails: the cookies are cleared
+    // and Bouncer's /oauth/logout below ends the Bouncer session either way.
+    const impersonation = source?.mode === "token" ? null : await this.readImpersonation(request);
+    await Promise.all([
+      source?.session.refreshToken ? this.revokeQuietly(source.session.refreshToken) : null,
+      impersonation?.session.refreshToken ? this.revokeQuietly(impersonation.session.refreshToken) : null,
+    ]);
     const logoutUrl = await this.client.createLogoutUrl({
       postLogoutRedirectUri: new URL(this.afterLogoutPath, this.client.origin).toString(),
     });
@@ -613,7 +854,104 @@ export class BouncerWeb {
       const body: TokenLogoutResponse = { logged_out: true, logout_url: logoutUrl };
       return json(body);
     }
-    return redirect(logoutUrl, 303, [this.clearSessionCookie()]);
+    return redirect(logoutUrl, 303, [this.clearSessionCookie(), this.clearImpersonationCookie()]);
+  }
+
+  // -------------------------------------------------------------------------
+  // Impersonation (docs/impersonation-design.md)
+  // -------------------------------------------------------------------------
+
+  /** `<basePath>/impersonate` with the given query: an admin's "Act as" link. */
+  impersonationPath(options: { sub?: string; organizationId?: string; returnTo?: string } = {}): string {
+    const params = new URLSearchParams();
+    if (options.sub) params.set("sub", options.sub);
+    if (options.organizationId) params.set("organization_id", options.organizationId);
+    if (options.returnTo) params.set("return_to", options.returnTo);
+    const query = params.toString();
+    return `${this.basePath}/impersonate${query ? `?${query}` : ""}`;
+  }
+
+  /**
+   * Sends an admin to Bouncer to start an impersonation. Changes nothing here besides the
+   * sign-in's state cookie (a prefetch or a cancelled picker leaves any live one alone): the
+   * callback replaces it only once the new one is issued.
+   */
+  private async impersonate(request: Request): Promise<Response> {
+    // Bouncer's page and its confirmation are the consent; a cross-site link is refused anyway.
+    if (request.headers.get("Sec-Fetch-Site") === "cross-site") return json({ error: "forbidden" }, 403);
+    const url = new URL(request.url);
+    const params = url.searchParams;
+    const { source } = await this.readSession(request, {});
+    if (source?.mode !== "cookie") {
+      // Sign in first, then come back here.
+      return redirect(`${this.basePath}/login?${new URLSearchParams({ return_to: `${url.pathname}${url.search}` })}`, 302);
+    }
+    const auth = await this.client.createImpersonationUrl({
+      redirectUri: this.redirectUri,
+      ...(params.get("sub") ? { targetSub: params.get("sub")! } : {}),
+      ...(params.get("organization_id") ? { organizationId: params.get("organization_id")! } : {}),
+    });
+    const payload: Omit<StatePayload, "exp"> = {
+      state: auth.state,
+      codeVerifier: auth.codeVerifier,
+      returnTo: this.returnTo(params.get("return_to")),
+      impersonate: { actorSessionId: source.session.sessionId, nonce: auth.nonce },
+    };
+    const sealed = await this.sealer.seal("state", payload, nowSec() + STATE_TTL_SEC);
+    return redirect(auth.url, 302, [this.cookie(this.stateCookieName(auth.state), sealed, STATE_TTL_SEC, false)]);
+  }
+
+  /**
+   * Ends the request's impersonation (revoking it at Bouncer) and returns the admin's own session.
+   * A failed revocation throws and keeps the cookie, so stopping can be retried: clearing it would
+   * leave the impersonation live at Bouncer with no way to end it from here.
+   */
+  async stopImpersonation(request: Request): Promise<BouncerSessionResult> {
+    this.sealerFor("stopImpersonation");
+    const impersonation = await this.readImpersonation(request);
+    if (impersonation?.session.refreshToken) await this.client.revokeToken(impersonation.session.refreshToken);
+    const own = await this.resolveSession(request, {});
+    return {
+      user: own.source?.mode === "cookie" ? own.source.session.user : null,
+      sessionId: own.source?.mode === "cookie" ? own.source.session.sessionId : null,
+      ended: own.ended,
+      actor: null,
+      impersonationEnded: impersonation !== null,
+      sessionMismatch: false,
+      setCookie: [...own.setCookie, this.clearImpersonationCookie()],
+    };
+  }
+
+  private async stopImpersonationRoute(request: Request): Promise<Response> {
+    if (!this.fromOwnPage(request, false)) return json({ error: "forbidden" }, 403);
+    const fields = await readFields(request);
+    let result: BouncerSessionResult;
+    try {
+      result = await this.stopImpersonation(request);
+    } catch (err) {
+      if (!(err instanceof BouncerError) && !(err instanceof TypeError)) throw err;
+      // Not stopped: the cookie stays, so the admin can try again.
+      return json({ error: "temporarily_unavailable", error_description: "Could not stop the impersonation: try again" }, 503);
+    }
+    if (fields.return_to !== undefined) return redirect(this.returnTo(fields.return_to), 303, result.setCookie);
+    return withCookies(json({ user: result.user }), result.setCookie);
+  }
+
+  private async impersonationCookie(payload: ImpersonationPayload): Promise<string> {
+    const exp = payload.deadline + IMPERSONATION_COOKIE_GRACE_SEC;
+    const sealed = await this.sealer.seal("impersonation", payload, exp);
+    const cookie = this.cookie(this.impersonationCookieName, sealed, exp - nowSec(), true);
+    if (cookie.length > MAX_COOKIE_BYTES) {
+      throw new BouncerError(
+        "session_too_large",
+        `The impersonation cookie is ${cookie.length} bytes, over the ${MAX_COOKIE_BYTES}-byte cookie limit (too many roles or permissions?)`,
+      );
+    }
+    return cookie;
+  }
+
+  private clearImpersonationCookie(): string {
+    return this.clearCookie(this.impersonationCookieName, true);
   }
 
   // -------------------------------------------------------------------------

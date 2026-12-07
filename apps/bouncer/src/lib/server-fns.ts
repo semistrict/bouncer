@@ -63,7 +63,8 @@ import {
   invalidateAppCache,
   isAppAdmin,
 } from "./apps";
-import type { AppRecord, AuditLogPage } from "@/do";
+import type { AppRecord, AuditLogPage, SharedName } from "@/do";
+import { recordNameDecision } from "./impersonation";
 import { appParty, appPrivacyPolicy, requestingClientParty } from "./client-party";
 import { signInAppName } from "./sign-in-label";
 import { sendWaitlistApprovedEmail } from "./email";
@@ -225,7 +226,7 @@ async function collectConsentedProfile(
   user: AuthUser,
   policy: AppPolicy,
   data: ConsentForm & { date_of_birth?: string },
-): Promise<{ dob: string | null; shareName: boolean }> {
+): Promise<{ dob: string | null; shareName: boolean; sharedName: SharedName | null }> {
   const name = consentedName(policy.requestName, data);
   let firstName = user.firstName;
   let lastName = user.lastName;
@@ -254,7 +255,11 @@ async function collectConsentedProfile(
       dob = updated.dateOfBirth ?? dob;
     }
   }
-  return { dob, shareName: name !== null };
+  return {
+    dob,
+    shareName: name !== null,
+    sharedName: name ? { givenName: name.firstName, familyName: name.lastName } : null,
+  };
 }
 
 async function ensureConsentedUsername(params: {
@@ -718,6 +723,8 @@ export const getAuthorizeContextFn = createServerFn({ method: "POST" })
         requestName,
         requestUsername,
         minAge,
+        // The app signed in to (an RFC 8707 resource's, not the requesting client's): its admins can act.
+        impersonationApp: policy.impersonationSupported ? appDisplayName(client.app, policy) : null,
       },
       resource: client.resource,
       resourceOrigin: client.resourceOrigin,
@@ -780,7 +787,7 @@ export const approveAuthorizeFn = createServerFn({ method: "POST" })
     const { effectiveScope } = validateAuthorizeRequest(params, client);
     const { policy } = client;
 
-    const { dob, shareName } = await collectConsentedProfile(current.user, policy, data);
+    const { dob, shareName, sharedName } = await collectConsentedProfile(current.user, policy, data);
     if (policy.minAge && !meetsMinAge(dob, policy.minAge)) {
       await recordAuditLog({
         action: "member.access_denied",
@@ -865,6 +872,8 @@ export const approveAuthorizeFn = createServerFn({ method: "POST" })
       authTimeSec: Math.floor(current.session.createdAt / 1000),
       shareName,
     });
+    // The user's decision, with the names as approved here (lib/impersonation.ts).
+    await recordNameDecision(client.app, current.user, sharedName);
 
     await recordAuditLog({
       action: "oauth.authorize_approved",
@@ -1092,6 +1101,7 @@ export const getDeviceCodeContextFn = createServerFn({ method: "POST" })
       requestName: policy.requestName,
       requestUsername: policy.requestUsername,
       minAge: policy.minAge,
+      impersonationSupported: policy.impersonationSupported,
       userFirstName: current?.user.firstName ?? null,
       userLastName: current?.user.lastName ?? null,
       userUsername,
@@ -1188,7 +1198,7 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
     const policy = await getAppPolicy(app);
     const appName = appDisplayName(app, policy);
 
-    const { dob, shareName } = await collectConsentedProfile(user, policy, data);
+    const { dob, shareName, sharedName } = await collectConsentedProfile(user, policy, data);
     if (policy.minAge && !meetsMinAge(dob, policy.minAge)) {
       await decide("denied");
       await recordAuditLog({
@@ -1259,6 +1269,8 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
         { authTime: Math.floor(session.createdAt / 1000), shareName, orgId },
         "approving",
       );
+      // The user's decision, with the names as approved here (lib/impersonation.ts).
+      await recordNameDecision(app, user, sharedName);
     } catch (err) {
       // Back to pending unless the approval was committed after all (only an approving code moves).
       await registry.updateDeviceCodeStatus({
@@ -1353,6 +1365,9 @@ export const getAppDetailFn = createServerFn({ method: "GET" })
         isPrivate: isPrivateApp(app),
         disabled: isPrivateApp(app) && (await getAppStub(app.id).isPrivateAppDisabled()),
         adminCount: policy.admins.length,
+        impersonationSupported: policy.impersonationSupported,
+        // Live ones stay endable from the console even after the policy turned the feature off.
+        liveImpersonations: (await getAppStub(app.id).listLiveImpersonations()).length,
         isSystemApp: app.id === BOUNCER_SELF_APP_ID,
         name: appDisplayName(app, policy),
         privacyPolicyUri: policy.privacyPolicyUri,

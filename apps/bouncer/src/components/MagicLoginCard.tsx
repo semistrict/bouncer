@@ -14,6 +14,7 @@ export function MagicLoginCard({
   allowRememberMe = true,
   defaultEmail = "",
   allowScanTransfer = true,
+  allowPollHandoff = true,
   autoFocusEmail = true,
   onAuthenticated,
 }: {
@@ -21,6 +22,12 @@ export function MagicLoginCard({
   allowRememberMe?: boolean;
   defaultEmail?: string;
   allowScanTransfer?: boolean;
+  /**
+   * Sign this page in when the emailed link is opened elsewhere (default `true`). `false` takes only
+   * the code entered here, or the link opened in this browser: a handed-off session is not a direct
+   * email proof, and must not replace one (impersonation needs a direct proof).
+   */
+  allowPollHandoff?: boolean;
   autoFocusEmail?: boolean;
   onAuthenticated: (returnTo: string) => void | Promise<void>;
 }) {
@@ -109,7 +116,7 @@ export function MagicLoginCard({
         },
       });
     },
-    enabled: Boolean(challenge),
+    enabled: Boolean(challenge) && allowPollHandoff,
     refetchInterval: (query) => {
       const status = query.state.data?.status;
       if (status === "authenticated" || status === "expired" || status === "consumed") {

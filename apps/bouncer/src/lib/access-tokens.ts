@@ -13,11 +13,13 @@ import {
   parseAccessTokenCacheEntry,
 } from "./access-token-core";
 import { AppManifestError } from "./app-manifest";
+import type { AppPolicy } from "./app-policy";
 import { isAppTokenShaped } from "./app-token-core";
 import { type AppRef, getAppPolicy, isCanonicalApp } from "./apps";
 import { type PrivateJwk, randomToken, sha256Base64Url, signJwt } from "./crypto";
 import { getAppStub, getEnv, getRegistryStub } from "./db";
 import { grantManifestRequirement } from "./grant-rules";
+import { ImpersonationRefused, requireLiveImpersonation } from "./impersonation";
 import { RATE_LIMITS, enforceIpRateLimit } from "./rate-limit";
 
 export type { IntrospectionResponse };
@@ -86,6 +88,7 @@ export async function issueAccessToken(params: {
       appClientId: app.clientId,
       appOrigin: app.origin,
       resource: grant.resource ?? null,
+      impersonationId: grant.impersonationId ?? null,
     };
     try {
       await putCacheEntry(kv, tokenHash, { active: true, claims, binding }, claims.exp);
@@ -113,25 +116,37 @@ async function loadFromRegistry(
       appClientId: app.clientId,
       appOrigin: app.origin,
       resource: row.resource ?? null,
+      impersonationId: row.impersonationId ?? null,
     },
   };
 }
 
 /**
  * Whether the app a grant is bound to still stands behind it, as at redemption and refresh:
- * still its `client_id`'s canonical app, with a document that still resolves (cached).
+ * still its `client_id`'s canonical app, with a document that still resolves (cached). A token of
+ * an admin impersonation also needs the impersonation still live and allowed, checked in full.
  */
 async function bindingHolds(claims: AccessTokenClaims, binding: AccessTokenBinding): Promise<boolean> {
   const app = { id: binding.appId, clientId: binding.appClientId, origin: binding.appOrigin };
   if (!(await isCanonicalApp(app))) return false;
+  let policy: AppPolicy;
   try {
-    await getAppPolicy(
+    policy = await getAppPolicy(
       app,
       grantManifestRequirement(claims.client_id, binding.appClientId, binding.resource),
     );
-    return true;
   } catch (err) {
     if (err instanceof AppManifestError) return false;
+    throw err;
+  }
+  if (!binding.impersonationId) return true;
+  const record = await getAppStub(app.id).getConfig();
+  if (!record) return false;
+  try {
+    await requireLiveImpersonation({ app: record, policy, impersonationId: binding.impersonationId });
+    return true;
+  } catch (err) {
+    if (err instanceof ImpersonationRefused) return false;
     throw err;
   }
 }

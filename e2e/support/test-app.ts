@@ -174,7 +174,8 @@ export class TestApp {
 
   /**
    * An app built only on the SDK's web layer (when its policy has `web` options): everything
-   * Bouncer needs goes through `handleRequest`; `/me` answers `getSession`'s user as JSON, and
+   * Bouncer needs goes through `handleRequest`; `/me` answers `getSession`'s user (and, while an
+   * admin impersonates, `actor`) as JSON, and
    * `/mcp` checks the bearer token with `verifyBearerRequest` for `<origin>/mcp`.
    */
   private async serveWeb(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
@@ -182,8 +183,8 @@ export class TestApp {
     const handled = await this.client.handleRequest(request);
     if (handled) return sendFetchResponse(res, handled);
     if (url.pathname === "/me") {
-      const { user, setCookie } = await this.client.getSession(request);
-      const response = Response.json({ user }, { status: user ? 200 : 401 });
+      const { user, actor, setCookie } = await this.client.getSession(request);
+      const response = Response.json({ user, actor }, { status: user ? 200 : 401 });
       for (const cookie of setCookie) response.headers.append("Set-Cookie", cookie);
       return sendFetchResponse(res, response);
     }

@@ -13,7 +13,7 @@ const SEAL_VERSION = "bws1";
  * What a sealed value is for. Each purpose gets its own key (HKDF `info`) and AAD, so a value
  * sealed for one purpose never opens as another (e.g. a sign-in state cookie as a session).
  */
-export type SealPurpose = "state" | "session" | "device";
+export type SealPurpose = "state" | "session" | "device" | "impersonation";
 
 /**
  * Seals and opens the web layer's values (sign-in state, sessions, device-login handles) with

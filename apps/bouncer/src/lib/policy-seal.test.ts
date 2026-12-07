@@ -106,6 +106,7 @@ describe("policy sealing (ML-KEM-768 + HKDF-SHA256 + AES-256-GCM)", () => {
       nativeClients: true,
       accessTokenFormat: "opaque",
       privacyPolicyUri: null,
+      impersonationSupported: false,
     });
   });
 });

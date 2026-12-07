@@ -110,6 +110,15 @@ export class ManifestStore {
     return (await this.store(doc.clientId, { ok: true, doc, ttlSec })).outcome;
   }
 
+  /**
+   * Reads the document from its source now (never a cached outcome, nor a load already in flight,
+   * which may have started before a change), and caches what it read. For decisions that must see
+   * the app's current policy: starting an admin impersonation.
+   */
+  async loadFresh(clientId: string): Promise<ManifestOutcome> {
+    return (await this.fetchAndStore(clientId)).outcome;
+  }
+
   /** Drops this isolate's cached outcome for `clientId`. */
   forget(clientId: string): void {
     this.cache.delete(clientId);
