@@ -1,5 +1,12 @@
 import { recordAuditLog } from "./audit";
 import {
+  type LoginBotProof,
+  buildKnownBrowserSetCookieHeader,
+  enforceLoginBotGuard,
+  isPrefetchOrScannerRequest,
+  isSameOriginRequest,
+} from "./bot-guard";
+import {
   randomId,
   randomNumericCode,
   randomToken,
@@ -13,7 +20,8 @@ import {
   isSuperadminEmail,
 } from "./db";
 import { sendMagicLinkEmail } from "./email";
-import { isValidEmail, normalizeEmail } from "./email-address";
+import { canonicalEmailForRateLimit, isValidEmail, normalizeEmail } from "./email-address";
+import { computeIpBindingHash, matchesIpBindingHash } from "./ip-binding";
 import {
   RATE_LIMITS,
   enforceIpRateLimit,
@@ -35,6 +43,7 @@ export const SESSION_COOKIE_NAME = "bouncer_session";
 export const REMEMBER_ME_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 export const EPHEMERAL_SESSION_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
 export const MAGIC_LINK_TTL_MS = 15 * 60 * 1000; // 15 minutes
+export const MAX_MAGIC_CODE_ATTEMPTS = 5;
 
 export interface AuthUser {
   id: string;
@@ -261,6 +270,7 @@ export async function startMagicLinkChallenge(params: {
   returnTo?: string | null;
   /** Names the app the sign-in continues to (from the sanitized `returnTo`), after admission. */
   resolveAppName?: (returnTo: string) => Promise<string | null>;
+  botProof?: LoginBotProof;
   request: Request;
 }): Promise<{
   challengeId: string;
@@ -273,10 +283,15 @@ export async function startMagicLinkChallenge(params: {
     throw new Error("Please enter a valid email address.");
   }
 
+  const registry = getRegistryStub();
+  const existingUser = await registry.findUserByEmail(email);
+  const isNewUser = existingUser === null;
+
+  // Enforce per-inbox (canonicalized across +tags and Gmail dots) and per-IP rate limits.
   await enforceRateLimit({
     request: params.request,
     binding: RATE_LIMITS.magicSendEmail,
-    key: email,
+    key: canonicalEmailForRateLimit(email),
     message: "Too many sign-in emails sent to this address. Try again shortly.",
   });
   await enforceIpRateLimit(
@@ -284,6 +299,20 @@ export async function startMagicLinkChallenge(params: {
     RATE_LIMITS.magicSendIp,
     "Too many sign-in requests from this IP. Try again shortly.",
   );
+  if (isNewUser) {
+    await enforceIpRateLimit(
+      params.request,
+      RATE_LIMITS.magicNewUserIp,
+      "Too many new-account sign-in requests from this IP. Try again shortly.",
+    );
+  }
+
+  const { ipHash } = await enforceLoginBotGuard({
+    email,
+    isExistingUser: !isNewUser,
+    request: params.request,
+    proof: params.botProof,
+  });
 
   const challengeId = randomId("chg_", 12);
   const rawToken = randomToken(32);
@@ -299,12 +328,15 @@ export async function startMagicLinkChallenge(params: {
     sha256Base64Url(pollToken),
   ]);
 
-  await getRegistryStub().createMagicChallenge({
+  // Supersede older pending links/codes for this email so at most one challenge is live at a time.
+  await registry.supersedePendingMagicChallenges(email);
+  await registry.createMagicChallenge({
     id: challengeId,
     email,
     tokenHash,
     codeHash,
     pollTokenHash,
+    createdIpHash: ipHash,
     rememberMe: params.rememberMe,
     returnTo,
     status: "pending",
@@ -353,8 +385,16 @@ export async function verifyMagicLinkToken(params: {
   user: AuthUser;
   session: AuthSession;
   cookieHeader: string;
+  knownBrowserCookieHeader: string;
   returnTo: string;
 }> {
+  if (isPrefetchOrScannerRequest(params.request)) {
+    throw new Error("Please open this sign-in link directly in your browser.");
+  }
+  if (!isSameOriginRequest(params.request, getIssuer(params.request))) {
+    throw new Error("Invalid sign-in request origin.");
+  }
+
   await enforceIpRateLimit(
     params.request,
     RATE_LIMITS.magicVerifyIp,
@@ -370,6 +410,12 @@ export async function verifyMagicLinkToken(params: {
   }
   if (challenge.expiresAt <= now) {
     throw new Error("This magic link has expired. Please request a new one.");
+  }
+  if (challenge.status === "superseded") {
+    throw new Error("A newer sign-in link was requested. Please use the latest email.");
+  }
+  if (challenge.status === "locked") {
+    throw new Error("This sign-in session was locked after too many incorrect attempts. Please request a new link.");
   }
   if (challenge.status !== "pending") {
     throw new Error("This magic link has already been used.");
@@ -387,12 +433,15 @@ export async function verifyMagicLinkToken(params: {
     throw new Error("This magic link has already been used.");
   }
 
-  const { session, cookieHeader } = await createSession({
-    authMethod: "email_link",
-    user,
-    rememberMe: challenge.rememberMe,
-    request: params.request,
-  });
+  const [{ session, cookieHeader }, knownBrowserCookieHeader] = await Promise.all([
+    createSession({
+      authMethod: "email_link",
+      user,
+      rememberMe: challenge.rememberMe,
+      request: params.request,
+    }),
+    buildKnownBrowserSetCookieHeader(params.request),
+  ]);
 
   await recordAuditLog({
     action: "auth.login_magic_link",
@@ -407,6 +456,7 @@ export async function verifyMagicLinkToken(params: {
     user,
     session,
     cookieHeader,
+    knownBrowserCookieHeader,
     returnTo: sanitizeReturnTo(challenge.returnTo),
   };
 }
@@ -420,8 +470,13 @@ export async function verifyMagicCode(params: {
   user: AuthUser;
   session: AuthSession;
   cookieHeader: string;
+  knownBrowserCookieHeader: string;
   returnTo: string;
 }> {
+  if (!isSameOriginRequest(params.request, getIssuer(params.request))) {
+    throw new Error("Invalid sign-in request origin.");
+  }
+
   await enforceIpRateLimit(
     params.request,
     RATE_LIMITS.magicVerifyIp,
@@ -439,30 +494,50 @@ export async function verifyMagicCode(params: {
     throw new Error("Sign-in session not found. Please start again.");
   }
 
-  const pollHash = await sha256Base64Url(params.pollToken);
+  const [pollHash, requestIpHash] = await Promise.all([
+    sha256Base64Url(params.pollToken),
+    computeIpBindingHash(params.request),
+  ]);
   if (!timingSafeEqual(pollHash, challenge.pollTokenHash)) {
     throw new Error("Invalid sign-in session.");
   }
   if (challenge.expiresAt <= now) {
     throw new Error("This code has expired. Please request a new magic link.");
   }
+  if (challenge.status === "superseded") {
+    throw new Error("A newer sign-in code was requested. Please use the latest email.");
+  }
+  if (challenge.status === "locked" || challenge.attempts >= MAX_MAGIC_CODE_ATTEMPTS) {
+    throw new Error("Too many incorrect attempts. Please request a new magic link.");
+  }
   if (challenge.status !== "pending") {
     throw new Error("This sign-in code has already been used.");
   }
-  if (challenge.attempts >= 5) {
-    throw new Error("Too many incorrect attempts. Please request a new magic link.");
+
+  // Lock 6-digit sign-in code redemption to the IP address that requested it.
+  if (!matchesIpBindingHash(challenge.createdIpHash, requestIpHash)) {
+    await registry.incrementMagicAttempts(challenge.id, MAX_MAGIC_CODE_ATTEMPTS);
+    console.warn(
+      JSON.stringify({
+        event: "bouncer.login.code_ip_mismatch",
+        challengeId: challenge.id,
+      }),
+    );
+    throw new Error(
+      "This sign-in code can only be used from the same IP address where it was requested. Please request a new code.",
+    );
   }
 
   const providedHash = await sha256Base64Url(cleanedCode);
   if (!timingSafeEqual(providedHash, challenge.codeHash)) {
-    await registry.incrementMagicAttempts(challenge.id);
+    const attempts = await registry.incrementMagicAttempts(challenge.id, MAX_MAGIC_CODE_ATTEMPTS);
     await recordAuditLog({
       action: "auth.login_code_failed",
       category: "auth",
       actor: { type: "user", email: challenge.email, label: challenge.email },
       target: { type: "magic_challenge", id: challenge.id, label: challenge.email },
       request: params.request,
-      metadata: { attempts: challenge.attempts + 1 },
+      metadata: { attempts },
     });
     throw new Error("Incorrect code. Please check your email and try again.");
   }
@@ -478,12 +553,15 @@ export async function verifyMagicCode(params: {
     throw new Error("This sign-in code has already been used.");
   }
 
-  const { session, cookieHeader } = await createSession({
-    authMethod: "email_code",
-    user,
-    rememberMe: challenge.rememberMe,
-    request: params.request,
-  });
+  const [{ session, cookieHeader }, knownBrowserCookieHeader] = await Promise.all([
+    createSession({
+      authMethod: "email_code",
+      user,
+      rememberMe: challenge.rememberMe,
+      request: params.request,
+    }),
+    buildKnownBrowserSetCookieHeader(params.request),
+  ]);
 
   await recordAuditLog({
     action: "auth.login_magic_code",
@@ -498,6 +576,7 @@ export async function verifyMagicCode(params: {
     user,
     session,
     cookieHeader,
+    knownBrowserCookieHeader,
     returnTo: sanitizeReturnTo(challenge.returnTo),
   };
 }
@@ -510,7 +589,13 @@ export async function pollMagicChallengeStatus(params: {
   | { status: "pending" }
   | { status: "expired" }
   | { status: "consumed" }
-  | { status: "authenticated"; returnTo: string; cookieHeader: string; user: AuthUser }
+  | {
+      status: "authenticated";
+      returnTo: string;
+      cookieHeader: string;
+      knownBrowserCookieHeader: string;
+      user: AuthUser;
+    }
 > {
   const registry = getRegistryStub();
   const now = Date.now();
@@ -520,8 +605,14 @@ export async function pollMagicChallengeStatus(params: {
     return { status: "expired" };
   }
 
-  const pollHash = await sha256Base64Url(params.pollToken);
+  const [pollHash, requestIpHash] = await Promise.all([
+    sha256Base64Url(params.pollToken),
+    computeIpBindingHash(params.request),
+  ]);
   if (!timingSafeEqual(pollHash, challenge.pollTokenHash)) {
+    return { status: "expired" };
+  }
+  if (!matchesIpBindingHash(challenge.createdIpHash, requestIpHash)) {
     return { status: "expired" };
   }
 
@@ -529,7 +620,11 @@ export async function pollMagicChallengeStatus(params: {
     return { status: "consumed" };
   }
 
-  if (challenge.expiresAt <= now) {
+  if (
+    challenge.expiresAt <= now ||
+    challenge.status === "superseded" ||
+    challenge.status === "locked"
+  ) {
     return { status: "expired" };
   }
 
@@ -544,12 +639,15 @@ export async function pollMagicChallengeStatus(params: {
     }
 
     const user = await upsertUserByEmail(challenge.email);
-    const { session, cookieHeader } = await createSession({
-      authMethod: "email_poll",
-      user,
-      rememberMe: challenge.rememberMe,
-      request: params.request,
-    });
+    const [{ session, cookieHeader }, knownBrowserCookieHeader] = await Promise.all([
+      createSession({
+        authMethod: "email_poll",
+        user,
+        rememberMe: challenge.rememberMe,
+        request: params.request,
+      }),
+      buildKnownBrowserSetCookieHeader(params.request),
+    ]);
 
     await recordAuditLog({
       action: "auth.login_magic_poll",
@@ -564,6 +662,7 @@ export async function pollMagicChallengeStatus(params: {
       status: "authenticated",
       returnTo: sanitizeReturnTo(challenge.returnTo),
       cookieHeader,
+      knownBrowserCookieHeader,
       user,
     };
   }
@@ -614,11 +713,17 @@ async function issueLoginTransferToken(now: number): Promise<{
 async function loadLoginTransferForPoller(params: {
   transferId: string;
   pollToken: string;
+  request?: Request;
 }): Promise<LoginTransferRecord | null> {
   const transfer = await getRegistryStub().getLoginTransferById(params.transferId);
   if (!transfer) return null;
   const pollHash = await sha256Base64Url(params.pollToken);
-  return timingSafeEqual(pollHash, transfer.pollTokenHash) ? transfer : null;
+  if (!timingSafeEqual(pollHash, transfer.pollTokenHash)) return null;
+  if (params.request) {
+    const requestIpHash = await computeIpBindingHash(params.request);
+    if (!matchesIpBindingHash(transfer.createdIpHash, requestIpHash)) return null;
+  }
+  return transfer;
 }
 
 export async function startLoginTransfer(params: {
@@ -632,6 +737,10 @@ export async function startLoginTransfer(params: {
   pollToken: string;
   code: LoginTransferCode;
 }> {
+  if (!isSameOriginRequest(params.request, getIssuer(params.request))) {
+    throw new Error("Invalid sign-in request origin.");
+  }
+
   await enforceIpRateLimit(
     params.request,
     RATE_LIMITS.transferCreateIp,
@@ -647,9 +756,10 @@ export async function startLoginTransfer(params: {
     (params.request as { cf?: { country?: string } }).cf?.country ??
     null;
 
-  const [first, pollTokenHash] = await Promise.all([
+  const [first, pollTokenHash, createdIpHash] = await Promise.all([
     issueLoginTransferToken(now),
     sha256Base64Url(pollToken),
+    computeIpBindingHash(params.request),
   ]);
 
   await getRegistryStub().createLoginTransfer(
@@ -657,6 +767,7 @@ export async function startLoginTransfer(params: {
       id: transferId,
       pollTokenHash,
       claimedTokenHash: null,
+      createdIpHash,
       rememberMe: params.rememberMe,
       returnTo,
       appName: (await params.resolveAppName?.(returnTo)) ?? null,
@@ -681,6 +792,7 @@ export async function startLoginTransfer(params: {
 export async function rotateLoginTransferToken(params: {
   transferId: string;
   pollToken: string;
+  request?: Request;
 }): Promise<LoginTransferCode | null> {
   const transfer = await loadLoginTransferForPoller(params);
   if (!transfer) return null;
@@ -699,6 +811,7 @@ export async function updateLoginTransferRememberMe(params: {
   transferId: string;
   pollToken: string;
   rememberMe: boolean;
+  request?: Request;
 }): Promise<void> {
   const transfer = await loadLoginTransferForPoller(params);
   if (!transfer || transfer.status !== "pending") return;
@@ -832,7 +945,13 @@ export async function pollLoginTransferStatus(params: {
   | { status: "denied" }
   | { status: "expired" }
   | { status: "consumed" }
-  | { status: "authenticated"; returnTo: string; cookieHeader: string; user: AuthUser }
+  | {
+      status: "authenticated";
+      returnTo: string;
+      cookieHeader: string;
+      knownBrowserCookieHeader: string;
+      user: AuthUser;
+    }
 > {
   const registry = getRegistryStub();
   const transfer = await loadLoginTransferForPoller(params);
@@ -861,12 +980,15 @@ export async function pollLoginTransferStatus(params: {
     }
 
     const user = await upsertUserByEmail(transfer.approvedEmail);
-    const { session, cookieHeader } = await createSession({
-      authMethod: "transfer",
-      user,
-      rememberMe: transfer.rememberMe,
-      request: params.request,
-    });
+    const [{ session, cookieHeader }, knownBrowserCookieHeader] = await Promise.all([
+      createSession({
+        authMethod: "transfer",
+        user,
+        rememberMe: transfer.rememberMe,
+        request: params.request,
+      }),
+      buildKnownBrowserSetCookieHeader(params.request),
+    ]);
 
     await recordAuditLog({
       action: "auth.login_scan",
@@ -884,6 +1006,7 @@ export async function pollLoginTransferStatus(params: {
       status: "authenticated",
       returnTo: sanitizeReturnTo(transfer.returnTo),
       cookieHeader,
+      knownBrowserCookieHeader,
       user,
     };
   }

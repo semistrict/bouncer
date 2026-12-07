@@ -1,13 +1,26 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { ArrowLeft, Loader2, Mail, ScanLine } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ScanLoginPanel } from "@/components/ScanLoginPanel";
+import { TurnstileWidget, type TurnstileWidgetHandle } from "@/components/TurnstileWidget";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { pollMagicChallengeFn, startMagicLoginFn, verifyMagicCodeFn } from "@/lib/server-fns";
+import { TURNSTILE_LOGIN_ACTION, solvePowChallenge } from "@/lib/bot-guard-core";
+import {
+  getLoginChallengeFn,
+  pollMagicChallengeFn,
+  startMagicLoginFn,
+  verifyMagicCodeFn,
+} from "@/lib/server-fns";
+
+interface SolvedLoginChallenge {
+  challengeToken: string;
+  powNonce: string;
+  turnstileSiteKey: string | null;
+}
 
 export function MagicLoginCard({
   returnTo = "/",
@@ -33,16 +46,53 @@ export function MagicLoginCard({
 }) {
   const [mode, setMode] = useState<"email" | "scan">("email");
   const [email, setEmail] = useState(defaultEmail);
+  const [honeypot, setHoneypot] = useState("");
   const [hydrated, setHydrated] = useState(false);
   const emailInputRef = useRef<HTMLInputElement>(null);
   const [rememberMe, setRememberMe] = useState(false);
+
+  const [turnstileSiteKey, setTurnstileSiteKey] = useState<string | null>(null);
+  const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
+  const [turnstileError, setTurnstileError] = useState(false);
+  const turnstileRef = useRef<TurnstileWidgetHandle>(null);
+
+  const solvedChallengePromiseRef = useRef<Promise<SolvedLoginChallenge> | null>(null);
+  const powAbortRef = useRef<AbortController | null>(null);
+
+  const prepareLoginChallenge = useCallback((): Promise<SolvedLoginChallenge> => {
+    powAbortRef.current?.abort();
+    const controller = new AbortController();
+    powAbortRef.current = controller;
+
+    const promise = (async () => {
+      const cfg = await getLoginChallengeFn();
+      if (!controller.signal.aborted) {
+        setTurnstileSiteKey(cfg.turnstileSiteKey);
+      }
+      const powNonce = await solvePowChallenge(cfg.powSalt, cfg.powBits, controller.signal);
+      return {
+        challengeToken: cfg.challengeToken,
+        powNonce,
+        turnstileSiteKey: cfg.turnstileSiteKey,
+      };
+    })();
+
+    solvedChallengePromiseRef.current = promise;
+    // Prevent unhandled rejection noise when aborted on unmount
+    promise.catch(() => {});
+    return promise;
+  }, []);
 
   useEffect(() => {
     setHydrated(true);
     if (emailInputRef.current && emailInputRef.current.value && !email) {
       setEmail(emailInputRef.current.value);
     }
-  }, []);
+    void prepareLoginChallenge();
+    return () => {
+      powAbortRef.current?.abort();
+    };
+  }, [prepareLoginChallenge]);
 
   const [code, setCode] = useState("");
   const lastSubmittedCodeRef = useRef<string | null>(null);
@@ -54,18 +104,42 @@ export function MagicLoginCard({
   } | null>(null);
 
   const startMutation = useMutation({
-    mutationFn: () =>
-      startMagicLoginFn({
+    mutationFn: async () => {
+      let solved: SolvedLoginChallenge;
+      const pending = solvedChallengePromiseRef.current;
+      solvedChallengePromiseRef.current = null;
+      try {
+        solved = pending ? await pending : await prepareLoginChallenge();
+      } catch {
+        solved = await prepareLoginChallenge();
+      }
+
+      const activeTurnstileToken = turnstileToken;
+      return startMagicLoginFn({
         data: {
           email,
           rememberMe: allowRememberMe ? rememberMe : false,
           returnTo,
+          botChallengeToken: solved.challengeToken,
+          botPowNonce: solved.powNonce,
+          turnstileToken: activeTurnstileToken,
+          honeypot: honeypot || undefined,
+          webdriver: typeof navigator !== "undefined" && navigator.webdriver === true,
         },
-      }),
+      });
+    },
     onSuccess: (res) => {
       setChallenge(res);
       setCode("");
       lastSubmittedCodeRef.current = null;
+      setTurnstileToken(null);
+      turnstileRef.current?.reset();
+      void prepareLoginChallenge();
+    },
+    onError: () => {
+      setTurnstileToken(null);
+      turnstileRef.current?.reset();
+      void prepareLoginChallenge();
     },
   });
 
@@ -133,6 +207,8 @@ export function MagicLoginCard({
     }
   }, [pollQuery.data, onAuthenticated]);
 
+  const waitingForTurnstile = Boolean(turnstileSiteKey) && !turnstileToken;
+
   if (challenge) {
     return (
       <div className="space-y-5" data-testid="magic-check-email">
@@ -179,6 +255,9 @@ export function MagicLoginCard({
               className="text-center font-mono text-lg tracking-[0.25em]"
               required
             />
+            <p className="text-[11px] text-muted-foreground">
+              This code only works from the same network where you requested it.
+            </p>
           </div>
 
           {verifyCodeMutation.isPending && (
@@ -193,6 +272,14 @@ export function MagicLoginCard({
               {verifyCodeMutation.error instanceof Error
                 ? verifyCodeMutation.error.message
                 : "Invalid code"}
+            </Alert>
+          )}
+
+          {startMutation.error && (
+            <Alert variant="destructive" data-testid="magic-start-error">
+              {startMutation.error instanceof Error
+                ? startMutation.error.message
+                : "Could not resend magic link"}
             </Alert>
           )}
 
@@ -211,6 +298,7 @@ export function MagicLoginCard({
             onClick={() => {
               setChallenge(null);
               verifyCodeMutation.reset();
+              startMutation.reset();
             }}
           >
             <ArrowLeft className="size-3.5" />
@@ -221,7 +309,16 @@ export function MagicLoginCard({
             variant="ghost"
             size="sm"
             disabled={startMutation.isPending}
-            onClick={() => startMutation.mutate()}
+            onClick={() => {
+              if (turnstileSiteKey) {
+                // Turnstile tokens are single-use; return to the form so a fresh token is issued.
+                setChallenge(null);
+                verifyCodeMutation.reset();
+                startMutation.reset();
+                return;
+              }
+              startMutation.mutate();
+            }}
           >
             Resend email
           </Button>
@@ -299,10 +396,35 @@ export function MagicLoginCard({
           data-hydrated={hydrated ? "true" : "false"}
           onSubmit={(e) => {
             e.preventDefault();
-            if (!email.trim()) return;
+            if (!email.trim() || waitingForTurnstile) return;
             startMutation.mutate();
           }}
         >
+          {/* Honeypot field: visually hidden for humans, catches automated form-filling bots */}
+          <div
+            aria-hidden="true"
+            style={{
+              position: "absolute",
+              width: 0,
+              height: 0,
+              overflow: "hidden",
+              opacity: 0,
+              pointerEvents: "none",
+            }}
+          >
+            <label htmlFor="bouncer-company-website">Company website</label>
+            <input
+              id="bouncer-company-website"
+              name="company_website"
+              type="text"
+              tabIndex={-1}
+              autoComplete="off"
+              data-testid="login-honeypot"
+              value={honeypot}
+              onChange={(e) => setHoneypot(e.target.value)}
+            />
+          </div>
+
           <div className="space-y-1.5">
             <Label htmlFor="bouncer-email">Email address</Label>
             <Input
@@ -333,6 +455,25 @@ export function MagicLoginCard({
             </div>
           )}
 
+          {turnstileSiteKey && (
+            <TurnstileWidget
+              ref={turnstileRef}
+              siteKey={turnstileSiteKey}
+              action={TURNSTILE_LOGIN_ACTION}
+              onToken={(tok) => {
+                setTurnstileToken(tok);
+                if (tok) setTurnstileError(false);
+              }}
+              onError={() => setTurnstileError(true)}
+            />
+          )}
+
+          {turnstileError && (
+            <Alert variant="destructive" data-testid="turnstile-error">
+              Verification widget failed to load. Please refresh the page and try again.
+            </Alert>
+          )}
+
           {startMutation.error && (
             <Alert variant="destructive" data-testid="magic-start-error">
               {startMutation.error instanceof Error
@@ -344,13 +485,18 @@ export function MagicLoginCard({
           <Button
             type="submit"
             className="w-full"
-            disabled={startMutation.isPending}
+            disabled={startMutation.isPending || waitingForTurnstile}
             data-testid="send-magic-link-button"
           >
             {startMutation.isPending ? (
               <>
                 <Loader2 className="size-4 animate-spin" />
                 Sending link…
+              </>
+            ) : waitingForTurnstile ? (
+              <>
+                <Loader2 className="size-4 animate-spin" />
+                Verifying browser…
               </>
             ) : (
               <>

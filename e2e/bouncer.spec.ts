@@ -3326,4 +3326,84 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     await adminCtx.close();
     await memberCtx.close();
   });
+
+  test("25. Login bot detection (especially for new users), IP-locked 6-digit codes, and security headers", async ({
+    browser,
+    request,
+  }) => {
+    const uniq = Date.now();
+    await clearOutbox(request);
+
+    // 1. Auth routes carry strict security headers (clickjacking, nosniff, no-referrer, no-store)
+    const loginRes = await request.get(`${BASE}/login`);
+    expect(loginRes.headers()["x-frame-options"]).toBe("DENY");
+    expect(loginRes.headers()["x-content-type-options"]).toBe("nosniff");
+    expect(loginRes.headers()["referrer-policy"]).toBe("no-referrer");
+    expect(loginRes.headers()["cache-control"]).toBe("no-store");
+
+    // 2. Disposable email & honeypot are blocked on /login before sending any email
+    const ctx = await browser.newContext({
+      extraHTTPHeaders: { "cf-connecting-ip": "203.0.113.80" },
+    });
+    try {
+      const page = await ctx.newPage();
+      await page.goto(`${BASE}/login`);
+      await page.locator('form[data-hydrated="true"]').waitFor({ state: "visible" });
+
+      await page.getByTestId("email-input").fill(`bot-${uniq}@mailinator.com`);
+      await page.getByTestId("send-magic-link-button").click();
+      await expect(page.getByTestId("magic-start-error")).toContainText(/disposable/i);
+
+      await page.getByTestId("email-input").fill(`honeypot-${uniq}@example.com`);
+      await page.getByTestId("login-honeypot").fill("https://spam.example", { force: true });
+      await page.getByTestId("send-magic-link-button").click();
+      await expect(page.getByTestId("magic-start-error")).toBeVisible();
+      await page.getByTestId("login-honeypot").fill("", { force: true });
+
+      // 3. New-user bot heuristics block Playwright (navigator.webdriver=true) when enforced
+      const botCtx = await browser.newContext({
+        extraHTTPHeaders: {
+          "cf-connecting-ip": "203.0.113.81",
+          "x-bouncer-enforce-bot-check": "1",
+        },
+      });
+      try {
+        const botPage = await botCtx.newPage();
+        await botPage.goto(`${BASE}/login`);
+        await botPage.locator('form[data-hydrated="true"]').waitFor({ state: "visible" });
+        await botPage.getByTestId("email-input").fill(`newbot-${uniq}@example.com`);
+        await botPage.getByTestId("send-magic-link-button").click();
+        await expect(botPage.getByTestId("magic-start-error")).toBeVisible();
+      } finally {
+        await botCtx.close();
+      }
+
+      // 4. 6-digit sign-in code is locked to the IP address that requested it
+      const email = `iplock-${uniq}@example.com`;
+      await page.getByTestId("email-input").fill(email);
+      await page.getByTestId("send-magic-link-button").click();
+      await expect(page.getByTestId("magic-check-email")).toBeVisible();
+
+      const mail = await waitForEmail(request, email, (m) => m.meta?.type === "magic_link");
+      const code = mail.meta!.code!;
+      expect(code).toMatch(/^\d{6}$/);
+
+      // Switch client IP before typing the 6-digit code -> must be rejected
+      await ctx.setExtraHTTPHeaders({ "cf-connecting-ip": "198.51.100.80" });
+      await page.getByTestId("magic-code-input").fill(code);
+      await expect(page.getByTestId("magic-code-error")).toContainText(/same IP address/i);
+
+      // Switch back to the initiating IP and re-enter the code -> succeeds and sets bouncer_known
+      await ctx.setExtraHTTPHeaders({ "cf-connecting-ip": "203.0.113.80" });
+      await page.getByTestId("magic-code-input").fill("");
+      await page.getByTestId("magic-code-input").fill(code);
+      await page.waitForURL((u) => u.pathname === "/");
+
+      const cookies = await ctx.cookies(BASE);
+      expect(cookies.find((c) => c.name === "bouncer_session")?.httpOnly).toBe(true);
+      expect(cookies.find((c) => c.name === "bouncer_known")?.httpOnly).toBe(true);
+    } finally {
+      await ctx.close();
+    }
+  });
 });

@@ -16,10 +16,13 @@ export interface AuditLogStream {
   send(records: Record<string, unknown>[]): Promise<void>;
 }
 
-export type BouncerEnv = Omit<Env, "DEV_MODE"> & {
+export type BouncerEnv = Omit<Env, "DEV_MODE" | "TURNSTILE_SITE_KEY"> & {
   DEV_MODE?: string;
   /** Optional Cloudflare Basin Pipeline stream binding for cold audit log archival in R2. */
   AUDIT_LOG_STREAM?: AuditLogStream;
+  TURNSTILE_SITE_KEY?: string;
+  TURNSTILE_SECRET_KEY?: string;
+  TURNSTILE_HOSTNAMES?: string;
 };
 
 export function getEnv(): BouncerEnv {

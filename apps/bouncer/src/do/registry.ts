@@ -928,6 +928,11 @@ export class RegistryDO extends DurableObject<Env> {
 
   async createMagicChallenge(input: MagicChallengeRecord): Promise<void> {
     this.db
+      .delete(schema.magicChallenges)
+      .where(lte(schema.magicChallenges.expiresAt, input.createdAt))
+      .run();
+
+    this.db
       .insert(schema.magicChallenges)
       .values({
         id: input.id,
@@ -935,6 +940,7 @@ export class RegistryDO extends DurableObject<Env> {
         tokenHash: input.tokenHash,
         codeHash: input.codeHash,
         pollTokenHash: input.pollTokenHash,
+        createdIpHash: input.createdIpHash ?? null,
         rememberMe: input.rememberMe ? 1 : 0,
         returnTo: input.returnTo,
         status: input.status,
@@ -943,6 +949,20 @@ export class RegistryDO extends DurableObject<Env> {
         createdAt: input.createdAt,
         expiresAt: input.expiresAt,
       })
+      .run();
+  }
+
+  /** Marks any older pending magic challenges for `email` as superseded so only the latest is live. */
+  async supersedePendingMagicChallenges(email: string): Promise<void> {
+    this.db
+      .update(schema.magicChallenges)
+      .set({ status: "superseded" })
+      .where(
+        and(
+          eq(schema.magicChallenges.email, email.trim().toLowerCase()),
+          eq(schema.magicChallenges.status, "pending"),
+        ),
+      )
       .run();
   }
 
@@ -956,6 +976,7 @@ export class RegistryDO extends DurableObject<Env> {
     if (!row) return null;
     return {
       ...row,
+      createdIpHash: row.createdIpHash ?? null,
       rememberMe: row.rememberMe === 1,
     };
   }
@@ -970,23 +991,57 @@ export class RegistryDO extends DurableObject<Env> {
     if (!row) return null;
     return {
       ...row,
+      createdIpHash: row.createdIpHash ?? null,
       rememberMe: row.rememberMe === 1,
     };
   }
 
-  async incrementMagicAttempts(id: string): Promise<void> {
+  async incrementMagicAttempts(id: string, maxAttempts = 5): Promise<number> {
     const row = this.db
-      .select({ attempts: schema.magicChallenges.attempts })
+      .select({ attempts: schema.magicChallenges.attempts, status: schema.magicChallenges.status })
       .from(schema.magicChallenges)
       .where(eq(schema.magicChallenges.id, id))
       .limit(1)
       .get();
-    if (!row) return;
+    if (!row) return 0;
+    const nextAttempts = row.attempts + 1;
+    const nextStatus =
+      row.status === "pending" && nextAttempts >= maxAttempts ? "locked" : row.status;
     this.db
       .update(schema.magicChallenges)
-      .set({ attempts: row.attempts + 1 })
+      .set({ attempts: nextAttempts, status: nextStatus })
       .where(eq(schema.magicChallenges.id, id))
       .run();
+    return nextAttempts;
+  }
+
+  /**
+   * Atomically marks a login bot-challenge nonce as spent so a solved PoW challenge cannot be
+   * replayed across multiple login requests. Returns true if fresh, false if already spent.
+   */
+  async consumeBotNonce(nonceHash: string, expiresAt: number): Promise<boolean> {
+    const now = Date.now();
+    this.db
+      .delete(schema.spentBotNonces)
+      .where(lte(schema.spentBotNonces.expiresAt, now))
+      .run();
+
+    const existing = this.db
+      .select({ nonceHash: schema.spentBotNonces.nonceHash })
+      .from(schema.spentBotNonces)
+      .where(eq(schema.spentBotNonces.nonceHash, nonceHash))
+      .limit(1)
+      .get();
+    if (existing) {
+      return false;
+    }
+
+    this.db
+      .insert(schema.spentBotNonces)
+      .values({ nonceHash, expiresAt })
+      .onConflictDoNothing()
+      .run();
+    return true;
   }
 
   async transitionMagicChallenge(input: {
@@ -1248,11 +1303,16 @@ export class RegistryDO extends DurableObject<Env> {
   ): Promise<void> {
     this.deleteExpiredLoginTransferTokens(input.createdAt);
     this.db
+      .delete(schema.loginTransfers)
+      .where(lte(schema.loginTransfers.expiresAt, input.createdAt))
+      .run();
+    this.db
       .insert(schema.loginTransfers)
       .values({
         id: input.id,
         pollTokenHash: input.pollTokenHash,
         claimedTokenHash: input.claimedTokenHash,
+        createdIpHash: input.createdIpHash ?? null,
         rememberMe: input.rememberMe ? 1 : 0,
         returnTo: input.returnTo,
         appName: input.appName,
@@ -1371,6 +1431,7 @@ export class RegistryDO extends DurableObject<Env> {
     if (!row) return null;
     return {
       ...row,
+      createdIpHash: row.createdIpHash ?? null,
       rememberMe: row.rememberMe === 1,
       status: row.status as LoginTransferStatus,
     };

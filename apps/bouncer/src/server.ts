@@ -1,4 +1,5 @@
 import handler from "@tanstack/react-start/server-entry";
+import { withSecurityHeaders } from "./lib/security-headers";
 
 export { AppDO, AuditLogDO, MembershipDO, OrgDO, RegistryDO, UserDO } from "./do";
 
@@ -26,6 +27,9 @@ function forbidFraming(response: Response): Response {
 export default {
   async fetch(request: Request) {
     const response = await handler.fetch(request);
-    return UNFRAMEABLE_PAGES.has(routeKey(new URL(request.url).pathname)) ? forbidFraming(response) : response;
+    const secured = withSecurityHeaders(request, response);
+    return UNFRAMEABLE_PAGES.has(routeKey(new URL(request.url).pathname))
+      ? forbidFraming(secured)
+      : secured;
   },
 };

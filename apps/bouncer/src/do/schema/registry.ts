@@ -117,6 +117,8 @@ export const magicChallenges = sqliteTable(
     tokenHash: text("token_hash").notNull().unique(),
     codeHash: text("code_hash").notNull(),
     pollTokenHash: text("poll_token_hash").notNull(),
+    // Hash of the initiating client's normalized IP binding (locks 6-digit code & polling to this IP).
+    createdIpHash: text("created_ip_hash"),
     rememberMe: integer("remember_me").notNull().default(0),
     returnTo: text("return_to"),
     status: text("status").notNull().default("pending"),
@@ -125,7 +127,20 @@ export const magicChallenges = sqliteTable(
     createdAt: integer("created_at").notNull(),
     expiresAt: integer("expires_at").notNull(),
   },
-  (table) => [index("idx_magic_expires").on(table.expiresAt)],
+  (table) => [
+    index("idx_magic_expires").on(table.expiresAt),
+    index("idx_magic_email_status").on(table.email, table.status),
+  ],
+);
+
+/** Single-use bot-challenge nonces, kept until their signed challenge token expires. */
+export const spentBotNonces = sqliteTable(
+  "spent_bot_nonces",
+  {
+    nonceHash: text("nonce_hash").primaryKey(),
+    expiresAt: integer("expires_at").notNull(),
+  },
+  (table) => [index("idx_spent_bot_nonces_expires").on(table.expiresAt)],
 );
 
 export const accessTokens = sqliteTable(
@@ -202,6 +217,8 @@ export const loginTransfers = sqliteTable(
     pollTokenHash: text("poll_token_hash").notNull(),
     // Set when a phone scans the QR code; only this token may then decide the transfer.
     claimedTokenHash: text("claimed_token_hash").unique(),
+    // Hash of the initiating desktop browser's normalized IP binding (locks QR polling & rotation).
+    createdIpHash: text("created_ip_hash"),
     rememberMe: integer("remember_me").notNull().default(0),
     returnTo: text("return_to"),
     appName: text("app_name"),

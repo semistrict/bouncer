@@ -1,7 +1,7 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, createFileRoute, useNavigate } from "@tanstack/react-router";
 import { AlertCircle, CheckCircle2, Loader2 } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
 import { BouncerLogo } from "@/components/BouncerLogo";
 import { Alert } from "@/components/ui/alert";
@@ -19,7 +19,8 @@ export const Route = createFileRoute("/magic")({
 });
 
 function MagicVerifyPage() {
-  const { token } = Route.useSearch();
+  const { token: searchToken } = Route.useSearch();
+  const [token] = useState(searchToken);
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const startedRef = useRef(false);
@@ -41,6 +42,10 @@ function MagicVerifyPage() {
   useEffect(() => {
     if (token && !startedRef.current) {
       startedRef.current = true;
+      // Scrub the one-time token from the URL immediately so history/screenshots/referers cannot leak it.
+      if (window.location.search) {
+        window.history.replaceState(window.history.state, "", window.location.pathname);
+      }
       verifyMutation.mutate(token);
     }
   }, [token]);

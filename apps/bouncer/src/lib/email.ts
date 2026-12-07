@@ -70,7 +70,7 @@ export async function sendMagicLinkEmail(params: {
     `Click this link to sign in (valid for 15 minutes):`,
     params.magicLink,
     "",
-    `Or enter this 6-digit code in the browser where you started signing in:`,
+    `Or enter this 6-digit code in the browser where you started signing in (locked to your current network):`,
     params.code,
     "",
     params.rememberMe
@@ -99,7 +99,7 @@ export async function sendMagicLinkEmail(params: {
             Sign in now
           </a>
           <div style="margin-top:24px;padding-top:20px;border-top:2px solid #0d0d0d;">
-            <div style="font-size:12px;font-weight:600;color:#3f3f46;margin-bottom:8px;">Or enter this 6-digit code:</div>
+            <div style="font-size:12px;font-weight:600;color:#3f3f46;margin-bottom:8px;">Or enter this 6-digit code (locked to your current network):</div>
             <div style="display:inline-block;padding:10px 16px;background:#fffdf5;border:2px solid #0d0d0d;border-radius:6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:22px;font-weight:800;letter-spacing:0.18em;color:#0d0d0d;">${safeCode}</div>
           </div>
           <p style="margin:22px 0 0 0;font-size:12px;line-height:1.5;color:#71717a;">

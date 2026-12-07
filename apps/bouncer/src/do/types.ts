@@ -235,6 +235,7 @@ export interface MagicChallengeRecord {
   tokenHash: string;
   codeHash: string;
   pollTokenHash: string;
+  createdIpHash: string | null;
   rememberMe: boolean;
   returnTo: string | null;
   status: string;
@@ -413,6 +414,7 @@ export interface LoginTransferRecord {
   id: string;
   pollTokenHash: string;
   claimedTokenHash: string | null;
+  createdIpHash: string | null;
   rememberMe: boolean;
   returnTo: string | null;
   appName: string | null;

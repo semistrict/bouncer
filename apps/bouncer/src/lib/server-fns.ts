@@ -1,5 +1,5 @@
 import { createServerFn } from "@tanstack/react-start";
-import { getRequest, setResponseHeader } from "@tanstack/react-start/server";
+import { appendResponseHeader, getRequest, setResponseHeader } from "@tanstack/react-start/server";
 import { z } from "zod";
 import { meetsMinAge, validateDateOfBirth } from "./age";
 import {
@@ -8,6 +8,7 @@ import {
   queryGlobalAuditLogs,
   recordAuditLog,
 } from "./audit";
+import { issueLoginChallenge } from "./bot-guard";
 import { type ConsentForm, consentedName } from "./consent";
 import {
   type AuthUser,
@@ -415,12 +416,21 @@ export const revokeSessionFn = createServerFn({ method: "POST" })
     return { ok: true, revokedCurrent: target.sessionId === session.id };
   });
 
+export const getLoginChallengeFn = createServerFn({ method: "GET" }).handler(async () => {
+  return issueLoginChallenge(getRequest());
+});
+
 export const startMagicLoginFn = createServerFn({ method: "POST" })
   .validator(
     z.object({
       email: z.string().min(3),
       rememberMe: z.boolean().default(false),
       returnTo: z.string().optional(),
+      botChallengeToken: z.string().max(1024).optional(),
+      botPowNonce: z.string().max(64).optional(),
+      turnstileToken: z.string().max(2048).nullable().optional(),
+      honeypot: z.string().max(512).optional(),
+      webdriver: z.boolean().optional(),
     }),
   )
   .handler(async ({ data }) => {
@@ -430,6 +440,13 @@ export const startMagicLoginFn = createServerFn({ method: "POST" })
       rememberMe: data.rememberMe,
       returnTo: data.returnTo,
       resolveAppName: signInAppName,
+      botProof: {
+        challengeToken: data.botChallengeToken,
+        powNonce: data.botPowNonce,
+        turnstileToken: data.turnstileToken,
+        honeypot: data.honeypot,
+        webdriver: data.webdriver,
+      },
       request,
     });
   });
@@ -451,6 +468,7 @@ export const verifyMagicCodeFn = createServerFn({ method: "POST" })
       request,
     });
     setResponseHeader("Set-Cookie", result.cookieHeader);
+    appendResponseHeader("Set-Cookie", result.knownBrowserCookieHeader);
     return {
       ok: true,
       email: result.user.email,
@@ -474,6 +492,7 @@ export const pollMagicChallengeFn = createServerFn({ method: "POST" })
     });
     if (res.status === "authenticated") {
       setResponseHeader("Set-Cookie", res.cookieHeader);
+      appendResponseHeader("Set-Cookie", res.knownBrowserCookieHeader);
       return {
         status: "authenticated" as const,
         returnTo: res.returnTo,
@@ -489,6 +508,7 @@ export const completeMagicTokenFn = createServerFn({ method: "POST" })
     const request = getRequest();
     const res = await verifyMagicLinkToken({ token: data.token, request });
     setResponseHeader("Set-Cookie", res.cookieHeader);
+    appendResponseHeader("Set-Cookie", res.knownBrowserCookieHeader);
     return {
       ok: true,
       email: res.user.email,
@@ -523,13 +543,13 @@ const loginTransferTokenSchema = z.string().refine(isLoginTransferToken, "Invali
 export const rotateLoginTransferTokenFn = createServerFn({ method: "POST" })
   .validator(loginTransferPollerSchema)
   .handler(async ({ data }) => {
-    return { code: await rotateLoginTransferToken(data) };
+    return { code: await rotateLoginTransferToken({ ...data, request: getRequest() }) };
   });
 
 export const updateLoginTransferRememberMeFn = createServerFn({ method: "POST" })
   .validator(loginTransferPollerSchema.extend({ rememberMe: z.boolean() }))
   .handler(async ({ data }) => {
-    await updateLoginTransferRememberMe(data);
+    await updateLoginTransferRememberMe({ ...data, request: getRequest() });
     return { ok: true };
   });
 
@@ -544,6 +564,7 @@ export const pollLoginTransferFn = createServerFn({ method: "POST" })
     });
     if (res.status === "authenticated") {
       setResponseHeader("Set-Cookie", res.cookieHeader);
+      appendResponseHeader("Set-Cookie", res.knownBrowserCookieHeader);
       return {
         status: "authenticated" as const,
         returnTo: res.returnTo,

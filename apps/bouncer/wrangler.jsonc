@@ -14,7 +14,8 @@
     "ISSUER_URL": "https://bouncer.semistrict.com",
     "EMAIL_FROM": "bouncer@mail.semistrict.com",
     "EMAIL_FROM_NAME": "Bouncer",
-    "SUPERADMIN_EMAIL": "ramon@echophase.com"
+    "SUPERADMIN_EMAIL": "ramon@echophase.com",
+    "TURNSTILE_SITE_KEY": "0x4AAAAAAGjr3UD5sushZ5Vq"
   },
   "durable_objects": {
     "bindings": [
@@ -63,7 +64,8 @@
   // 60 s, rounded up. Counts are per Cloudflare location and eventually consistent.
   "ratelimits": [
     { "name": "RL_MAGIC_SEND_IP",            "namespace_id": "2026120501", "simple": { "limit": 10, "period": 60 } }, // browser, per IP
-    { "name": "RL_MAGIC_SEND_EMAIL",         "namespace_id": "2026120502", "simple": { "limit": 2, "period": 60 } }, // per address: one resend a minute
+    { "name": "RL_MAGIC_SEND_EMAIL",         "namespace_id": "2026120502", "simple": { "limit": 2, "period": 60 } }, // per canonical address: one resend a minute
+    { "name": "RL_MAGIC_NEW_USER_IP",        "namespace_id": "2026120523", "simple": { "limit": 3, "period": 60 } }, // new-user magic signups, per IP
     { "name": "RL_MAGIC_VERIFY_IP",          "namespace_id": "2026120503", "simple": { "limit": 20, "period": 60 } }, // browser, per IP
     { "name": "RL_TRANSFER_CREATE_IP",       "namespace_id": "2026120504", "simple": { "limit": 10, "period": 60 } }, // browser, per IP
     { "name": "RL_TRANSFER_ACTION_IP",       "namespace_id": "2026120505", "simple": { "limit": 60, "period": 60 } }, // browser polling, per IP

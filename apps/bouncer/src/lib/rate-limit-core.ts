@@ -20,6 +20,7 @@ export const RATE_LIMIT_PERIOD_SEC = 60;
 export const RATE_LIMITS = {
   // Per client IP
   magicSendIp: "RL_MAGIC_SEND_IP",
+  magicNewUserIp: "RL_MAGIC_NEW_USER_IP",
   magicVerifyIp: "RL_MAGIC_VERIFY_IP",
   transferCreateIp: "RL_TRANSFER_CREATE_IP",
   transferActionIp: "RL_TRANSFER_ACTION_IP",
