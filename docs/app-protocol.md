@@ -329,6 +329,11 @@ includes system browser launchers such as `microsoft-edge:`, which no scheme lis
 The rules above keep the link from being something other than a way back: script, an inline
 document, a local file, mail, or another site's web address.
 
+For a **private app** (and a client of one), nobody verified who runs the app whose policy chose
+the link, so the card marks it, as it marks a private app's privacy policy link: the button names
+the app as the claim it is (**Return to “<name>”**), takes a plain outline instead of the primary
+style, and says "Linked by this unverified app".
+
 Bouncer stores the WHATWG URL serialization: the scheme lowercased, and an `http(s)` host lowercased
 without its default port. A custom scheme's remainder is kept as written. Duplicates collapse. Test
 vector: `docs/testdata/device-return-uri-v1.json`.

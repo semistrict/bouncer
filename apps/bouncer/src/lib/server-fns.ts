@@ -1397,9 +1397,10 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
     sendCookies(await browser.choose(clientContext(row.clientId), user.id));
 
     // Back to the device's app, at the place it named from its policy (docs/app-protocol.md,
-    // "Back to the app"), under the name its approval card showed.
+    // "Back to the app"), presented as its approval card presented it: a private app's link is
+    // marked, since nobody verified who runs the app that declared it.
     const returnTo = row.returnUri
-      ? { uri: row.returnUri, name: (await requestingClientParty(row.clientId)).name }
+      ? { uri: row.returnUri, party: await requestingClientParty(row.clientId) }
       : null;
     return { status: "approved" as const, appName, returnTo };
   });
