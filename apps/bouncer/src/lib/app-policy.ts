@@ -28,6 +28,12 @@ export interface AppPolicy {
   minAge: number | null;
   /** Public native clients (loopback redirects, device flow) may use this origin as client_id. */
   nativeClients: boolean;
+  /**
+   * Where a device login of this app's native client may send the user back once they approve it
+   * on `/device` (`parseDeviceReturnUri`, normalized): the login names one in `return_uri`, and the
+   * approved card links to it. Empty unless the policy declares `device_return_uris`.
+   */
+  deviceReturnUris: string[];
   /** Format of access tokens minted for this app's resources and agents. */
   accessTokenFormat: AccessTokenFormat;
   /**
@@ -56,6 +62,7 @@ export const DEFAULT_APP_POLICY: AppPolicy = Object.freeze({
   requestUsername: false,
   minAge: null,
   nativeClients: false,
+  deviceReturnUris: [],
   accessTokenFormat: "opaque",
   privacyPolicyUri: null,
   impersonationSupported: false,
@@ -65,6 +72,9 @@ const MAX_ADMINS = 50;
 const MAX_NAME_LENGTH = 80;
 /** The longest `privacy_policy_uri`, as written and as normalized. */
 export const MAX_PRIVACY_POLICY_URI_LENGTH = 2048;
+/** The longest `device_return_uris` entry, as written and as normalized. */
+export const MAX_DEVICE_RETURN_URI_LENGTH = 2048;
+const MAX_DEVICE_RETURN_URIS = 10;
 
 export class AppPolicyError extends Error {
   constructor(message: string) {
@@ -144,6 +154,63 @@ export function parsePrivacyPolicyUri(raw: unknown, appOrigin: string): string {
     throw invalid(`be at most ${MAX_PRIVACY_POLICY_URI_LENGTH} characters once normalized`);
   }
   return url.href;
+}
+
+/** An RFC 3986 scheme and its colon, at the start: `browsish:`, `com.example.app:`, `https:`. */
+const URI_SCHEME = /^([a-z][a-z0-9+.-]*):/i;
+/**
+ * Schemes the browser handles itself (scripts, inline documents, local files, other protocols and
+ * other apps' handlers): a link to one would never mean "back to the app that asked".
+ */
+const BROWSER_SCHEMES = new Set([
+  "about", "blob", "data", "file", "filesystem", "ftp", "intent", "javascript", "mailto", "sms",
+  "tel", "vbscript", "view-source", "ws", "wss",
+]);
+
+/**
+ * Validates a place a device login of the app at `appOrigin` may send the user back to once they
+ * approve it (a `device_return_uris` entry, named `field` in errors) and returns it normalized (its
+ * WHATWG URL serialization). Either a URL on the app's own origin (scheme, host and port exactly,
+ * e.g. a page its desktop app claims as a universal link) or a custom scheme the app registers
+ * (`browsish://signed-in`, `com.example.app:/done`), never a scheme the browser handles itself
+ * (`BROWSER_SCHEMES`). Never credentials, whitespace, backslashes, or more than 2048 characters.
+ * Test vector: docs/testdata/device-return-uri-v1.json.
+ */
+export function parseDeviceReturnUri(raw: unknown, appOrigin: string, field: string): string {
+  const invalid = (rule: string) => new AppPolicyError(`${field} must ${rule}`);
+  if (typeof raw !== "string") throw invalid("be a string");
+  if (raw.length > MAX_DEVICE_RETURN_URI_LENGTH) {
+    throw invalid(`be at most ${MAX_DEVICE_RETURN_URI_LENGTH} characters`);
+  }
+  if (WHITESPACE_OR_CONTROL.test(raw)) {
+    throw invalid("not contain whitespace, backslashes or control characters");
+  }
+  const scheme = URI_SCHEME.exec(raw)?.[1].toLowerCase();
+  if (!scheme) throw invalid("be an absolute URL with a scheme");
+  if (BROWSER_SCHEMES.has(scheme)) throw invalid("not use a scheme the browser handles itself");
+  const web = scheme === "http" || scheme === "https";
+  let url: URL;
+  try {
+    if (web && !HTTP_URL_PREFIX.test(raw)) throw new TypeError("no authority");
+    url = new URL(raw);
+  } catch {
+    throw invalid("be an absolute URL (an http(s) one written with its host)");
+  }
+  if (web && url.origin !== appOrigin) throw invalid("be on the app's own origin, or use a custom scheme");
+  if (url.username || url.password) throw invalid("not contain credentials");
+  if (url.href.length > MAX_DEVICE_RETURN_URI_LENGTH) {
+    throw invalid(`be at most ${MAX_DEVICE_RETURN_URI_LENGTH} characters once normalized`);
+  }
+  return url.href;
+}
+
+/** The policy's `device_return_uris`, normalized, without duplicates, in the order written. */
+function parseDeviceReturnUris(obj: Record<string, unknown>, appOrigin: string): string[] {
+  const entries = optionalStringArray(obj, "device_return_uris", MAX_DEVICE_RETURN_URIS);
+  const uris = entries.map((entry, index) =>
+    parseDeviceReturnUri(entry, appOrigin, `"device_return_uris" entry ${index + 1}`),
+  );
+  return [...new Set(uris)];
 }
 
 /**
@@ -258,6 +325,12 @@ export function parseAppPolicy(raw: unknown, appOrigin: string): AppPolicy {
       ? null
       : parsePrivacyPolicyUri(obj.privacy_policy_uri, appOrigin);
 
+  const nativeClients = optionalBoolean(obj, "native_clients");
+  const deviceReturnUris = parseDeviceReturnUris(obj, appOrigin);
+  if (deviceReturnUris.length > 0 && !nativeClients) {
+    throw new AppPolicyError('"device_return_uris" needs "native_clients": true');
+  }
+
   const orgs = optionalBoolean(obj, "orgs");
   const autoDomainOrgs = optionalBoolean(obj, "auto_domain_orgs");
   if (autoDomainOrgs && !orgs) {
@@ -277,7 +350,8 @@ export function parseAppPolicy(raw: unknown, appOrigin: string): AppPolicy {
     requestName: optionalBoolean(obj, "request_name"),
     requestUsername: optionalBoolean(obj, "request_username"),
     minAge,
-    nativeClients: optionalBoolean(obj, "native_clients"),
+    nativeClients,
+    deviceReturnUris,
     accessTokenFormat,
     privacyPolicyUri,
     impersonationSupported: optionalBoolean(obj, "impersonation_supported"),

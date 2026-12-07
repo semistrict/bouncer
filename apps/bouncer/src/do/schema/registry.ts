@@ -189,6 +189,8 @@ export const deviceCodes = sqliteTable(
     deviceName: text("device_name"),
     deviceKeys: text("device_keys"),
     deviceProofJti: text("device_proof_jti").unique(),
+    // Where the approved card sends the user back: one of the app's device_return_uris.
+    returnUri: text("return_uri"),
     expiresAt: integer("expires_at").notNull(),
     createdAt: integer("created_at").notNull(),
   },

@@ -4,9 +4,11 @@ import { describe, expect, it } from "vitest";
 import {
   AppPolicyError,
   DEFAULT_APP_POLICY,
+  MAX_DEVICE_RETURN_URI_LENGTH,
   MAX_PRIVACY_POLICY_URI_LENGTH,
   isPolicyAdmin,
   parseAppPolicy,
+  parseDeviceReturnUri,
   parsePrivacyPolicyUri,
   retiredPolicyFields,
 } from "./app-policy";
@@ -21,6 +23,14 @@ const privacyVector = JSON.parse(
   max_length: number;
   cases: Array<{ origin: string; input: string; valid: boolean; normalized?: string }>;
 };
+
+/** docs/testdata/device-return-uri-v1.json: what every implementation must accept and reject. */
+const returnVector = JSON.parse(
+  readFileSync(
+    resolve(import.meta.dirname, "../../../../docs/testdata/device-return-uri-v1.json"),
+    "utf8",
+  ),
+) as typeof privacyVector;
 
 const ORIGIN = "https://app.example.com";
 
@@ -51,6 +61,7 @@ describe("app policy (v1)", () => {
         request_username: true,
         min_age: 18,
         native_clients: true,
+        device_return_uris: ["Flamingo://signed-in", "flamingo://signed-in", "https://APP.example.com/done"],
         access_token_format: "jwt",
         privacy_policy_uri: "https://APP.example.com/privacy",
         impersonation_supported: true,
@@ -69,6 +80,7 @@ describe("app policy (v1)", () => {
       requestUsername: true,
       minAge: 18,
       nativeClients: true,
+      deviceReturnUris: ["flamingo://signed-in", "https://app.example.com/done"],
       accessTokenFormat: "jwt",
       privacyPolicyUri: "https://app.example.com/privacy",
       impersonationSupported: true,
@@ -131,6 +143,8 @@ describe("app policy (v1)", () => {
       { v: 1, roles: { editor: [secrets[3]] } },
       { v: 1, privacy_policy_uri: `http://${secrets[1]}.example/privacy` },
       { v: 1, privacy_policy_uri: `https://${secrets[1]}:pw@example.com/privacy` },
+      { v: 1, native_clients: true, device_return_uris: [`https://${secrets[1]}.example/done`] },
+      { v: 1, native_clients: true, device_return_uris: [`${secrets[1]}://user:pw@done`] },
     ];
     for (const attempt of attempts) {
       let message = "";
@@ -195,5 +209,51 @@ describe("privacy_policy_uri", () => {
       `${local}/privacy`,
     );
     expect(() => parse({ v: 1, privacy_policy_uri: `${local}/privacy` })).toThrow(AppPolicyError);
+  });
+});
+
+describe("device_return_uris", () => {
+  it("accepts and normalizes exactly the cross-language vector's valid cases", () => {
+    expect(returnVector.max_length).toBe(MAX_DEVICE_RETURN_URI_LENGTH);
+    for (const c of returnVector.cases) {
+      if (c.valid) {
+        expect(parseDeviceReturnUri(c.input, c.origin, "x"), c.input).toBe(c.normalized);
+      } else {
+        expect(() => parseDeviceReturnUri(c.input, c.origin, "x"), c.input).toThrow(AppPolicyError);
+      }
+    }
+  });
+
+  it("caps the length as written and as normalized", () => {
+    const prefix = "browsish://signed-in/";
+    const longest = prefix + "a".repeat(MAX_DEVICE_RETURN_URI_LENGTH - prefix.length);
+    expect(parseDeviceReturnUri(longest, ORIGIN, "x")).toBe(longest);
+    expect(() => parseDeviceReturnUri(`${longest}a`, ORIGIN, "x")).toThrow("at most 2048 characters");
+    expect(() => parseDeviceReturnUri(prefix + "ü".repeat(1000), ORIGIN, "x")).toThrow(
+      "at most 2048 characters once normalized",
+    );
+  });
+
+  it("is empty unless the policy sets it, and needs native clients", () => {
+    expect(parse({ v: 1 }).deviceReturnUris).toEqual([]);
+    expect(parse({ v: 1, device_return_uris: null }).deviceReturnUris).toEqual([]);
+    expect(() => parse({ v: 1, device_return_uris: ["browsish://signed-in"] })).toThrow(
+      '"device_return_uris" needs "native_clients": true',
+    );
+  });
+
+  it("names the field and entry, and limits how many there are", () => {
+    const withUris = (device_return_uris: unknown) => parse({ v: 1, native_clients: true, device_return_uris });
+    expect(() => withUris("browsish://signed-in")).toThrow('"device_return_uris" must be an array of strings');
+    expect(() => withUris(["browsish://signed-in", "javascript:alert(1)"])).toThrow(
+      '"device_return_uris" entry 2 must not use a scheme the browser handles itself',
+    );
+    expect(() => withUris(["https://other.example.com/done"])).toThrow(
+      '"device_return_uris" entry 1 must be on the app\'s own origin, or use a custom scheme',
+    );
+    expect(withUris(Array.from({ length: 10 }, (_, i) => `browsish://${i}`)).deviceReturnUris).toHaveLength(10);
+    expect(() => withUris(Array.from({ length: 11 }, (_, i) => `browsish://${i}`))).toThrow(
+      'At most 10 "device_return_uris" may be configured',
+    );
   });
 });

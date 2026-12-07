@@ -96,7 +96,8 @@ rotation; SDKs should re-seal when the JWKS `enc` key changes.
   "request_name": false,
   "request_username": false,
   "min_age": 18,
-  "native_clients": false,
+  "native_clients": true,
+  "device_return_uris": ["com.example.app:/signed-in"],
   "access_token_format": "opaque",
   "impersonation_supported": false
 }
@@ -117,6 +118,7 @@ error naming the field and rule, never its value).
 | `request_name`, `request_username` | Ask the user to share a name / pick a username. |
 | `min_age` | Minimum age (1–120); Bouncer asks for date of birth privately. |
 | `native_clients` | Allow public native clients (see below) for this origin. |
+| `device_return_uris` | Where a device login may send the user back once they approve it (≤ 10; see [Back to the app](#back-to-the-app)). Needs `native_clients: true`, else a policy error. |
 | `access_token_format` | `"opaque"` (default) or `"jwt"`: the format of access tokens minted for this origin's RFC 8707 resources and its agents (see below). |
 | `impersonation_supported` | The app's `admins` and Bouncer's superadmin may act as its users, or enter its organizations (see [Admin impersonation](#admin-impersonation)). Off when absent: then impossible by every path. |
 
@@ -272,6 +274,56 @@ the app's policy has `native_clients: true`:
 
 There is no `http://127.0.0.1` *public* client identity; a private app on loopback has its own
 `client_id` (below).
+
+### Back to the app
+
+A desktop app that signs in with the device flow opens `verification_uri_complete` in the user's
+browser, where they approve it. Afterwards the user wants to get back to the app, and the app often
+cannot bring itself back to the front (on macOS, activation is cooperative). So the approved card on
+`/device` can link back to it. By default it says to return to the terminal.
+
+The app declares in its policy where a device login may send the user back:
+`device_return_uris` (`deviceReturnUris` in the SDKs). A login names one of them:
+
+```
+POST <issuer>/oauth/device_authorization
+
+client_id=<the app's client_id>
+scope=openid offline_access
+device_name=Example for macOS
+return_uri=com.example.app:/signed-in
+```
+
+- `return_uri` is optional. It is allowed only for a **native client of an app**: registered
+  clients are refused, since the targets are the app's own. Bouncer normalizes it as below and
+  requires it to be **exactly** one of the policy's `device_return_uris`. Anything else is
+  `invalid_request` ("return_uri must be one of the device_return_uris in the app's policy"), so a
+  login can never point the card anywhere the app did not choose.
+- Once the user approves, the card says "<app> is now signed in" and shows a **Return to <name>**
+  button linking to the URI. Below the button it shows the URI itself, so a custom scheme reads as
+  opening an app. `<name>` is the requesting client's name, as on the approval card. The approval
+  card labels such a login "App" instead of "CLI".
+- It is a link the user follows, never a redirect. The approving page is often not one the app
+  opened. Device codes can be phished, so a code may reach someone else's browser. Bouncer does not
+  open an app on its own in that case. The link carries no secret (no code, no token) and is
+  followed without a referrer.
+- Nothing about the grant changes: the device still polls `/oauth/token` as usual.
+
+Each entry (and the `return_uri` a login sends) is valid when it is:
+
+- a URL on the app's **own** origin (scheme, host and port exactly; written with its scheme and a
+  non-empty authority), e.g. a page the desktop app claims as a universal link; or
+- a URL with a **custom scheme** (RFC 3986 scheme syntax) the app registers: `myapp://signed-in`,
+  or preferably a reverse-DNS one like `com.example.app:/signed-in` (RFC 8252 §7.1). Never a scheme
+  the browser handles itself: `about`, `blob`, `data`, `file`, `filesystem`, `ftp`, `intent`,
+  `javascript`, `mailto`, `sms`, `tel`, `vbscript`, `view-source`, `ws`, `wss`, nor `http(s)` on
+  another origin;
+- without credentials, whitespace, backslashes or control characters, and at most 2048 characters
+  as written and once normalized.
+
+Bouncer stores the WHATWG URL serialization: the scheme lowercased, and an `http(s)` host lowercased
+without its default port. A custom scheme's remainder is kept as written. Duplicates collapse. Test
+vector: `docs/testdata/device-return-uri-v1.json`.
 
 ## Device certificates
 

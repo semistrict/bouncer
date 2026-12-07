@@ -290,6 +290,7 @@ export interface BouncerPolicy {
   request_username?: boolean;
   min_age?: number;
   native_clients?: boolean;
+  device_return_uris?: string[];
   access_token_format?: AccessTokenFormat;
   impersonation_supported?: boolean;
 }
@@ -806,6 +807,16 @@ export interface BouncerClientConfig {
   /** Allow native (public) clients of this origin: loopback redirects and device login (default `false`). */
   nativeClients?: boolean;
   /**
+   * Where a device login of your native client may send the user back once they approve it on
+   * Bouncer's `/device` page (at most 10; needs `nativeClients: true`). A login names one with
+   * `startDeviceLogin({ returnUri })` (or `return_uri` in the body of `POST <basePath>/device/start`),
+   * and the approved card shows a **Return to <name>** link to it instead of "return to your
+   * terminal". Each is a custom scheme your app registers (`"myapp://signed-in"`; prefer a
+   * reverse-DNS name like `"com.example.myapp:/signed-in"`) or a URL on your own origin; never a
+   * scheme the browser handles itself (`javascript:`, `data:`, `mailto:`, ...) or credentials.
+   */
+  deviceReturnUris?: string[];
+  /**
    * Format of the access tokens Bouncer mints for this origin's RFC 8707 resources (e.g. an MCP
    * server) and its agents (`client_credentials`). Default `"opaque"`: short `bat_...` strings
    * that `verifyAccessToken` introspects with this app's app token. `"jwt"` opts out to
@@ -899,6 +910,12 @@ export interface StartDeviceLoginOptions {
   offlineAccess?: boolean;
   /** The device's name, shown on Bouncer's approval page (and certified, with keys). */
   deviceName?: string;
+  /**
+   * Where Bouncer's approved card links back to (e.g. `"myapp://signed-in"`): one of the app's
+   * `deviceReturnUris`, else Bouncer refuses the login. Without it the card says to return to
+   * the terminal.
+   */
+  returnUri?: string;
   /**
    * Sign in to this organization (`org_...`): the user must be an active member, and `/device`
    * shows no org picker. Without it, the user's only org is selected, or they pick one on `/device`.

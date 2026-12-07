@@ -14,7 +14,7 @@ import {
   loadOptionalAppManifest,
   manifestOAuthError,
 } from "./app-manifest";
-import { type AppPolicy, DEFAULT_APP_POLICY } from "./app-policy";
+import { type AppPolicy, AppPolicyError, DEFAULT_APP_POLICY, parseDeviceReturnUri } from "./app-policy";
 import { issueAppToken } from "./app-token";
 import { isAppTokenShaped } from "./app-token-core";
 import {
@@ -1876,6 +1876,29 @@ async function asInvalidRequest<T>(run: () => T | Promise<T>): Promise<T> {
 }
 
 /**
+ * Where approving a device login of the app's native client sends the user back
+ * (docs/app-protocol.md, "Back to the app"): `raw` normalized, when it is exactly one of the
+ * `device_return_uris` the app's own policy declares. Bouncer links to nothing else, so a login
+ * cannot point the approved card anywhere the app did not choose.
+ */
+function deviceReturnUriOf(raw: string, own: { app: AppRecord; policy: AppPolicy }): string {
+  let normalized: string | null;
+  try {
+    normalized = parseDeviceReturnUri(raw, own.app.origin, "return_uri");
+  } catch (err) {
+    if (!(err instanceof AppPolicyError)) throw err;
+    normalized = null;
+  }
+  if (normalized === null || !own.policy.deviceReturnUris.includes(normalized)) {
+    throw new OAuthError(
+      "invalid_request",
+      "return_uri must be one of the device_return_uris in the app's policy",
+    );
+  }
+  return normalized;
+}
+
+/**
  * What a device asks to have certified (docs/app-protocol.md, "Device certificates"): only a
  * native client of an app, signing in to that app itself, with `openid offline_access` (so every
  * certificate comes with an ID token and a refresh family), holding the keys' signing key.
@@ -1939,6 +1962,8 @@ export async function startDeviceAuthorization(params: {
   deviceKeys?: string | null;
   /** The device's proof that it holds `deviceKeys.sig`'s private key. */
   deviceProof?: string | null;
+  /** Where the approved card sends the user back: one of the app's `device_return_uris`. */
+  returnUri?: string | null;
 }): Promise<{
   device_code: string;
   user_code: string;
@@ -1958,6 +1983,7 @@ export async function startDeviceAuthorization(params: {
   let app: AppRecord;
   let clientId: string;
   let orgId: string | null;
+  let returnUri: string | null = null;
   if (!params.clientAuth.clientId) {
     throw new OAuthError("invalid_request", "Missing client_id");
   }
@@ -1973,12 +1999,19 @@ export async function startDeviceAuthorization(params: {
     }
     clientId = requestedClientId;
     orgId = requestedOrgId;
+    if (params.returnUri !== null && params.returnUri !== undefined) {
+      returnUri = deviceReturnUriOf(params.returnUri, own);
+    }
     // A private app owns no URL, so any resource is a public app's, even on its claimed origin.
     app =
       resourceOrigin && (isPrivateApp(own.app) || resourceOrigin !== own.app.origin)
         ? (await loadResourceApp(resourceOrigin)).app
         : own.app;
   } else {
+    if (params.returnUri !== null && params.returnUri !== undefined) {
+      // The return targets are the app's, declared in its policy, not a registered client's.
+      throw new OAuthError("invalid_request", "return_uri is only for native clients of an app");
+    }
     const registered = await requireDeviceClient(requestedClientId);
     try {
       await authenticateRegisteredClient(registered, params.clientAuth);
@@ -2032,6 +2065,7 @@ export async function startDeviceAuthorization(params: {
     deviceName,
     deviceKeys: enrollment?.keys.canonical ?? null,
     deviceProofJti: enrollment?.proofJti ?? null,
+    returnUri,
     expiresAt: now + DEVICE_CODE_TTL_MS,
     createdAt: now,
   });

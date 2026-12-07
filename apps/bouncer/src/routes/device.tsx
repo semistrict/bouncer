@@ -3,6 +3,7 @@ import { createFileRoute } from "@tanstack/react-router";
 import {
   AtSign,
   Calendar,
+  ArrowUpRight,
   CheckCircle2,
   Clock,
   EyeOff,
@@ -71,7 +72,7 @@ function DevicePage() {
   // The picker's choice: an org id, or "auto_domain" for the org approving would create.
   const [selectedOrgId, setSelectedOrgId] = useState("");
   const [result, setResult] = useState<
-    | { status: "approved"; appName: string }
+    | { status: "approved"; appName: string; returnTo: { uri: string; name: string } | null }
     | { status: "waitlisted"; appName: string }
     | { status: "age_restricted"; appName: string; minAge: number }
     | { status: "denied"; appName?: string }
@@ -136,7 +137,7 @@ function DevicePage() {
       }),
     onSuccess: (res) => {
       if (res.status === "approved") {
-        setResult({ status: "approved", appName: res.appName });
+        setResult({ status: "approved", appName: res.appName, returnTo: res.returnTo });
       } else if (res.status === "waitlisted") {
         setResult({ status: "waitlisted", appName: res.appName });
       } else if (res.status === "age_restricted") {
@@ -188,14 +189,21 @@ function DevicePage() {
               </CardTitle>
               <CardDescription>
                 {result.status === "approved"
-                  ? `You can return to your terminal — ${result.appName} is now signed in.`
+                  ? result.returnTo
+                    ? `${result.appName} is now signed in.`
+                    : `You can return to your terminal — ${result.appName} is now signed in.`
                   : result.status === "waitlisted"
                     ? `You're on the waitlist for ${result.appName}. An admin will email you once approved.`
                     : result.status === "age_restricted"
                       ? `${result.appName} requires users to be at least ${result.minAge} years old. Your date of birth was not shared.`
-                      : "The CLI login request was denied."}
+                      : "The device sign-in request was denied."}
               </CardDescription>
             </CardHeader>
+            {result.status === "approved" && result.returnTo && (
+              <CardContent className="space-y-2">
+                <ReturnToAppLink {...result.returnTo} />
+              </CardContent>
+            )}
           </Card>
         ) : !lookupable || (ctx && !ctx.valid) ? (
           <Card className="brutal-card-accent" data-testid="device-code-form">
@@ -266,7 +274,9 @@ function DevicePage() {
           <Card className="brutal-card-accent" data-testid="device-approve-card">
             <CardHeader className="space-y-3">
               <div className="flex flex-wrap items-center gap-1.5">
-                <Badge variant="secondary">CLI</Badge>
+                <Badge variant="secondary" data-testid="device-client-kind">
+                  {ctx.returnsToApp ? "App" : "CLI"}
+                </Badge>
                 <UnverifiedBadge party={ctx.requester} testId="device-requester-unverified" />
                 {ctx.accessMode === "waitlist" && <Badge variant="warning">Waitlist</Badge>}
                 {ctx.requestName && (
@@ -572,6 +582,28 @@ function DevicePage() {
         })() : null}
       </div>
     </div>
+  );
+}
+
+/**
+ * Back to the app that asked, at the place it declared in its policy (docs/app-protocol.md, "Back
+ * to the app"). A link the user follows, never a redirect: an app cannot pull itself to the front,
+ * but a click hands the URL to whichever app claims it. No referrer, so the app never sees this
+ * page's URL. The target is spelled out, so a custom scheme reads as opening an app.
+ */
+function ReturnToAppLink({ uri, name }: { uri: string; name: string }) {
+  return (
+    <>
+      <Button asChild className="w-full">
+        <a href={uri} rel="noreferrer" data-testid="device-return-link">
+          Return to {name}
+          <ArrowUpRight className="size-4" />
+        </a>
+      </Button>
+      <p className="text-center font-mono text-[11px] text-muted-foreground break-all" data-testid="device-return-uri">
+        Opens {uri}
+      </p>
+    </>
   );
 }
 

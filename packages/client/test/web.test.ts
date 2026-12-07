@@ -781,6 +781,46 @@ describe("token-mode client", () => {
     });
   });
 
+  it("passes a device login's return_uri and device_name to Bouncer, and answers its refusal as a 400", async () => {
+    const { client, requests } = tokenApp(() => tokens("rt_1"));
+    const tokenClient = new BouncerTokenClient({ appOrigin: ORIGIN, fetch: viaApp(client) });
+    await tokenClient.startDeviceLogin({ returnUri: "myapp://signed-in", deviceName: "My App for macOS" });
+    expect(formOf(requests.find((r) => r.url === `${ISSUER}/oauth/device_authorization`)!)).toEqual({
+      client_id: ORIGIN,
+      scope: "openid offline_access",
+      device_name: "My App for macOS",
+      return_uri: "myapp://signed-in",
+    });
+
+    // A page's own form post carries them too.
+    const form = new Request(`${ORIGIN}/auth/device/start`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ return_uri: "myapp://signed-in" }),
+    });
+    expect((await handle(client, form)).status).toBe(200);
+    expect(formOf(requests.filter((r) => r.url === `${ISSUER}/oauth/device_authorization`)[1]!).return_uri).toBe(
+      "myapp://signed-in",
+    );
+
+    const refusing = webApp(
+      {
+        "POST /oauth/device_authorization": () =>
+          json(
+            { error: "invalid_request", error_description: "return_uri must be one of the device_return_uris in the app's policy" },
+            400,
+          ),
+      },
+      { nativeClients: true, web: { deviceLogin: true } },
+    );
+    const refused = await handle(refusing.client, post("/auth/device/start", { return_uri: "evil://x" }));
+    expect(refused.status).toBe(400);
+    expect(await refused.json()).toEqual({
+      error: "invalid_request",
+      error_description: "return_uri must be one of the device_return_uris in the app's policy",
+    });
+  });
+
   it("waits the interval before each poll and backs off on slow_down", async () => {
     const delays: number[] = [];
     const timer = vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, ms?: number) => {

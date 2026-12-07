@@ -127,6 +127,13 @@ export const POLICY_FIELDS: PolicyField[] = [
       "Allow public native clients of this origin (CLIs, desktop apps): loopback redirects and device login, with no client secret.",
   },
   {
+    field: "device_return_uris",
+    option: "deviceReturnUris",
+    type: "string[] (≤ 10)",
+    description:
+      'With native_clients: where a device login may send the user back after they approve it. A login names one as return_uri (returnUri), and the approved card on /device links "Return to <app>" to it. A custom scheme your app registers (com.example.app:/signed-in) or a URL on your own origin.',
+  },
+  {
     field: "access_token_format",
     option: "accessTokenFormat",
     type: '"opaque" | "jwt"',
@@ -235,6 +242,7 @@ const bouncer = new BouncerClient({ origin, originKey, nativeClients: true, web:
 
 // Client side:
 // POST /auth/device/start                 -> { user_code, verification_uri_complete, interval, device_token }
+//   body (optional): { return_uri, device_name }  (return_uri: one of your deviceReturnUris)
 // POST /auth/device/poll { device_token, mode: "token" }
 //   -> { status: "pending", interval, slow_down } | { status: "approved", user, session, refresh_at }
 // Authorization: Bearer <session>         -> your routes (getSession accepts it)
@@ -360,6 +368,7 @@ export const POLICY_PLAINTEXT_EXAMPLE = `{
   "request_username": false,
   "min_age": 18,
   "native_clients": true,
+  "device_return_uris": ["com.example.myapp:/signed-in"],
   "access_token_format": "opaque"
 }`;
 
@@ -451,6 +460,7 @@ grant_type=urn:ietf:params:oauth:grant-type:device_code&device_code=...&client_i
 # Device certificates: add the device's keys (JSON text) and its proof of holding device_keys.sig
 POST ${base}/oauth/device_authorization
 client_id=https://myapp.com&scope=openid offline_access&device_name=Ada's laptop
+# optional: &return_uri=com.example.myapp:/signed-in (one of the policy's device_return_uris)
   &device_keys={"suite":"myapp-v1","key_id":"k_1","sig":{"alg":"ML-DSA-87","pub":"..."},...}
   &device_proof=<JWS typ bouncer-device-proof+jwt: iss client_id, aud ${base}/oauth/device_authorization,
                  iat, exp <= iat+120, jti, device_keys_sha256 = b64url(SHA-256(JCS(device_keys)))>

@@ -79,6 +79,7 @@ export async function deviceAuthorizationForm(params: {
   });
   if (options.deviceName !== undefined) body.set("device_name", options.deviceName);
   if (options.organizationId) body.set("organization_id", options.organizationId);
+  if (options.returnUri !== undefined) body.set("return_uri", options.returnUri);
   if (!options.deviceKeys) {
     if (options.signDeviceProof) {
       throw new BouncerError("invalid_request", "signDeviceProof is only used with deviceKeys");

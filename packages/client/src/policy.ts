@@ -62,6 +62,60 @@ export function normalizePrivacyPolicyUri(input: unknown, origin: string): strin
   return url.href;
 }
 
+/** The longest `deviceReturnUris` entry, as written and as normalized. */
+const MAX_DEVICE_RETURN_URI_LENGTH = 2048;
+const MAX_DEVICE_RETURN_URIS = 10;
+/** An RFC 3986 scheme and its colon, at the start: `myapp:`, `com.example.app:`, `https:`. */
+const URI_SCHEME = /^([a-z][a-z0-9+.-]*):/i;
+/** Schemes the browser handles itself: a link to one never means "back to the app". */
+const BROWSER_SCHEMES = new Set([
+  "about", "blob", "data", "file", "filesystem", "ftp", "intent", "javascript", "mailto", "sms",
+  "tel", "vbscript", "view-source", "ws", "wss",
+]);
+
+/**
+ * Validates a `deviceReturnUris` entry for the app at `origin` exactly as Bouncer does, and returns
+ * it normalized (its WHATWG URL serialization): a URL on the app's own origin, or a custom scheme
+ * that is not one the browser handles itself; never credentials, whitespace, backslashes, or more
+ * than 2048 characters. Test vector: docs/testdata/device-return-uri-v1.json.
+ */
+export function normalizeDeviceReturnUri(input: unknown, origin: string): string {
+  const invalid = (rule: string) => new BouncerError("invalid_config", `deviceReturnUris entries must ${rule}`);
+  if (typeof input !== "string") throw invalid("be strings");
+  if (input.length > MAX_DEVICE_RETURN_URI_LENGTH) {
+    throw invalid(`be at most ${MAX_DEVICE_RETURN_URI_LENGTH} characters`);
+  }
+  if (WHITESPACE_OR_CONTROL.test(input)) {
+    throw invalid("not contain whitespace, backslashes or control characters");
+  }
+  const scheme = URI_SCHEME.exec(input)?.[1].toLowerCase();
+  if (!scheme) throw invalid("be absolute URLs with a scheme");
+  if (BROWSER_SCHEMES.has(scheme)) throw invalid(`not use ${scheme}: (a scheme the browser handles itself)`);
+  const web = scheme === "http" || scheme === "https";
+  let url: URL;
+  try {
+    if (web && !HTTP_URL_PREFIX.test(input)) throw new TypeError("no authority");
+    url = new URL(input);
+  } catch {
+    throw invalid("be absolute URLs (an http(s) one written with its host)");
+  }
+  if (web && url.origin !== origin) throw invalid(`be on the app's own origin ${origin}, or use a custom scheme`);
+  if (url.username || url.password) throw invalid("not contain credentials");
+  if (url.href.length > MAX_DEVICE_RETURN_URI_LENGTH) {
+    throw invalid(`be at most ${MAX_DEVICE_RETURN_URI_LENGTH} characters once normalized`);
+  }
+  return url.href;
+}
+
+/** `deviceReturnUris` normalized, without duplicates, in the order written. */
+function normalizeDeviceReturnUris(input: unknown, origin: string): string[] {
+  if (!Array.isArray(input)) throw new BouncerError("invalid_config", "deviceReturnUris must be an array of strings");
+  if (input.length > MAX_DEVICE_RETURN_URIS) {
+    throw new BouncerError("invalid_config", `deviceReturnUris has at most ${MAX_DEVICE_RETURN_URIS} entries`);
+  }
+  return [...new Set(input.map((entry) => normalizeDeviceReturnUri(entry, origin)))];
+}
+
 /**
  * The version 1 policy plaintext for the config of the app at `origin` (normalized): `v` plus
  * every setting that is not its default, in the order docs/app-protocol.md lists them.
@@ -99,6 +153,12 @@ export function policyFromConfig(config: BouncerClientConfig, origin: string): B
   if (config.requestUsername) policy.request_username = true;
   if (config.minAge !== undefined) policy.min_age = config.minAge;
   if (config.nativeClients) policy.native_clients = true;
+  if (config.deviceReturnUris !== undefined && config.deviceReturnUris.length > 0) {
+    if (!config.nativeClients) {
+      throw new BouncerError("invalid_config", "deviceReturnUris needs nativeClients: true");
+    }
+    policy.device_return_uris = normalizeDeviceReturnUris(config.deviceReturnUris, origin);
+  }
   if (config.accessTokenFormat !== undefined && config.accessTokenFormat !== "opaque") {
     if (config.accessTokenFormat !== "jwt") {
       throw new BouncerError("invalid_config", 'accessTokenFormat must be "opaque" or "jwt"');

@@ -133,7 +133,7 @@ Clients without cookies get the same sealed session as a bearer token:
 const bouncer = new BouncerClient({ origin, originKey, nativeClients: true, web: { deviceLogin: true } });
 ```
 
-- `POST /auth/device/start` returns `{ user_code, verification_uri, verification_uri_complete, expires_in, interval, device_token }`; the device code itself stays sealed in `device_token`.
+- `POST /auth/device/start` returns `{ user_code, verification_uri, verification_uri_complete, expires_in, interval, device_token }`; the device code itself stays sealed in `device_token`. Its body may carry `return_uri` (one of your `deviceReturnUris`) and `device_name`, both shown on Bouncer's approval page.
 - `POST /auth/device/poll` with `{ device_token, mode: "token" }` returns `{ status: "pending", interval, slow_down }` or `{ status: "approved", user, session, refresh_at }`. Without `mode: "token"` it sets the session cookie instead (a browser).
 - Send `Authorization: Bearer <session>`; `getSession` accepts it (and `?session_token=` with `{ allowQueryToken: true }`, for WebSockets) until `refresh_at`. Before then, `POST /auth/refresh` with it.
 - `web.corsOrigins: ["chrome-extension://<id>"]` lets those origins call the routes cross-origin (never with credentials). `web.cookieSessions: false` turns the cookie routes off for apps with no browser sign-in.
@@ -278,6 +278,30 @@ const auth = await cli.pollDeviceLogin({ deviceCode: device.device_code, interva
 
 See [`examples/cli-ts`](../../examples/cli-ts) for loopback and device login.
 
+### Back to the app (desktop apps)
+
+After the user approves a device login in their browser, Bouncer's card says to return to the
+terminal. A desktop app instead declares where to send them back, and names it when it starts the
+login. The card then shows a **Return to <name>** button, a link the user clicks (never a redirect):
+
+```ts
+// Web app: declare the targets (a custom scheme your app registers, or a URL on your origin).
+const bouncer = new BouncerClient({
+  origin, originKey, nativeClients: true,
+  deviceReturnUris: ["myapp://signed-in"],
+  web: { deviceLogin: true },
+});
+
+// Desktop app, through the web layer (e.g. its web view):
+//   POST /auth/device/start { "return_uri": "myapp://signed-in", "device_name": "My App for macOS" }
+// or directly, as a native client:
+await cli.startDeviceLogin({ returnUri: "myapp://signed-in", deviceName: "My App for macOS" });
+```
+
+Bouncer refuses a `returnUri` your policy does not declare (`invalid_request`). Entries are a custom
+scheme (prefer reverse-DNS, `com.example.myapp:/signed-in`) or a URL on your own origin, never a
+scheme the browser handles itself (`javascript:`, `data:`, `mailto:`, ...); at most 10.
+
 ## Device certificates (end-to-end keys between a user's devices)
 
 At device login, Bouncer can certify a device's public keys. The user's other devices then check
@@ -367,6 +391,15 @@ A resource server without the origin key needs `accessTokenFormat: "jwt"` and ve
 - `sealPolicy({ clientId, policy, key })` seals a policy plaintext for an app (its origin, or a private app's `urn:bouncer:private:…`) to a Bouncer JWKS encryption key (`findPolicyEncryptionKey(jwks)`).
 - `signClientAssertion({ clientId, issuer, originKey })` signs one RFC 7523 client assertion (send it with `client_assertion_type = CLIENT_ASSERTION_TYPE`).
 - `derivePrivateClientId(origin, publicKey)` and `isPrivateClientId(id)` compute and recognize a private app's `client_id`.
+
+## Changes in 0.14.0
+
+- `deviceReturnUris` (sealed as `device_return_uris`, needs `nativeClients: true`) and
+  `startDeviceLogin({ returnUri })`: Bouncer's approved device card links back to your app (see
+  [Back to the app](#back-to-the-app-desktop-apps)).
+- `POST /auth/device/start` passes `return_uri` and `device_name` from its body to Bouncer, and
+  answers Bouncer's refusal as `400 { error, error_description }` (it used to throw).
+  `BouncerTokenClient.startDeviceLogin({ returnUri, deviceName })` sends them.
 
 ## Changes in 0.13.0
 

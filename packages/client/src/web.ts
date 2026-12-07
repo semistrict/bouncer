@@ -178,6 +178,18 @@ async function readFields(request: Request): Promise<Record<string, string>> {
   return Object.fromEntries(new URLSearchParams(await request.text()));
 }
 
+/**
+ * A device-login call to Bouncer that failed, as the route answers it. Bouncer refusing (4xx:
+ * denied, expired, a `return_uri` the policy does not declare) is the client's answer, a 400;
+ * anything else (Bouncer failing or unreachable, or a token that does not verify) is a bad gateway.
+ */
+function bouncerFailure(err: unknown): { error: string; description: string; status: 400 | 502 } {
+  if (err instanceof TypeError) return { error: "temporarily_unavailable", description: err.message, status: 502 };
+  if (!(err instanceof BouncerError)) throw err;
+  const refused = err.status !== undefined && err.status < 500;
+  return { error: err.code, description: err.message, status: refused ? 400 : 502 };
+}
+
 function quote(value: string): string {
   return `"${value.replace(/["\\]/g, "\\$&")}"`;
 }
@@ -325,7 +337,7 @@ export class BouncerWeb {
       case "/impersonate/stop":
         return this.cookieSessions ? { methods: ["POST"], run: (r) => this.stopImpersonationRoute(r) } : null;
       case "/device/start":
-        return this.options.deviceLogin ? { methods: ["POST"], run: () => this.deviceStart() } : null;
+        return this.options.deviceLogin ? { methods: ["POST"], run: (r) => this.deviceStart(r) } : null;
       case "/device/poll":
         return this.options.deviceLogin ? { methods: ["POST"], run: (r) => this.devicePoll(r) } : null;
       default:
@@ -958,8 +970,24 @@ export class BouncerWeb {
   // Device login (proxied for a browser or extension)
   // -------------------------------------------------------------------------
 
-  private async deviceStart(): Promise<Response> {
-    const device = await this.client.startDeviceLogin({ offlineAccess: this.offlineAccess });
+  /**
+   * Starts a device login for the page or extension asking. Its body may name `return_uri` (one of
+   * the app's `deviceReturnUris`, which Bouncer checks) and `device_name`, both shown on Bouncer's
+   * approval page; neither is a secret, and nothing here signs anyone in.
+   */
+  private async deviceStart(request: Request): Promise<Response> {
+    const fields = await readFields(request);
+    let device;
+    try {
+      device = await this.client.startDeviceLogin({
+        offlineAccess: this.offlineAccess,
+        ...(fields.return_uri !== undefined ? { returnUri: fields.return_uri } : {}),
+        ...(fields.device_name !== undefined ? { deviceName: fields.device_name } : {}),
+      });
+    } catch (err) {
+      const failure = bouncerFailure(err);
+      return json({ error: failure.error, ...(failure.description ? { error_description: failure.description } : {}) }, failure.status);
+    }
     const body: DeviceStartResponse = {
       user_code: device.user_code,
       verification_uri: device.verification_uri,
@@ -999,14 +1027,8 @@ export class BouncerWeb {
         ...(Number.isFinite(interval) && interval > 0 ? { intervalSec: interval } : {}),
       });
     } catch (err) {
-      // Bouncer refusing (4xx: denied, expired) is the client's answer; anything else (Bouncer
-      // failing or unreachable, or a token that does not verify) is a bad gateway.
-      if (err instanceof TypeError) {
-        return respond({ status: "error", error: "temporarily_unavailable", error_description: err.message }, 502);
-      }
-      if (!(err instanceof BouncerError)) throw err;
-      const refused = err.status !== undefined && err.status < 500;
-      return respond({ status: "error", error: err.code, error_description: err.message }, refused ? 400 : 502);
+      const failure = bouncerFailure(err);
+      return respond({ status: "error", error: failure.error, error_description: failure.description }, failure.status);
     }
     if (poll.status === "pending") {
       return respond({ status: "pending", interval: poll.intervalSec, slow_down: poll.slowDown });

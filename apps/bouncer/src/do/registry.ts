@@ -117,6 +117,7 @@ function toDeviceCodeRecord(row: typeof schema.deviceCodes.$inferSelect): Device
     deviceName: row.deviceName ?? null,
     deviceKeys: row.deviceKeys ?? null,
     deviceProofJti: row.deviceProofJti ?? null,
+    returnUri: row.returnUri ?? null,
   };
 }
 
@@ -1189,6 +1190,7 @@ export class RegistryDO extends DurableObject<Env> {
         deviceName: input.deviceName,
         deviceKeys: input.deviceKeys,
         deviceProofJti: input.deviceProofJti,
+        returnUri: input.returnUri,
         expiresAt: input.expiresAt,
         createdAt: input.createdAt,
       })

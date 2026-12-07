@@ -265,6 +265,13 @@ describe("sign-in", () => {
       client_id: ORIGIN,
       scope: "openid offline_access",
     });
+    await client.startDeviceLogin({ returnUri: "myapp://signed-in", deviceName: "My App for macOS" });
+    expect(formOf(requests.filter((r) => r.url === `${ISSUER}/oauth/device_authorization`)[1]!)).toEqual({
+      client_id: ORIGIN,
+      scope: "openid offline_access",
+      device_name: "My App for macOS",
+      return_uri: "myapp://signed-in",
+    });
     expect(tokenRequests(requests)).toEqual([
       {
         grant_type: "authorization_code",

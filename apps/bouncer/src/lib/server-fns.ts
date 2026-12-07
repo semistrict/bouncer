@@ -1138,6 +1138,8 @@ export const getDeviceCodeContextFn = createServerFn({ method: "POST" })
       // What the device says it is, and the keys it asks to have certified.
       deviceName: row.deviceName,
       deviceFingerprint: row.deviceKeys ? await deviceKeysFingerprint(row.deviceKeys) : null,
+      // An app (not a terminal) asked: approving links back to it.
+      returnsToApp: row.returnUri !== null,
       orgsEnabled: policy.orgs || userOrgs.length > 0,
       requestedOrgId: row.orgId,
       requestedOrgBlocked,
@@ -1320,7 +1322,12 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
       metadata: { scope: row.scope, resource: row.resource ?? null },
     });
 
-    return { status: "approved" as const, appName };
+    // Back to the device's app, at the place it named from its policy (docs/app-protocol.md,
+    // "Back to the app"), under the name its approval card showed.
+    const returnTo = row.returnUri
+      ? { uri: row.returnUri, name: (await requestingClientParty(row.clientId)).name }
+      : null;
+    return { status: "approved" as const, appName, returnTo };
   });
 
 /**

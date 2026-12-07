@@ -63,6 +63,17 @@ function DocsCliPage() {
         code={TS_NATIVE_CLIENT}
       />
 
+      <ProseCard title="Back to a desktop app">
+        <p>
+          After approving, the <C>/device</C> card tells the user to return to their terminal. A
+          desktop app declares where to send them back instead, <C>deviceReturnUris</C> in its
+          policy (a custom scheme it registers, like <C>com.example.myapp:/signed-in</C>, or a URL
+          on its origin), and names one with <C>startDeviceLogin({"{"} returnUri {"}"})</C>. The
+          card then shows a <strong>Return to &lt;app&gt;</strong> link the user clicks; Bouncer
+          never redirects, and refuses any <C>return_uri</C> the policy does not declare.
+        </p>
+      </ProseCard>
+
       <ProseCard title="Tokens and refresh">
         <p>
           The user signs in to your app: same pairwise <C>sub</C>, same role, waitlist and org

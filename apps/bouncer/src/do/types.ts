@@ -357,6 +357,8 @@ export interface DeviceCodeRecord {
   deviceKeys: string | null;
   /** The used-up `jti` of the device's proof of possession. */
   deviceProofJti: string | null;
+  /** Where approving sends the user back to the device's app (one of its `device_return_uris`). */
+  returnUri: string | null;
   expiresAt: number;
   createdAt: number;
 }

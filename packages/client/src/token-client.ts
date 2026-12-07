@@ -106,9 +106,18 @@ export class BouncerTokenClient {
     );
   }
 
-  /** Starts a device login; the app keeps the device code sealed. */
-  async startDeviceLogin(): Promise<TokenDeviceLogin> {
-    const { status, body } = await this.call<DeviceStartResponse>("/device/start", { body: {} });
+  /**
+   * Starts a device login; the app keeps the device code sealed. `returnUri` (one of the app's
+   * `deviceReturnUris`) makes Bouncer's approved card link back to the app; `deviceName` is shown
+   * on its approval page.
+   */
+  async startDeviceLogin(options: { returnUri?: string; deviceName?: string } = {}): Promise<TokenDeviceLogin> {
+    const { status, body } = await this.call<DeviceStartResponse>("/device/start", {
+      body: {
+        ...(options.returnUri !== undefined ? { return_uri: options.returnUri } : {}),
+        ...(options.deviceName !== undefined ? { device_name: options.deviceName } : {}),
+      },
+    });
     if (status !== 200) this.fail(status, body, "Device login start");
     return {
       userCode: body.user_code,

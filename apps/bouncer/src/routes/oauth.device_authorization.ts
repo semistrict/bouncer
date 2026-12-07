@@ -67,6 +67,7 @@ export const Route = createFileRoute("/oauth/device_authorization")({
             deviceName: body.device_name ?? null,
             deviceKeys: body.device_keys ?? null,
             deviceProof: body.device_proof ?? null,
+            returnUri: body.return_uri ?? null,
           });
           return jsonResponse(result, { headers: CORS_HEADERS });
         } catch (err) {

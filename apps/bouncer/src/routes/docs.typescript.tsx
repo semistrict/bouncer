@@ -161,7 +161,7 @@ const WEB_OPTIONS: OptionRow[] = [
     type: "boolean",
     defaultValue: "false",
     description:
-      "Serve device/start and device/poll, so a browser, extension or native app signs in through your backend without seeing the device code (needs nativeClients: true).",
+      "Serve device/start and device/poll, so a browser, extension or native app signs in through your backend without seeing the device code (needs nativeClients: true). device/start passes return_uri and device_name from its body to Bouncer.",
   },
   {
     name: "protectedResource",
