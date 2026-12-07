@@ -869,7 +869,7 @@ export async function createOrgInvitation(params: {
   expiresInDays?: number;
   sendEmail?: boolean;
   invitedByUserId: string | null;
-}): Promise<{ invitation: OrgInvitationRecord; acceptUrl: string }> {
+}): Promise<{ invitation: OrgInvitationRecord; acceptUrl: string; emailSent: boolean }> {
   const email = normalizeEmail(params.email);
   if (!email || !isValidEmail(email)) {
     throw new ApiError("invalid_request", "A valid email address is required", 400);
@@ -924,17 +924,25 @@ export async function createOrgInvitation(params: {
     },
   });
 
+  // The invitation stands once created: a failed send is reported, never thrown, so the caller
+  // still gets its link rather than retrying into a second invitation.
+  let emailSent = false;
   if (params.sendEmail !== false) {
-    await sendOrgInvitationEmail({
-      to: email,
-      orgName: params.org.name,
-      appName: displayName,
-      roleSlugs,
-      acceptUrl,
-    });
+    try {
+      await sendOrgInvitationEmail({
+        to: email,
+        orgName: params.org.name,
+        appName: displayName,
+        roleSlugs,
+        acceptUrl,
+      });
+      emailSent = true;
+    } catch (err) {
+      console.error(`[bouncer] invitation ${invitation.id}: email not sent`, err);
+    }
   }
 
-  return { invitation, acceptUrl };
+  return { invitation, acceptUrl, emailSent };
 }
 
 export function serializeOrgInvitation(inv: OrgInvitationRecord, acceptUrl?: string) {

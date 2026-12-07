@@ -497,7 +497,13 @@ function AppDetailPage() {
 
           <TabsContent value="orgs" className="space-y-4">
             {meQuery.data?.user ? (
-              <AppOrgsCard appId={appId} viewerId={meQuery.data.user.id} />
+              // Keyed by viewer and app: a late answer to the previous account's invite never
+              // lands in this one's banner.
+              <AppOrgsCard
+                key={`${meQuery.data.user.id}:${appId}`}
+                appId={appId}
+                viewerId={meQuery.data.user.id}
+              />
             ) : (
               <QueryStatus query={meQuery} what="your account" testId="app-orgs-viewer" />
             )}

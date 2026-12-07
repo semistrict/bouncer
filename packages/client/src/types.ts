@@ -1083,6 +1083,11 @@ export interface BouncerOrgInvitation {
   state: "pending" | "accepted" | "revoked" | "expired";
   /** Returned only on creation so apps can share or link directly. */
   accept_invitation_url?: string;
+  /**
+   * Returned only on creation: whether Bouncer emailed the invitation. `false` when
+   * `send_email: false`, or when sending failed; the invitation stands either way.
+   */
+  email_sent?: boolean;
   expires_at: number;
   created_at: number;
   accepted_at: number | null;

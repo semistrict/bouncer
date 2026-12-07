@@ -49,7 +49,7 @@ export const Route = createFileRoute("/api/v1/orgs/$orgId/invitations")({
             send_email?: unknown;
           };
 
-          const { invitation, acceptUrl } = await createOrgInvitation({
+          const { invitation, acceptUrl, emailSent } = await createOrgInvitation({
             app: ctx.app,
             policy: ctx.policy,
             org,
@@ -68,7 +68,7 @@ export const Route = createFileRoute("/api/v1/orgs/$orgId/invitations")({
             invitedByUserId: ctx.user?.id ?? null,
           });
 
-          return jsonResponse(serializeOrgInvitation(invitation, acceptUrl), {
+          return jsonResponse({ ...serializeOrgInvitation(invitation, acceptUrl), email_sent: emailSent }, {
             status: 201,
             headers: CORS_HEADERS,
           });

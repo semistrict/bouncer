@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Copy, Mail, RefreshCw, SearchCheck, UserPlus, XCircle } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { Alert } from "@/components/ui/alert";
 import { QueryStatus, countOf, hasData } from "@/components/QueryStatus";
 import { Badge } from "@/components/ui/badge";
@@ -54,18 +54,11 @@ export function AppOrgsCard({ appId, viewerId }: { appId: string; viewerId: stri
     email: string;
     roleSlugs: string[];
     acceptInvitationUrl: string;
+    emailRequested: boolean;
     emailSent: boolean;
   } | null>(null);
   const [copiedInviteUrl, setCopiedInviteUrl] = useState(false);
   const emailInputRef = useRef<HTMLInputElement>(null);
-
-  // Never keep a created invite URL or form state across accounts or apps in the same tab.
-  useEffect(() => {
-    setCreatedInvite(null);
-    setInviteEmail("");
-    setInviteRoleSlugs(null);
-    setSelectedOrgId("");
-  }, [viewerId, appId]);
 
   const effectiveOrgId = orgs.some((o) => o.id === selectedOrgId)
     ? selectedOrgId
@@ -111,6 +104,7 @@ export function AppOrgsCard({ appId, viewerId }: { appId: string; viewerId: stri
         email: res.email,
         roleSlugs: res.roleSlugs,
         acceptInvitationUrl: res.acceptInvitationUrl,
+        emailRequested: res.emailRequested,
         emailSent: res.emailSent,
       });
       await queryClient.invalidateQueries({ queryKey: ["app-orgs", viewerId, appId] });
@@ -131,7 +125,9 @@ export function AppOrgsCard({ appId, viewerId }: { appId: string; viewerId: stri
               <code className="font-mono">{createdInvite.roleSlugs.join(", ")}</code>.{" "}
               {createdInvite.emailSent
                 ? "An invitation email was sent, or you can copy the link below directly."
-                : "Email sending was skipped — share the invite link below directly."}
+                : createdInvite.emailRequested
+                  ? "The invitation email could not be sent — share the invite link below directly."
+                  : "Email sending was skipped — share the invite link below directly."}
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-2.5">
@@ -167,7 +163,9 @@ export function AppOrgsCard({ appId, viewerId }: { appId: string; viewerId: stri
             <CardDescription>
               Sends an invitation link to <code className="font-mono">/invite</code>. When
               accepted, the user joins the organization with the selected role
-              {multipleRoles ? "s" : ""} and is approved for this app.
+              {multipleRoles ? "s" : ""}. Joining also approves them for this app, unless an
+              admin denied them or the organization is an auto domain organization (which never
+              gets anyone past the app&apos;s waitlist).
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -360,6 +358,10 @@ export function AppOrgsCard({ appId, viewerId }: { appId: string; viewerId: stri
               org={org}
               canCheck={orgsQuery.data!.canCheck}
               showInviteShortcut={orgs.length > 1}
+              onInvitationRevoked={(id) =>
+                // A revoked link must not stay on offer in the banner.
+                setCreatedInvite((created) => (created?.id === id ? null : created))
+              }
               onSelectForInvite={() => {
                 setSelectedOrgId(org.id);
                 setInviteRoleSlugs(null);
@@ -379,6 +381,7 @@ function OrgRow({
   org,
   canCheck,
   showInviteShortcut,
+  onInvitationRevoked,
   onSelectForInvite,
 }: {
   appId: string;
@@ -386,6 +389,7 @@ function OrgRow({
   org: AppOrg;
   canCheck: boolean;
   showInviteShortcut: boolean;
+  onInvitationRevoked: (invitationId: string) => void;
   onSelectForInvite: () => void;
 }) {
   const queryClient = useQueryClient();
@@ -396,7 +400,10 @@ function OrgRow({
   const revokeInviteMutation = useMutation({
     mutationFn: (invitationId: string) =>
       revokeAppOrgInvitationFn({ data: { appId, orgId: org.id, invitationId } }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["app-orgs", viewerId, appId] }),
+    onSuccess: (_res, invitationId) => {
+      onInvitationRevoked(invitationId);
+      return queryClient.invalidateQueries({ queryKey: ["app-orgs", viewerId, appId] });
+    },
   });
   // The superadmin's check, kept by this row only (never in a shared cache).
   const checkMutation = useMutation({ mutationFn: () => runCheck(appId, org.id) });
@@ -486,7 +493,9 @@ function OrgRow({
       {org.invitations.length > 0 && (
         <div className="space-y-1.5 pt-1">
           <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-            Invitations ({org.invitations.length})
+            {org.moreInvitations
+              ? `Latest ${org.invitations.length} invitations`
+              : `Invitations (${org.invitations.length})`}
           </div>
           <div className="divide-y rounded-md border border-border px-3">
             {org.invitations.map((inv) => (

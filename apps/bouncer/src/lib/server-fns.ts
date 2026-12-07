@@ -64,6 +64,7 @@ import {
   isAppAdmin,
   isCanonicalApp,
 } from "./apps";
+import { authorizeAppAdmin, authorizeAppOrgAdmin } from "./console-access";
 import type { AppRecord, AuditLogPage, SharedName } from "@/do";
 import { recordNameDecision } from "./impersonation";
 import { appParty, appPrivacyPolicy, requestingClientParty } from "./client-party";
@@ -125,15 +126,12 @@ async function requireSuperadmin() {
 
 async function requireAppAdmin(appId: string) {
   const auth = await requireAuth();
-  const app = await getAppStub(appId).getConfig();
-  if (!app) {
-    throw new Error("App not found");
-  }
-  const policy = await getAppPolicyOrDefault(app);
-  if (!isAppAdmin(policy, auth.user.email)) {
-    throw new Error("Forbidden: only an admin of this app or superadmin can manage it");
-  }
-  return { ...auth, app, policy };
+  return { ...auth, ...(await authorizeAppAdmin(appId, auth.user.email)) };
+}
+
+async function requireAppOrgAdmin(appId: string, orgId: string) {
+  const auth = await requireAuth();
+  return { ...auth, ...(await authorizeAppOrgAdmin(appId, orgId, auth.user.email)) };
 }
 
 /**
@@ -1730,7 +1728,7 @@ export const getAppOrgsFn = createServerFn({ method: "GET" })
           orgStub.getConfig(),
           orgStub.memberCount(),
           orgStub.listCustomRoles(),
-          orgStub.listInvitations(),
+          orgStub.listInvitations({ limit: CONSOLE_INVITATIONS_PER_ORG + 1 }),
         ]);
         if (!org || org.appId !== app.id) return null;
         const backfill = backfillByOrg.get(org.id);
@@ -1749,7 +1747,9 @@ export const getAppOrgsFn = createServerFn({ method: "GET" })
             type: r.type,
             isDefault: r.is_default,
           })),
-          invitations: invitations.map((inv) => ({
+          // One past the limit says whether older ones exist.
+          moreInvitations: invitations.length > CONSOLE_INVITATIONS_PER_ORG,
+          invitations: invitations.slice(0, CONSOLE_INVITATIONS_PER_ORG).map((inv) => ({
             id: inv.id,
             email: inv.email,
             roleSlugs: inv.roleSlugs,
@@ -1774,6 +1774,9 @@ export const getAppOrgsFn = createServerFn({ method: "GET" })
     };
   });
 
+/** The latest invitations of each org the console's Organizations tab shows. */
+const CONSOLE_INVITATIONS_PER_ORG = 20;
+
 /** Creates an organization invitation from the app console (app admins and superadmin). */
 export const createAppOrgInvitationFn = createServerFn({ method: "POST" })
   .validator(
@@ -1787,18 +1790,12 @@ export const createAppOrgInvitationFn = createServerFn({ method: "POST" })
     }),
   )
   .handler(async ({ data }) => {
-    const { app, policy, user, request } = await requireAppAdmin(data.appId);
-    const orgStub = getOrgStub(data.orgId);
-    const [org, customRoles] = await Promise.all([
-      orgStub.getConfig(),
-      orgStub.getCustomRolesMap(),
-    ]);
-    if (!org || org.appId !== app.id) {
-      throw new Error("Organization not found");
-    }
-
+    const { app, policy, org, user, request } = await requireAppOrgAdmin(data.appId, data.orgId);
     try {
-      const { invitation, acceptUrl } = await createOrgInvitation({
+      // The management API's budget, which every invitation it creates also counts against.
+      await enforceIpRateLimit(request, RATE_LIMITS.managementApiIp);
+      const customRoles = await getOrgStub(org.id).getCustomRolesMap();
+      const { invitation, acceptUrl, emailSent } = await createOrgInvitation({
         app,
         policy,
         org,
@@ -1821,7 +1818,8 @@ export const createAppOrgInvitationFn = createServerFn({ method: "POST" })
         email: invitation.email,
         roleSlugs: invitation.roleSlugs,
         acceptInvitationUrl: acceptUrl,
-        emailSent: data.sendEmail,
+        emailRequested: data.sendEmail,
+        emailSent,
       };
     } catch (err) {
       if (err instanceof ApiError || err instanceof RateLimitError) {
@@ -1841,13 +1839,8 @@ export const revokeAppOrgInvitationFn = createServerFn({ method: "POST" })
     }),
   )
   .handler(async ({ data }) => {
-    const { app, policy, user, request } = await requireAppAdmin(data.appId);
-    const orgStub = getOrgStub(data.orgId);
-    const org = await orgStub.getConfig();
-    if (!org || org.appId !== app.id) {
-      throw new Error("Organization not found");
-    }
-    const revoked = await orgStub.revokeInvitation(data.invitationId);
+    const { app, policy, org, user, request } = await requireAppOrgAdmin(data.appId, data.orgId);
+    const revoked = await getOrgStub(org.id).revokeInvitation(data.invitationId);
     if (!revoked) {
       throw new Error("Pending invitation not found");
     }

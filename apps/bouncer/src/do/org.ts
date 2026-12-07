@@ -494,14 +494,15 @@ export class OrgDO extends DurableObject<Env> {
     };
   }
 
-  async listInvitations(): Promise<OrgInvitationRecord[]> {
+  /** The org's invitations, newest first; `limit` keeps only the latest. */
+  async listInvitations(options: { limit?: number } = {}): Promise<OrgInvitationRecord[]> {
     const cfg = await this.getConfig();
     if (!cfg) return [];
-    const rows = this.db
+    const query = this.db
       .select()
       .from(schema.orgInvitations)
-      .orderBy(desc(schema.orgInvitations.createdAt))
-      .all();
+      .orderBy(desc(schema.orgInvitations.createdAt));
+    const rows = options.limit === undefined ? query.all() : query.limit(options.limit).all();
     return rows.map((r) => toInvitation(cfg.id, cfg.appId, r));
   }
 
