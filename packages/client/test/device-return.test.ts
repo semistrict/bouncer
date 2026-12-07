@@ -65,5 +65,12 @@ describe("deviceReturnUris", () => {
     expect(() =>
       isolatedClient({ origin: ORIGIN, nativeClients: true, deviceReturnUris: ["https://elsewhere.example/done"] }),
     ).toThrow(`be on the app's own origin ${ORIGIN}`);
+    // A malformed value is refused, never silently left out of the policy.
+    for (const malformed of [{}, "myapp://signed-in", 42]) {
+      const config = { origin: ORIGIN, nativeClients: true, deviceReturnUris: malformed } as unknown as { origin: string };
+      expect(() => isolatedClient(config), JSON.stringify(malformed)).toThrow("deviceReturnUris must be an array of strings");
+    }
+    const unset = { origin: ORIGIN, nativeClients: true, deviceReturnUris: null } as unknown as { origin: string };
+    expect(isolatedClient(unset).policy).toEqual({ v: 1, native_clients: true });
   });
 });

@@ -18,6 +18,16 @@ import {
 /** Room for device keys (12 KiB canonical), their proof and the rest of the request. */
 const MAX_BODY_BYTES = 32 * 1024;
 
+/**
+ * Parameters that, given in a JSON body as anything but a string, are refused rather than dropped:
+ * dropping one would silently make it optional (no certificate, no link back to the app).
+ */
+const STRING_ONLY_PARAMS: Record<string, string> = {
+  device_keys: "device_keys must be JSON text",
+  device_name: "device_name must be a string",
+  return_uri: "return_uri must be a string",
+};
+
 /** The form or JSON body's string parameters. `device_keys` is JSON text in both. */
 async function parseBody(request: Request): Promise<Record<string, string>> {
   const bytes = await readBodyWithLimit(request, MAX_BODY_BYTES);
@@ -36,7 +46,7 @@ async function parseBody(request: Request): Promise<Record<string, string>> {
     const out: Record<string, string> = {};
     for (const [k, v] of Object.entries(json && typeof json === "object" ? json : {})) {
       if (typeof v === "string") out[k] = v;
-      else if (k === "device_keys") throw new OAuthError("invalid_request", "device_keys must be JSON text");
+      else if (Object.hasOwn(STRING_ONLY_PARAMS, k)) throw new OAuthError("invalid_request", STRING_ONLY_PARAMS[k]);
     }
     return out;
   }

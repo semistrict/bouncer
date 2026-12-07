@@ -190,7 +190,10 @@ function DevicePage() {
               <CardDescription>
                 {result.status === "approved"
                   ? result.returnTo
-                    ? `${result.appName} is now signed in.`
+                    ? // The app returned to is the one signed in, to the app it asked for when that is another.
+                      result.returnTo.name === result.appName
+                      ? `${result.appName} is now signed in.`
+                      : `${result.returnTo.name} is now signed in to ${result.appName}.`
                     : `You can return to your terminal — ${result.appName} is now signed in.`
                   : result.status === "waitlisted"
                     ? `You're on the waitlist for ${result.appName}. An admin will email you once approved.`

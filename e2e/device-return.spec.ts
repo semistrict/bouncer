@@ -105,6 +105,13 @@ test.describe("Device login back to the app", () => {
       });
     }
 
+    // A return_uri that is not a string is refused, not taken as no return_uri at all.
+    const notString = await request.post(`${BASE}/oauth/device_authorization`, {
+      data: { client_id: app.origin, scope: "openid", return_uri: [RETURN_URI] },
+    });
+    expect(notString.status()).toBe(400);
+    expect(await notString.json()).toMatchObject({ error: "invalid_request", error_description: "return_uri must be a string" });
+
     // Straight to Bouncer, as a registered client of the app: the targets are the app's own.
     const desktop = await app.client.createClient({
       client_name: "Strict TV",

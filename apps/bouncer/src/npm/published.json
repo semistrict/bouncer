@@ -791,9 +791,9 @@
       }
     },
     "0.14.0": {
-      "time": "2026-12-07T14:37:27.349Z",
-      "integrity": "sha512-gyIQZD5h8slMcG4tXpT7EP33K3G9S6dVQWgrJChzqytcdN6IJ+O3ft3Bz+ln6ZijFbNJNY7aYQP4mA6xNQ7mFQ==",
-      "shasum": "31acb3697630b943987bc6cfc591b963af477738",
+      "time": "2026-12-07T14:41:42.226Z",
+      "integrity": "sha512-kGsqf9p9BB0Yk2Wgxm2bi1iLjW8EA7TqI6N9BqDh6juU+Gy2bx5xScDV6avaVs8YDExbtrLE7eOwyT5FtPM1Gg==",
+      "shasum": "2b7f39c264704a25fca8c8d8509834431960e932",
       "manifest": {
         "name": "@bouncer/client",
         "version": "0.14.0",

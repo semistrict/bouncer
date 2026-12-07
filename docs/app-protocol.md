@@ -299,7 +299,8 @@ return_uri=com.example.app:/signed-in
   requires it to be **exactly** one of the policy's `device_return_uris`. Anything else is
   `invalid_request` ("return_uri must be one of the device_return_uris in the app's policy"), so a
   login can never point the card anywhere the app did not choose.
-- Once the user approves, the card says "<app> is now signed in" and shows a **Return to <name>**
+- Once the user approves, the card says "<app> is now signed in" ("<client> is now signed in to
+  <app>" when the client signed in to another app's resource) and shows a **Return to <name>**
   button linking to the URI. Below the button it shows the URI itself, so a custom scheme reads as
   opening an app. `<name>` is the requesting client's name, as on the approval card. The approval
   card labels such a login "App" instead of "CLI".
@@ -320,6 +321,13 @@ Each entry (and the `return_uri` a login sends) is valid when it is:
   another origin;
 - without credentials, whitespace, backslashes or control characters, and at most 2048 characters
   as written and once normalized.
+
+What Bouncer guarantees is **who chose the link**, not where it finally leads. Only the app's own
+sealed policy can declare a target, as with a `redirect_uri`. A page on the app's origin can redirect
+anywhere, and a custom scheme opens whatever handler the user's machine registered for it. That
+includes system browser launchers such as `microsoft-edge:`, which no scheme list could rule out.
+The rules above keep the link from being something other than a way back: script, an inline
+document, a local file, mail, or another site's web address.
 
 Bouncer stores the WHATWG URL serialization: the scheme lowercased, and an `http(s)` host lowercased
 without its default port. A custom scheme's remainder is kept as written. Duplicates collapse. Test

@@ -153,11 +153,16 @@ export function policyFromConfig(config: BouncerClientConfig, origin: string): B
   if (config.requestUsername) policy.request_username = true;
   if (config.minAge !== undefined) policy.min_age = config.minAge;
   if (config.nativeClients) policy.native_clients = true;
-  if (config.deviceReturnUris !== undefined && config.deviceReturnUris.length > 0) {
+  // null means unset, as in the policy plaintext Bouncer reads.
+  const deviceReturnUris =
+    config.deviceReturnUris === undefined || config.deviceReturnUris === null
+      ? []
+      : normalizeDeviceReturnUris(config.deviceReturnUris, origin);
+  if (deviceReturnUris.length > 0) {
     if (!config.nativeClients) {
       throw new BouncerError("invalid_config", "deviceReturnUris needs nativeClients: true");
     }
-    policy.device_return_uris = normalizeDeviceReturnUris(config.deviceReturnUris, origin);
+    policy.device_return_uris = deviceReturnUris;
   }
   if (config.accessTokenFormat !== undefined && config.accessTokenFormat !== "opaque") {
     if (config.accessTokenFormat !== "jwt") {
