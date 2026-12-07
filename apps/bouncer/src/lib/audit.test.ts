@@ -11,6 +11,7 @@ import {
   globalAuditShardName,
 } from "@/do/audit-sql";
 import { type TestEnv, installTestEnv } from "@/do/testing/harness";
+import { DEV_SUPERADMIN_EMAIL as SUPERADMIN } from "./dev-superadmin";
 import { REGISTRY_DO_NAME } from "@/do/types";
 import {
   auditActorFromApiContext,
@@ -226,7 +227,7 @@ describe("audit logs (time-sharded AuditLogDO + Basin cold archive)", () => {
       clientId: "https://ephemeral.example",
       origin: "https://ephemeral.example",
       name: "Ephemeral",
-      ownerEmail: "ramon@echophase.com",
+      ownerEmail: SUPERADMIN,
     });
 
     // ensureApp is idempotent and logs app.created exactly once
@@ -234,7 +235,7 @@ describe("audit logs (time-sharded AuditLogDO + Basin cold archive)", () => {
       clientId: "https://ephemeral.example",
       origin: "https://ephemeral.example",
       name: "Ephemeral",
-      ownerEmail: "ramon@echophase.com",
+      ownerEmail: SUPERADMIN,
     });
 
     const appBeforeDelete = await queryAppAuditLogs(app.id);
@@ -250,7 +251,7 @@ describe("audit logs (time-sharded AuditLogDO + Basin cold archive)", () => {
       category: "app",
       app: { id: app.id, name: app.name, origin: app.origin },
       writeToApp: false,
-      actor: { type: "user", id: "u_super", email: "ramon@echophase.com" },
+      actor: { type: "user", id: "u_super", email: SUPERADMIN },
       target: { type: "app", id: app.id, label: app.name },
     });
 
@@ -380,7 +381,7 @@ describe("audit logs (time-sharded AuditLogDO + Basin cold archive)", () => {
       action: "impersonation.started",
       category: "impersonation",
       app: { id: "app_b", name: "Beta", origin: "https://beta.example" },
-      actor: { type: "user", id: "u_super", email: "ramon@echophase.com" },
+      actor: { type: "user", id: "u_super", email: SUPERADMIN },
       target: { type: "user", id: "u_other", label: "other@example.com" },
       metadata: {
         impersonation_id: "imp_2",
@@ -729,7 +730,7 @@ describe("audit logs (time-sharded AuditLogDO + Basin cold archive)", () => {
       clientId: "urn:bouncer:private:test-disabled-app",
       origin: "https://private.example",
       name: "Private App",
-      ownerEmail: "ramon@echophase.com",
+      ownerEmail: SUPERADMIN,
     });
     await t.APP_DO.getByName(app.id).disablePrivateApp();
 
@@ -1009,7 +1010,7 @@ describe("audit logs (time-sharded AuditLogDO + Basin cold archive)", () => {
       clientId: "https://retry-del.example",
       origin: "https://retry-del.example",
       name: "RetryDelete",
-      ownerEmail: "ramon@echophase.com",
+      ownerEmail: SUPERADMIN,
     });
 
     // Simulate a transient failure when destroying the per-app monthly shard
@@ -1030,7 +1031,7 @@ describe("audit logs (time-sharded AuditLogDO + Basin cold archive)", () => {
       clientId: "https://retry-del.example",
       origin: "https://retry-del.example",
       name: "RetryDelete",
-      ownerEmail: "ramon@echophase.com",
+      ownerEmail: SUPERADMIN,
     });
     expect(recreated.id).not.toBe(app.id);
 
@@ -1047,7 +1048,7 @@ describe("audit logs (time-sharded AuditLogDO + Basin cold archive)", () => {
       clientId: "https://retry-del-2.example",
       origin: "https://retry-del-2.example",
       name: "RetryDelete2",
-      ownerEmail: "ramon@echophase.com",
+      ownerEmail: SUPERADMIN,
     });
     const app2IndexStub = t.AUDIT_LOG_DO.getByName(appAuditIndexName(app2.id));
     const failMark = vi

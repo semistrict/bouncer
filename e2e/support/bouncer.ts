@@ -5,7 +5,7 @@ import { BASE } from "../base-url";
 
 /** The Bouncer dev server under test (playwright.config.ts starts it in DEV_MODE). */
 export { BASE };
-export const SUPERADMIN = "ramon@echophase.com";
+export { DEV_SUPERADMIN_EMAIL as SUPERADMIN } from "../../apps/bouncer/src/lib/dev-superadmin";
 
 export interface DevEmail {
   id: string;

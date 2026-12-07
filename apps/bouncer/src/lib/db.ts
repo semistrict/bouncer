@@ -7,6 +7,7 @@ import {
   orgMembershipDoKey,
   usernameClaimDoKey,
 } from "@/do";
+import { DEV_SUPERADMIN_EMAIL } from "./dev-superadmin";
 
 export type { AppRecord, SigningKeyRecord };
 
@@ -22,6 +23,8 @@ export type BouncerEnv = Omit<Env, "DEV_MODE" | "TURNSTILE_SITE_KEY"> & {
   AUDIT_LOG_STREAM?: AuditLogStream;
   TURNSTILE_SITE_KEY?: string;
   TURNSTILE_SECRET_KEY?: string;
+  /** Secret: Bouncer's administrator. Required outside DEV_MODE (see {@link getSuperadminEmail}). */
+  SUPERADMIN_EMAIL?: string;
   TURNSTILE_HOSTNAMES?: string;
 };
 
@@ -73,8 +76,12 @@ export function getIssuer(request?: Request): string {
   return (env.ISSUER_URL || "https://bouncer.semistrict.com").replace(/\/+$/, "");
 }
 
+/** Bouncer's administrator: the `SUPERADMIN_EMAIL` secret, or {@link DEV_SUPERADMIN_EMAIL} in DEV_MODE. */
 export function getSuperadminEmail(): string {
-  return (getEnv().SUPERADMIN_EMAIL || "ramon@echophase.com").trim().toLowerCase();
+  const configured = getEnv().SUPERADMIN_EMAIL?.trim().toLowerCase();
+  if (configured) return configured;
+  if (isDevMode()) return DEV_SUPERADMIN_EMAIL;
+  throw new Error("SUPERADMIN_EMAIL is not set: run `wrangler secret put SUPERADMIN_EMAIL`");
 }
 
 export function isSuperadminEmail(email: string | null | undefined): boolean {

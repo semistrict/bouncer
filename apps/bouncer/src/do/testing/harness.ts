@@ -1,5 +1,6 @@
 import { env as workerEnv } from "cloudflare:workers";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { DEV_SUPERADMIN_EMAIL } from "../../lib/dev-superadmin";
 import { AppDO } from "../app";
 import { AuditLogDO } from "../audit-log";
 import { MembershipDO } from "../membership";
@@ -196,7 +197,7 @@ export function createTestEnv(): TestEnv {
     ...namespaces,
     CONFIG_KV: createMemoryKv(),
     ISSUER_URL: "https://bouncer.semistrict.com",
-    SUPERADMIN_EMAIL: "ramon@echophase.com",
+    SUPERADMIN_EMAIL: DEV_SUPERADMIN_EMAIL,
   } as unknown as Env;
   return { env, ...namespaces };
 }

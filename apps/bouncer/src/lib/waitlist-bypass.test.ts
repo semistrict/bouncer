@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { type TestEnv, installTestEnv } from "@/do/testing/harness";
+import { DEV_SUPERADMIN_EMAIL as SUPERADMIN } from "./dev-superadmin";
 import { DEFAULT_APP_POLICY, type AppPolicy, parseAppPolicy } from "./app-policy";
 import { evaluateAccess, getAppForOrigin } from "./apps";
 import { getMembershipStub } from "./db";
@@ -17,7 +18,6 @@ import {
 } from "./waitlist-bypass-core";
 
 const ORIGIN = "https://app.example.com";
-const SUPERADMIN = "ramon@echophase.com";
 const WAITLIST: AppPolicy = { ...DEFAULT_APP_POLICY, waitlist: true };
 
 describe("waitlist bypass entries", () => {
