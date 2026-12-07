@@ -6,7 +6,7 @@
     "dev": "vite dev --port 3000",
     "build": "vite build",
     "preview": "vite preview",
-    "deploy": "vite build && wrangler deploy",
+    "deploy": "vite build && wrangler deploy --durable-objects-code-update-mode immediate",
     "cf-typegen": "wrangler types",
     "npm:publish": "node scripts/npm-publish.ts",
     "typecheck": "tsc --noEmit",

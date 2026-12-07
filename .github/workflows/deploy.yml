@@ -69,6 +69,8 @@ jobs:
 
       # Worker secrets (SUPERADMIN_EMAIL, TURNSTILE_SECRET_KEY) stay as they are: wrangler deploy keeps
       # the deployed values. Everything else comes from apps/bouncer/wrangler.jsonc.
+      # Running Durable Objects switch to the new code at once (and run its migrations on next access);
+      # by default they keep the old code until they restart, while the new Worker already calls them.
       - name: Deploy
         working-directory: apps/bouncer
         env:
@@ -78,4 +80,4 @@ jobs:
         run: |
           pnpm run build
           first_line="${DEPLOY_MESSAGE%%$'\n'*}"
-          pnpm exec wrangler deploy --message "${first_line:0:100}"
+          pnpm exec wrangler deploy --durable-objects-code-update-mode immediate --message "${first_line:0:100}"
