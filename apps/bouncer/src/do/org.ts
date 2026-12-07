@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { count, desc, eq } from "drizzle-orm";
+import { and, count, desc, eq, gt, lte, ne, or } from "drizzle-orm";
 import { type DrizzleSqliteDODatabase, drizzle } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import migrations from "./migrations/org/migrations.js";
@@ -494,15 +494,48 @@ export class OrgDO extends DurableObject<Env> {
     };
   }
 
-  /** The org's invitations, newest first; `limit` keeps only the latest. */
-  async listInvitations(options: { limit?: number } = {}): Promise<OrgInvitationRecord[]> {
+  /**
+   * What the app console shows, newest first: every invitation that can still be accepted (each
+   * keeps its Revoke button), and the latest `recent` of the rest. `more`: older ones exist.
+   */
+  async listConsoleInvitations(
+    recent: number,
+  ): Promise<{ invitations: OrgInvitationRecord[]; more: boolean }> {
     const cfg = await this.getConfig();
-    if (!cfg) return [];
-    const query = this.db
+    if (!cfg) return { invitations: [], more: false };
+    const now = Date.now();
+    const pending = this.db
       .select()
       .from(schema.orgInvitations)
-      .orderBy(desc(schema.orgInvitations.createdAt));
-    const rows = options.limit === undefined ? query.all() : query.limit(options.limit).all();
+      .where(
+        and(eq(schema.orgInvitations.state, "pending"), gt(schema.orgInvitations.expiresAt, now)),
+      )
+      .all();
+    const others = this.db
+      .select()
+      .from(schema.orgInvitations)
+      .where(
+        or(ne(schema.orgInvitations.state, "pending"), lte(schema.orgInvitations.expiresAt, now)),
+      )
+      .orderBy(desc(schema.orgInvitations.createdAt))
+      .limit(recent + 1)
+      .all();
+    const rows = [...pending, ...others.slice(0, recent)].sort((a, b) => b.createdAt - a.createdAt);
+    return {
+      invitations: rows.map((r) => toInvitation(cfg.id, cfg.appId, r)),
+      more: others.length > recent,
+    };
+  }
+
+  /** The org's invitations, newest first. */
+  async listInvitations(): Promise<OrgInvitationRecord[]> {
+    const cfg = await this.getConfig();
+    if (!cfg) return [];
+    const rows = this.db
+      .select()
+      .from(schema.orgInvitations)
+      .orderBy(desc(schema.orgInvitations.createdAt))
+      .all();
     return rows.map((r) => toInvitation(cfg.id, cfg.appId, r));
   }
 

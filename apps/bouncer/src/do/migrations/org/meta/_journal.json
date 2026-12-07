@@ -15,6 +15,13 @@
       "when": 1796590682787,
       "tag": "0001_auto_domain_orgs",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1796605299696,
+      "tag": "0002_org_invitations_created_at",
+      "breakpoints": true
     }
   ]
 }

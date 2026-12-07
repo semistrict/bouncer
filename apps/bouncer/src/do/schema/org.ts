@@ -50,6 +50,7 @@ export const orgInvitations = sqliteTable(
   (table) => [
     index("idx_org_invitations_email").on(table.email),
     index("idx_org_invitations_state").on(table.state),
+    index("idx_org_invitations_created_at").on(table.createdAt),
   ],
 );
 

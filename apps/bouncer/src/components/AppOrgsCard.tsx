@@ -494,7 +494,7 @@ function OrgRow({
         <div className="space-y-1.5 pt-1">
           <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
             {org.moreInvitations
-              ? `Latest ${org.invitations.length} invitations`
+              ? `Invitations (open ones and the latest others)`
               : `Invitations (${org.invitations.length})`}
           </div>
           <div className="divide-y rounded-md border border-border px-3">

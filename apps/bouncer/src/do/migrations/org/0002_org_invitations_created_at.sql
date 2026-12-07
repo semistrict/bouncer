@@ -1,0 +1,1 @@
+CREATE INDEX `idx_org_invitations_created_at` ON `org_invitations` (`created_at`);

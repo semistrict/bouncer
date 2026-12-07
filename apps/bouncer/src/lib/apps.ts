@@ -78,12 +78,17 @@ export async function getAppForClient(ref: { clientId: string; origin: string })
     name: new URL(ref.origin).hostname,
     ownerEmail: getSuperadminEmail(),
   });
-  const key = await appKvKey(ref.clientId);
+  await rememberApp(app);
+  return app;
+}
+
+/** Caches `app`, its `client_id`'s canonical app, in the isolate and KV. */
+async function rememberApp(app: AppRecord): Promise<void> {
+  const key = await appKvKey(app.clientId);
   background(
     getEnv().CONFIG_KV.put(key, JSON.stringify(app), { expirationTtl: APP_KV_TTL_SEC }).catch(() => {}),
   );
-  appsByClientId.set(ref.clientId, app, Date.now() + APP_ISOLATE_TTL_MS);
-  return app;
+  appsByClientId.set(app.clientId, app, Date.now() + APP_ISOLATE_TTL_MS);
 }
 
 /** The public app of `origin` (its `client_id` is the origin): see {@link getAppForClient}. */
@@ -100,7 +105,10 @@ export async function isCanonicalApp(app: AppRef): Promise<boolean> {
   if (app.id === BOUNCER_SELF_APP_ID) return true;
   const cached = await cachedApp(app.clientId);
   if (cached) return cached.id === app.id;
-  return (await getRegistryStub().getCanonicalAppId(app.clientId)) === app.id;
+  const canonical = await getRegistryStub().getCanonicalApp(app.clientId);
+  if (!canonical) return false;
+  await rememberApp(canonical);
+  return canonical.id === app.id;
 }
 
 /** Drops cached copies of `app` after it changes. */

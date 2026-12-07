@@ -267,7 +267,8 @@ const org = await bouncer.createOrg({ name: "Acme Corp", domains: ["acme.com"], 
 // Acting for a signed-in user (Bouncer-Act-Sub): their org roles and permissions apply,
 // and an org they create makes them its admin
 const mine = await bouncer.listOrgs({ actSub: user.sub });
-await bouncer.createOrgInvitation(org.id, { email: "bob@partner.com", role_slug: "editor" }, { actSub: user.sub });
+const invitation = await bouncer.createOrgInvitation(org.id, { email: "bob@partner.com", role_slug: "editor" }, { actSub: user.sub });
+if (!invitation.email_sent) share(invitation.accept_invitation_url); // not emailed; it stands
 
 // The raw token, if you call /api/v1 yourself
 const appToken = await bouncer.getAppToken(); // "bapp_...", valid 10 minutes`;

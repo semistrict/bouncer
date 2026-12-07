@@ -58,10 +58,14 @@ await bouncer.upsertOrgRole(org.id, {
 }, asUser);
 
 // 3. Invite a teammate (emails a link to /invite?token=...)
-await bouncer.createOrgInvitation(org.id, {
+const invitation = await bouncer.createOrgInvitation(org.id, {
   email: "bob@partner.com",
   role_slugs: ["editor", "org-billing-auditor"],
 }, asUser);
+if (!invitation.email_sent) {
+  // Bouncer could not email it (the invitation stands): share the link yourself.
+  console.log(invitation.accept_invitation_url);
+}
 
 // 4. Domains and auto-join need the app itself (or an app admin)
 await bouncer.updateOrg(org.id, { domains: ["acme.com"], auto_join_domains: true });

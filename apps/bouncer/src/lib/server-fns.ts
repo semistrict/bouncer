@@ -1724,11 +1724,11 @@ export const getAppOrgsFn = createServerFn({ method: "GET" })
     const orgs = await Promise.all(
       refs.map(async (ref) => {
         const orgStub = getOrgStub(ref.orgId);
-        const [org, memberCount, customRoles, invitations] = await Promise.all([
+        const [org, memberCount, customRoles, listed] = await Promise.all([
           orgStub.getConfig(),
           orgStub.memberCount(),
           orgStub.listCustomRoles(),
-          orgStub.listInvitations({ limit: CONSOLE_INVITATIONS_PER_ORG + 1 }),
+          orgStub.listConsoleInvitations(CONSOLE_RECENT_INVITATIONS_PER_ORG),
         ]);
         if (!org || org.appId !== app.id) return null;
         const backfill = backfillByOrg.get(org.id);
@@ -1747,9 +1747,8 @@ export const getAppOrgsFn = createServerFn({ method: "GET" })
             type: r.type,
             isDefault: r.is_default,
           })),
-          // One past the limit says whether older ones exist.
-          moreInvitations: invitations.length > CONSOLE_INVITATIONS_PER_ORG,
-          invitations: invitations.slice(0, CONSOLE_INVITATIONS_PER_ORG).map((inv) => ({
+          moreInvitations: listed.more,
+          invitations: listed.invitations.map((inv) => ({
             id: inv.id,
             email: inv.email,
             roleSlugs: inv.roleSlugs,
@@ -1774,8 +1773,8 @@ export const getAppOrgsFn = createServerFn({ method: "GET" })
     };
   });
 
-/** The latest invitations of each org the console's Organizations tab shows. */
-const CONSOLE_INVITATIONS_PER_ORG = 20;
+/** Besides its open invitations, how many of each org's latest others the console shows. */
+const CONSOLE_RECENT_INVITATIONS_PER_ORG = 20;
 
 /** Creates an organization invitation from the app console (app admins and superadmin). */
 export const createAppOrgInvitationFn = createServerFn({ method: "POST" })

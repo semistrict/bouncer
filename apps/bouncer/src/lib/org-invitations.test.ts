@@ -71,3 +71,47 @@ describe("createOrgInvitation", () => {
     expect(mail.sent).toEqual(["eve@partner.test"]);
   });
 });
+
+describe("OrgDO.listConsoleInvitations", () => {
+  it("keeps every open invitation, however old, beside the latest others", async () => {
+    const orgId = "org_console";
+    const org = t.ORG_DO.getByName(orgId);
+    await org.init({
+      id: orgId,
+      appId: "app_x",
+      name: "Carol Co",
+      slug: "carol-co",
+      metadata: {},
+      createdAt: 1,
+      domains: [],
+      autoJoinDomains: false,
+    });
+    const add = async (id: string, createdAt: number, expiresAt = Date.now() + 86_400_000) => {
+      await org.createInvitation({
+        id,
+        tokenHash: `hash_${id}`,
+        email: `${id}@partner.test`,
+        roleSlugs: ["member"],
+        invitedByUserId: null,
+        expiresAt,
+      });
+      t.ORG_DO.sql(orgId, "UPDATE org_invitations SET created_at = ? WHERE id = ?", createdAt, id);
+    };
+    await add("old_open", 1_000);
+    await add("old_expired", 1_500, Date.now() - 1);
+    for (let i = 0; i < 22; i++) {
+      await add(`revoked_${i}`, 2_000 + i);
+      await org.revokeInvitation(`revoked_${i}`);
+    }
+
+    const { invitations, more } = await org.listConsoleInvitations(20);
+    expect(more).toBe(true);
+    expect(invitations.map((i) => i.id)).toEqual([
+      ...Array.from({ length: 20 }, (_, k) => `revoked_${21 - k}`),
+      "old_open",
+    ]);
+    expect(invitations.at(-1)!.state).toBe("pending");
+
+    expect((await org.listConsoleInvitations(30)).more).toBe(false);
+  });
+});

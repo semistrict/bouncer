@@ -721,6 +721,11 @@ export class RegistryDO extends DurableObject<Env> {
     return this.findCanonicalApp(clientId)?.id ?? null;
   }
 
+  /** The canonical app for `clientId`, if it exists (never creates one). */
+  async getCanonicalApp(clientId: string): Promise<AppRecord | null> {
+    return this.findCanonicalApp(clientId);
+  }
+
   /**
    * Every app, without the rows from before policies moved to bouncer.json (one per inline
    * policy, `client_id` NULL): nothing uses them, and listed they look like a second app for the
