@@ -299,11 +299,11 @@ return_uri=com.example.app:/signed-in
   requires it to be **exactly** one of the policy's `device_return_uris`. Anything else is
   `invalid_request` ("return_uri must be one of the device_return_uris in the app's policy"), so a
   login can never point the card anywhere the app did not choose.
-- Once the user approves, the card says "<app> is now signed in" ("<client> is now signed in to
-  <app>" when the client signed in to another app's resource) and shows a **Return to <name>**
-  button linking to the URI. Below the button it shows the URI itself, so a custom scheme reads as
-  opening an app. `<name>` is the requesting client's name, as on the approval card. The approval
-  card labels such a login "App" instead of "CLI".
+- Once the user approves, the card says "Example is now signed in" ("Example TV is now signed in
+  to Example" when the client signed in to another app's resource) and shows a **Return to
+  Example** button linking to the URI. Below the button it shows the URI itself, so a custom
+  scheme reads as opening an app. The name is the requesting client's name, as on the approval
+  card. The approval card labels such a login "App" instead of "CLI".
 - It is a link the user follows, never a redirect. The approving page is often not one the app
   opened. Device codes can be phished, so a code may reach someone else's browser. Bouncer does not
   open an app on its own in that case. The link carries no secret (no code, no token) and is
@@ -328,6 +328,11 @@ anywhere, and a custom scheme opens whatever handler the user's machine register
 includes system browser launchers such as `microsoft-edge:`, which no scheme list could rule out.
 The rules above keep the link from being something other than a way back: script, an inline
 document, a local file, mail, or another site's web address.
+
+For a **private app** (and a client of one), nobody verified who runs the app whose policy chose
+the link, so the card marks it, as it marks a private app's privacy policy link: the button names
+the app as the claim it is (**Return to “Flamingo”**), takes a plain outline instead of the primary
+style, and says "Linked by this unverified app".
 
 Bouncer stores the WHATWG URL serialization: the scheme lowercased, and an `http(s)` host lowercased
 without its default port. A custom scheme's remainder is kept as written. Duplicates collapse. Test

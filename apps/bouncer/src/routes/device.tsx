@@ -20,7 +20,7 @@ import { AccountChooser } from "@/components/AccountChooser";
 import { BouncerLogo } from "@/components/BouncerLogo";
 import { HostUrlDisplay } from "@/components/HostUrlDisplay";
 import { ImpersonationNotice } from "@/components/ImpersonationNotice";
-import { UnverifiedAppNotice, UnverifiedBadge } from "@/components/UnverifiedAppNotice";
+import { type PartyTrust, UnverifiedAppNotice, UnverifiedBadge } from "@/components/UnverifiedAppNotice";
 import { MagicLoginCard } from "@/components/MagicLoginCard";
 import { OrgPicker, initialOrgChoice } from "@/components/OrgPicker";
 import { PrivacyPolicyLink } from "@/components/PrivacyPolicyLink";
@@ -72,7 +72,7 @@ function DevicePage() {
   // The picker's choice: an org id, or "auto_domain" for the org approving would create.
   const [selectedOrgId, setSelectedOrgId] = useState("");
   const [result, setResult] = useState<
-    | { status: "approved"; appName: string; returnTo: { uri: string; name: string } | null }
+    | { status: "approved"; appName: string; returnTo: { uri: string; party: PartyTrust } | null }
     | { status: "waitlisted"; appName: string }
     | { status: "age_restricted"; appName: string; minAge: number }
     | { status: "denied"; appName?: string }
@@ -207,9 +207,9 @@ function DevicePage() {
                 {result.status === "approved"
                   ? result.returnTo
                     ? // The app returned to is the one signed in, to the app it asked for when that is another.
-                      result.returnTo.name === result.appName
+                      result.returnTo.party.name === result.appName
                       ? `${result.appName} is now signed in.`
-                      : `${result.returnTo.name} is now signed in to ${result.appName}.`
+                      : `${result.returnTo.party.name} is now signed in to ${result.appName}.`
                     : `You can return to your terminal — ${result.appName} is now signed in.`
                   : result.status === "waitlisted"
                     ? `You're on the waitlist for ${result.appName}. An admin will email you once approved.`
@@ -654,20 +654,31 @@ function DevicePage() {
  * Back to the app that asked, at the place it declared in its policy (docs/app-protocol.md, "Back
  * to the app"). A link the user follows, never a redirect: an app cannot pull itself to the front,
  * but a click hands the URL to whichever app claims it. No referrer, so the app never sees this
- * page's URL. The target is spelled out, so a custom scheme reads as opening an app.
+ * page's URL. The target is spelled out, so a custom scheme reads as opening an app. A private
+ * app's link is marked like its privacy policy link: nobody verified who runs the app that chose
+ * it, so the button names the app as the claim it is and an outline replaces the primary style.
  */
-function ReturnToAppLink({ uri, name }: { uri: string; name: string }) {
+function ReturnToAppLink({ uri, party }: { uri: string; party: PartyTrust }) {
   return (
     <>
-      <Button asChild className="w-full">
+      <Button asChild className="w-full" variant={party.unverified ? "outline" : "default"}>
         <a href={uri} rel="noreferrer" data-testid="device-return-link">
-          Return to {name}
+          Return to {party.unverified ? `“${party.claimedName}”` : party.name}
           <ArrowUpRight className="size-4" />
         </a>
       </Button>
       <p className="text-center font-mono text-[11px] text-muted-foreground break-all" data-testid="device-return-uri">
         Opens {uri}
       </p>
+      {party.unverified && (
+        <p
+          className="flex items-start justify-center gap-1 text-center text-xs text-amber-800 dark:text-amber-300"
+          data-testid="device-return-unverified"
+        >
+          <ShieldAlert className="size-3.5 shrink-0 mt-px" aria-hidden />
+          Linked by this unverified app: Bouncer has not checked who runs it or what opens this link.
+        </p>
+      )}
     </>
   );
 }

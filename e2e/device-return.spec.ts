@@ -74,6 +74,33 @@ test.describe("Device login back to the app", () => {
     const polled = cli.pollDeviceLogin({ deviceCode: device.device_code, intervalSec: 1 });
     await approve(page, device.verification_uri_complete);
     await expect(page.getByTestId("device-return-link")).toHaveAttribute("href", RETURN_URI);
+    await expect(page.getByTestId("device-return-unverified")).toHaveCount(0);
+    await polled;
+  });
+
+  test("marks the link of a private app, whose owner nobody verified", async ({ page, request, local }) => {
+    await signInWithMagicLink(page, request, `device-return-private-${Date.now()}@example.com`);
+    const flamingo = await local.app({
+      privateApp: true,
+      name: "Flamingo",
+      nativeClients: true,
+      deviceReturnUris: [RETURN_URI],
+    });
+
+    const cli = new BouncerClient({ issuer: BASE, origin: flamingo.origin });
+    const device = await cli.startDeviceLogin({ returnUri: RETURN_URI });
+    const polled = cli.pollDeviceLogin({ deviceCode: device.device_code, intervalSec: 1 });
+    await approve(page, device.verification_uri_complete, async (p) => {
+      await expect(p.getByTestId("device-requester-unverified")).toBeVisible();
+    });
+    // The wording carries the label every page gives a private app; the button names the claim.
+    await expect(page.getByTestId("device-approved")).toContainText(
+      `Flamingo (unverified app at ${flamingo.origin}) is now signed in.`,
+    );
+    const link = page.getByTestId("device-return-link");
+    await expect(link).toHaveText("Return to “Flamingo”");
+    await expect(link).toHaveAttribute("href", RETURN_URI);
+    await expect(page.getByTestId("device-return-unverified")).toContainText("Linked by this unverified app");
     await polled;
   });
 
