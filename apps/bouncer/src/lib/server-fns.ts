@@ -62,6 +62,7 @@ import {
   isPrivateApp,
   invalidateAppCache,
   isAppAdmin,
+  isCanonicalApp,
 } from "./apps";
 import type { AppRecord, AuditLogPage, SharedName } from "@/do";
 import { recordNameDecision } from "./impersonation";
@@ -157,7 +158,8 @@ async function findManagedAppsForUser(user: AuthUser): Promise<
         .filter((m) => m.status === "approved")
         .map(async (m): Promise<AppRecord | null> => {
           const app = await getAppStub(m.appId).getConfig();
-          if (!app) return null;
+          // A membership of a row from before bouncer.json is not the origin's app (listApps).
+          if (!app || !(await isCanonicalApp(app))) return null;
           const policy = await getAppPolicyOrDefault(app);
           return isAppAdmin(policy, user.email) ? app : null;
         }),

@@ -7,6 +7,7 @@ import {
   eq,
   gt,
   inArray,
+  isNotNull,
   isNull,
   lt,
   lte,
@@ -720,10 +721,16 @@ export class RegistryDO extends DurableObject<Env> {
     return this.findCanonicalApp(clientId)?.id ?? null;
   }
 
+  /**
+   * Every app, without the rows from before policies moved to bouncer.json (one per inline
+   * policy, `client_id` NULL): nothing uses them, and listed they look like a second app for the
+   * same origin.
+   */
   async listApps(): Promise<AppRecord[]> {
     const rows = this.db
       .select()
       .from(schema.appsIndex)
+      .where(isNotNull(schema.appsIndex.clientId))
       .orderBy(desc(schema.appsIndex.createdAt))
       .all();
     return rows.map(toAppRecord);
