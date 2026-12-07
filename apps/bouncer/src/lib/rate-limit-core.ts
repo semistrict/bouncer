@@ -39,6 +39,12 @@ export const RATE_LIMITS = {
   privateAppEmailIp: "RL_PRIVATE_APP_EMAIL_IP",
   // The /device page: looking up a user code and deciding on it (guessing live codes)
   deviceCodeIp: "RL_DEVICE_CODE_IP",
+  // Temporary ("burner") accounts: PoW challenge, provisioning, and /claim lookups/submissions
+  tempChallengeIp: "RL_TEMP_CHALLENGE_IP",
+  tempChallengeOrigin: "RL_TEMP_CHALLENGE_ORIGIN",
+  tempCreateIp: "RL_TEMP_CREATE_IP",
+  tempCreateOrigin: "RL_TEMP_CREATE_ORIGIN",
+  tempClaimIp: "RL_TEMP_CLAIM_IP",
 
   // Per email address
   magicSendEmail: "RL_MAGIC_SEND_EMAIL",

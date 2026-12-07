@@ -112,6 +112,7 @@ import {
   resolveOidcClient,
   validateAuthorizeRequest,
 } from "./oidc";
+import { executeTemporaryAccountClaim } from "./temporary-accounts";
 
 /** Sends `Set-Cookie` values (accounts.ts changes) with the server function's response. */
 function sendCookies(setCookies: readonly string[]): void {
@@ -1403,6 +1404,206 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
       ? { uri: row.returnUri, party: await requestingClientParty(row.clientId) }
       : null;
     return { status: "approved" as const, appName, returnTo };
+  });
+
+/**
+ * Read-only lookup for `/claim?token=...`: resolves the temporary account, its app, policy,
+ * remaining expiry, and currently signed-in browser accounts without mutating any state.
+ */
+export const getTemporaryClaimContextFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      token: z.string().min(1),
+      account: z.string().max(64).optional(),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const request = getRequest();
+    await enforceIpRateLimit(request, RATE_LIMITS.tempClaimIp);
+
+    const rawToken = data.token.trim();
+    if (!rawToken) {
+      return {
+        valid: false as const,
+        status: "invalid" as const,
+        error: "Missing claim token.",
+      };
+    }
+
+    const claimTokenHash = await sha256Base64Url(rawToken);
+    const index = await getRegistryStub().getTemporaryClaimIndex(claimTokenHash);
+    if (!index) {
+      return {
+        valid: false as const,
+        status: "invalid" as const,
+        error: "This claim link is invalid or has expired.",
+      };
+    }
+
+    const appStub = getAppStub(index.appId);
+    const [app, account] = await Promise.all([
+      appStub.getConfig(),
+      appStub.getTemporaryAccount(index.tempAccountId),
+    ]);
+    if (!app || !(await isCanonicalApp(app)) || !account || account.claimTokenHash !== claimTokenHash) {
+      return {
+        valid: false as const,
+        status: "invalid" as const,
+        error: "This claim link is invalid or has expired.",
+      };
+    }
+
+    let policy: AppPolicy;
+    try {
+      policy = await getAppPolicy(app);
+    } catch (err) {
+      if (err instanceof AppManifestError) {
+        return {
+          valid: false as const,
+          status: "disabled" as const,
+          error: err.message,
+        };
+      }
+      throw err;
+    }
+
+    const target = appParty(app, policy);
+    if (account.state === "claimed") {
+      return {
+        valid: false as const,
+        status: "already_claimed" as const,
+        appName: target.name,
+        error: "This temporary workspace has already been claimed.",
+      };
+    }
+    if (account.state === "expired" || account.expiresAt <= Date.now()) {
+      return {
+        valid: false as const,
+        status: "expired" as const,
+        appName: target.name,
+        error: "This temporary workspace has expired and can no longer be claimed.",
+      };
+    }
+    if (!policy.nativeClients || !policy.temporaryAccounts) {
+      return {
+        valid: false as const,
+        status: "disabled" as const,
+        appName: target.name,
+        error: `${target.name} does not allow claiming temporary accounts right now.`,
+      };
+    }
+
+    let workspaceName = account.workspaceName ?? "Temporary Workspace";
+    if (account.mode === "org") {
+      const org = account.orgId ? await getOrgStub(account.orgId).getConfig() : null;
+      if (!org || org.appId !== app.id) {
+        return {
+          valid: false as const,
+          status: "expired" as const,
+          appName: target.name,
+          error: "This temporary workspace was deleted and can no longer be claimed.",
+        };
+      }
+      workspaceName = org.name;
+    }
+
+    const browser = BrowserAccounts.fromRequest(request);
+    const [accounts, current] = await Promise.all([
+      browser.all(),
+      browser.resolve(clientContext(app.clientId), { requested: data.account }),
+    ]);
+
+    const hasDateOfBirth = Boolean(current?.user.dateOfBirth);
+    const ageRequirementMet =
+      policy.minAge && current?.user && hasDateOfBirth
+        ? meetsMinAge(current.user.dateOfBirth, policy.minAge)
+        : null;
+    const alreadyHasPersonalAccount =
+      account.mode === "personal" && current?.user
+        ? await appStub.hasPersonalAppIdentity(current.user.id, policy.waitlistMode)
+        : false;
+
+    return {
+      valid: true as const,
+      mode: account.mode,
+      appId: app.id,
+      appName: target.name,
+      appOrigin: app.origin,
+      target,
+      privacyPolicy: appPrivacyPolicy(app, policy),
+      accessMode: policy.waitlist ? ("waitlist" as const) : ("open" as const),
+      allowRememberMe: app.allowRememberMe,
+      minAge: policy.minAge,
+      impersonationSupported: policy.impersonationSupported,
+      workspaceName,
+      agentName: account.agentName,
+      orgId: account.orgId,
+      expiresAt: account.expiresAt,
+      accounts: accounts.map(accountSummary),
+      currentUser: current ? accountSummary(current) : null,
+      userHasDateOfBirth: hasDateOfBirth,
+      ageRequirementMet,
+      alreadyHasPersonalAccount,
+    };
+  });
+
+/**
+ * Atomically claims a temporary account for the signed-in human account shown on `/claim`.
+ */
+export const claimTemporaryAccountFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      token: z.string().min(1),
+      account: z.string().max(64).optional(),
+      workspace_name: z.string().max(80).optional(),
+      revoke_agent_tokens: z.boolean().optional().default(false),
+      date_of_birth: z.string().optional(),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const request = getRequest();
+    await enforceIpRateLimit(request, RATE_LIMITS.tempClaimIp);
+
+    const rawToken = data.token.trim();
+    if (!rawToken) {
+      return { status: "invalid" as const, error: "Missing claim token." };
+    }
+    const claimTokenHash = await sha256Base64Url(rawToken);
+    const index = await getRegistryStub().getTemporaryClaimIndex(claimTokenHash);
+    if (!index) {
+      return { status: "invalid" as const, error: "This claim link is invalid or has expired." };
+    }
+    const app = await getAppStub(index.appId).getConfig();
+    if (!app || !(await isCanonicalApp(app))) {
+      return { status: "invalid" as const, error: "This claim link is invalid or has expired." };
+    }
+
+    const browser = BrowserAccounts.fromRequest(request);
+    const current = await requireAppAccount(browser, app.clientId, data.account);
+    const profile = await getUserStub(current.user.id).getProfile();
+    if (!profile) {
+      throw new Error("Account not found. Please sign in again.");
+    }
+
+    const result = await executeTemporaryAccountClaim({
+      request,
+      rawToken,
+      user: profile,
+      workspaceName: data.workspace_name,
+      revokeAgentTokens: data.revoke_agent_tokens,
+      dateOfBirth: data.date_of_birth,
+    });
+
+    if (result.status === "claimed") {
+      sendCookies(await browser.choose(clientContext(result.appClientId), profile.id));
+      const policy = await getAppPolicyOrDefault(app);
+      const returnUri = result.returnUri ?? (result.appOrigin || null);
+      return {
+        ...result,
+        returnTo: returnUri ? { uri: returnUri, party: appParty(app, policy) } : null,
+      };
+    }
+    return result;
   });
 
 /**

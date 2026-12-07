@@ -42,6 +42,7 @@ const binding: AccessTokenBinding = {
   appOrigin: ORIGIN,
   resource: RESOURCE,
   impersonationId: null,
+  temporaryAccountId: null,
 };
 const found = { claims, binding };
 

@@ -26,8 +26,13 @@ export function claimsToUser(claims: BouncerIdTokenClaims | BouncerAccessTokenCl
   const role = nonEmptyString(fields.role) ?? "member";
   const roles = stringList(fields.roles) ?? [role];
   const act = actorOf(fields.act);
-  // An impersonated token never carries admin rights as its subject (Bouncer mints it so).
-  const appRole = fields.app_role === "admin" && !act ? "admin" : "member";
+  const temporary = fields.temporary === true;
+  const temporaryExpiresAt =
+    temporary && typeof fields.temporary_expires_at === "number"
+      ? fields.temporary_expires_at
+      : undefined;
+  // An impersonated or temporary token never carries app-wide admin rights as its subject.
+  const appRole = fields.app_role === "admin" && !act && !temporary ? "admin" : "member";
   const orgId = nonEmptyString(fields.org_id);
   const orgName = nonEmptyString(fields.org_name);
   const firstName = nonEmptyString(fields.given_name);
@@ -55,5 +60,7 @@ export function claimsToUser(claims: BouncerIdTokenClaims | BouncerAccessTokenCl
     ...(ageVerified !== undefined ? { ageVerified } : {}),
     ...(minAgeVerified !== undefined ? { minAgeVerified } : {}),
     act,
+    ...(temporary ? { temporary: true } : {}),
+    ...(temporaryExpiresAt !== undefined ? { temporaryExpiresAt } : {}),
   };
 }

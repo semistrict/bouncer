@@ -1,9 +1,9 @@
 import type { ActorClaim, AppRecord, ImpersonationRecord, SharedName, UserProfileRecord } from "@/do";
 import { meetsMinAge } from "./age";
 import type { AppPolicy } from "./app-policy";
-import { isAppAdmin } from "./apps";
+import { ensureAppPairwiseSub, isAppAdmin } from "./apps";
 import { recordAuditLog } from "./audit";
-import { computePairwiseSub, randomId } from "./crypto";
+import { randomId } from "./crypto";
 import { getAppStub, getMembershipStub, getOrgStub, getUserStub, isSuperadminEmail } from "./db";
 import {
   IMPERSONATION_TTL_MS,
@@ -15,8 +15,9 @@ import {
   isEncryptedAppOrigin,
 } from "./impersonation-core";
 import { getSigningKey } from "./issuer-keys";
-import { previewUserOrgs, resolveOrgClaimsForToken } from "./orgs";
+import { isExpiredTemporaryOrg, previewUserOrgs, resolveOrgClaimsForToken } from "./orgs";
 import { resolvePermissionsForRoles } from "./policy";
+import { isTemporaryUserId } from "./temporary-account-core";
 
 /**
  * Admin impersonation (docs/impersonation-design.md): an app admin, or Bouncer's superadmin, acting
@@ -84,7 +85,7 @@ export async function recordNameDecision(
   user: Pick<UserProfileRecord, "id">,
   sharedName: SharedName | null,
 ): Promise<void> {
-  const sub = await computePairwiseSub((await getSigningKey()).pairwiseSecret, app.clientId, user.id);
+  const sub = await ensureAppPairwiseSub(app, user.id, (await getSigningKey()).pairwiseSecret);
   await getAppStub(app.id).recordNameDecision({ sub, userId: user.id, sharedName, decidedAt: Date.now() });
 }
 
@@ -99,17 +100,20 @@ async function evaluate(params: {
   orgId: string | null;
 }): Promise<{ refusal: ImpersonationRefusal; claims?: undefined } | { refusal: null; claims: ImpersonatedClaims; sub: string }> {
   const { app, policy, kind, actor, subject, orgId } = params;
+  // Temporary accounts can never impersonate anyone or be impersonated.
+  if (isTemporaryUserId(actor.id)) return { refusal: "actor_not_admin" };
+  if (isTemporaryUserId(subject.id)) return { refusal: "target_not_allowed" };
   const signingKey = await getSigningKey();
   const appStub = getAppStub(app.id);
   const [actorSub, sub, sessionLive, org] = await Promise.all([
-    computePairwiseSub(signingKey.pairwiseSecret, app.clientId, actor.id),
-    computePairwiseSub(signingKey.pairwiseSecret, app.clientId, subject.id),
+    ensureAppPairwiseSub(app, actor.id, signingKey.pairwiseSecret),
+    ensureAppPairwiseSub(app, subject.id, signingKey.pairwiseSecret),
     getUserStub(actor.id).isSessionLive(params.actorSessionId),
     orgId ? getOrgStub(orgId).getConfig() : Promise.resolve(null),
   ]);
   // The subject's own standing with the app: whether they signed in, and their name decision.
   const standing = await appStub.getSubject(sub);
-  const orgExists = org !== null && org.appId === app.id;
+  const orgExists = org !== null && org.appId === app.id && !isExpiredTemporaryOrg(org);
   const meetsAge = (who: UserProfileRecord) => !policy.minAge || meetsMinAge(who.dateOfBirth ?? null, policy.minAge);
 
   const facts: ImpersonationFacts = {

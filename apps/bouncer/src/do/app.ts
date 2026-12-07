@@ -5,6 +5,7 @@ import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import { isWithinAcceptance } from "@/lib/client-assertion-core";
 import { randomId } from "@/lib/crypto";
 import { emailDomain } from "@/lib/email-address";
+import { TEMP_CLAIM_RETENTION_MS, isTemporaryUserId } from "@/lib/temporary-account-core";
 import migrations from "./migrations/app/migrations.js";
 import * as schema from "./schema/app";
 import {
@@ -16,8 +17,42 @@ import {
   REGISTRY_DO_NAME,
   type SharedName,
   type SubjectRecord,
+  type TemporaryAccountMode,
+  type TemporaryAccountRecord,
+  type TemporaryAccountState,
   orgMembershipDoKey,
 } from "./types";
+
+function toTemporaryAccount(
+  row: typeof schema.temporaryAccounts.$inferSelect,
+): TemporaryAccountRecord {
+  return {
+    id: row.id,
+    mode: row.mode === "org" ? "org" : "personal",
+    tempUserId: row.tempUserId,
+    tempEmail: row.tempEmail,
+    clientId: row.clientId,
+    orgId: row.orgId ?? null,
+    resource: row.resource ?? null,
+    scope: row.scope,
+    agentName: row.agentName ?? null,
+    workspaceName: row.workspaceName ?? null,
+    claimedWorkspaceName: row.claimedWorkspaceName ?? null,
+    returnUri: row.returnUri ?? null,
+    claimTokenHash: row.claimTokenHash,
+    state: (row.state as TemporaryAccountState) || "unclaimed",
+    expiresAt: row.expiresAt,
+    createdAt: row.createdAt,
+    claimedAt: row.claimedAt ?? null,
+    claimedByUserId: row.claimedByUserId ?? null,
+    claimedByEmail: row.claimedByEmail ?? null,
+    agentTokensRevoked: row.agentTokensRevoked === 1,
+    familyId: row.familyId ?? null,
+    claimFinalizedAt: row.claimFinalizedAt ?? null,
+    cleanedAt: row.cleanedAt ?? null,
+    claimIndexPrunedAt: row.claimIndexPrunedAt ?? null,
+  };
+}
 
 function toImpersonation(row: typeof schema.impersonations.$inferSelect): ImpersonationRecord {
   return {
@@ -56,6 +91,8 @@ function toAppRecord(row: typeof schema.appConfig.$inferSelect): AppRecord {
 }
 
 const SUBJECT_BACKFILL_KEY = "subjects_backfilled_at";
+const USER_SUBJECTS_CUTOFF_KEY = "user_subjects_enabled_at";
+const UNISSUED_APPROVED_PREFIX = "unissued_approved:";
 const PRIVATE_APP_DISABLED_KEY = "private_app_disabled_at";
 /** Set when {@link AppDO.destroy} starts: no new auto domain org is claimed after it. */
 const DESTROYING_KEY = "destroying_at";
@@ -122,8 +159,15 @@ export class AppDO extends DurableObject<Env> {
     this.db = drizzle(ctx.storage, { schema });
     ctx.blockConcurrencyWhile(async () => {
       await migrate(this.db, migrations);
+      // Record once when `user_subjects` tracking became active on this AppDO so legacy backfill
+      // never falsely reserves subjects for members who first appeared after this point.
+      this.db
+        .insert(schema.appMeta)
+        .values({ key: USER_SUBJECTS_CUTOFF_KEY, value: String(Date.now()) })
+        .onConflictDoNothing()
+        .run();
       // Jobs with no alarm (seeded by a migration, or an alarm lost): run them.
-      await this.armBackfillAlarm();
+      await this.armAlarm();
     });
   }
 
@@ -144,6 +188,12 @@ export class AppDO extends DurableObject<Env> {
         createdAt: input.createdAt,
         updatedAt: input.updatedAt,
       })
+      .run();
+    // Newly created apps record every issued subject from day one and never need legacy backfill.
+    this.db
+      .insert(schema.appMeta)
+      .values({ key: SUBJECT_BACKFILL_KEY, value: String(input.createdAt) })
+      .onConflictDoNothing()
       .run();
     return input;
   }
@@ -233,6 +283,39 @@ export class AppDO extends DurableObject<Env> {
       .values({ email, ...mirrored, addedAt: Date.now() })
       .onConflictDoUpdate({ target: schema.memberRefs.email, set: mirrored })
       .run();
+
+    // On a pre-existing legacy app whose one-time subject backfill hasn't run yet, transitioning
+    // a user from `waitlisted` to `approved` does not mean they ever received a token: mark them
+    // so a subsequent legacy backfill doesn't reserve a subject they never had.
+    if (
+      membership.userId &&
+      !isTemporaryUserId(membership.userId) &&
+      existing?.synced === 1 &&
+      existing.status === "waitlisted" &&
+      membership.status === "approved" &&
+      this.metaValue(SUBJECT_BACKFILL_KEY) === null
+    ) {
+      const hasSubject =
+        this.db
+          .select({ userId: schema.userSubjects.userId })
+          .from(schema.userSubjects)
+          .where(eq(schema.userSubjects.userId, membership.userId))
+          .limit(1)
+          .get() !== undefined ||
+        this.db
+          .select({ sub: schema.subjects.sub })
+          .from(schema.subjects)
+          .where(eq(schema.subjects.userId, membership.userId))
+          .limit(1)
+          .get() !== undefined;
+      if (!hasSubject) {
+        this.db
+          .insert(schema.appMeta)
+          .values({ key: `${UNISSUED_APPROVED_PREFIX}${membership.userId}`, value: String(Date.now()) })
+          .onConflictDoNothing()
+          .run();
+      }
+    }
   }
 
   /**
@@ -379,6 +462,9 @@ export class AppDO extends DurableObject<Env> {
     if (entries.length === 0) return;
     const now = Date.now();
     for (const entry of entries) {
+      // Temporary principals never enter `subjects`, so they can never be impersonated or named
+      // via `Bouncer-Act-Sub` (even when `serializeOrgMembers` lists a temporary org member).
+      if (isTemporaryUserId(entry.userId)) continue;
       this.db
         .insert(schema.subjects)
         .values({ sub: entry.sub, userId: entry.userId, createdAt: now })
@@ -400,7 +486,113 @@ export class AppDO extends DurableObject<Env> {
           ),
         )
         .run();
+      this.db
+        .delete(schema.appMeta)
+        .where(eq(schema.appMeta.key, `${UNISSUED_APPROVED_PREFIX}${entry.userId}`))
+        .run();
     }
+  }
+
+  /**
+   * Atomically reserves and returns the per-app pairwise subject seed for `userId` (`user_id` PK
+   * in `user_subjects`). Serializes first sign-in against any simultaneous personal-mode temporary
+   * account claim so a user can never be assigned two subjects in one app.
+   */
+  async ensureUserSubjectSeed(userId: string): Promise<string> {
+    if (isTemporaryUserId(userId)) return userId;
+    this.db
+      .insert(schema.userSubjects)
+      .values({ userId, seedUserId: userId, createdAt: Date.now() })
+      .onConflictDoNothing()
+      .run();
+    this.db
+      .delete(schema.appMeta)
+      .where(eq(schema.appMeta.key, `${UNISSUED_APPROVED_PREFIX}${userId}`))
+      .run();
+    const row = this.db
+      .select({ seedUserId: schema.userSubjects.seedUserId })
+      .from(schema.userSubjects)
+      .where(eq(schema.userSubjects.userId, userId))
+      .limit(1)
+      .get();
+    return row?.seedUserId ?? userId;
+  }
+
+  /** Batch version of {@link ensureUserSubjectSeed} for org member listings. */
+  async ensureUserSubjectSeeds(userIds: string[]): Promise<Record<string, string>> {
+    const out: Record<string, string> = {};
+    const now = Date.now();
+    const unique = Array.from(new Set(userIds));
+    for (const userId of unique) {
+      if (isTemporaryUserId(userId)) {
+        out[userId] = userId;
+        continue;
+      }
+      this.db
+        .insert(schema.userSubjects)
+        .values({ userId, seedUserId: userId, createdAt: now })
+        .onConflictDoNothing()
+        .run();
+      this.db
+        .delete(schema.appMeta)
+        .where(eq(schema.appMeta.key, `${UNISSUED_APPROVED_PREFIX}${userId}`))
+        .run();
+      const row = this.db
+        .select({ seedUserId: schema.userSubjects.seedUserId })
+        .from(schema.userSubjects)
+        .where(eq(schema.userSubjects.userId, userId))
+        .limit(1)
+        .get();
+      out[userId] = row?.seedUserId ?? userId;
+    }
+    return out;
+  }
+
+  /** Read-only lookup of a user's pairwise subject seed (for audit rendering, etc.). */
+  async getUserSubjectSeed(userId: string): Promise<string> {
+    if (isTemporaryUserId(userId)) return userId;
+    const row = this.db
+      .select({ seedUserId: schema.userSubjects.seedUserId })
+      .from(schema.userSubjects)
+      .where(eq(schema.userSubjects.userId, userId))
+      .limit(1)
+      .get();
+    return row?.seedUserId ?? userId;
+  }
+
+  private hasPersonalIdentitySync(userId: string, waitlistMode: "bouncer" | "app"): boolean {
+    const reserved = this.db
+      .select({ userId: schema.userSubjects.userId })
+      .from(schema.userSubjects)
+      .where(eq(schema.userSubjects.userId, userId))
+      .limit(1)
+      .get();
+    if (reserved) return true;
+
+    const subjectRows = this.db
+      .select({ signedInAt: schema.subjects.signedInAt })
+      .from(schema.subjects)
+      .where(eq(schema.subjects.userId, userId))
+      .all();
+    if (subjectRows.some((r) => r.signedInAt !== null)) return true;
+    if (subjectRows.length > 0) {
+      // A backfilled subject without `signedInAt` only represents a prior issued subject when the
+      // user wasn't strictly waitlisted under `waitlist_mode: "bouncer"`.
+      if (waitlistMode === "app") return true;
+      const refs = this.db
+        .select({ status: schema.memberRefs.status, synced: schema.memberRefs.synced })
+        .from(schema.memberRefs)
+        .where(eq(schema.memberRefs.userId, userId))
+        .all();
+      const onlyWaitlisted = refs.length > 0 && refs.every((r) => r.synced === 1 && r.status === "waitlisted");
+      if (!onlyWaitlisted) return true;
+    }
+    return false;
+  }
+
+  /** Whether `userId` already has an issued/reserved pairwise identity in this app (read-only). */
+  async hasPersonalAppIdentity(userId: string, waitlistMode: "bouncer" | "app"): Promise<boolean> {
+    return this.hasPersonalIdentitySync(userId, waitlistMode);
   }
 
   async resolveSubject(sub: string): Promise<string | null> {
@@ -494,11 +686,64 @@ export class AppDO extends DurableObject<Env> {
   }
 
   /** Records the backfilled subjects and marks the backfill done. */
-  async completeSubjectBackfill(entries: Array<{ sub: string; userId: string }>): Promise<void> {
-    await this.recordSubjects(entries);
+  async completeSubjectBackfill(
+    entries: Array<{ sub: string; userId: string }>,
+    options: { reserveWaitlisted?: boolean } = {},
+  ): Promise<void> {
+    const eligible: Array<{ sub: string; userId: string }> = [];
+    const cutoffRaw = this.metaValue(USER_SUBJECTS_CUTOFF_KEY);
+    const cutoff = cutoffRaw !== null ? Number(cutoffRaw) : null;
+    if (!options.reserveWaitlisted) {
+      const unsynced = this.db
+        .select()
+        .from(schema.memberRefs)
+        .where(eq(schema.memberRefs.synced, 0))
+        .all();
+      if (unsynced.length > 0) {
+        await this.syncLegacyRefs(unsynced);
+      }
+    }
+    for (const entry of entries) {
+      if (isTemporaryUserId(entry.userId)) continue;
+      if (!options.reserveWaitlisted) {
+        if (this.metaValue(`${UNISSUED_APPROVED_PREFIX}${entry.userId}`) !== null) continue;
+        const refs = this.db
+          .select({
+            status: schema.memberRefs.status,
+            synced: schema.memberRefs.synced,
+            addedAt: schema.memberRefs.addedAt,
+          })
+          .from(schema.memberRefs)
+          .where(eq(schema.memberRefs.userId, entry.userId))
+          .all();
+        const onlyWaitlisted =
+          refs.length > 0 && refs.every((r) => r.synced === 1 && r.status === "waitlisted");
+        if (onlyWaitlisted) continue;
+        // Members whose refs were all created after `user_subjects` tracking was live already
+        // wrote `user_subjects` if they ever minted a token; skipping them avoids reserving a
+        // subject for someone who was only waitlisted and later approved without signing in.
+        const allPostCutoff =
+          cutoff !== null &&
+          Number.isFinite(cutoff) &&
+          refs.length > 0 &&
+          refs.every((r) => r.addedAt >= cutoff);
+        if (allPostCutoff) continue;
+      }
+      eligible.push(entry);
+    }
+
+    await this.recordSubjects(eligible);
+    const now = Date.now();
+    for (const entry of eligible) {
+      this.db
+        .insert(schema.userSubjects)
+        .values({ userId: entry.userId, seedUserId: entry.userId, createdAt: now })
+        .onConflictDoNothing()
+        .run();
+    }
     this.db
       .insert(schema.appMeta)
-      .values({ key: SUBJECT_BACKFILL_KEY, value: String(Date.now()) })
+      .values({ key: SUBJECT_BACKFILL_KEY, value: String(now) })
       .onConflictDoNothing()
       .run();
   }
@@ -699,7 +944,7 @@ export class AppDO extends DurableObject<Env> {
       .run();
     // Its document never resolves again, so no backfill could ever load its policy.
     this.db.delete(schema.orgBackfills).run();
-    await this.armBackfillAlarm();
+    await this.armAlarm();
   }
 
   private refuseIfDisabled(): void {
@@ -760,7 +1005,7 @@ export class AppDO extends DurableObject<Env> {
       .run();
     if (newlyAutoJoins) {
       this.scheduleOrgBackfill(input.orgId);
-      await this.armBackfillAlarm();
+      await this.armAlarm();
     }
   }
 
@@ -894,7 +1139,7 @@ export class AppDO extends DurableObject<Env> {
     // The domain's earlier members join now; never before the founder grant above.
     if (completed.length > 0) {
       this.scheduleOrgBackfill(claim.orgId);
-      await this.armBackfillAlarm();
+      await this.armAlarm();
     }
     return { orgId: claim.orgId };
   }
@@ -905,6 +1150,327 @@ export class AppDO extends DurableObject<Env> {
       .from(schema.domainOrgs)
       .where(eq(schema.domainOrgs.domain, domain))
       .get();
+  }
+
+  // --- Temporary ("burner") accounts (docs/temporary-accounts-design.md) ---
+
+  /**
+   * Write-ahead creation of a temporary account BEFORE any external DO state (`UserDO`, `OrgDO`,
+   * `MembershipDO`, `RegistryDO`) is created, so `AppDO.alarm()` can always garbage-collect it.
+   */
+  async createTemporaryAccount(input: {
+    id: string;
+    mode: TemporaryAccountMode;
+    tempUserId: string;
+    tempEmail: string;
+    clientId: string;
+    orgId: string | null;
+    resource: string | null;
+    scope: string;
+    agentName: string | null;
+    workspaceName: string | null;
+    returnUri: string | null;
+    claimTokenHash: string;
+    expiresAt: number;
+    createdAt: number;
+  }): Promise<TemporaryAccountRecord> {
+    this.refuseIfDisabled();
+    if (this.metaValue(DESTROYING_KEY) !== null) {
+      throw new Error("App is being deleted");
+    }
+    this.db
+      .insert(schema.temporaryAccounts)
+      .values({
+        id: input.id,
+        mode: input.mode,
+        tempUserId: input.tempUserId,
+        tempEmail: input.tempEmail,
+        clientId: input.clientId,
+        orgId: input.orgId,
+        resource: input.resource,
+        scope: input.scope,
+        agentName: input.agentName,
+        workspaceName: input.workspaceName,
+        claimedWorkspaceName: null,
+        returnUri: input.returnUri,
+        claimTokenHash: input.claimTokenHash,
+        state: "unclaimed",
+        expiresAt: input.expiresAt,
+        createdAt: input.createdAt,
+        claimedAt: null,
+        claimedByUserId: null,
+        claimedByEmail: null,
+        agentTokensRevoked: 0,
+        familyId: null,
+        claimFinalizedAt: null,
+        cleanedAt: null,
+        claimIndexPrunedAt: null,
+      })
+      .run();
+    await this.armAlarm();
+    return {
+      ...input,
+      claimedWorkspaceName: null,
+      state: "unclaimed",
+      claimedAt: null,
+      claimedByUserId: null,
+      claimedByEmail: null,
+      agentTokensRevoked: false,
+      familyId: null,
+      claimFinalizedAt: null,
+      cleanedAt: null,
+      claimIndexPrunedAt: null,
+    };
+  }
+
+  async getTemporaryAccount(id: string): Promise<TemporaryAccountRecord | null> {
+    const row = this.db
+      .select()
+      .from(schema.temporaryAccounts)
+      .where(eq(schema.temporaryAccounts.id, id))
+      .limit(1)
+      .get();
+    return row ? toTemporaryAccount(row) : null;
+  }
+
+  async setTemporaryAccountFamilyId(id: string, familyId: string): Promise<boolean> {
+    const updated = this.db
+      .update(schema.temporaryAccounts)
+      .set({ familyId })
+      .where(and(eq(schema.temporaryAccounts.id, id), eq(schema.temporaryAccounts.state, "unclaimed")))
+      .returning({ id: schema.temporaryAccounts.id })
+      .all();
+    return updated.length > 0;
+  }
+
+  async markTemporaryAccountExpired(id: string): Promise<TemporaryAccountRecord | null> {
+    const row = this.db
+      .select()
+      .from(schema.temporaryAccounts)
+      .where(eq(schema.temporaryAccounts.id, id))
+      .limit(1)
+      .get();
+    if (!row) return null;
+    if (row.state === "unclaimed") {
+      this.db
+        .update(schema.temporaryAccounts)
+        .set({ state: "expired" })
+        .where(and(eq(schema.temporaryAccounts.id, id), eq(schema.temporaryAccounts.state, "unclaimed")))
+        .run();
+      await this.armAlarm();
+      return toTemporaryAccount({ ...row, state: "expired" });
+    }
+    return toTemporaryAccount(row);
+  }
+
+  /**
+   * Atomically transitions an org-mode temporary account from `unclaimed` to `claimed`, committing
+   * the claimant, chosen workspace name, and revocation decision in one SQLite write.
+   */
+  async commitOrgTemporaryAccountClaim(input: {
+    id: string;
+    claimTokenHash: string;
+    userId: string;
+    email: string;
+    workspaceName: string | null;
+    revokeAgentTokens: boolean;
+  }): Promise<
+    | { ok: true; account: TemporaryAccountRecord }
+    | { ok: false; reason: "invalid" | "already_claimed" | "expired" }
+  > {
+    const now = Date.now();
+    const row = this.db
+      .select()
+      .from(schema.temporaryAccounts)
+      .where(eq(schema.temporaryAccounts.id, input.id))
+      .limit(1)
+      .get();
+    if (!row || row.claimTokenHash !== input.claimTokenHash || row.mode !== "org") {
+      return { ok: false, reason: "invalid" };
+    }
+    if (row.state === "claimed") return { ok: false, reason: "already_claimed" };
+    if (row.state === "expired" || row.expiresAt <= now) {
+      if (row.state === "unclaimed") {
+        this.db
+          .update(schema.temporaryAccounts)
+          .set({ state: "expired" })
+          .where(eq(schema.temporaryAccounts.id, row.id))
+          .run();
+        await this.armAlarm();
+      }
+      return { ok: false, reason: "expired" };
+    }
+
+    const email = input.email.trim().toLowerCase();
+    const revoke = input.revokeAgentTokens ? 1 : 0;
+    this.db
+      .update(schema.temporaryAccounts)
+      .set({
+        state: "claimed",
+        claimedAt: now,
+        claimedByUserId: input.userId,
+        claimedByEmail: email,
+        claimedWorkspaceName: input.workspaceName,
+        agentTokensRevoked: revoke,
+      })
+      .where(eq(schema.temporaryAccounts.id, row.id))
+      .run();
+
+    await this.armAlarm();
+    return {
+      ok: true,
+      account: toTemporaryAccount({
+        ...row,
+        state: "claimed",
+        claimedAt: now,
+        claimedByUserId: input.userId,
+        claimedByEmail: email,
+        claimedWorkspaceName: input.workspaceName,
+        agentTokensRevoked: revoke,
+      }),
+    };
+  }
+
+  /**
+   * Atomically claims a personal-mode (`orgs: false`) temporary account: verifies the claimant has
+   * no prior durable subject reservation in this app, commits `state = 'claimed'` + `claimed_at` +
+   * `agent_tokens_revoked = 1`, inserts `user_subjects(userId -> tempUserId)`, and records
+   * `subjects(tempSub -> userId)` in one SQLite transaction.
+   */
+  async commitPersonalTemporaryAccountClaim(input: {
+    id: string;
+    claimTokenHash: string;
+    userId: string;
+    email: string;
+    tempSub: string;
+    waitlistMode: "bouncer" | "app";
+  }): Promise<
+    | { ok: true; account: TemporaryAccountRecord }
+    | { ok: false; reason: "invalid" | "already_claimed" | "expired" | "already_has_account" }
+  > {
+    const email = input.email.trim().toLowerCase();
+    const outcome = this.ctx.storage.transactionSync(
+      ():
+        | { ok: true; account: TemporaryAccountRecord }
+        | { ok: false; reason: "invalid" | "already_claimed" | "expired" | "already_has_account"; shouldArm?: boolean } => {
+        const now = Date.now();
+        const row = this.db
+          .select()
+          .from(schema.temporaryAccounts)
+          .where(eq(schema.temporaryAccounts.id, input.id))
+          .limit(1)
+          .get();
+        if (!row || row.claimTokenHash !== input.claimTokenHash || row.mode !== "personal") {
+          return { ok: false, reason: "invalid" };
+        }
+        if (row.state === "claimed") return { ok: false, reason: "already_claimed" };
+        if (row.state === "expired" || row.expiresAt <= now) {
+          if (row.state === "unclaimed") {
+            this.db
+              .update(schema.temporaryAccounts)
+              .set({ state: "expired" })
+              .where(eq(schema.temporaryAccounts.id, row.id))
+              .run();
+          }
+          return { ok: false, reason: "expired", shouldArm: row.state === "unclaimed" };
+        }
+        if (this.hasPersonalIdentitySync(input.userId, input.waitlistMode)) {
+          return { ok: false, reason: "already_has_account" };
+        }
+
+        this.db
+          .update(schema.temporaryAccounts)
+          .set({
+            state: "claimed",
+            claimedAt: now,
+            claimedByUserId: input.userId,
+            claimedByEmail: email,
+            agentTokensRevoked: 1,
+          })
+          .where(eq(schema.temporaryAccounts.id, row.id))
+          .run();
+
+        this.db
+          .insert(schema.userSubjects)
+          .values({
+            userId: input.userId,
+            seedUserId: row.tempUserId,
+            createdAt: now,
+          })
+          .run();
+
+        this.db
+          .delete(schema.appMeta)
+          .where(eq(schema.appMeta.key, `${UNISSUED_APPROVED_PREFIX}${input.userId}`))
+          .run();
+
+        this.db
+          .insert(schema.subjects)
+          .values({
+            sub: input.tempSub,
+            userId: input.userId,
+            createdAt: now,
+            signedInAt: now,
+          })
+          .onConflictDoUpdate({
+            target: schema.subjects.sub,
+            set: { userId: input.userId, signedInAt: now },
+          })
+          .run();
+
+        return {
+          ok: true,
+          account: toTemporaryAccount({
+            ...row,
+            state: "claimed",
+            claimedAt: now,
+            claimedByUserId: input.userId,
+            claimedByEmail: email,
+            agentTokensRevoked: 1,
+          }),
+        };
+      },
+    );
+
+    if (outcome.ok || outcome.shouldArm) {
+      await this.armAlarm();
+    }
+    return outcome.ok ? outcome : { ok: false, reason: outcome.reason };
+  }
+
+  async markTemporaryAccountClaimFinalized(id: string, finalizedAt = Date.now()): Promise<void> {
+    this.db
+      .update(schema.temporaryAccounts)
+      .set({ claimFinalizedAt: finalizedAt })
+      .where(and(eq(schema.temporaryAccounts.id, id), eq(schema.temporaryAccounts.state, "claimed")))
+      .run();
+    await this.armAlarm();
+  }
+
+  /**
+   * Transitions a claimed org-mode temporary account to `expired` when `OrgDO.promoteFromTemporary`
+   * or `MembershipDO.grantOnceOrgMembership` reports that the org was deleted concurrently.
+   */
+  async markTemporaryAccountOrgDeleted(id: string, now = Date.now()): Promise<void> {
+    this.db
+      .update(schema.temporaryAccounts)
+      .set({
+        state: "expired",
+        agentTokensRevoked: 1,
+        claimFinalizedAt: now,
+      })
+      .where(eq(schema.temporaryAccounts.id, id))
+      .run();
+    await this.armAlarm();
+  }
+
+  async markTemporaryAccountCleaned(id: string, now = Date.now()): Promise<void> {
+    this.db
+      .update(schema.temporaryAccounts)
+      .set({ cleanedAt: now })
+      .where(and(eq(schema.temporaryAccounts.id, id), eq(schema.temporaryAccounts.state, "expired")))
+      .run();
+    await this.armAlarm();
   }
 
   /**
@@ -919,12 +1485,28 @@ export class AppDO extends DurableObject<Env> {
       .values({ key: DESTROYING_KEY, value: String(Date.now()) })
       .onConflictDoNothing()
       .run();
+    const tempRows = this.db.select().from(schema.temporaryAccounts).all();
     const orgIds = new Set([
-      ...this.db.select({ orgId: schema.orgRefs.orgId }).from(schema.orgRefs).all(),
+      ...this.db.select({ orgId: schema.orgRefs.orgId }).from(schema.orgRefs).all().map((r) => r.orgId),
       // An auto domain org whose completion was interrupted may have no ref yet.
-      ...this.db.select({ orgId: schema.domainOrgs.orgId }).from(schema.domainOrgs).all(),
-    ].map((r) => r.orgId));
-    await Promise.all([...orgIds].map((id) => this.env.ORG_DO.getByName(id).destroy()));
+      ...this.db.select({ orgId: schema.domainOrgs.orgId }).from(schema.domainOrgs).all().map((r) => r.orgId),
+      ...tempRows.map((r) => r.orgId).filter((id): id is string => Boolean(id)),
+    ]);
+    const appId = this.appIdFromConfig();
+    await Promise.all([
+      ...[...orgIds].map((id) => this.env.ORG_DO.getByName(id).destroy()),
+      ...tempRows.map(async (ta) => {
+        if (appId && ta.orgId) {
+          await this.env.MEMBERSHIP_DO.getByName(
+            orgMembershipDoKey(appId, ta.orgId, ta.tempEmail),
+          ).removeOrgMembership();
+        }
+        await this.env.USER_DO.getByName(ta.tempUserId).destroyTemporaryUser();
+        await this.env.REGISTRY.getByName(REGISTRY_DO_NAME).deleteTemporaryClaimIndex(
+          ta.claimTokenHash,
+        );
+      }),
+    ]);
 
     const refs = this.db.select().from(schema.memberRefs).all();
     await Promise.all(
@@ -938,11 +1520,17 @@ export class AppDO extends DurableObject<Env> {
     this.db.delete(schema.orgBackfills).run();
     this.db.delete(schema.memberRefs).run();
     this.db.delete(schema.subjects).run();
+    this.db.delete(schema.userSubjects).run();
+    this.db.delete(schema.temporaryAccounts).run();
     this.db.delete(schema.assertionJtis).run();
     this.db.delete(schema.appMeta).run();
     this.db.delete(schema.privateDocument).run();
     this.db.delete(schema.appConfig).run();
     await this.ctx.storage.deleteAlarm();
+  }
+
+  private appIdFromConfig(): string | null {
+    return this.db.select({ id: schema.appConfig.id }).from(schema.appConfig).limit(1).get()?.id ?? null;
   }
 
   // --- Auto-join backfill (docs/auto-join-backfill-design.md) ---
@@ -956,7 +1544,7 @@ export class AppDO extends DurableObject<Env> {
       return false;
     }
     this.scheduleOrgBackfill(orgId);
-    await this.armBackfillAlarm();
+    await this.armAlarm();
     return true;
   }
 
@@ -1025,33 +1613,269 @@ export class AppDO extends DurableObject<Env> {
       .run();
   }
 
-  /** Sets the alarm for the earliest due job, or clears it when there is none. */
-  private async armBackfillAlarm(): Promise<void> {
-    const next = this.db
+  /**
+   * Sets the alarm for the earliest due work across org backfills, temporary account expirations,
+   * pending cleanups, pending claim finalizations, and 24-hour retention pruning; clears it when
+   * none remains.
+   */
+  private async armAlarm(retryDelayMs?: number): Promise<void> {
+    const now = Date.now();
+    const candidates: number[] = [];
+
+    const nextBackfill = this.db
       .select({ runAfter: schema.orgBackfills.runAfter })
       .from(schema.orgBackfills)
       .orderBy(asc(schema.orgBackfills.runAfter))
       .limit(1)
       .get();
+    if (nextBackfill) candidates.push(nextBackfill.runAfter);
+
+    const nextUnclaimed = this.db
+      .select({ expiresAt: schema.temporaryAccounts.expiresAt })
+      .from(schema.temporaryAccounts)
+      .where(eq(schema.temporaryAccounts.state, "unclaimed"))
+      .orderBy(asc(schema.temporaryAccounts.expiresAt))
+      .limit(1)
+      .get();
+    if (nextUnclaimed) candidates.push(nextUnclaimed.expiresAt);
+
+    const pendingCleanup = this.db
+      .select({ id: schema.temporaryAccounts.id })
+      .from(schema.temporaryAccounts)
+      .where(
+        and(
+          eq(schema.temporaryAccounts.state, "expired"),
+          isNull(schema.temporaryAccounts.cleanedAt),
+        ),
+      )
+      .limit(1)
+      .get();
+    if (pendingCleanup) candidates.push(retryDelayMs ? now + retryDelayMs : now);
+
+    const pendingFinalize = this.db
+      .select({ id: schema.temporaryAccounts.id })
+      .from(schema.temporaryAccounts)
+      .where(
+        and(
+          eq(schema.temporaryAccounts.state, "claimed"),
+          isNull(schema.temporaryAccounts.claimFinalizedAt),
+        ),
+      )
+      .limit(1)
+      .get();
+    if (pendingFinalize) candidates.push(retryDelayMs ? now + retryDelayMs : now);
+
+    const nextExpiredPrune = this.db
+      .select({ cleanedAt: schema.temporaryAccounts.cleanedAt })
+      .from(schema.temporaryAccounts)
+      .where(
+        and(
+          eq(schema.temporaryAccounts.state, "expired"),
+          isNotNull(schema.temporaryAccounts.cleanedAt),
+        ),
+      )
+      .orderBy(asc(schema.temporaryAccounts.cleanedAt))
+      .limit(1)
+      .get();
+    if (nextExpiredPrune?.cleanedAt !== null && nextExpiredPrune?.cleanedAt !== undefined) {
+      candidates.push(nextExpiredPrune.cleanedAt + TEMP_CLAIM_RETENTION_MS);
+    }
+
+    const nextClaimedIndexPrune = this.db
+      .select({ claimedAt: schema.temporaryAccounts.claimedAt })
+      .from(schema.temporaryAccounts)
+      .where(
+        and(
+          eq(schema.temporaryAccounts.state, "claimed"),
+          isNotNull(schema.temporaryAccounts.claimedAt),
+          isNull(schema.temporaryAccounts.claimIndexPrunedAt),
+        ),
+      )
+      .orderBy(asc(schema.temporaryAccounts.claimedAt))
+      .limit(1)
+      .get();
+    if (nextClaimedIndexPrune?.claimedAt !== null && nextClaimedIndexPrune?.claimedAt !== undefined) {
+      candidates.push(nextClaimedIndexPrune.claimedAt + TEMP_CLAIM_RETENTION_MS);
+    }
+
     const current = await this.ctx.storage.getAlarm();
-    if (!next) {
+    if (candidates.length === 0) {
       if (current !== null) await this.ctx.storage.deleteAlarm();
       return;
     }
-    if (current === null || current > next.runAfter) await this.ctx.storage.setAlarm(next.runAfter);
+    const earliest = Math.min(...candidates);
+    if (current === null || current !== earliest) {
+      await this.ctx.storage.setAlarm(earliest);
+    }
   }
 
-  /** Runs one page of the earliest due backfill, then arms the alarm for the next. */
+  /** Runs due org backfill pages and temporary account lifecycle tasks, then arms the next alarm. */
   async alarm(): Promise<void> {
+    const now = Date.now();
     const job = this.db
       .select()
       .from(schema.orgBackfills)
-      .where(lte(schema.orgBackfills.runAfter, Date.now()))
+      .where(lte(schema.orgBackfills.runAfter, now))
       .orderBy(asc(schema.orgBackfills.runAfter))
       .limit(1)
       .get();
     if (job) await this.runBackfillPage(job);
-    await this.armBackfillAlarm();
+
+    let hadTempError = false;
+    try {
+      hadTempError = await this.runTemporaryAccountMaintenance(now);
+    } catch (err) {
+      console.error("temporary account maintenance failed", err);
+      hadTempError = true;
+    }
+
+    await this.armAlarm(hadTempError ? BACKFILL_RETRY_BASE_MS : undefined);
+  }
+
+  private async runTemporaryAccountMaintenance(now: number): Promise<boolean> {
+    let hadError = false;
+    const appRow = this.db.select().from(schema.appConfig).limit(1).get();
+    const app = appRow ? toAppRecord(appRow) : null;
+
+    // 1. Transition expired unclaimed temporary accounts atomically.
+    this.db
+      .update(schema.temporaryAccounts)
+      .set({ state: "expired" })
+      .where(
+        and(
+          eq(schema.temporaryAccounts.state, "unclaimed"),
+          lte(schema.temporaryAccounts.expiresAt, now),
+        ),
+      )
+      .run();
+
+    // 2. Clean up expired temporary accounts (remove membership, destroy org, wipe temp user, audit).
+    const toClean = this.db
+      .select()
+      .from(schema.temporaryAccounts)
+      .where(
+        and(
+          eq(schema.temporaryAccounts.state, "expired"),
+          isNull(schema.temporaryAccounts.cleanedAt),
+        ),
+      )
+      .limit(20)
+      .all();
+
+    if (toClean.length > 0 && app) {
+      const { cleanupExpiredTemporaryAccount } = await import("@/lib/temporary-accounts");
+      for (const row of toClean) {
+        try {
+          await cleanupExpiredTemporaryAccount(app, toTemporaryAccount(row));
+          this.db
+            .update(schema.temporaryAccounts)
+            .set({ cleanedAt: Date.now() })
+            .where(
+              and(
+                eq(schema.temporaryAccounts.id, row.id),
+                eq(schema.temporaryAccounts.state, "expired"),
+              ),
+            )
+            .run();
+        } catch (err) {
+          console.error(`temporary account cleanup failed for ${row.id}`, err);
+          hadError = true;
+        }
+      }
+    }
+
+    // 3. Retry any interrupted post-claim finalization (org promotion, once-only admin grant, revocation).
+    const toFinalize = this.db
+      .select()
+      .from(schema.temporaryAccounts)
+      .where(
+        and(
+          eq(schema.temporaryAccounts.state, "claimed"),
+          isNull(schema.temporaryAccounts.claimFinalizedAt),
+        ),
+      )
+      .limit(20)
+      .all();
+
+    if (toFinalize.length > 0 && app) {
+      const { finalizeTemporaryAccountClaim } = await import("@/lib/temporary-accounts");
+      for (const row of toFinalize) {
+        try {
+          await finalizeTemporaryAccountClaim(app, toTemporaryAccount(row));
+        } catch (err) {
+          console.error(`temporary account finalization failed for ${row.id}`, err);
+          hadError = true;
+        }
+      }
+    }
+
+    // 4. Prune expired rows and their RegistryDO lookup index once 24h retention has elapsed.
+    const pruneCutoff = Date.now() - TEMP_CLAIM_RETENTION_MS;
+    const expiredToPrune = this.db
+      .select()
+      .from(schema.temporaryAccounts)
+      .where(
+        and(
+          eq(schema.temporaryAccounts.state, "expired"),
+          isNotNull(schema.temporaryAccounts.cleanedAt),
+          lte(schema.temporaryAccounts.cleanedAt, pruneCutoff),
+        ),
+      )
+      .limit(50)
+      .all();
+    for (const row of expiredToPrune) {
+      try {
+        await this.env.REGISTRY.getByName(REGISTRY_DO_NAME).deleteTemporaryClaimIndex(
+          row.claimTokenHash,
+        );
+        this.db
+          .delete(schema.temporaryAccounts)
+          .where(
+            and(
+              eq(schema.temporaryAccounts.id, row.id),
+              eq(schema.temporaryAccounts.state, "expired"),
+              isNotNull(schema.temporaryAccounts.cleanedAt),
+            ),
+          )
+          .run();
+      } catch (err) {
+        console.error(`temporary account retention prune failed for ${row.id}`, err);
+        hadError = true;
+      }
+    }
+
+    // 5. Prune RegistryDO lookup index for claimed accounts 24h after `claimedAt`, independent of
+    //    finalization (keeping the AppDO row for retries and continuing org-mode grants).
+    const claimedIndexesToPrune = this.db
+      .select()
+      .from(schema.temporaryAccounts)
+      .where(
+        and(
+          eq(schema.temporaryAccounts.state, "claimed"),
+          isNotNull(schema.temporaryAccounts.claimedAt),
+          lte(schema.temporaryAccounts.claimedAt, pruneCutoff),
+          isNull(schema.temporaryAccounts.claimIndexPrunedAt),
+        ),
+      )
+      .limit(50)
+      .all();
+    for (const row of claimedIndexesToPrune) {
+      try {
+        await this.env.REGISTRY.getByName(REGISTRY_DO_NAME).deleteTemporaryClaimIndex(
+          row.claimTokenHash,
+        );
+        this.db
+          .update(schema.temporaryAccounts)
+          .set({ claimIndexPrunedAt: Date.now() })
+          .where(eq(schema.temporaryAccounts.id, row.id))
+          .run();
+      } catch (err) {
+        console.error(`temporary claim index prune failed for ${row.id}`, err);
+        hadError = true;
+      }
+    }
+
+    return hadError;
   }
 
   private async runBackfillPage(job: typeof schema.orgBackfills.$inferSelect): Promise<void> {

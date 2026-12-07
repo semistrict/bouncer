@@ -10,10 +10,11 @@ import type {
 } from "@/do";
 import type { AppPolicy } from "./app-policy";
 import { authenticateAppToken, isAppTokenRejection, readBearerToken } from "./app-token";
-import { appDisplayName, evaluateAccess, getAppPolicy, isAppAdmin, isPrivateApp } from "./apps";
+import { appDisplayName, ensureAppPairwiseSubs, evaluateAccess, getAppPolicy, isAppAdmin, isPrivateApp } from "./apps";
 import { type AuditActorInput, recordAuditLog } from "./audit";
 import { meetsMinAge } from "./age";
 import { computePairwiseSub, randomId, randomToken, sha256Base64Url } from "./crypto";
+import { isTemporaryUserId } from "./temporary-account-core";
 import { autoDomainOrgDomain, workEmailDomain } from "./consumer-email-domains";
 import { sendOrgInvitationEmail } from "./email";
 import { emailDomain, isValidEmail, normalizeEmail, normalizeEmailDomain } from "./email-address";
@@ -158,7 +159,11 @@ export async function authenticateApiRequest(request: Request): Promise<ApiAuthC
     return { app, policy, signingKey, user: null, isAppAdmin: true };
   }
 
-  const userId = actor.as === "user" ? await resolveActingUserId(app, signingKey, actor.sub) : null;
+  const userId =
+    actor.as === "user" ? await resolveActingUserId(app, policy, signingKey, actor.sub) : null;
+  if (userId && isTemporaryUserId(userId)) {
+    throw new ApiError("forbidden", "Temporary accounts cannot use the management API", 403);
+  }
   const user = userId ? await getUserStub(userId).getProfile() : null;
   if (!user) {
     throw new ApiError(
@@ -194,6 +199,7 @@ export async function authenticateApiRequest(request: Request): Promise<ApiAuthC
  */
 async function resolveActingUserId(
   app: AppRecord,
+  policy: AppPolicy,
   signingKey: SigningKeyRecord,
   sub: string,
 ): Promise<string | null> {
@@ -211,7 +217,9 @@ async function resolveActingUserId(
       sub: await computePairwiseSub(signingKey.pairwiseSecret, app.clientId, userId),
     })),
   );
-  await appStub.completeSubjectBackfill(entries);
+  await appStub.completeSubjectBackfill(entries, {
+    reserveWaitlisted: policy.waitlistMode === "app",
+  });
   return entries.find((e) => e.sub === sub)?.userId ?? null;
 }
 
@@ -521,6 +529,18 @@ export async function planOrgSelection(params: {
   };
 }
 
+/** Whether `org` is an unclaimed temporary organization whose TTL has already elapsed. */
+export function isExpiredTemporaryOrg(
+  org: Pick<OrgRecord, "temporaryAccountId" | "temporaryExpiresAt">,
+  now = Date.now(),
+): boolean {
+  return (
+    org.temporaryAccountId !== null &&
+    org.temporaryExpiresAt !== null &&
+    org.temporaryExpiresAt <= now
+  );
+}
+
 /**
  * Resolves the user's active org membership, roles, and flattened permissions for
  * JWT / userinfo issuance. Returns null if the org doesn't exist in this app or
@@ -539,7 +559,7 @@ export async function resolveOrgClaimsForToken(
     getOrgMembershipStub(app.id, orgId, userEmail).getOrgMembership(),
   ]);
 
-  if (!org || org.appId !== app.id) return null;
+  if (!org || org.appId !== app.id || isExpiredTemporaryOrg(org)) return null;
   if (!membership || membership.status !== "active") return null;
 
   const permissions = resolvePermissionsForRoles(membership.roles, policy.roles, customRoles);
@@ -578,7 +598,7 @@ export async function listUserOrgsInApp(
         orgStub.getConfig(),
         orgStub.getCustomRolesMap(),
       ]);
-      if (!org || org.appId !== app.id) return null;
+      if (!org || org.appId !== app.id || isExpiredTemporaryOrg(org)) return null;
       const permissions = resolvePermissionsForRoles(m.roles, policy.roles, customRoles);
       return { org, membership: m, permissions };
     }),
@@ -602,7 +622,7 @@ export async function requireOrgAccess(
     orgStub.getConfig(),
     orgStub.getCustomRolesMap(),
   ]);
-  if (!org || org.appId !== ctx.app.id) {
+  if (!org || org.appId !== ctx.app.id || isExpiredTemporaryOrg(org)) {
     throw new ApiError("not_found", "Organization not found", 404);
   }
 
@@ -743,6 +763,12 @@ export function serializeOrg(org: OrgRecord) {
     domains: org.domains,
     auto_join_domains: org.autoJoinDomains,
     auto_domain_org: org.autoDomain !== null,
+    ...(org.temporaryAccountId && org.temporaryExpiresAt
+      ? {
+          temporary: true as const,
+          temporary_expires_at: Math.floor(org.temporaryExpiresAt / 1000),
+        }
+      : {}),
     metadata: org.metadata,
     created_at: org.createdAt,
     updated_at: org.updatedAt,
@@ -805,22 +831,20 @@ export async function serializeOrgMembers(
   customRoles: Record<string, string[]>,
 ) {
   const appStub = getAppStub(ctx.app.id);
-  const signedUp = members.filter((m) => m.userId);
-  const [subs, disclosed] = await Promise.all([
-    Promise.all(
-      members.map((m) =>
-        m.userId
-          ? computePairwiseSub(ctx.signingKey.pairwiseSecret, ctx.app.clientId, m.userId)
-          : Promise.resolve(null),
-      ),
-    ),
+  const signedUp = members.filter((m) => m.userId && !isTemporaryUserId(m.userId));
+  const memberUserIds = members
+    .map((m) => m.userId)
+    .filter((id): id is string => Boolean(id));
+  const [subMap, disclosed] = await Promise.all([
+    ensureAppPairwiseSubs(ctx.app, memberUserIds, ctx.signingKey.pairwiseSecret),
     ctx.policy.requestUsername || ctx.policy.requestName
       ? appStub.memberDisclosures(signedUp.map((m) => m.email))
       : Promise.resolve([]),
   ]);
+  const subs = members.map((m) => (m.userId ? (subMap.get(m.userId) ?? null) : null));
   const known = members.flatMap((m, i) => {
     const sub = subs[i];
-    return m.userId && sub ? [{ sub, userId: m.userId }] : [];
+    return m.userId && !isTemporaryUserId(m.userId) && sub ? [{ sub, userId: m.userId }] : [];
   });
   await appStub.recordSubjects(known);
   const byEmail = new Map(disclosed.map((d) => [d.email, d]));

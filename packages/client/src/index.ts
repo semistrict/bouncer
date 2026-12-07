@@ -4,6 +4,7 @@ export {
   verifyAccessToken,
 } from "./access-token.js";
 export { BouncerClient, WELL_KNOWN_BOUNCER_PATH, createBouncerClientCache } from "./server.js";
+export { createTemporaryAccount, solvePowChallenge } from "./temporary.js";
 export { claimsToUser } from "./user.js";
 export { BouncerDeviceClient, type BouncerDeviceClientOptions } from "./device-client.js";
 export {
@@ -93,6 +94,7 @@ export {
   type CreateOrgInvitationParams,
   type CreateOrgParams,
   type CreateStaticClientParams,
+  type CreateTemporaryAccountOptions,
   type DeviceAuthorizationResponse,
   type DeviceKeys,
   type DeviceKeysValue,
@@ -115,10 +117,13 @@ export {
   type OrgMembershipStatus,
   type PollDeviceLoginParams,
   type PublicJwk,
+  type RefreshAccessTokenResult,
   type RefreshTokenParams,
   type SealedPolicy,
   type StandaloneVerifyAccessTokenOptions,
   type StartDeviceLoginOptions,
+  type TemporaryAccountResult,
+  type TemporaryChallengeResponse,
   type TokenLogoutResponse,
   type TokenResponse,
   type TokenSessionResponse,

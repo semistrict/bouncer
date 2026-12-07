@@ -302,6 +302,51 @@ Bouncer refuses a `returnUri` your policy does not declare (`invalid_request`). 
 scheme (prefer reverse-DNS, `com.example.myapp:/signed-in`) or a URL on your own origin, never a
 scheme the browser handles itself (`javascript:`, `data:`, `mailto:`, ...); at most 10.
 
+### Temporary ("burner") accounts for AI agents
+
+With `nativeClients: true` and `temporaryAccounts: true`, an AI agent or CLI can provision a
+short-lived temporary account via Proof-of-Work without opening a browser, obtain OAuth 2.1 tokens
+immediately, and print a single-use `claimUrl` (`https://bouncer.semistrict.com/claim?token=...`)
+for a human to claim later:
+
+```ts
+// Web app policy:
+const bouncer = new BouncerClient({
+  origin: "https://myapp.com",
+  originKey: { seed: env.BOUNCER_ORIGIN_SEED },
+  orgs: true,
+  nativeClients: true,
+  temporaryAccounts: true,
+  temporaryAccountTtlSec: 3600, // 300..86400 (default 3600)
+});
+
+// Agent / CLI (also available from "@bouncer/client/device"):
+import { createTemporaryAccount } from "@bouncer/client";
+
+const temp = await createTemporaryAccount({
+  clientId: "https://myapp.com",
+  workspaceName: "Agent Preview",
+  agentName: "My CLI",
+});
+// temp = { accessToken, refreshToken?, idToken?, claims?, user?, temporary: true,
+//          temporaryExpiresAt, claimUrl, orgId? }
+console.log("Claim this workspace:", temp.claimUrl);
+
+// Refresh tokens (handles grants without id_token, e.g. unclaimed personal mode):
+const next = await cli.refreshAccessToken({ refreshToken: temp.refreshToken! });
+```
+
+- **`orgs: true`**: Bouncer creates a temporary organization (`temp.orgId`) with the agent as org
+  `admin` (`appRole: "member"`). When any human claims it at `temp.claimUrl`, Bouncer promotes the
+  exact same `org_id` to permanent (zero data migration) and adds the human as active org `admin`.
+  If the human leaves agent tokens active, the agent remains scoped strictly to that `org_id` and
+  `user.temporary` is omitted (`undefined`) immediately on introspection and refresh.
+- **`orgs: false`**: Bouncer issues opaque-only `bat_...` access tokens (and omits `id_token`)
+  while unclaimed. Claiming transfers the pairwise `sub` to a human who has no prior account on the
+  app and immediately revokes the agent's tokens.
+- Server-side `verifyBearerRequest` / `verifyAccessToken` / `verifyIdToken` work unchanged and
+  populate `user.temporary` and `user.temporaryExpiresAt`.
+
 ## Device certificates (end-to-end keys between a user's devices)
 
 At device login, Bouncer can certify a device's public keys. The user's other devices then check
@@ -391,6 +436,20 @@ A resource server without the origin key needs `accessTokenFormat: "jwt"` and ve
 - `sealPolicy({ clientId, policy, key })` seals a policy plaintext for an app (its origin, or a private app's `urn:bouncer:private:…`) to a Bouncer JWKS encryption key (`findPolicyEncryptionKey(jwks)`).
 - `signClientAssertion({ clientId, issuer, originKey })` signs one RFC 7523 client assertion (send it with `client_assertion_type = CLIENT_ASSERTION_TYPE`).
 - `derivePrivateClientId(origin, publicKey)` and `isPrivateClientId(id)` compute and recognize a private app's `client_id`.
+
+## Changes in 0.16.0
+
+- Temporary ("burner") accounts for AI agents: policy options `temporaryAccounts` (sealed as
+  `temporary_accounts`, needs `nativeClients: true`) and `temporaryAccountTtlSec` (sealed as
+  `temporary_account_ttl_seconds`, `300`–`86400`, default `3600`).
+- Zero-dependency `solvePowChallenge(salt, difficulty, signal?)`, standalone
+  `createTemporaryAccount(options)`, `BouncerClient.createTemporaryAccount` /
+  `BouncerDeviceClient.createTemporaryAccount`, and `refreshAccessToken(params)` (also exported
+  from `@bouncer/client/device`). `RefreshTokenParams` also accepts optional `resource`.
+- `BouncerUser` gains `temporary?: boolean` and `temporaryExpiresAt?: number`; token claim types,
+  `UserInfoResponse`, `BouncerOrganization`, and `OidcDiscoveryDocument` gain the matching
+  temporary-account fields. `verifyIdToken` and `verifyAccessToken` also enforce
+  `temporary_expires_at` when `temporary === true`.
 
 ## Changes in 0.15.0
 

@@ -20,7 +20,9 @@ import { type PrivateJwk, randomToken, sha256Base64Url, signJwt } from "./crypto
 import { getAppStub, getEnv, getRegistryStub } from "./db";
 import { grantManifestRequirement } from "./grant-rules";
 import { ImpersonationRefused, requireLiveImpersonation } from "./impersonation";
+import { resolvePermissionsForRoles } from "./policy";
 import { RATE_LIMITS, enforceIpRateLimit } from "./rate-limit";
+import { resolveLiveTemporaryAccount } from "./temporary-accounts";
 
 export type { IntrospectionResponse };
 
@@ -89,6 +91,7 @@ export async function issueAccessToken(params: {
       appOrigin: app.origin,
       resource: grant.resource ?? null,
       impersonationId: grant.impersonationId ?? null,
+      temporaryAccountId: grant.temporaryAccountId ?? null,
     };
     try {
       await putCacheEntry(kv, tokenHash, { active: true, claims, binding }, claims.exp);
@@ -117,18 +120,24 @@ async function loadFromRegistry(
       appOrigin: app.origin,
       resource: row.resource ?? null,
       impersonationId: row.impersonationId ?? null,
+      temporaryAccountId: row.temporaryAccountId ?? null,
     },
   };
 }
 
 /**
- * Whether the app a grant is bound to still stands behind it, as at redemption and refresh:
+ * Verifies that the app a grant is bound to still stands behind it, as at redemption and refresh:
  * still its `client_id`'s canonical app, with a document that still resolves (cached). A token of
- * an admin impersonation also needs the impersonation still live and allowed, checked in full.
+ * an admin impersonation or temporary account also checks its live state and projects any live
+ * transitions (e.g., temporary -> claimed, org rename, or role change) onto the introspection result.
  */
-async function bindingHolds(claims: AccessTokenClaims, binding: AccessTokenBinding): Promise<boolean> {
+async function applyLiveBinding(
+  response: Extract<IntrospectionResponse, { active: true }>,
+  claims: AccessTokenClaims,
+  binding: AccessTokenBinding,
+): Promise<IntrospectionResponse> {
   const app = { id: binding.appId, clientId: binding.appClientId, origin: binding.appOrigin };
-  if (!(await isCanonicalApp(app))) return false;
+  if (!(await isCanonicalApp(app))) return { active: false };
   let policy: AppPolicy;
   try {
     policy = await getAppPolicy(
@@ -136,19 +145,54 @@ async function bindingHolds(claims: AccessTokenClaims, binding: AccessTokenBindi
       grantManifestRequirement(claims.client_id, binding.appClientId, binding.resource),
     );
   } catch (err) {
-    if (err instanceof AppManifestError) return false;
+    if (err instanceof AppManifestError) return { active: false };
     throw err;
   }
-  if (!binding.impersonationId) return true;
+  if (!binding.impersonationId && !binding.temporaryAccountId) return response;
   const record = await getAppStub(app.id).getConfig();
-  if (!record) return false;
-  try {
-    await requireLiveImpersonation({ app: record, policy, impersonationId: binding.impersonationId });
-    return true;
-  } catch (err) {
-    if (err instanceof ImpersonationRefused) return false;
-    throw err;
+  if (!record) return { active: false };
+  if (binding.impersonationId) {
+    try {
+      await requireLiveImpersonation({ app: record, policy, impersonationId: binding.impersonationId });
+    } catch (err) {
+      if (err instanceof ImpersonationRefused) return { active: false };
+      throw err;
+    }
   }
+  if (binding.temporaryAccountId) {
+    const live = await resolveLiveTemporaryAccount({
+      app: record,
+      policy,
+      temporaryAccountId: binding.temporaryAccountId,
+    });
+    if (!live.ok) return { active: false };
+    const projected: Extract<IntrospectionResponse, { active: true }> = {
+      ...response,
+      app_role: "member",
+    };
+    if (live.orgClaims) {
+      projected.org_id = live.orgClaims.orgId;
+      projected.org_name = live.orgClaims.orgName;
+      projected.role = live.orgClaims.role;
+      projected.roles = [...live.orgClaims.roles];
+      projected.permissions = [...live.orgClaims.permissions];
+    } else {
+      delete projected.org_id;
+      delete projected.org_name;
+      projected.role = "member";
+      projected.roles = ["member"];
+      projected.permissions = resolvePermissionsForRoles(["member"], policy.roles);
+    }
+    if (live.temporary && live.temporaryExpiresAtSec !== undefined) {
+      projected.temporary = true;
+      projected.temporary_expires_at = live.temporaryExpiresAtSec;
+    } else {
+      delete projected.temporary;
+      delete projected.temporary_expires_at;
+    }
+    return projected;
+  }
+  return response;
 }
 
 /**
@@ -185,7 +229,7 @@ export async function introspectAccessToken(params: {
 
   const response = buildIntrospectionResponse(found, params, nowSec());
   if (!response.active || !found) return response;
-  return (await bindingHolds(found.claims, found.binding)) ? response : { active: false };
+  return applyLiveBinding(response, found.claims, found.binding);
 }
 
 /** KV allows one write per second to a key, and a token's mint may have just written it. */

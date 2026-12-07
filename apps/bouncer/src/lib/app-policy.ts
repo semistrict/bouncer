@@ -2,6 +2,11 @@ import type { AccessTokenFormat } from "@/do";
 import { validateMinAge } from "./age";
 import { isValidEmail, normalizeEmail } from "./email-address";
 import { canonicalizeRolesMap, normalizeRoleSlug } from "./policy";
+import {
+  DEFAULT_TEMP_ACCOUNT_TTL_SEC,
+  TemporaryInputError,
+  validateTemporaryAccountTtl,
+} from "./temporary-account-core";
 
 /**
  * An app's policy: the decrypted plaintext of the `policy` field of its
@@ -46,6 +51,13 @@ export interface AppPolicy {
    * organizations (lib/impersonation.ts). Off unless the policy says `impersonation_supported: true`.
    */
   impersonationSupported: boolean;
+  /**
+   * Allow unauthenticated CLIs/AI agents to provision short-lived temporary accounts via PoW
+   * challenge and claim them via `/claim` (docs/temporary-accounts-design.md). Requires `nativeClients`.
+   */
+  temporaryAccounts: boolean;
+  /** Unclaimed temporary account lifetime in seconds (300..86400, default 3600). */
+  temporaryAccountTtlSec: number;
 }
 
 export const DEFAULT_APP_POLICY: AppPolicy = Object.freeze({
@@ -66,6 +78,8 @@ export const DEFAULT_APP_POLICY: AppPolicy = Object.freeze({
   accessTokenFormat: "opaque",
   privacyPolicyUri: null,
   impersonationSupported: false,
+  temporaryAccounts: false,
+  temporaryAccountTtlSec: DEFAULT_TEMP_ACCOUNT_TTL_SEC,
 }) as AppPolicy;
 
 const MAX_ADMINS = 50;
@@ -337,6 +351,28 @@ export function parseAppPolicy(raw: unknown, appOrigin: string): AppPolicy {
     throw new AppPolicyError('"auto_domain_orgs" needs "orgs": true');
   }
 
+  const temporaryAccounts = optionalBoolean(obj, "temporary_accounts");
+  if (temporaryAccounts && !nativeClients) {
+    throw new AppPolicyError('"temporary_accounts" needs "native_clients": true');
+  }
+  const hasTempTtl =
+    obj.temporary_account_ttl_seconds !== undefined && obj.temporary_account_ttl_seconds !== null;
+  if (hasTempTtl && !temporaryAccounts) {
+    throw new AppPolicyError('"temporary_account_ttl_seconds" needs "temporary_accounts": true');
+  }
+  let temporaryAccountTtlSec = DEFAULT_TEMP_ACCOUNT_TTL_SEC;
+  if (hasTempTtl) {
+    try {
+      temporaryAccountTtlSec = validateTemporaryAccountTtl(obj.temporary_account_ttl_seconds);
+    } catch (err) {
+      throw new AppPolicyError(
+        err instanceof TemporaryInputError
+          ? err.message
+          : '"temporary_account_ttl_seconds" must be an integer between 300 and 86400',
+      );
+    }
+  }
+
   return {
     name,
     waitlist: optionalBoolean(obj, "waitlist"),
@@ -355,6 +391,8 @@ export function parseAppPolicy(raw: unknown, appOrigin: string): AppPolicy {
     accessTokenFormat,
     privacyPolicyUri,
     impersonationSupported: optionalBoolean(obj, "impersonation_supported"),
+    temporaryAccounts,
+    temporaryAccountTtlSec,
   };
 }
 

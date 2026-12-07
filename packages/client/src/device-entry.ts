@@ -4,6 +4,7 @@
  * nothing of the web app, server or policy code. Runs in Node, browsers and MV3 service workers.
  */
 export { BouncerDeviceClient, type BouncerDeviceClientOptions } from "./device-client.js";
+export { createTemporaryAccount, solvePowChallenge } from "./temporary.js";
 export {
   DEVICE_CERT_TYP,
   canonicalizeDeviceKeys,
@@ -22,6 +23,7 @@ export {
   type BouncerAuthResult,
   type BouncerIdTokenClaims,
   type BouncerUser,
+  type CreateTemporaryAccountOptions,
   type DeviceAuthorizationResponse,
   type DeviceKeys,
   type DeviceKeysValue,
@@ -30,7 +32,10 @@ export {
   type DeviceSigAlg,
   type JwksDocument,
   type PollDeviceLoginParams,
+  type RefreshAccessTokenResult,
   type RefreshTokenParams,
   type StartDeviceLoginOptions,
+  type TemporaryAccountResult,
+  type TemporaryChallengeResponse,
   type VerifiedDeviceCert,
 } from "./types.js";

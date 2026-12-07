@@ -159,6 +159,8 @@ export const accessTokens = sqliteTable(
     claimsJson: text("claims_json"),
     // The admin impersonation the token's grant belongs to (AppDO `impersonations`), or NULL.
     impersonationId: text("impersonation_id"),
+    // The temporary account this token's grant belongs to (AppDO `temporary_accounts`), or NULL.
+    temporaryAccountId: text("temporary_account_id"),
     expiresAt: integer("expires_at").notNull(),
     revokedAt: integer("revoked_at"),
     createdAt: integer("created_at").notNull(),
@@ -349,3 +351,19 @@ export const pendingAuditCleanups = sqliteTable("pending_audit_cleanups", {
   runAfter: integer("run_after").notNull(),
   createdAt: integer("created_at").notNull(),
 });
+
+/**
+ * Lookup index mapping a temporary account's claim token hash to its owning AppDO so `/claim`
+ * routes straight to the app. Pruned by `AppDO.alarm()` 24 hours after claim or expiry cleanup.
+ */
+export const temporaryClaims = sqliteTable(
+  "temporary_claims",
+  {
+    claimTokenHash: text("claim_token_hash").primaryKey(),
+    tempAccountId: text("temp_account_id").notNull(),
+    appId: text("app_id").notNull(),
+    expiresAt: integer("expires_at").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [index("idx_temporary_claims_expires").on(table.expiresAt)],
+);

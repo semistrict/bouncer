@@ -149,6 +149,22 @@ export const POLICY_FIELDS: PolicyField[] = [
     description:
       "Let your admins (and Bouncer's administrator) act as your users, or enter your organizations, after confirming on Bouncer with a fresh email sign-in. Tokens carry act and app_role member; each impersonation lasts at most 60 minutes, is in the audit log, and is shown to the user. Off: impossible by every path.",
   },
+  {
+    field: "temporary_accounts",
+    option: "temporaryAccounts",
+    type: "boolean",
+    defaultValue: "false",
+    description:
+      "With native_clients: allow AI agents and CLIs to provision short-lived temporary (burner) accounts via Proof-of-Work without a browser login, returning OAuth tokens plus a single-use /claim URL for a human to claim later.",
+  },
+  {
+    field: "temporary_account_ttl_seconds",
+    option: "temporaryAccountTtlSec",
+    type: "integer 300–86400",
+    defaultValue: "3600",
+    description:
+      "With temporary_accounts: lifetime in seconds before an unclaimed temporary account (and temporary org, when orgs: true) expires and is cleaned up.",
+  },
 ];
 
 export const TS_IMPERSONATION = `// Policy: impersonationSupported: true (admins as usual). Then, on an admin page:
@@ -303,6 +319,31 @@ console.log(\`Visit \${device.verification_uri} and enter \${device.user_code}\`
 const auth = await cli.pollDeviceLogin({ deviceCode: device.device_code, intervalSec: device.interval });
 console.log(auth.user.sub, auth.claims.client_auth); // client_auth: "none"`;
 
+export const TS_TEMPORARY_ACCOUNTS = `// 1. Web app: opt in via policy (requires nativeClients: true)
+const bouncer = new BouncerClient({
+  origin: "https://myapp.com",
+  originKey: { seed: env.BOUNCER_ORIGIN_SEED },
+  orgs: true,
+  nativeClients: true,
+  temporaryAccounts: true,
+  temporaryAccountTtlSec: 3600, // 300..86400 (default 3600)
+});
+
+// 2. Agent / CLI: provision a temporary account without a browser
+import { createTemporaryAccount } from "@bouncer/client/device";
+
+const temp = await createTemporaryAccount({
+  clientId: "https://myapp.com",
+  workspaceName: "Agent Preview",
+  agentName: "My CLI Agent",
+});
+// Use temp.accessToken right away; show temp.claimUrl to the human to make it permanent:
+console.log("Claim this workspace:", temp.claimUrl);
+// temp.orgId (when orgs: true) is promoted in-place when claimed — zero data migration.
+
+// 3. Server: verifyBearerRequest / verifyAccessToken works unchanged; user.temporary is true
+// while unclaimed, and omitted (undefined) immediately after the human claims the workspace.`;
+
 export const TS_DEVICE_CERTS = `// Device certificates: Bouncer certifies each device's public keys at device login, so the
 // user's devices trust each other's keys without trusting your backend. Talk to Bouncer directly
 // (never through your backend). The slim entry runs in Node, browsers and MV3 service workers.
@@ -369,7 +410,9 @@ export const POLICY_PLAINTEXT_EXAMPLE = `{
   "min_age": 18,
   "native_clients": true,
   "device_return_uris": ["com.example.myapp:/signed-in"],
-  "access_token_format": "opaque"
+  "access_token_format": "opaque",
+  "temporary_accounts": true,
+  "temporary_account_ttl_seconds": 3600
 }`;
 
 export function sealSteps(issuer: string): string {
@@ -467,7 +510,19 @@ client_id=https://myapp.com&scope=openid offline_access&device_name=Ada's laptop
 -> { ..., "device_fingerprint": "3f9a-1c07-b2e4-90dd-5a61" }
 # the token response (device_code and every refresh) adds
 #   "device_cert": <JWS typ bouncer-device-cert+jwt: iss, sub, client_id, device_id, device_name,
-#                   device_keys, iat, exp = iat + 86400>`;
+#                   device_keys, iat, exp = iat + 86400>
+
+# Temporary ("burner") accounts (policy native_clients: true and temporary_accounts: true):
+POST ${base}/oauth/temporary/challenge
+Content-Type: application/json
+{ "client_id": "https://myapp.com" }
+-> { "challenge", "algorithm": "sha256", "salt", "difficulty", "expires_in": 300 }
+# Solve: find solution where SHA-256(salt + ":" + solution) has <difficulty> leading zero bits
+POST ${base}/oauth/temporary
+Content-Type: application/json
+{ "client_id": "https://myapp.com", "challenge": "...", "solution": "...", "workspace_name": "Agent Preview" }
+-> { "access_token", "token_type": "Bearer", "expires_in", "scope", "refresh_token",
+     "temporary": true, "temporary_expires_at": <unix_s>, "claim_url": "${base}/claim?token=...", "org_id": "org_..." }`;
 }
 
 export function managementRequests(issuer: string): string {

@@ -4,6 +4,7 @@ import { type DrizzleSqliteDODatabase, drizzle } from "drizzle-orm/durable-sqlit
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import type { SessionAuthMethod } from "@/lib/impersonation-core";
 import { decideRefreshRotation } from "@/lib/refresh-rotation";
+import { isTemporaryUserId } from "@/lib/temporary-account-core";
 import migrations from "./migrations/user/migrations.js";
 import * as schema from "./schema/user";
 import {
@@ -67,6 +68,7 @@ function toRefreshTokenRecord(
     createdAt: row.createdAt,
     device,
     impersonationId: row.impersonationId ?? null,
+    temporaryAccountId: row.temporaryAccountId ?? null,
   };
 }
 
@@ -534,7 +536,9 @@ export class UserDO extends DurableObject<Env> {
    * Returns false when refused.
    */
   async createRefreshToken(
-    input: Omit<RefreshTokenRecord, "rotatedAt">,
+    input: Omit<RefreshTokenRecord, "rotatedAt" | "temporaryAccountId"> & {
+      temporaryAccountId?: string | null;
+    },
     options: {
       /**
        * A new keyed family: when its device code was created. Refused if the user removed the
@@ -584,6 +588,7 @@ export class UserDO extends DurableObject<Env> {
         expiresAt: input.expiresAt,
         revokedAt: null,
         impersonationId: input.impersonationId,
+        temporaryAccountId: input.temporaryAccountId ?? null,
         createdAt: input.createdAt,
       })
       .run();
@@ -855,5 +860,25 @@ export class UserDO extends DurableObject<Env> {
       eq(schema.refreshTokens.familyId, familyId),
       eq(schema.refreshTokens.tokenHash, familyId),
     );
+  }
+
+  /**
+   * Wipes all local data of an expired/abandoned temporary principal (`tmp_...`). Refuses if this
+   * UserDO belongs to a real human account.
+   */
+  async destroyTemporaryUser(): Promise<boolean> {
+    const prof = this.db.select({ id: schema.profile.id }).from(schema.profile).limit(1).get();
+    if (prof && !isTemporaryUserId(prof.id)) {
+      throw new Error("Refusing to destroy non-temporary user");
+    }
+    this.db.delete(schema.refreshTokens).run();
+    this.db.delete(schema.refreshDevices).run();
+    this.db.delete(schema.deviceRemovals).run();
+    this.db.delete(schema.authCodes).run();
+    this.db.delete(schema.sessions).run();
+    this.db.delete(schema.orgRefs).run();
+    this.db.delete(schema.appRefs).run();
+    this.db.delete(schema.profile).run();
+    return true;
   }
 }

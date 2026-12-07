@@ -196,6 +196,13 @@ export async function verifyIdTokenWithJwks(
   if (typeof payload.exp !== "number" || payload.exp + skew < nowSec) {
     throw new BouncerError("token_expired", "ID token has expired");
   }
+  if (
+    payload.temporary === true &&
+    typeof payload.temporary_expires_at === "number" &&
+    payload.temporary_expires_at + skew < nowSec
+  ) {
+    throw new BouncerError("token_expired", "Temporary account has expired");
+  }
   if (typeof payload.iat === "number" && payload.iat - skew > nowSec) {
     throw new BouncerError("invalid_token", "ID token issued in the future");
   }
@@ -264,6 +271,13 @@ export function assertAccessTokenClaims(
 
   if (typeof payload.exp !== "number" || payload.exp + skew < nowSec) {
     throw new BouncerError("token_expired", "Access token has expired");
+  }
+  if (
+    payload.temporary === true &&
+    typeof payload.temporary_expires_at === "number" &&
+    payload.temporary_expires_at + skew < nowSec
+  ) {
+    throw new BouncerError("token_expired", "Temporary account has expired");
   }
   if (typeof payload.iat === "number" && payload.iat - skew > nowSec) {
     throw new BouncerError("invalid_token", "Access token issued in the future");

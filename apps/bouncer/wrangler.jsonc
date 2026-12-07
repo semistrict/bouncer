@@ -86,6 +86,11 @@
     { "name": "RL_PRIVATE_APP_IP",           "namespace_id": "2026120520", "simple": { "limit": 30, "period": 60 } }, // private app registrations, per IP
     { "name": "RL_PRIVATE_APP_EMAIL_IP",     "namespace_id": "2026120521", "simple": { "limit": 10, "period": 60 } }, // invitation emails private apps send, per IP
     { "name": "RL_DEVICE_CODE_IP",           "namespace_id": "2026120522", "simple": { "limit": 30, "period": 60 } }, // /device user-code lookups and decisions, per IP
+    { "name": "RL_TEMP_CHALLENGE_IP",        "namespace_id": "2026120524", "simple": { "limit": 10, "period": 60 } }, // temporary account PoW challenges, per IP
+    { "name": "RL_TEMP_CHALLENGE_ORIGIN",    "namespace_id": "2026120525", "simple": { "limit": 60, "period": 60 } }, // temporary account PoW challenges, per app
+    { "name": "RL_TEMP_CREATE_IP",           "namespace_id": "2026120526", "simple": { "limit": 3, "period": 60 } },  // temporary account creation, per IP
+    { "name": "RL_TEMP_CREATE_ORIGIN",       "namespace_id": "2026120527", "simple": { "limit": 30, "period": 60 } }, // temporary account creation, per app
+    { "name": "RL_TEMP_CLAIM_IP",            "namespace_id": "2026120528", "simple": { "limit": 30, "period": 60 } }, // /claim lookups and submissions, per IP
   ],
   "kv_namespaces": [
     {

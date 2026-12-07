@@ -1,0 +1,1 @@
+ALTER TABLE `refresh_tokens` ADD `temporary_account_id` text;

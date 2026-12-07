@@ -37,6 +37,8 @@ export interface AccessTokenBinding {
   resource: string | null;
   /** The admin impersonation the grant belongs to (checked live on every introspection), or null. */
   impersonationId: string | null;
+  /** The temporary account the grant belongs to (checked live on every introspection), or null. */
+  temporaryAccountId: string | null;
 }
 
 /** What KV holds for a token hash: its claims and binding, or a tombstone once it is revoked. */
@@ -89,14 +91,16 @@ function parseBinding(raw: unknown): AccessTokenBinding | null {
   if (b.resource !== null && typeof b.resource !== "string") return null;
   if (b.appClientId !== undefined && typeof b.appClientId !== "string") return null;
   if (b.impersonationId !== undefined && b.impersonationId !== null && typeof b.impersonationId !== "string") return null;
+  if (b.temporaryAccountId !== undefined && b.temporaryAccountId !== null && typeof b.temporaryAccountId !== "string") return null;
   // Every entry written before private apps belongs to a public app, whose client_id is its origin;
-  // every entry written before impersonation belongs to none.
+  // every entry written before impersonation / temporary accounts belongs to none.
   return {
     appId: b.appId,
     appClientId: b.appClientId ?? b.appOrigin,
     appOrigin: b.appOrigin,
     resource: b.resource,
     impersonationId: b.impersonationId ?? null,
+    temporaryAccountId: b.temporaryAccountId ?? null,
   };
 }
 

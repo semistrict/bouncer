@@ -1,7 +1,13 @@
 import { useQuery } from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
 import { C, CodeCard, DocsPageHeader, ProseCard } from "@/components/DocsContent";
-import { DEFAULT_DOCS_ISSUER, TS_DEVICE_CERTS, TS_NATIVE_CLIENT, nativeClientRequests } from "@/lib/docs-snippets";
+import {
+  DEFAULT_DOCS_ISSUER,
+  TS_DEVICE_CERTS,
+  TS_NATIVE_CLIENT,
+  TS_TEMPORARY_ACCOUNTS,
+  nativeClientRequests,
+} from "@/lib/docs-snippets";
 import { getMeFn } from "@/lib/server-fns";
 
 export const Route = createFileRoute("/docs/cli")({
@@ -105,6 +111,26 @@ function DocsCliPage() {
           before each use, sign handshakes and messages with the certified <C>sig</C> key (with a
           nonce or sequence number against replays), and announce new devices to the user&apos;s
           other devices.
+        </p>
+      </ProseCard>
+
+      <CodeCard
+        title="4. Temporary ('burner') accounts for AI agents"
+        description="Opt-in zero-friction provisioning via Proof-of-Work: agents deploy right away and print a single-use /claim URL for a human to claim later."
+        code={TS_TEMPORARY_ACCOUNTS}
+      />
+
+      <ProseCard title="How claiming works">
+        <p>
+          With <C>orgs: true</C>, Bouncer creates a temporary organization (<C>org_id</C>) with the
+          agent as org admin; when any human claims it at <C>/claim</C>, Bouncer promotes that exact
+          same <C>org_id</C> to permanent and adds the human as org admin (zero data migration).
+          With <C>orgs: false</C>, claiming transfers the temporary pairwise <C>sub</C> to a human
+          who has no prior account on the app and revokes the agent&apos;s tokens.
+        </p>
+        <p>
+          Unclaimed accounts carry <C>temporary: true</C> and <C>temporary_expires_at</C>, are
+          never <C>app_role: &quot;admin&quot;</C>, and expire automatically if unclaimed.
         </p>
       </ProseCard>
 

@@ -81,6 +81,8 @@ export const refreshTokens = sqliteTable(
     familyId: text("family_id"),
     // The admin impersonation this family belongs to (AppDO `impersonations`), or NULL.
     impersonationId: text("impersonation_id"),
+    // The temporary account this family belongs to (AppDO `temporary_accounts`), or NULL.
+    temporaryAccountId: text("temporary_account_id"),
     createdAt: integer("created_at").notNull(),
   },
   (table) => [

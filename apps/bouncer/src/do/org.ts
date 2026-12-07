@@ -39,6 +39,8 @@ function toOrgRecord(row: typeof schema.orgConfig.$inferSelect): OrgRecord {
     domains: JSON.parse(row.domainsJson || "[]") as string[],
     autoJoinDomains: row.autoJoinDomains === 1,
     autoDomain: row.autoDomain ?? null,
+    temporaryAccountId: row.temporaryAccountId ?? null,
+    temporaryExpiresAt: row.temporaryExpiresAt ?? null,
     metadata: JSON.parse(row.metadataJson || "{}") as MetadataMap,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -110,6 +112,8 @@ export class OrgDO extends DurableObject<Env> {
     domains: string[];
     autoJoinDomains: boolean;
     autoDomain?: string | null;
+    temporaryAccountId?: string | null;
+    temporaryExpiresAt?: number | null;
     metadata: MetadataMap;
     createdAt: number;
   }): Promise<OrgRecord | null> {
@@ -130,6 +134,8 @@ export class OrgDO extends DurableObject<Env> {
         domainsJson: JSON.stringify(input.domains),
         autoJoinDomains: input.autoJoinDomains ? 1 : 0,
         autoDomain: input.autoDomain ?? null,
+        temporaryAccountId: input.temporaryAccountId ?? null,
+        temporaryExpiresAt: input.temporaryExpiresAt ?? null,
         metadataJson: JSON.stringify(input.metadata),
         createdAt: input.createdAt,
         updatedAt: input.createdAt,
@@ -138,6 +144,8 @@ export class OrgDO extends DurableObject<Env> {
     const record: OrgRecord = {
       ...input,
       autoDomain: input.autoDomain ?? null,
+      temporaryAccountId: input.temporaryAccountId ?? null,
+      temporaryExpiresAt: input.temporaryExpiresAt ?? null,
       updatedAt: input.createdAt,
     };
     return (await this.syncIndexes(record)) ? record : null;
@@ -244,16 +252,62 @@ export class OrgDO extends DurableObject<Env> {
     return (await this.syncIndexes(updated)) ? updated : null;
   }
 
+  /**
+   * Promotes a temporary organization to permanent when claimed, clearing `temporaryAccountId`
+   * and `temporaryExpiresAt` and optionally applying the claimant's chosen `name`/`slug`.
+   * Conditional on `expectedTempAccountId` so retries never overwrite subsequent renames, while
+   * still reconciling app/registry indexes from current canonical config if an earlier sync failed.
+   */
+  async promoteFromTemporary(input: {
+    expectedTempAccountId: string;
+    name?: string | null;
+    slug?: string | null;
+  }): Promise<"promoted" | "already_promoted" | "deleted"> {
+    if (this.isDeleted()) return "deleted";
+    const existing = this.db.select().from(schema.orgConfig).limit(1).get();
+    if (!existing) return "deleted";
+
+    if (existing.temporaryAccountId === input.expectedTempAccountId) {
+      const current = toOrgRecord(existing);
+      const nextName = input.name?.trim() || current.name;
+      const nextSlug = input.slug?.trim() || current.slug;
+      const now = Date.now();
+      this.db
+        .update(schema.orgConfig)
+        .set({
+          name: nextName,
+          slug: nextSlug,
+          temporaryAccountId: null,
+          temporaryExpiresAt: null,
+          updatedAt: now,
+        })
+        .where(eq(schema.orgConfig.id, existing.id))
+        .run();
+      const updated: OrgRecord = {
+        ...current,
+        name: nextName,
+        slug: nextSlug,
+        temporaryAccountId: null,
+        temporaryExpiresAt: null,
+        updatedAt: now,
+      };
+      return (await this.syncIndexes(updated)) ? "promoted" : "deleted";
+    }
+
+    const current = toOrgRecord(existing);
+    return (await this.syncIndexes(current)) ? "already_promoted" : "deleted";
+  }
+
   // --- Member Pointer Refs ---
 
   async registerMemberRef(input: {
     email: string;
     membershipKey: string;
     userId: string | null;
-  }): Promise<void> {
+  }): Promise<boolean> {
     // A membership written while the org was being deleted stays unreferenced (and inert: every
-    // reader needs the org's config).
-    if (this.isDeleted()) return;
+    // reader needs the org's config). Returning false lets callers detect concurrent deletion.
+    if (this.isDeleted()) return false;
     const email = input.email.trim().toLowerCase();
     this.db
       .insert(schema.orgMemberRefs)
@@ -271,6 +325,7 @@ export class OrgDO extends DurableObject<Env> {
         },
       })
       .run();
+    return true;
   }
 
   async removeMemberRef(email: string): Promise<void> {

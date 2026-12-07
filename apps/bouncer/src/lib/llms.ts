@@ -7,6 +7,7 @@ import {
   TS_DEVICE_CERTS,
   TS_MANAGEMENT,
   TS_NATIVE_CLIENT,
+  TS_TEMPORARY_ACCOUNTS,
   WELL_KNOWN_EXAMPLE,
   clientAssertionSpec,
   managementRequests,
@@ -71,7 +72,7 @@ export function buildLlmsTxt(issuer: string): string {
    - Open access: nothing to set. Invite-only: \`waitlist: true\`, \`admins: ["owner@example.com"]\`, \`waitlistMode: "bouncer" | "app"\` (\`"app"\` returns queued users with \`user.waitlisted === true\`).
    - Organizations and RBAC: \`orgs: true\`, \`roles: { editor: ["posts:write"] }\`, \`defaultRole\`, \`multipleRoles\`, \`autoDomainOrgs\` (default true with orgs: an organization per work email domain; \`false\` opts out).
    - Profile: \`requestName\`, \`requestUsername\`, \`minAge\` (1-120, private date-of-birth check).
-   - Resource servers (MCP): \`accessTokenFormat: "jwt"\` opts out of opaque access tokens. CLIs: \`nativeClients: true\`. Long sessions: \`offlineAccess: true\` (rotating 30-day refresh tokens).
+   - Resource servers (MCP): \`accessTokenFormat: "jwt"\` opts out of opaque access tokens. CLIs: \`nativeClients: true\`. Temporary agent accounts: \`temporaryAccounts: true\` (+ optional \`temporaryAccountTtlSec: 300..86400\`, default \`3600\`). Long sessions: \`offlineAccess: true\` (rotating 30-day refresh tokens).
    - Support access: \`impersonationSupported: true\` lets your \`admins\` (and Bouncer's administrator) act as a user after confirming on Bouncer; never hand-roll an impersonation cookie.
    - Done when: the options are in code; no dashboard step exists.
 4. **Serve \`/.well-known/bouncer.json\`**: \`const res = await bouncer.handleWellKnownRequest(request); if (res) return res;\`.
@@ -103,6 +104,9 @@ export function buildLlmsTxt(issuer: string): string {
 - Token (authorization_code, refresh_token, client_credentials, device_code): \`POST ${base}/oauth/token\`
 - Device Authorization: \`POST ${base}/oauth/device_authorization\`
 - Device Verification UI: \`${base}/device\`
+- Temporary Account PoW Challenge: \`POST ${base}/oauth/temporary/challenge\`
+- Temporary Account Provisioning: \`POST ${base}/oauth/temporary\`
+- Temporary Account Claim UI: \`${base}/claim?token=...\`
 - Private app registration: \`POST ${base}/oauth/private-app\` (client assertion carrying \`bouncer_json\`)
 - UserInfo: \`GET ${base}/oauth/userinfo\`
 - Token Introspection (RFC 7662, for resource servers): \`POST ${base}/oauth/introspect\`
@@ -125,6 +129,7 @@ export function buildLlmsTxt(issuer: string): string {
 - SDK sign-in methods (\`exchangeCode\`, \`refresh\`, \`pollDeviceLogin\`) verify the ML-DSA-65 \`id_token\` (signature, \`iss\`, \`aud\`, \`exp\`) before returning.
 - Access tokens are opaque by default (~47-character \`bat_...\` strings, not ~4.6KB ML-DSA JWTs). Resource servers check them with the SDK's \`verifyAccessToken\`, which introspects opaque tokens with the app's own app token, verifies JWTs offline, and enforces the audience and scopes; don't hand-roll this. An app opts out to \`at+jwt\` for its resources with the policy field \`access_token_format: "jwt"\` (\`accessTokenFormat: "jwt"\` in the SDK). ID tokens are always ML-DSA-65 JWTs: verify once at sign-in, never store them in cookies.
 - Refresh tokens are single use and rotate on every refresh; \`organization_id\` switches the active org; a session with no org moves into the user's only active org at a refresh (so \`org_id\` can appear mid-session); denying, revoking or deactivating a user fails later refreshes with \`access_denied\`.
+- Temporary accounts (\`native_clients: true\` + \`temporary_accounts: true\`): agents solve a SHA-256 PoW challenge (\`/oauth/temporary/challenge\` -> \`/oauth/temporary\`) to get OAuth tokens + a single-use \`/claim?token=...\` URL. With \`orgs: true\`, claiming promotes the exact same \`org_id\` in-place and adds the human as org admin; with \`orgs: false\`, claiming transfers the pairwise \`sub\` to a human with no prior app identity and revokes agent tokens. Temporary tokens always have \`app_role: "member"\`, carry \`temporary: true\` + \`temporary_expires_at\` while unclaimed, and immediately clear \`temporary\` on introspection and refresh once claimed.
 `;
 }
 
@@ -264,6 +269,20 @@ ${managementErrorsList()}
 \`\`\`ts
 ${TS_NATIVE_CLIENT}
 \`\`\`
+
+---
+
+## Temporary ("burner") accounts for AI agents
+
+With \`nativeClients: true\` and \`temporaryAccounts: true\`, AI agents and CLIs can provision a short-lived temporary account without opening a browser, act immediately with OAuth 2.1 tokens, and print a single-use \`claimUrl\` (\`${base}/claim?token=...\`) for a human to claim later.
+
+\`\`\`ts
+${TS_TEMPORARY_ACCOUNTS}
+\`\`\`
+
+- \`orgs: true\`: Bouncer provisions a temporary organization (\`org_id\`) with the agent as org admin. Claiming promotes that exact \`org_id\` to permanent and adds the human (new or existing Bouncer user) as active org admin; optionally the human can check "Revoke agent tokens".
+- \`orgs: false\`: Bouncer issues opaque-only \`bat_...\` tokens (no \`id_token\`) while unclaimed. Claiming transfers the temporary pairwise \`sub\` to a human with no prior account on the app (refusing if they already have one) and always revokes the agent's tokens.
+- Both \`waitlist\` (requiring \`access.allowed === true\`) and \`min_age\` are enforced on \`/claim\`. Unclaimed temporary accounts expire automatically and are garbage-collected by Durable Object alarms.
 
 ---
 

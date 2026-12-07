@@ -4,6 +4,7 @@ const SENSITIVE_AUTH_PATH_PREFIXES = [
   "/authorize",
   "/device",
   "/invite",
+  "/claim",
   "/scan",
   "/impersonate",
   "/oauth/",

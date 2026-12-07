@@ -31,6 +31,7 @@ function refreshRecord(tokenHash: string): Omit<RefreshTokenRecord, "rotatedAt">
     createdAt: NOW,
     device: null,
     impersonationId: null,
+    temporaryAccountId: null,
   };
 }
 

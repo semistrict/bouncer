@@ -8,6 +8,7 @@ import {
   ApiError,
   authenticateApiRequest,
   handleApiError,
+  isExpiredTemporaryOrg,
   listUserOrgsInApp,
   normalizeDomains,
   sanitizeMetadataMap,
@@ -27,7 +28,7 @@ export const Route = createFileRoute("/api/v1/orgs")({
             const refs = await getAppStub(ctx.app.id).listOrgRefs();
             const orgs = (
               await Promise.all(refs.map((r) => getOrgStub(r.orgId).getConfig()))
-            ).filter((o): o is NonNullable<typeof o> => o !== null);
+            ).filter((o): o is NonNullable<typeof o> => o !== null && !isExpiredTemporaryOrg(o));
             return jsonResponse(
               {
                 object: "list",

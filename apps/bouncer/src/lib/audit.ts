@@ -18,8 +18,10 @@ import {
   globalAuditShardName,
   normalizeAuditLimit,
 } from "@/do/audit-sql";
+import { getAppPairwiseSub } from "./apps";
 import { computePairwiseSub, randomId } from "./crypto";
 import { type BouncerEnv, getEnv } from "./db";
+import { isTemporaryUserId } from "./temporary-account-core";
 
 export const AUDIT_LOG_CATEGORIES = [
   "auth",
@@ -624,6 +626,12 @@ const PUBLIC_APP_API_METADATA_KEYS = new Set([
   "actor_role",
   "expires_at",
   "tokensSubmitted",
+  "mode",
+  "ttlSeconds",
+  "agentName",
+  "agentTokensRevoked",
+  "workspaceName",
+  "expiredAt",
 ]);
 
 function projectPublicAppApiMetadata(metadata: MetadataMap): MetadataMap {
@@ -644,14 +652,19 @@ function projectPublicAppApiMetadata(metadata: MetadataMap): MetadataMap {
  */
 export async function serializeAppApiAuditLog(
   entry: AuditLogRecord,
-  scope: { pairwiseSecret: string; appClientId: string },
+  scope: { pairwiseSecret: string; appClientId: string; appId?: string },
 ) {
+  const projectUserId = async (userId: string): Promise<string> =>
+    scope.appId
+      ? getAppPairwiseSub({ id: scope.appId, clientId: scope.appClientId }, userId, scope.pairwiseSecret)
+      : computePairwiseSub(scope.pairwiseSecret, scope.appClientId, userId);
+
   let actorId: string | null = entry.actorId;
   let actorLabel: string | null = entry.actorLabel;
   if (entry.actorType === "user") {
     actorId =
-      entry.actorId && entry.actorId.startsWith("u_")
-        ? await computePairwiseSub(scope.pairwiseSecret, scope.appClientId, entry.actorId)
+      entry.actorId && (entry.actorId.startsWith("u_") || isTemporaryUserId(entry.actorId))
+        ? await projectUserId(entry.actorId)
         : null;
     actorLabel = actorId;
   }
@@ -661,8 +674,8 @@ export async function serializeAppApiAuditLog(
     let targetId = entry.targetId;
     let targetLabel = entry.targetLabel;
     if (entry.targetType && PRIVATE_TARGET_TYPES_SET.has(entry.targetType)) {
-      if (targetId && targetId.startsWith("u_")) {
-        targetId = await computePairwiseSub(scope.pairwiseSecret, scope.appClientId, targetId);
+      if (targetId && (targetId.startsWith("u_") || isTemporaryUserId(targetId))) {
+        targetId = await projectUserId(targetId);
       }
       if (entry.targetType === "user") {
         targetLabel = targetId;

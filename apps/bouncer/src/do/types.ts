@@ -137,6 +137,10 @@ export interface OrgRecord {
    * but never shown to the app; null for every other org.
    */
   autoDomain: string | null;
+  /** Non-null while this org is an unclaimed temporary workspace (AppDO `temporary_accounts.id`). */
+  temporaryAccountId: string | null;
+  /** Epoch ms when this temporary org expires if unclaimed; null for permanent orgs. */
+  temporaryExpiresAt: number | null;
   metadata: MetadataMap;
   createdAt: number;
   updatedAt: number;
@@ -208,6 +212,8 @@ export interface RefreshTokenRecord {
   device: DeviceBinding | null;
   /** The admin impersonation the family belongs to (AppDO `impersonations`), or null. */
   impersonationId: string | null;
+  /** The temporary account the family belongs to (AppDO `temporary_accounts`), or null. */
+  temporaryAccountId: string | null;
 }
 
 /** A certified device, fixed for its refresh family's lifetime. */
@@ -309,6 +315,10 @@ export interface AccessTokenClaims {
   device_id?: string;
   /** RFC 8693 actor: the admin acting through an impersonation (lib/impersonation.ts). */
   act?: ActorClaim;
+  /** `true` while this grant belongs to an unclaimed temporary account. */
+  temporary?: boolean;
+  /** Unix timestamp (seconds) when the unclaimed temporary account expires. */
+  temporary_expires_at?: number;
 }
 
 /** The `act` claim of an impersonated grant: the admin's pairwise sub for the app. */
@@ -333,6 +343,8 @@ export interface AccessTokenRecord {
   claims: AccessTokenClaims | null;
   /** The admin impersonation the grant belongs to (never in `claims`), or null. */
   impersonationId?: string | null;
+  /** The temporary account the grant belongs to (never in `claims`), or null. */
+  temporaryAccountId?: string | null;
   expiresAt: number;
   revokedAt: number | null;
   createdAt: number;
@@ -525,4 +537,44 @@ export interface SubjectRecord {
 export interface SharedName {
   givenName: string;
   familyName: string;
+}
+
+export type TemporaryAccountMode = "org" | "personal";
+export type TemporaryAccountState = "unclaimed" | "claimed" | "expired";
+
+/** Authoritative live state of a temporary account (AppDO `temporary_accounts`). */
+export interface TemporaryAccountRecord {
+  id: string;
+  mode: TemporaryAccountMode;
+  tempUserId: string;
+  tempEmail: string;
+  clientId: string;
+  orgId: string | null;
+  resource: string | null;
+  scope: string;
+  agentName: string | null;
+  workspaceName: string | null;
+  claimedWorkspaceName: string | null;
+  returnUri: string | null;
+  claimTokenHash: string;
+  state: TemporaryAccountState;
+  expiresAt: number;
+  createdAt: number;
+  claimedAt: number | null;
+  claimedByUserId: string | null;
+  claimedByEmail: string | null;
+  agentTokensRevoked: boolean;
+  familyId: string | null;
+  claimFinalizedAt: number | null;
+  cleanedAt: number | null;
+  claimIndexPrunedAt: number | null;
+}
+
+/** Global claim-token lookup entry (RegistryDO `temporary_claims`). */
+export interface TemporaryClaimIndexRecord {
+  claimTokenHash: string;
+  tempAccountId: string;
+  appId: string;
+  expiresAt: number;
+  createdAt: number;
 }

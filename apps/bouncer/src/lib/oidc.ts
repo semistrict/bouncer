@@ -21,6 +21,7 @@ import {
   type ManifestRequirement,
   UNBOUND_CLIENTS_ORIGIN,
   appDisplayName,
+  ensureAppPairwiseSub,
   evaluateAccess,
   getAppForClient,
   getAppForOrigin,
@@ -86,6 +87,7 @@ import {
   settleRefusedImpersonation,
 } from "./impersonation";
 import { impersonatedTokenExp } from "./impersonation-core";
+import { mintTemporaryGrantTokens, resolveLiveTemporaryAccount } from "./temporary-accounts";
 
 export { OAuthError, resolveRequestedOrg };
 
@@ -858,7 +860,7 @@ async function mintTokens(params: {
   // resource that app is the resource's, so MCP tokens and web logins for the same resource
   // server share the same `usr_...` sub.
   const signingKey = await getSigningKey();
-  const sub = await computePairwiseSub(signingKey.pairwiseSecret, app.clientId, user.id);
+  const sub = await ensureAppPairwiseSub(app, user.id, signingKey.pairwiseSecret);
 
   let role: string;
   let roles: string[];
@@ -987,6 +989,7 @@ async function mintTokens(params: {
         createdAt: now,
         device: params.device ?? null,
         impersonationId: null,
+        temporaryAccountId: null,
       },
       { deviceEnrolledAt: params.deviceEnrolledAt },
     );
@@ -1018,6 +1021,7 @@ async function mintTokens(params: {
       shareName: Boolean(nameClaims),
       userId: user.id,
       scope: params.scope,
+      temporaryAccountId: null,
     },
   });
   const [resolvedAccessToken] = await Promise.all([
@@ -1156,6 +1160,7 @@ async function mintImpersonatedTokens(
       createdAt: now,
       device: null,
       impersonationId: record.id,
+      temporaryAccountId: null,
     });
     if (!created) throw new OAuthError("invalid_grant", "Refresh token is invalid or expired");
     if (!params.refreshFamilyId) {
@@ -1185,6 +1190,7 @@ async function mintImpersonatedTokens(
       userId: impersonation.subject.id,
       scope: params.scope,
       impersonationId: record.id,
+      temporaryAccountId: null,
     },
   });
 
@@ -1526,6 +1532,73 @@ export async function exchangeRefreshToken(params: {
     app,
     grantManifestRequirement(record.clientId, app.clientId, resource),
   );
+
+  // Temporary account refresh: enforce live temporary/claimed state and org isolation before
+  // consuming the refresh token.
+  if (record.temporaryAccountId) {
+    const live = await resolveLiveTemporaryAccount({
+      app,
+      policy,
+      temporaryAccountId: record.temporaryAccountId,
+    });
+    if (!live.ok) {
+      if (live.reason === "expired" || live.reason === "revoked") {
+        await userStub.revokeRefreshFamilyById(record.familyId).catch(() => {});
+      }
+      throw new OAuthError("invalid_grant", "Temporary account is expired or no longer active");
+    }
+    if (live.account.mode === "org") {
+      if (requestedOrgId && requestedOrgId !== live.account.orgId) {
+        throw new OAuthError(
+          "access_denied",
+          "Temporary account tokens are scoped to their original organization",
+          403,
+        );
+      }
+    } else if (requestedOrgId) {
+      throw new OAuthError(
+        "access_denied",
+        "Temporary account cannot switch organizations",
+        403,
+      );
+    }
+
+    const consumed = await userStub.consumeRefreshToken(tokenHash, record.clientId);
+    if (!consumed.ok) {
+      if (consumed.description.includes("already used")) {
+        await recordAuditLog({
+          action: "oauth.refresh_reuse_detected",
+          category: "oauth",
+          app: { id: app.id, name: appDisplayName(app, policy), origin: app.origin },
+          actor: { type: "user", id: user.id, email: user.email, label: user.email },
+          target: { type: "client", id: record.clientId, label: record.clientId },
+          orgId: record.orgId,
+          request: params.request,
+          metadata: { familyId: record.familyId },
+        });
+      }
+      throw new OAuthError(consumed.error, consumed.description);
+    }
+
+    const minted = await mintTemporaryGrantTokens({
+      request: params.request,
+      app,
+      policy,
+      account: live.account,
+      temporary: live.temporary,
+      temporaryExpiresAtSec: live.temporaryExpiresAtSec,
+      orgClaims: live.orgClaims,
+      resource,
+      scope: record.scope,
+      authTime,
+      grantType: "refresh_token",
+      issueRefreshToken: true,
+      refreshFamilyId: record.familyId,
+    });
+    const { familyId: _familyId, ...payload } = minted;
+    return payload;
+  }
+
   // A failed org switch must not consume the token: otherwise the client's next refresh, past
   // the rotation overlap, would look like reuse and revoke the whole session.
   if (
@@ -1819,6 +1892,7 @@ export async function exchangeClientCredentials(params: {
       shareName: false,
       userId: agentSub,
       scope: grantedScopeString,
+      temporaryAccountId: null,
     },
   });
 
@@ -2232,6 +2306,8 @@ export interface UserInfoClaims {
   preferred_username?: string;
   age_verified?: boolean;
   min_age_verified?: number;
+  temporary?: boolean;
+  temporary_expires_at?: number;
 }
 
 export async function resolveUserInfoFromAccessToken(
@@ -2271,6 +2347,37 @@ export async function resolveUserInfoFromAccessToken(
       throw err;
     }
   }
+  if (row.temporaryAccountId) {
+    const live = await resolveLiveTemporaryAccount({
+      app,
+      policy,
+      temporaryAccountId: row.temporaryAccountId,
+    });
+    if (!live.ok) return null;
+    const sub = await computePairwiseSub(
+      signingKey.pairwiseSecret,
+      app.clientId,
+      live.account.tempUserId,
+    );
+    const roles = live.orgClaims ? [...live.orgClaims.roles] : ["member"];
+    const permissions = live.orgClaims
+      ? [...live.orgClaims.permissions]
+      : resolvePermissionsForRoles(["member"], policy.roles);
+    return {
+      sub,
+      app_role: "member",
+      role: live.orgClaims ? live.orgClaims.role : "member",
+      roles,
+      permissions,
+      waitlisted: false,
+      ...(live.orgClaims
+        ? { org_id: live.orgClaims.orgId, org_name: live.orgClaims.orgName }
+        : {}),
+      ...(live.temporary && live.temporaryExpiresAtSec !== undefined
+        ? { temporary: true, temporary_expires_at: live.temporaryExpiresAtSec }
+        : {}),
+    };
+  }
 
   if (policy.minAge && !meetsMinAge(user.dateOfBirth, policy.minAge)) {
     return null;
@@ -2295,7 +2402,7 @@ export async function resolveUserInfoFromAccessToken(
   }
 
   // Scoped to the grant's app, as at mint time (`mintTokens`).
-  const sub = await computePairwiseSub(signingKey.pairwiseSecret, app.clientId, row.userId);
+  const sub = await ensureAppPairwiseSub(app, row.userId, signingKey.pairwiseSecret);
 
   if (access.passthroughWaitlisted) {
     return {
@@ -2377,6 +2484,8 @@ export function buildDiscoveryDocument(issuer: string): Record<string, unknown> 
     token_endpoint: `${issuer}/oauth/token`,
     registration_endpoint: `${issuer}/oauth/register`,
     device_authorization_endpoint: `${issuer}/oauth/device_authorization`,
+    temporary_account_challenge_endpoint: `${issuer}/oauth/temporary/challenge`,
+    temporary_account_endpoint: `${issuer}/oauth/temporary`,
     userinfo_endpoint: `${issuer}/oauth/userinfo`,
     jwks_uri: `${issuer}/.well-known/jwks.json`,
     revocation_endpoint: `${issuer}/oauth/revoke`,
@@ -2438,6 +2547,8 @@ export function buildDiscoveryDocument(issuer: string): Record<string, unknown> 
       "min_age_verified",
       "device_id",
       "act",
+      "temporary",
+      "temporary_expires_at",
     ],
   };
 }

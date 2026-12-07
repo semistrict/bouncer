@@ -176,3 +176,62 @@ export const privateDocument = sqliteTable("private_document", {
   documentJson: text("document_json").notNull(),
   updatedAt: integer("updated_at").notNull(),
 });
+
+/**
+ * Atomic per-app pairwise subject seed reservation (`user_id` -> `seed_user_id`). Normally
+ * `seed_user_id === user_id`; when a first-time user of an `orgs: false` app claims a temporary
+ * account, `seed_user_id` is set to the temporary principal's `temp_user_id` so their pairwise
+ * `sub` matches the temporary account's `sub` without migrating app data. Contending on this
+ * primary key serializes simultaneous first sign-ins and personal-mode claims.
+ */
+export const userSubjects = sqliteTable("user_subjects", {
+  userId: text("user_id").primaryKey(),
+  seedUserId: text("seed_user_id").notNull(),
+  createdAt: integer("created_at").notNull(),
+});
+
+/**
+ * Temporary ("burner") accounts provisioned for AI agents / CLIs (docs/temporary-accounts-design.md).
+ * Written BEFORE remote UserDO/OrgDO/RegistryDO state so `AppDO.alarm()` can always garbage-collect
+ * or finalize every record across crashes.
+ */
+export const temporaryAccounts = sqliteTable(
+  "temporary_accounts",
+  {
+    id: text("id").primaryKey(),
+    /** Pinned immutably at creation from `policy.orgs`: `"org"` or `"personal"`. */
+    mode: text("mode").notNull(),
+    tempUserId: text("temp_user_id").notNull().unique(),
+    tempEmail: text("temp_email").notNull(),
+    clientId: text("client_id").notNull(),
+    orgId: text("org_id"),
+    resource: text("resource"),
+    scope: text("scope").notNull(),
+    agentName: text("agent_name"),
+    workspaceName: text("workspace_name"),
+    /** Chosen workspace name persisted atomically at claim so retries converge. */
+    claimedWorkspaceName: text("claimed_workspace_name"),
+    returnUri: text("return_uri"),
+    claimTokenHash: text("claim_token_hash").notNull().unique(),
+    /** `"unclaimed"` | `"claimed"` | `"expired"` */
+    state: text("state").notNull().default("unclaimed"),
+    expiresAt: integer("expires_at").notNull(),
+    createdAt: integer("created_at").notNull(),
+    claimedAt: integer("claimed_at"),
+    claimedByUserId: text("claimed_by_user_id"),
+    claimedByEmail: text("claimed_by_email"),
+    /** 1 when the agent's temporary session was revoked on claim (always 1 for personal mode). */
+    agentTokensRevoked: integer("agent_tokens_revoked").notNull().default(0),
+    familyId: text("family_id"),
+    /** Set once post-claim finalization (org promotion / membership / revocation) has succeeded. */
+    claimFinalizedAt: integer("claim_finalized_at"),
+    /** Set once expiry cleanup (membership removal, org destroy, temp user wipe, audit) has run. */
+    cleanedAt: integer("cleaned_at"),
+    /** Set once the RegistryDO `temporary_claims` lookup row has been pruned after retention. */
+    claimIndexPrunedAt: integer("claim_index_pruned_at"),
+  },
+  (table) => [
+    index("idx_temporary_accounts_state_expires").on(table.state, table.expiresAt),
+    index("idx_temporary_accounts_claimed_prune").on(table.state, table.claimIndexPrunedAt, table.claimedAt),
+  ],
+);

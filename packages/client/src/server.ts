@@ -41,6 +41,8 @@ import {
   toDeviceLoginPollResult,
 } from "./native-flow.js";
 import { sleep } from "./sleep.js";
+import { runCreateTemporaryAccount } from "./temporary.js";
+import { claimsToUser } from "./user.js";
 import { BouncerWeb } from "./web.js";
 import {
   type AddOrgMemberParams,
@@ -74,6 +76,7 @@ import {
   type CreateOrgInvitationParams,
   type CreateOrgParams,
   type CreateStaticClientParams,
+  type CreateTemporaryAccountOptions,
   DEFAULT_BOUNCER_ISSUER,
   type DeviceAuthorizationResponse,
   type DeviceKeys,
@@ -88,8 +91,10 @@ import {
   type OidcDiscoveryDocument,
   type OriginKeyMaterial,
   type PollDeviceLoginParams,
+  type RefreshAccessTokenResult,
   type RefreshTokenParams,
   type StartDeviceLoginOptions,
+  type TemporaryAccountResult,
   type TokenResponse,
   type UpdateOrgMemberParams,
   type UpdateOrgParams,
@@ -731,10 +736,65 @@ export class BouncerClient {
       refresh_token: params.refreshToken,
     });
     if (params.organizationId) body.set("organization_id", params.organizationId);
+    if (params.resource) body.set("resource", params.resource);
     return this.verifyAndBuildAuthResult(await this.postAuthenticatedToken(body), {
       clockSkewSec: params.clockSkewSec,
       deviceKeys: params.deviceKeys,
     });
+  }
+
+  /**
+   * Rotates a single-use refresh token when `id_token` may be omitted (such as an unclaimed
+   * personal-mode temporary account). Verifies `id_token` and populates `claims` + `user` whenever
+   * Bouncer returns one.
+   */
+  async refreshAccessToken(params: RefreshTokenParams): Promise<RefreshAccessTokenResult> {
+    const body = new URLSearchParams({
+      grant_type: "refresh_token",
+      refresh_token: params.refreshToken,
+    });
+    if (params.organizationId) body.set("organization_id", params.organizationId);
+    if (params.resource) body.set("resource", params.resource);
+    const tokenRes = await this.postAuthenticatedToken(body);
+    if (typeof tokenRes.access_token !== "string" || !tokenRes.access_token) {
+      throw new BouncerError("invalid_token_response", "Token response has no access_token", undefined, tokenRes);
+    }
+    const idToken =
+      typeof tokenRes.id_token === "string" && tokenRes.id_token ? tokenRes.id_token : undefined;
+    const claims = idToken
+      ? await this.verifyIdToken(idToken, { clockSkewSec: params.clockSkewSec })
+      : undefined;
+    return {
+      accessToken: tokenRes.access_token,
+      tokenType: "Bearer",
+      expiresIn: tokenRes.expires_in,
+      scope: tokenRes.scope,
+      ...(typeof tokenRes.refresh_token === "string" && tokenRes.refresh_token
+        ? { refreshToken: tokenRes.refresh_token }
+        : {}),
+      ...(idToken ? { idToken } : {}),
+      ...(claims ? { claims, user: claimsToUser(claims) } : {}),
+    };
+  }
+
+  /**
+   * Provisions a temporary ("burner") account for this app by requesting a PoW challenge, solving
+   * it locally, and redeeming it at Bouncer. Returns OAuth 2.1 tokens and a single-use `claimUrl`.
+   */
+  async createTemporaryAccount(
+    options: Omit<CreateTemporaryAccountOptions, "issuer" | "clientId" | "fetch"> = {},
+  ): Promise<TemporaryAccountResult> {
+    const [clientId] = await Promise.all([this.getClientId(), this.ensureRegistered()]);
+    return this.retryUnregistered(() =>
+      runCreateTemporaryAccount({
+        issuer: this.issuer,
+        clientId,
+        options,
+        fetchImpl: (input, init) => this.fetchImpl(input, init),
+        loadDiscovery: () => this.getDiscovery(),
+        loadJwks: (forceRefresh) => this.getJwks(forceRefresh),
+      }),
+    );
   }
 
   /**

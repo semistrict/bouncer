@@ -99,7 +99,9 @@ rotation; SDKs should re-seal when the JWKS `enc` key changes.
   "native_clients": true,
   "device_return_uris": ["com.example.app:/signed-in"],
   "access_token_format": "opaque",
-  "impersonation_supported": false
+  "impersonation_supported": false,
+  "temporary_accounts": false,
+  "temporary_account_ttl_seconds": 3600
 }
 ```
 
@@ -121,6 +123,8 @@ error naming the field and rule, never its value).
 | `device_return_uris` | Where a device login may send the user back once they approve it (≤ 10; see [Back to the app](#back-to-the-app)). Needs `native_clients: true`, else a policy error. |
 | `access_token_format` | `"opaque"` (default) or `"jwt"`: the format of access tokens minted for this origin's RFC 8707 resources and its agents (see below). |
 | `impersonation_supported` | The app's `admins` and Bouncer's superadmin may act as its users, or enter its organizations (see [Admin impersonation](#admin-impersonation)). Off when absent: then impossible by every path. |
+| `temporary_accounts` | Allow AI agents and CLIs to provision short-lived temporary ("burner") accounts without a browser login, and humans to claim them later at `/claim` (see [Temporary accounts](#temporary-accounts)). Needs `native_clients: true`, else a policy error. |
+| `temporary_account_ttl_seconds` | Lifetime in seconds for unclaimed temporary accounts (integer `300`–`86400`, default `3600`). Needs `temporary_accounts: true`, else a policy error. |
 
 **Skipping the waitlist.** Apart from its `admins`, nobody skips an invite-only app's waitlist
 without an admin's approval, except people on Bouncer's **global waitlist bypass**: emails and
@@ -585,6 +589,117 @@ app with `impersonation_supported` that its admins can sign in as them.
 
 The management API is unchanged: `Bouncer-Act-Sub: <user.sub>` acts as that user with all their
 rights, so scope such calls to the session's `org_id` yourself.
+
+## Temporary accounts
+
+With `native_clients: true` and `temporary_accounts: true`, an AI agent or CLI can provision a
+short-lived, zero-friction temporary ("burner") account without opening a browser, obtain OAuth 2.1
+tokens immediately, and return a single-use `claim_url` for a human to claim and make permanent
+later. Works for public apps, private apps (`urn:bouncer:private:…`), and `DEV_MODE` loopback apps.
+
+Discovery (`/.well-known/openid-configuration`) advertises:
+
+- `temporary_account_challenge_endpoint`: `<issuer>/oauth/temporary/challenge`
+- `temporary_account_endpoint`: `<issuer>/oauth/temporary`
+- `claims_supported` includes `"temporary"` and `"temporary_expires_at"`.
+
+### Provisioning (Proof-of-Work challenge + redemption)
+
+1. Request a short-lived, IP-bound and `client_id`-bound SHA-256 Proof-of-Work challenge:
+
+```http
+POST <issuer>/oauth/temporary/challenge
+Content-Type: application/json
+
+{ "client_id": "https://myapp.com" }
+
+200 OK
+{
+  "challenge": "<signed challenge token>",
+  "algorithm": "sha256",
+  "salt": "<random salt>",
+  "difficulty": 18,
+  "expires_in": 300
+}
+```
+
+2. Find a non-empty string `solution` (≤ 64 chars) such that `SHA-256("${salt}:${solution}")` has
+   at least `difficulty` leading zero bits, then redeem it once:
+
+```http
+POST <issuer>/oauth/temporary
+Content-Type: application/json
+
+{
+  "client_id": "https://myapp.com",
+  "challenge": "<signed challenge token>",
+  "solution": "<pow solution>",
+  "scope": "openid offline_access",
+  "resource": "https://myapp.com/api",
+  "workspace_name": "Agent Preview",
+  "agent_name": "Flamingo CLI",
+  "return_uri": "https://myapp.com/dashboard"
+}
+
+200 OK
+{
+  "access_token": "bat_...",
+  "token_type": "Bearer",
+  "expires_in": 3600,
+  "scope": "openid offline_access",
+  "id_token": "<ML-DSA-65 JWT, omitted in unclaimed personal mode>",
+  "refresh_token": "brt_...",
+  "temporary": true,
+  "temporary_expires_at": 1796654400,
+  "claim_url": "https://bouncer.semistrict.com/claim?token=...",
+  "org_id": "org_..."
+}
+```
+
+- `resource` is optional and must be on the app's own origin (never another app; disallowed for
+  private apps).
+- `return_uri` is optional and must match one of the app's policy `device_return_uris`.
+- Both endpoints enforce strict per-IP and per-origin Workers Rate Limiting (`429 rate_limit_exceeded`
+  with `Retry-After: 60`) and single-use challenge nonce consumption.
+
+### Tokens, claims, and modes
+
+- While unclaimed, access tokens, ID tokens (when issued), `/oauth/userinfo`, and `/oauth/introspect`
+  carry `"temporary": true`, `"temporary_expires_at": <unix seconds>`, `"client_auth": "none"`, and
+  `"app_role": "member"` (never `"admin"`). Token `exp` is capped at `temporary_expires_at`.
+- **`orgs: true` (organization mode):** Bouncer provisions a temporary organization (`org_id`) with
+  the temporary principal (`tmp_…`) as its org `admin` (`role: "admin"`, `app_role: "member"`).
+  Unclaimed temporary organizations carry `"temporary": true` and `"temporary_expires_at"` in the
+  management API.
+- **`orgs: false` (personal mode):** Bouncer issues **opaque-only** `bat_…` access tokens and omits
+  `id_token` while unclaimed, so zero offline-verifiable credentials can outlive claim transfer.
+
+### Claiming (`/claim?token=...`)
+
+Opening `claim_url` in a browser renders a read-only claim page showing the app, privacy policy,
+unverified-app notice (for private apps), remaining expiry, and security disclosure. The human signs
+in through Bouncer's normal email verification (or picks/adds an account), and Bouncer enforces the
+app's fresh policy including `min_age` and `waitlist` (requiring `access.allowed === true`; even
+under `waitlist_mode: "app"`, waitlisted users cannot claim):
+
+- **`orgs: true`:** Atomically promotes the **exact same `org_id`** from temporary to permanent
+  (zero app-side data migration), optionally renames it, and adds the human (new or existing Bouncer
+  user) as an active org `admin`. If the human checks **Revoke agent tokens**, the temporary
+  principal's org membership and refresh family are revoked immediately; otherwise the agent's
+  tokens remain scoped strictly to that single `org_id` and immediately transition to non-temporary
+  on `/oauth/introspect`, `/oauth/userinfo`, and `grant_type=refresh_token` (`temporary` and
+  `temporary_expires_at` are omitted).
+- **`orgs: false`:** Atomically transfers the temporary pairwise `sub` to a human who has **no
+  prior identity** on that app (refusing cleanly if they already have an account there) and always
+  revokes the temporary agent's refresh family and access tokens.
+
+### Security boundaries and expiry
+
+- Temporary principals can never obtain `app_role: "admin"`, impersonate or be impersonated, enroll
+  device certificates, switch organizations, or act via `Bouncer-Act-Sub` on `/api/v1/*`.
+- Unclaimed temporary accounts expire automatically at `temporary_expires_at`: introspection returns
+  `{ "active": false }`, refresh fails with `invalid_grant`, `/claim` rejects the link, and a
+  Durable Object alarm destroys the temporary user and temporary organization.
 
 ## Introspection (resource servers)
 

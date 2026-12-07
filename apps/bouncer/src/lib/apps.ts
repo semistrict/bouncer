@@ -2,15 +2,17 @@ import type { AppRecord, MembershipStatus } from "@/do";
 import { loadAppManifest, loadOptionalAppManifest, tryLoadAppManifest } from "./app-manifest";
 import { type AppPolicy, DEFAULT_APP_POLICY, isPolicyAdmin } from "./app-policy";
 import { background } from "./background";
-import { sha256Base64Url } from "./crypto";
+import { sha256Base64Url, computePairwiseSub } from "./crypto";
 import {
   BOUNCER_SELF_APP_ID,
+  getAppStub,
   getEnv,
   getMembershipStub,
   getRegistryStub,
   getSuperadminEmail,
   isSuperadminEmail,
 } from "./db";
+import { isTemporaryUserId } from "./temporary-account-core";
 import { IsolateCache } from "./isolate-cache";
 import { isOnWaitlistBypass } from "./waitlist-bypass";
 import { isPrivateClientId } from "./private-app-core";
@@ -213,4 +215,50 @@ export async function evaluateAccess(
     passthroughWaitlisted: decision.status === "waitlisted" && policy.waitlistMode === "app",
     membershipId: decision.membership.id,
   };
+}
+
+/**
+ * Atomically reserves and computes the pairwise `sub` for `userId` in `app`. Contends on
+ * `AppDO.user_subjects` so a first sign-in and a personal-mode temporary account claim can never
+ * assign two different subjects to the same user.
+ */
+export async function ensureAppPairwiseSub(
+  app: Pick<AppRecord, "id" | "clientId">,
+  userId: string,
+  pairwiseSecret: string,
+): Promise<string> {
+  const seed = isTemporaryUserId(userId)
+    ? userId
+    : await getAppStub(app.id).ensureUserSubjectSeed(userId);
+  return computePairwiseSub(pairwiseSecret, app.clientId, seed);
+}
+
+/** Batch version of {@link ensureAppPairwiseSub} (one AppDO RPC for an org member list). */
+export async function ensureAppPairwiseSubs(
+  app: Pick<AppRecord, "id" | "clientId">,
+  userIds: string[],
+  pairwiseSecret: string,
+): Promise<Map<string, string>> {
+  const realIds = userIds.filter((id) => !isTemporaryUserId(id));
+  const seeds: Record<string, string> =
+    realIds.length > 0 ? await getAppStub(app.id).ensureUserSubjectSeeds(realIds) : {};
+  const entries = await Promise.all(
+    Array.from(new Set(userIds)).map(async (userId) => {
+      const seed = isTemporaryUserId(userId) ? userId : (seeds[userId] ?? userId);
+      return [userId, await computePairwiseSub(pairwiseSecret, app.clientId, seed)] as const;
+    }),
+  );
+  return new Map(entries);
+}
+
+/** Read-only pairwise `sub` lookup (never reserves a subject seed; for audit logs, etc.). */
+export async function getAppPairwiseSub(
+  app: Pick<AppRecord, "id" | "clientId">,
+  userId: string,
+  pairwiseSecret: string,
+): Promise<string> {
+  const seed = isTemporaryUserId(userId)
+    ? userId
+    : await getAppStub(app.id).getUserSubjectSeed(userId);
+  return computePairwiseSub(pairwiseSecret, app.clientId, seed);
 }

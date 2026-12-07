@@ -9,6 +9,10 @@ export const orgConfig = sqliteTable("org_config", {
   autoJoinDomains: integer("auto_join_domains").notNull().default(0),
   /** The work email domain Bouncer created this org for (auto domain orgs); never shown to the app. */
   autoDomain: text("auto_domain"),
+  /** Non-null while this org is an unclaimed temporary workspace (AppDO `temporary_accounts.id`). */
+  temporaryAccountId: text("temporary_account_id"),
+  /** Epoch ms when this temporary org expires if unclaimed; cleared upon claim promotion. */
+  temporaryExpiresAt: integer("temporary_expires_at"),
   metadataJson: text("metadata_json").notNull().default("{}"),
   createdAt: integer("created_at").notNull(),
   updatedAt: integer("updated_at").notNull(),

@@ -25,6 +25,8 @@ export type BouncerEnv = Omit<Env, "DEV_MODE" | "TURNSTILE_SITE_KEY"> & {
   /** Secret: Bouncer's administrator. Required (see {@link getSuperadminEmail}). */
   SUPERADMIN_EMAIL?: string;
   TURNSTILE_HOSTNAMES?: string;
+  /** Optional PoW leading-zero-bits override for temporary account challenges (12..22). */
+  TEMP_ACCOUNT_POW_BITS?: string;
 };
 
 export function getEnv(): BouncerEnv {

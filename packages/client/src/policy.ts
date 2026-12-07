@@ -171,6 +171,30 @@ export function policyFromConfig(config: BouncerClientConfig, origin: string): B
     policy.access_token_format = "jwt";
   }
   if (config.impersonationSupported) policy.impersonation_supported = true;
+  if (config.temporaryAccounts) {
+    if (!config.nativeClients) {
+      throw new BouncerError("invalid_config", "temporaryAccounts needs nativeClients: true");
+    }
+    policy.temporary_accounts = true;
+  }
+  if (config.temporaryAccountTtlSec !== undefined) {
+    if (!config.temporaryAccounts) {
+      throw new BouncerError("invalid_config", "temporaryAccountTtlSec needs temporaryAccounts: true");
+    }
+    if (
+      !Number.isInteger(config.temporaryAccountTtlSec) ||
+      config.temporaryAccountTtlSec < 300 ||
+      config.temporaryAccountTtlSec > 86400
+    ) {
+      throw new BouncerError(
+        "invalid_config",
+        "temporaryAccountTtlSec must be an integer between 300 and 86400",
+      );
+    }
+    if (config.temporaryAccountTtlSec !== 3600) {
+      policy.temporary_account_ttl_seconds = config.temporaryAccountTtlSec;
+    }
+  }
   return policy;
 }
 

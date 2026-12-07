@@ -28,6 +28,8 @@ export interface OidcDiscoveryDocument {
   token_endpoint: string;
   registration_endpoint?: string;
   device_authorization_endpoint?: string;
+  temporary_account_challenge_endpoint?: string;
+  temporary_account_endpoint?: string;
   userinfo_endpoint: string;
   jwks_uri: string;
   revocation_endpoint: string;
@@ -94,6 +96,10 @@ export interface BouncerIdTokenClaims {
    * rights only the actor's. Show a banner whenever it is present.
    */
   act?: BouncerActorClaim;
+  /** `true` while this identity is an unclaimed temporary ("burner") account. */
+  temporary?: boolean;
+  /** Unix timestamp (seconds) when an unclaimed temporary account expires. */
+  temporary_expires_at?: number;
   [key: string]: unknown;
 }
 
@@ -166,6 +172,10 @@ export interface BouncerAccessTokenClaims {
    * rights only the actor's. Show a banner whenever it is present.
    */
   act?: BouncerActorClaim;
+  /** `true` while this identity is an unclaimed temporary ("burner") account. */
+  temporary?: boolean;
+  /** Unix timestamp (seconds) when an unclaimed temporary account expires. */
+  temporary_expires_at?: number;
   [key: string]: unknown;
 }
 
@@ -294,6 +304,8 @@ export interface BouncerPolicy {
   device_return_uris?: string[];
   access_token_format?: AccessTokenFormat;
   impersonation_supported?: boolean;
+  temporary_accounts?: boolean;
+  temporary_account_ttl_seconds?: number;
 }
 
 export type WaitlistMode = "bouncer" | "app";
@@ -399,6 +411,10 @@ export interface BouncerUser {
    * to `act.sub`. `act.sub === sub` means an admin entered this organization as themselves.
    */
   act: BouncerActor | null;
+  /** `true` while this identity is an unclaimed temporary ("burner") account. */
+  temporary?: boolean;
+  /** Unix timestamp (seconds) when an unclaimed temporary account expires. */
+  temporaryExpiresAt?: number;
 }
 
 /** An admin acting through Bouncer (`BouncerUser.act`). */
@@ -475,6 +491,8 @@ export interface UserInfoResponse {
   preferred_username?: string;
   age_verified?: boolean;
   min_age_verified?: number;
+  temporary?: boolean;
+  temporary_expires_at?: number;
 }
 
 export interface JwksCacheEntry {
@@ -832,6 +850,17 @@ export interface BouncerClientConfig {
    * impersonation of their account on their Bouncer home page.
    */
   impersonationSupported?: boolean;
+  /**
+   * Allow AI agents and CLIs to provision short-lived temporary ("burner") accounts without a
+   * browser login, and humans to claim them later at `/claim` (default `false`; requires
+   * `nativeClients: true`).
+   */
+  temporaryAccounts?: boolean;
+  /**
+   * Lifetime in seconds for unclaimed temporary accounts (integer `300`–`86400`, default `3600`;
+   * requires `temporaryAccounts: true`).
+   */
+  temporaryAccountTtlSec?: number;
   /** Request rotating 30-day refresh tokens (`offline_access` scope) by default. */
   offlineAccess?: boolean;
   /** @internal Override issuer URL (defaults to `https://bouncer.semistrict.com`). */
@@ -903,9 +932,78 @@ export interface RefreshTokenParams {
   refreshToken: string;
   /** Switch active organization context without re-authenticating (when `orgs: true`). */
   organizationId?: string;
+  /** Optional RFC 8707 resource URI on the app's own origin. */
+  resource?: string;
   clockSkewSec?: number;
   /** A keyed device grant: the device's keys, which the renewed certificate must certify. */
   deviceKeys?: DeviceKeys;
+}
+
+/** Response from `POST /oauth/temporary/challenge`. */
+export interface TemporaryChallengeResponse {
+  challenge: string;
+  algorithm: "sha256";
+  salt: string;
+  difficulty: number;
+  expires_in: number;
+}
+
+/** Options for provisioning a temporary ("burner") account. */
+export interface CreateTemporaryAccountOptions {
+  /** Bouncer issuer URL (default `https://bouncer.semistrict.com`). */
+  issuer?: string;
+  /** Target app's `client_id` (public origin or `urn:bouncer:private:...`). */
+  clientId?: string;
+  /** Space-separated scopes (default `"openid offline_access"`). */
+  scope?: string;
+  /** Optional RFC 8707 resource URI on the app's own origin (public apps only). */
+  resource?: string;
+  /** Optional initial temporary workspace name (1–80 chars, used when `orgs: true`). */
+  workspaceName?: string;
+  /** Optional agent/CLI label shown on `/claim` (1–80 chars). */
+  agentName?: string;
+  /** Optional post-claim return link (must be in the app's `deviceReturnUris`). */
+  returnUri?: string;
+  /** Clock skew tolerance in seconds for ID token verification (default `60`). */
+  clockSkewSec?: number;
+  /** Optional AbortSignal to cancel challenge, PoW solving, or redemption. */
+  signal?: AbortSignal;
+  /** Custom `fetch` (default: global `fetch`). */
+  fetch?: typeof fetch;
+}
+
+/** Result of provisioning a temporary ("burner") account. */
+export interface TemporaryAccountResult {
+  accessToken: string;
+  tokenType: "Bearer";
+  expiresIn: number;
+  scope: string;
+  /** Present when Bouncer issued an `id_token` (omitted for unclaimed `orgs: false` personal mode). */
+  idToken?: string;
+  refreshToken?: string;
+  /** Verified ID token claims (present when `idToken` is present). */
+  claims?: BouncerIdTokenClaims;
+  /** Mapped user identity (present when `idToken` is present). */
+  user?: BouncerUser;
+  temporary: true;
+  /** Unix timestamp (seconds) when the unclaimed temporary account expires. */
+  temporaryExpiresAt: number;
+  /** Single-use Bouncer URL a human opens to claim the temporary workspace or account. */
+  claimUrl: string;
+  /** Provisioned temporary organization ID (present when the app has `orgs: true`). */
+  orgId?: string;
+}
+
+/** Result of `refreshAccessToken`, supporting grants that omit `id_token` (e.g. unclaimed personal temp accounts). */
+export interface RefreshAccessTokenResult {
+  accessToken: string;
+  tokenType: "Bearer";
+  expiresIn: number;
+  scope: string;
+  refreshToken?: string;
+  idToken?: string;
+  claims?: BouncerIdTokenClaims;
+  user?: BouncerUser;
 }
 
 export interface StartDeviceLoginOptions {
@@ -1023,6 +1121,10 @@ export interface BouncerOrganization {
    * domain; which domain it is stays private. Until its admin renames it, it is named `"Team"`.
    */
   auto_domain_org: boolean;
+  /** `true` when this is an unclaimed temporary organization. */
+  temporary?: boolean;
+  /** Unix timestamp (seconds) when an unclaimed temporary organization expires. */
+  temporary_expires_at?: number;
   metadata: BouncerMetadata;
   created_at: number;
   updated_at: number;

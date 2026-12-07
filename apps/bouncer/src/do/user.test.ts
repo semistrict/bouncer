@@ -22,6 +22,7 @@ function token(tokenHash: string, familyId: string): Omit<RefreshTokenRecord, "r
     createdAt: NOW,
     device: null,
     impersonationId: null,
+    temporaryAccountId: null,
   };
 }
 

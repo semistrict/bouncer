@@ -51,6 +51,7 @@ import {
   type OAuthClientRegistrationType,
   type OAuthClientType,
   type SigningKeyRecord,
+  type TemporaryClaimIndexRecord,
   type TokenEndpointAuthMethod,
   type UserProfileRecord,
   type WaitlistBypassRecord,
@@ -1017,14 +1018,18 @@ export class RegistryDO extends DurableObject<Env> {
   }
 
   /**
-   * Atomically marks a login bot-challenge nonce as spent so a solved PoW challenge cannot be
-   * replayed across multiple login requests. Returns true if fresh, false if already spent.
+   * Atomically marks a login or temporary-account bot-challenge nonce as spent so a solved PoW
+   * challenge cannot be replayed. Rejects an already-expired challenge synchronously before
+   * pruning (with a 5 s grace) so boundary races cannot clear a spent nonce and accept a replay.
    */
   async consumeBotNonce(nonceHash: string, expiresAt: number): Promise<boolean> {
     const now = Date.now();
+    if (expiresAt <= now) {
+      return false;
+    }
     this.db
       .delete(schema.spentBotNonces)
-      .where(lte(schema.spentBotNonces.expiresAt, now))
+      .where(lte(schema.spentBotNonces.expiresAt, now - 5_000))
       .run();
 
     const existing = this.db
@@ -1105,6 +1110,7 @@ export class RegistryDO extends DurableObject<Env> {
         scope: input.scope,
         claimsJson: input.claims ? JSON.stringify(input.claims) : null,
         impersonationId: input.impersonationId ?? null,
+        temporaryAccountId: input.temporaryAccountId ?? null,
         expiresAt: input.expiresAt,
         revokedAt: null,
         createdAt: input.createdAt,
@@ -1136,6 +1142,7 @@ export class RegistryDO extends DurableObject<Env> {
       shareName: row.shareName === 1,
       claims: claimsJson ? (JSON.parse(claimsJson) as AccessTokenClaims) : null,
       impersonationId: row.impersonationId ?? null,
+      temporaryAccountId: row.temporaryAccountId ?? null,
     };
   }
 
@@ -1746,5 +1753,45 @@ export class RegistryDO extends DurableObject<Env> {
 
     this.db.delete(schema.oauthClients).where(eq(schema.oauthClients.clientId, clientId)).run();
     return true;
+  }
+
+  // --- Temporary Account Claim Index ---
+
+  async registerTemporaryClaimIndex(input: TemporaryClaimIndexRecord): Promise<void> {
+    this.db
+      .insert(schema.temporaryClaims)
+      .values({
+        claimTokenHash: input.claimTokenHash,
+        tempAccountId: input.tempAccountId,
+        appId: input.appId,
+        expiresAt: input.expiresAt,
+        createdAt: input.createdAt,
+      })
+      .onConflictDoUpdate({
+        target: schema.temporaryClaims.claimTokenHash,
+        set: {
+          tempAccountId: input.tempAccountId,
+          appId: input.appId,
+          expiresAt: input.expiresAt,
+        },
+      })
+      .run();
+  }
+
+  async getTemporaryClaimIndex(claimTokenHash: string): Promise<TemporaryClaimIndexRecord | null> {
+    const row = this.db
+      .select()
+      .from(schema.temporaryClaims)
+      .where(eq(schema.temporaryClaims.claimTokenHash, claimTokenHash))
+      .limit(1)
+      .get();
+    return row ?? null;
+  }
+
+  async deleteTemporaryClaimIndex(claimTokenHash: string): Promise<void> {
+    this.db
+      .delete(schema.temporaryClaims)
+      .where(eq(schema.temporaryClaims.claimTokenHash, claimTokenHash))
+      .run();
   }
 }

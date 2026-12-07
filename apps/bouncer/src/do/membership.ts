@@ -437,15 +437,14 @@ export class MembershipDO extends DurableObject<Env> {
     return row ? toOrgRecord(row) : null;
   }
 
-  private async syncOrgPointers(record: OrgMembershipRecord): Promise<void> {
+  private async syncOrgPointers(record: OrgMembershipRecord): Promise<boolean> {
     const key = orgMembershipDoKey(record.appId, record.orgId, record.email);
-    const ops: Promise<unknown>[] = [
-      this.env.ORG_DO.getByName(record.orgId).registerMemberRef({
-        email: record.email,
-        membershipKey: key,
-        userId: record.userId,
-      }),
-    ];
+    const orgOp = this.env.ORG_DO.getByName(record.orgId).registerMemberRef({
+      email: record.email,
+      membershipKey: key,
+      userId: record.userId,
+    });
+    const ops: Promise<unknown>[] = [];
     if (record.userId) {
       ops.push(
         this.env.USER_DO.getByName(record.userId).registerOrgRef({
@@ -470,7 +469,8 @@ export class MembershipDO extends DurableObject<Env> {
         }),
       );
     }
-    await Promise.all(ops);
+    const [registered] = await Promise.all([orgOp, ...ops]);
+    return registered !== false;
   }
 
   async upsertOrgMembership(input: {
@@ -571,6 +571,97 @@ export class MembershipDO extends DurableObject<Env> {
     if (input.once) this.recordGrant(input.once);
     await this.syncOrgPointers(record);
     return { record, created: true };
+  }
+
+  /**
+   * Atomically applies a one-time membership grant (e.g. claiming a temporary organization):
+   * - On the first execution of `once`, upserts `status` and `roles` (upgrading any pre-existing
+   *   `inactive` or non-admin row so the claimant always receives active admin access) and records
+   *   `once` in the same synchronous step.
+   * - On subsequent retries of `once`, leaves the current row untouched (preserving any later
+   *   demotion or removal), while still reconciling OrgDO and UserDO pointers if a row survives.
+   * - If `OrgDO.registerMemberRef` reports that the org was deleted concurrently, cleans up the
+   *   local membership and UserDO pointer and returns `{ status: "org_deleted", record: null }`.
+   */
+  async grantOnceOrgMembership(input: {
+    appId: string;
+    orgId: string;
+    email: string;
+    userId: string;
+    status: OrgMembershipStatus;
+    roles: string[];
+    once: string;
+  }): Promise<{
+    status: "granted" | "already_granted" | "already_removed" | "org_deleted";
+    record: OrgMembershipRecord | null;
+  }> {
+    const email = input.email.trim().toLowerCase();
+    const roles = input.roles.length > 0 ? Array.from(new Set(input.roles)) : ["member"];
+    const primaryRole = roles[0];
+
+    let record: OrgMembershipRecord;
+    let firstGrant = false;
+
+    if (this.grantMade(input.once)) {
+      const existing = this.db.select().from(schema.membership).limit(1).get();
+      if (!existing) {
+        return { status: "already_removed", record: null };
+      }
+      const current = toOrgRecord(existing);
+      if (!current) {
+        return { status: "already_removed", record: null };
+      }
+      record = current;
+    } else {
+      firstGrant = true;
+      const now = Date.now();
+      const existing = this.db.select().from(schema.membership).limit(1).get();
+      if (existing) {
+        const nextAttrs = JSON.parse(existing.customAttributesJson || "{}") as MetadataMap;
+        this.db
+          .update(schema.membership)
+          .set({
+            orgId: input.orgId,
+            userId: input.userId,
+            status: input.status,
+            role: primaryRole,
+            rolesJson: JSON.stringify(roles),
+            updatedAt: now,
+          })
+          .where(eq(schema.membership.id, existing.id))
+          .run();
+        record = {
+          id: existing.id,
+          appId: input.appId,
+          orgId: input.orgId,
+          email,
+          userId: input.userId,
+          status: input.status,
+          role: primaryRole,
+          roles,
+          customAttributes: nextAttrs,
+          createdAt: existing.createdAt,
+          updatedAt: now,
+        };
+      } else {
+        record = this.insertOrgMembership({
+          appId: input.appId,
+          orgId: input.orgId,
+          email,
+          userId: input.userId,
+          status: input.status,
+          roles,
+        });
+      }
+      this.recordGrant(input.once);
+    }
+
+    const registered = await this.syncOrgPointers(record);
+    if (!registered) {
+      await this.removeOrgMembership();
+      return { status: "org_deleted", record: null };
+    }
+    return { status: firstGrant ? "granted" : "already_granted", record };
   }
 
   private recordGrant(key: string): void {

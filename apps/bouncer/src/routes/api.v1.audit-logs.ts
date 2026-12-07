@@ -79,6 +79,7 @@ export const Route = createFileRoute("/api/v1/audit-logs")({
               serializeAppApiAuditLog(entry, {
                 pairwiseSecret: ctx.signingKey.pairwiseSecret,
                 appClientId: ctx.app.clientId,
+                appId: ctx.app.id,
               }),
             ),
           );

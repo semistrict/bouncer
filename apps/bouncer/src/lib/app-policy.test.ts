@@ -65,6 +65,8 @@ describe("app policy (v1)", () => {
         access_token_format: "jwt",
         privacy_policy_uri: "https://APP.example.com/privacy",
         impersonation_supported: true,
+        temporary_accounts: true,
+        temporary_account_ttl_seconds: 1800,
       }),
     ).toEqual({
       name: "Flamingo",
@@ -84,7 +86,50 @@ describe("app policy (v1)", () => {
       accessTokenFormat: "jwt",
       privacyPolicyUri: "https://app.example.com/privacy",
       impersonationSupported: true,
+      temporaryAccounts: true,
+      temporaryAccountTtlSec: 1800,
     });
+  });
+
+  it("validates temporary_accounts and temporary_account_ttl_seconds", () => {
+    expect(parse({ v: 1 }).temporaryAccounts).toBe(false);
+    expect(parse({ v: 1 }).temporaryAccountTtlSec).toBe(3600);
+    expect(parse({ v: 1, native_clients: true, temporary_accounts: true }).temporaryAccountTtlSec).toBe(3600);
+    expect(
+      parse({
+        v: 1,
+        native_clients: true,
+        temporary_accounts: true,
+        temporary_account_ttl_seconds: 300,
+      }).temporaryAccountTtlSec,
+    ).toBe(300);
+    expect(
+      parse({
+        v: 1,
+        native_clients: true,
+        temporary_accounts: true,
+        temporary_account_ttl_seconds: 86400,
+      }).temporaryAccountTtlSec,
+    ).toBe(86400);
+
+    expect(() => parse({ v: 1, temporary_accounts: "yes" })).toThrow(
+      '"temporary_accounts" must be a boolean',
+    );
+    expect(() => parse({ v: 1, temporary_accounts: true })).toThrow(
+      '"temporary_accounts" needs "native_clients": true',
+    );
+    expect(() => parse({ v: 1, temporary_account_ttl_seconds: 600 })).toThrow(
+      '"temporary_account_ttl_seconds" needs "temporary_accounts": true',
+    );
+    expect(() =>
+      parse({ v: 1, native_clients: true, temporary_accounts: true, temporary_account_ttl_seconds: 299 }),
+    ).toThrow('"temporary_account_ttl_seconds" must be an integer between 300 and 86400');
+    expect(() =>
+      parse({ v: 1, native_clients: true, temporary_accounts: true, temporary_account_ttl_seconds: 86401 }),
+    ).toThrow('"temporary_account_ttl_seconds" must be an integer between 300 and 86400');
+    expect(() =>
+      parse({ v: 1, native_clients: true, temporary_accounts: true, temporary_account_ttl_seconds: 3600.5 }),
+    ).toThrow('"temporary_account_ttl_seconds" must be an integer between 300 and 86400');
   });
 
   it("keeps impersonation off unless the policy turns it on", () => {
