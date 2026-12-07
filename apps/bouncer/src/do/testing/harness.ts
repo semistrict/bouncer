@@ -181,7 +181,7 @@ function createMemoryKv(): KVNamespace {
 }
 
 /** The `SUPERADMIN_EMAIL` every test env is configured with. */
-export const TEST_SUPERADMIN_EMAIL = "superadmin@semistrict.com";
+export const TEST_SUPERADMIN_EMAIL = "superadmin@bouncer.test";
 
 /** A fresh set of Durable Object namespaces (and KV) sharing one `env`. */
 export function createTestEnv(): TestEnv {
