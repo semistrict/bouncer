@@ -41,4 +41,4 @@ pnpm --filter @bouncer/web exec wrangler basin pipelines create bouncer_audit_lo
 ]
 ```
 
-4. Redeploy (`pnpm deploy`). Historical events are then queryable with Basin SQL against `bouncer.audit_logs` (note `__ingest_ts` is added automatically by Basin Pipelines, and `id` can be used to deduplicate any retried idempotent writes).
+4. Redeploy (`pnpm run deploy` in apps/bouncer, or push to main for the CI deploy). Historical events are then queryable with Basin SQL against `bouncer.audit_logs` (note `__ingest_ts` is added automatically by Basin Pipelines, and `id` can be used to deduplicate any retried idempotent writes).
