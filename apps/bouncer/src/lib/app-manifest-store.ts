@@ -13,7 +13,9 @@ import { IsolateCache } from "./isolate-cache";
  *
  * - Only validated outcomes are cached: a document is stored only once its policy has been
  *   decrypted and parsed; anything else is stored as a failure for 60 seconds.
- * - Concurrent cold misses in one isolate share a single load.
+ * - Only settled outcomes are shared across calls: an in-flight I/O promise belongs to the
+ *   Cloudflare Worker request that started it (`handle_cross_request_promise_resolution`), so
+ *   concurrent cold misses each run their own load rather than awaiting another request's promise.
  * - Cache writes run in the background and their failures never fail a lookup.
  */
 
@@ -70,7 +72,6 @@ function failureOf(outcome: ManifestOutcome): { ok: false; error: string; absent
 export class ManifestStore {
   private readonly cache = new IsolateCache<ManifestOutcome>(500);
   private readonly forcedRefresh = new IsolateCache<true>(500);
-  private readonly inFlight = new Map<string, Promise<Loaded>>();
 
   constructor(private readonly deps: ManifestStoreDeps) {}
 
@@ -94,7 +95,7 @@ export class ManifestStore {
     if (key) return { key, manifest: loaded.outcome.manifest };
     if (loaded.fresh || !(await this.claimForcedRefresh(clientId))) return null;
 
-    const refreshed = await this.dedupe(clientId, () => this.fetchAndStore(clientId));
+    const refreshed = await this.fetchAndStore(clientId);
     if (!refreshed.outcome.ok) return null;
     const refreshedKey = refreshed.outcome.manifest.keys.find((k) => k.kid === kid);
     return refreshedKey ? { key: refreshedKey, manifest: refreshed.outcome.manifest } : null;
@@ -127,15 +128,7 @@ export class ManifestStore {
   private loadTracked(clientId: string): Promise<Loaded> {
     const cached = this.cache.get(clientId, this.deps.now());
     if (cached.hit) return Promise.resolve({ outcome: cached.value, fresh: false });
-    return this.dedupe(clientId, () => this.loadUncached(clientId));
-  }
-
-  private dedupe(clientId: string, load: () => Promise<Loaded>): Promise<Loaded> {
-    const pending = this.inFlight.get(clientId);
-    if (pending) return pending;
-    const started = load().finally(() => this.inFlight.delete(clientId));
-    this.inFlight.set(clientId, started);
-    return started;
+    return this.loadUncached(clientId);
   }
 
   private async loadUncached(clientId: string): Promise<Loaded> {

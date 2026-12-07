@@ -13,14 +13,14 @@ export { isRoutedToken, type RoutedTokenKind };
  * The routing key, derived from the pairwise secret (stable across signing key rotations: every
  * pairwise `sub` depends on it), which lib/issuer-keys.ts caches per isolate.
  */
-let routingKey: { secret: string; key: Promise<CryptoKey> } | null = null;
+let routingKey: { secret: string; key: CryptoKey } | null = null;
 
 async function getRoutingKey(): Promise<CryptoKey> {
   const { pairwiseSecret } = await getSigningKey();
-  if (routingKey?.secret !== pairwiseSecret) {
-    routingKey = { secret: pairwiseSecret, key: deriveRoutingKey(pairwiseSecret) };
-  }
-  return routingKey.key;
+  if (routingKey?.secret === pairwiseSecret) return routingKey.key;
+  const key = await deriveRoutingKey(pairwiseSecret);
+  routingKey = { secret: pairwiseSecret, key };
+  return key;
 }
 
 /** A new refresh token or authorization code routing to `userId`'s UserDO (lib/routed-token-core.ts). */

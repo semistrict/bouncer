@@ -109,24 +109,25 @@ describe("ManifestStore", () => {
     ]);
   });
 
-  it("shares one load between concurrent cold misses", async () => {
-    let release: () => void = () => {};
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
+  it("never shares in-flight promises across concurrent cold misses (a stalled request cannot block another)", async () => {
+    let calls = 0;
     const h = harness({
       fetches: [{ ok: true, doc: doc("pq_1"), ttlSec: 300 }],
       kvGet: async () => {
-        await gate;
+        calls++;
+        // First caller simulates a Worker request that ends before its I/O settles.
+        if (calls === 1) return new Promise<ManifestKvEntry | null>(() => {});
         return null;
       },
     });
-    const loads = [h.store.load(ORIGIN), h.store.load(ORIGIN), h.store.findKey(ORIGIN, "pq_1")];
-    release();
-    const [a, b, c] = await Promise.all(loads);
+    void h.store.load(ORIGIN);
+    const second = await h.store.load(ORIGIN);
+    expect(second.ok).toBe(true);
     expect(h.fetched).toEqual([ORIGIN]);
-    expect(a).toEqual(b);
-    expect((c as { key: { kid: string } }).key.kid).toBe("pq_1");
+    // Once settled, subsequent callers read from the isolate cache without fetching again.
+    const third = await h.store.findKey(ORIGIN, "pq_1");
+    expect(third?.key.kid).toBe("pq_1");
+    expect(h.fetched).toEqual([ORIGIN]);
   });
 
   it("takes a primed document at once, over a remembered failure, and writes it to KV", async () => {
