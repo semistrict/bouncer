@@ -3,12 +3,13 @@ import { Link, createFileRoute, useNavigate } from "@tanstack/react-router";
 import { CheckCircle2 } from "lucide-react";
 import { useEffect } from "react";
 import { z } from "zod";
+import { AppIconBadge, AppThemeShell } from "@/components/AppThemeShell";
 import { BouncerLogo } from "@/components/BouncerLogo";
 import { MagicLoginCard } from "@/components/MagicLoginCard";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { Alert } from "@/components/ui/alert";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { getMeFn } from "@/lib/server-fns";
+import { getLoginAppearanceFn, getMeFn } from "@/lib/server-fns";
 
 const searchSchema = z.object({
   returnTo: z.string().optional(),
@@ -33,6 +34,14 @@ function LoginPage() {
     queryFn: () => getMeFn(),
   });
 
+  const loginAppearanceQuery = useQuery({
+    queryKey: ["login-appearance", returnTo ?? ""],
+    queryFn: () => getLoginAppearanceFn({ data: { returnTo } }),
+    enabled: Boolean(returnTo?.startsWith("/authorize?")),
+  });
+
+  const appBranding = loginAppearanceQuery.data ?? null;
+
   useEffect(() => {
     if (meQuery.data?.authenticated && !add) {
       const dest = returnTo && returnTo.startsWith("/") ? returnTo : "/";
@@ -45,17 +54,32 @@ function LoginPage() {
   }, [meQuery.data, navigate, returnTo, add]);
 
   return (
-    <div className="relative min-h-screen flex flex-col items-center justify-center px-4 py-12">
-      <div className="absolute right-4 top-4">
+    <AppThemeShell
+      display={appBranding?.display ?? null}
+      className="flex flex-col items-center justify-center px-4 py-12"
+    >
+      <div className="absolute right-4 top-4 z-20">
         <ThemeToggle />
       </div>
       <div className="w-full max-w-md space-y-6">
         <div className="flex flex-col items-center text-center space-y-2">
-          <Link to="/" className="inline-flex items-center gap-2.5">
-            <BouncerLogo size="lg" />
-          </Link>
+          <div className="inline-flex items-center gap-2.5">
+            <Link to="/" className="inline-flex items-center gap-2.5">
+              <BouncerLogo size="lg" />
+            </Link>
+            {appBranding?.display.iconProxyUrl && (
+              <AppIconBadge
+                src={appBranding.display.iconProxyUrl}
+                alt={`${appBranding.appName} icon`}
+              />
+            )}
+          </div>
           <h1 className="font-display text-2xl tracking-tight">
-            {add ? "Add another account" : "Sign in"}
+            {add
+              ? "Add another account"
+              : appBranding
+                ? `Sign in to ${appBranding.appName}`
+                : "Sign in"}
           </h1>
           <p className="text-sm text-muted-foreground">
             {add
@@ -106,6 +130,6 @@ function LoginPage() {
           </div>
         )}
       </div>
-    </div>
+    </AppThemeShell>
   );
 }

@@ -284,6 +284,63 @@ export interface BouncerWellKnownDocument {
   policy: SealedPolicy;
 }
 
+export type AppearanceStyle = "brutal" | "clean" | "flat";
+export type AppearanceRadius = "none" | "sm" | "md" | "lg" | "full";
+export type AppearanceColorScheme = "auto" | "light" | "dark";
+export type AppearanceBackgroundStyle = "solid" | "gradient" | "mesh";
+
+export interface AppearancePalette {
+  background?: string;
+  card?: string;
+  primary?: string;
+  accent?: string;
+  border?: string;
+}
+
+export interface AppearanceFonts {
+  /** Allowlisted Google Font name for headings (e.g. `"Space Grotesk"`, `"Plus Jakarta Sans"`). */
+  display?: string;
+  /** Allowlisted Google Font name for body text (e.g. `"Inter"`, `"DM Sans"`). */
+  sans?: string;
+  /** Allowlisted Google Font name for monospace text (e.g. `"JetBrains Mono"`, `"IBM Plex Mono"`). */
+  mono?: string;
+}
+
+/** Policy wire representation of `appearance` in `/.well-known/bouncer.json`. */
+export interface BouncerPolicyAppearance {
+  style?: AppearanceStyle;
+  radius?: AppearanceRadius;
+  color_scheme?: AppearanceColorScheme;
+  background_style?: AppearanceBackgroundStyle;
+  fonts?: AppearanceFonts;
+  light?: AppearancePalette;
+  dark?: AppearancePalette;
+  icon_url?: string;
+  background_image_url?: string;
+}
+
+/** SDK configuration for customizing how this app's login and consent screens appear on Bouncer. */
+export interface BouncerAppearanceConfig {
+  /** Surface preset: `"brutal"` (default), `"clean"` (soft shadow), or `"flat"` (minimal border). */
+  style?: AppearanceStyle;
+  /** Corner radius preset: `"none"`, `"sm"`, `"md"` (default), `"lg"`, or `"full"`. */
+  radius?: AppearanceRadius;
+  /** Color scheme preference: `"auto"` (default, follows user toggle/system), `"light"`, or `"dark"`. */
+  colorScheme?: AppearanceColorScheme;
+  /** Procedural background pattern from your palette: `"solid"` (default), `"gradient"`, or `"mesh"`. */
+  backgroundStyle?: AppearanceBackgroundStyle;
+  /** Allowlisted Google Fonts for display, body, and monospace text. */
+  fonts?: AppearanceFonts;
+  /** Light-mode hex color overrides (`#rrggbb`). Foreground contrast is derived automatically. */
+  light?: AppearancePalette;
+  /** Dark-mode hex color overrides (`#rrggbb`). Foreground contrast is derived automatically. */
+  dark?: AppearancePalette;
+  /** App icon URL on your own origin (PNG/JPEG/WebP, proxied and lightly blurred by Bouncer). */
+  iconUrl?: string;
+  /** Ambient background image URL on your own origin (PNG/JPEG/WebP, proxied, heavily downscaled and blurred by Bouncer). */
+  backgroundImageUrl?: string;
+}
+
 /** Version 1 of the policy plaintext an app seals to Bouncer. Omitted fields are off / empty. */
 export interface BouncerPolicy {
   v: 1;
@@ -306,6 +363,7 @@ export interface BouncerPolicy {
   impersonation_supported?: boolean;
   temporary_accounts?: boolean;
   temporary_account_ttl_seconds?: number;
+  appearance?: BouncerPolicyAppearance;
 }
 
 export type WaitlistMode = "bouncer" | "app";
@@ -861,6 +919,13 @@ export interface BouncerClientConfig {
    * requires `temporaryAccounts: true`).
    */
   temporaryAccountTtlSec?: number;
+  /**
+   * Customize how your app's sign-in and consent screens look on Bouncer (colors, surface style,
+   * corner radius, allowlisted Google Fonts, and blurred same-origin icon / background image).
+   * Applied only to verified public apps; Bouncer automatically enforces text contrast and keeps
+   * security notices unthemed.
+   */
+  appearance?: BouncerAppearanceConfig;
   /** Request rotating 30-day refresh tokens (`offline_access` scope) by default. */
   offlineAccess?: boolean;
   /** @internal Override issuer URL (defaults to `https://bouncer.semistrict.com`). */

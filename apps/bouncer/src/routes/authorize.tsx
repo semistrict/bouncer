@@ -21,6 +21,7 @@ import {
 import { useEffect, useMemo, useState } from "react";
 import { z } from "zod";
 import { AccountCard, AccountChooser } from "@/components/AccountChooser";
+import { AppIconBadge, AppThemeShell } from "@/components/AppThemeShell";
 import { BouncerLogo } from "@/components/BouncerLogo";
 import { HostUrlDisplay } from "@/components/HostUrlDisplay";
 import { ImpersonationNotice } from "@/components/ImpersonationNotice";
@@ -271,8 +272,11 @@ function AuthorizePage() {
   }, [ctx]);
 
   return (
-    <div className="relative min-h-screen flex flex-col items-center justify-center px-4 py-10 sm:py-12">
-      <div className="absolute right-4 top-4">
+    <AppThemeShell
+      display={ctx?.valid ? ctx.appearance : null}
+      className="flex flex-col items-center justify-center px-4 py-10 sm:py-12"
+    >
+      <div className="absolute right-4 top-4 z-20">
         <ThemeToggle />
       </div>
       <div className="w-full max-w-md space-y-5">
@@ -430,15 +434,21 @@ function AuthorizePage() {
               </div>
 
               <div className="space-y-2 min-w-0">
-                <CardTitle
-                  className="text-lg leading-snug break-words"
-                  data-testid="authorize-hostname"
-                >
-                  {isOAuthClient ? "Authorize " : "Continue to "}
-                  <span className="break-all">
-                    {showSeparateDisplayName ? ctx.client.displayName : hostInfo.fullHostname}
-                  </span>
-                </CardTitle>
+                <div className="flex items-center gap-3 min-w-0">
+                  <AppIconBadge
+                    src={ctx.appearance?.iconProxyUrl}
+                    alt={`${ctx.client.displayName || hostInfo.fullHostname} icon`}
+                  />
+                  <CardTitle
+                    className="text-lg leading-snug break-words min-w-0"
+                    data-testid="authorize-hostname"
+                  >
+                    {isOAuthClient ? "Authorize " : "Continue to "}
+                    <span className="break-all">
+                      {showSeparateDisplayName ? ctx.client.displayName : hostInfo.fullHostname}
+                    </span>
+                  </CardTitle>
+                </div>
 
                 {ctx.resource && (
                   <div
@@ -917,6 +927,6 @@ function AuthorizePage() {
           </Card>
         )}
       </div>
-    </div>
+    </AppThemeShell>
   );
 }

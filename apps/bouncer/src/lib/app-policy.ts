@@ -1,5 +1,10 @@
 import type { AccessTokenFormat } from "@/do";
 import { validateMinAge } from "./age";
+import {
+  type AppAppearance,
+  AppAppearanceError,
+  parseAppAppearance,
+} from "./app-appearance";
 import { isValidEmail, normalizeEmail } from "./email-address";
 import { canonicalizeRolesMap, normalizeRoleSlug } from "./policy";
 import {
@@ -58,6 +63,8 @@ export interface AppPolicy {
   temporaryAccounts: boolean;
   /** Unclaimed temporary account lifetime in seconds (300..86400, default 3600). */
   temporaryAccountTtlSec: number;
+  /** Optional safe login/consent UI appearance overrides (verified public apps only). */
+  appearance: AppAppearance | null;
 }
 
 export const DEFAULT_APP_POLICY: AppPolicy = Object.freeze({
@@ -80,6 +87,7 @@ export const DEFAULT_APP_POLICY: AppPolicy = Object.freeze({
   impersonationSupported: false,
   temporaryAccounts: false,
   temporaryAccountTtlSec: DEFAULT_TEMP_ACCOUNT_TTL_SEC,
+  appearance: null,
 }) as AppPolicy;
 
 const MAX_ADMINS = 50;
@@ -373,6 +381,17 @@ export function parseAppPolicy(raw: unknown, appOrigin: string): AppPolicy {
     }
   }
 
+  let appearance: AppAppearance | null = null;
+  if (obj.appearance !== undefined && obj.appearance !== null) {
+    try {
+      appearance = parseAppAppearance(obj.appearance, appOrigin);
+    } catch (err) {
+      throw new AppPolicyError(
+        err instanceof AppAppearanceError ? err.message : '"appearance" is invalid',
+      );
+    }
+  }
+
   return {
     name,
     waitlist: optionalBoolean(obj, "waitlist"),
@@ -393,6 +412,7 @@ export function parseAppPolicy(raw: unknown, appOrigin: string): AppPolicy {
     impersonationSupported: optionalBoolean(obj, "impersonation_supported"),
     temporaryAccounts,
     temporaryAccountTtlSec,
+    appearance,
   };
 }
 

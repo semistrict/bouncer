@@ -17,6 +17,7 @@ import {
 import { useEffect, useState } from "react";
 import { z } from "zod";
 import { AccountChooser } from "@/components/AccountChooser";
+import { AppThemeShell } from "@/components/AppThemeShell";
 import { BouncerLogo } from "@/components/BouncerLogo";
 import { HostUrlDisplay } from "@/components/HostUrlDisplay";
 import { ImpersonationNotice } from "@/components/ImpersonationNotice";
@@ -172,8 +173,11 @@ function DevicePage() {
   }, [ctx]);
 
   return (
-    <div className="relative min-h-screen flex flex-col items-center justify-center px-4 py-12">
-      <div className="absolute right-4 top-4">
+    <AppThemeShell
+      display={ctx?.valid ? ctx.appearance : null}
+      className="flex flex-col items-center justify-center px-4 py-12"
+    >
+      <div className="absolute right-4 top-4 z-20">
         <ThemeToggle />
       </div>
       <div className="w-full max-w-md space-y-5">
@@ -646,7 +650,7 @@ function DevicePage() {
           );
         })() : null}
       </div>
-    </div>
+    </AppThemeShell>
   );
 }
 

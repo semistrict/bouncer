@@ -73,7 +73,11 @@ import {
 import { authorizeAppAdmin, authorizeAppOrgAdmin } from "./console-access";
 import type { AppRecord, AuditLogPage, SharedName } from "@/do";
 import { recordNameDecision } from "./impersonation";
-import { appParty, appPrivacyPolicy, requestingClientParty } from "./client-party";
+import { appAppearance, appParty, appPrivacyPolicy, requestingClientParty } from "./client-party";
+import { buildAppAssetProxyUrl } from "./app-asset-core";
+import { tryLoadAppManifest } from "./app-manifest";
+import { isManifestOrigin } from "./app-manifest-core";
+import { isDevMode } from "./db";
 import { signInAppName } from "./sign-in-label";
 import { sendWaitlistApprovedEmail } from "./email";
 import { isUnencryptedOrigin, privateClientFingerprint } from "./private-app-core";
@@ -687,6 +691,34 @@ function toOidcAuthorizeRequest(
   };
 }
 
+export const getLoginAppearanceFn = createServerFn({ method: "POST" })
+  .validator(z.object({ returnTo: z.string().optional() }))
+  .handler(async ({ data }) => {
+    const returnTo = data.returnTo?.trim();
+    if (!returnTo || !returnTo.startsWith("/authorize?")) return null;
+    let params: URLSearchParams;
+    try {
+      params = new URL(returnTo, "https://bouncer.invalid").searchParams;
+    } catch {
+      return null;
+    }
+    const candidate = (params.get("resource") || params.get("client_id") || "").trim();
+    if (!candidate || !isManifestOrigin(candidate, isDevMode())) return null;
+    const manifest = await tryLoadAppManifest(candidate);
+    const appearance = manifest?.policy.appearance;
+    if (!manifest || !appearance) return null;
+    return {
+      appName: manifest.policy.name ?? new URL(candidate).host,
+      display: {
+        appearance,
+        iconProxyUrl: appearance.iconUrl ? buildAppAssetProxyUrl(candidate, "icon") : null,
+        backgroundImageProxyUrl: appearance.backgroundImageUrl
+          ? buildAppAssetProxyUrl(candidate, "background")
+          : null,
+      },
+    };
+  });
+
 export const getAuthorizeContextFn = createServerFn({ method: "POST" })
   .validator(authorizeInputSchema)
   .handler(async ({ data }) => {
@@ -810,6 +842,7 @@ export const getAuthorizeContextFn = createServerFn({ method: "POST" })
       resourceOrigin: client.resourceOrigin,
       // The privacy policy of the app signed in to (the resource's app for RFC 8707 flows).
       privacyPolicy: appPrivacyPolicy(client.app, client.policy),
+      appearance: appAppearance(client.app, client.policy),
       effectiveScope,
       scopes: effectiveScope.split(/\s+/).filter(Boolean),
       forceReauth,
@@ -1017,14 +1050,16 @@ export const getInvitationContextFn = createServerFn({ method: "POST" })
       return { valid: false as const, error: "This invitation has already been accepted." };
     }
 
+    const policy = await getAppPolicyOrDefault(app);
     return {
       valid: true as const,
       invitationId: inv.id,
       email: inv.email,
       orgId: org.id,
       orgName: org.name,
-      appName: await loadAppDisplayName(app),
+      appName: appDisplayName(app, policy),
       appOrigin: app.origin,
+      appearance: appAppearance(app, policy),
       roleSlugs: inv.roleSlugs,
       expiresAt: inv.expiresAt,
     };
@@ -1188,6 +1223,7 @@ export const getDeviceCodeContextFn = createServerFn({ method: "POST" })
       target,
       sameParty: requester.name === target.name && requester.origin === target.origin,
       privacyPolicy: appPrivacyPolicy(app, policy),
+      appearance: appAppearance(app, policy),
       appName: target.name,
       accessMode: policy.waitlist ? ("waitlist" as const) : ("open" as const),
       allowRememberMe: app.allowRememberMe,
@@ -1531,6 +1567,7 @@ export const getTemporaryClaimContextFn = createServerFn({ method: "POST" })
       appOrigin: app.origin,
       target,
       privacyPolicy: appPrivacyPolicy(app, policy),
+      appearance: appAppearance(app, policy),
       accessMode: policy.waitlist ? ("waitlist" as const) : ("open" as const),
       allowRememberMe: app.allowRememberMe,
       minAge: policy.minAge,
@@ -1682,6 +1719,7 @@ export const getAppDetailFn = createServerFn({ method: "GET" })
         isSystemApp: app.id === BOUNCER_SELF_APP_ID,
         name: appDisplayName(app, policy),
         privacyPolicyUri: policy.privacyPolicyUri,
+        appearance: policy.appearance,
         accessMode: policy.waitlist ? ("waitlist" as const) : ("open" as const),
         allowRememberMe: app.allowRememberMe,
         createdAt: app.createdAt,

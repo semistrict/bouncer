@@ -110,6 +110,7 @@ describe("policy sealing (ML-KEM-768 + HKDF-SHA256 + AES-256-GCM)", () => {
       impersonationSupported: false,
       temporaryAccounts: false,
       temporaryAccountTtlSec: 3600,
+      appearance: null,
     });
   });
 });

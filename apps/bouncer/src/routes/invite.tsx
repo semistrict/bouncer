@@ -4,6 +4,7 @@ import { Building2, CheckCircle2, ExternalLink, Loader2, ShieldAlert } from "luc
 import { useState } from "react";
 import { z } from "zod";
 import { AppHeader } from "@/components/AppHeader";
+import { AppThemeShell } from "@/components/AppThemeShell";
 import { MagicLoginCard } from "@/components/MagicLoginCard";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -65,7 +66,7 @@ function InviteAcceptPage() {
       : undefined;
 
   return (
-    <div className="min-h-screen bg-background">
+    <AppThemeShell display={inv?.valid ? inv.appearance : null}>
       <AppHeader me={meQuery.data} />
       <main className="mx-auto max-w-md px-4 sm:px-6 py-10 sm:py-14">
         {!token ? (
@@ -203,6 +204,6 @@ function InviteAcceptPage() {
           </Card>
         ) : null}
       </main>
-    </div>
+    </AppThemeShell>
   );
 }

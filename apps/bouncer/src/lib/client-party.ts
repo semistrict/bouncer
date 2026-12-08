@@ -1,4 +1,6 @@
+import type { AppAppearanceDisplay } from "@/components/AppThemeShell";
 import type { AppRecord } from "@/do";
+import { buildAppAssetProxyUrl } from "./app-asset-core";
 import { tryLoadAppManifest } from "./app-manifest";
 import type { AppPolicy } from "./app-policy";
 import { appDisplayName, getAppForClient, getAppPolicyOrDefault, isPrivateApp } from "./apps";
@@ -50,6 +52,21 @@ export function appPrivacyPolicy(app: AppRecord, policy: AppPolicy): PrivacyPoli
     appHost,
     offSite: url.host !== appHost,
     unverified: isPrivateApp(app),
+  };
+}
+
+/**
+ * The resolved appearance configuration for an app, or `null` when the app is unverified/private
+ * or publishes no custom `appearance`. Asset URLs are rewritten to Bouncer's same-origin proxy.
+ */
+export function appAppearance(app: AppRecord, policy: AppPolicy): AppAppearanceDisplay | null {
+  if (isPrivateApp(app) || !policy.appearance) return null;
+  return {
+    appearance: policy.appearance,
+    iconProxyUrl: policy.appearance.iconUrl ? buildAppAssetProxyUrl(app.origin, "icon") : null,
+    backgroundImageProxyUrl: policy.appearance.backgroundImageUrl
+      ? buildAppAssetProxyUrl(app.origin, "background")
+      : null,
   };
 }
 

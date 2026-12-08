@@ -913,6 +913,35 @@ function AppDetailPage() {
                     )}
                   </div>
 
+                  <div
+                    className="rounded-md border-2 border-border p-3 space-y-1"
+                    data-testid="app-appearance"
+                  >
+                    <div className="text-sm font-medium">Login appearance</div>
+                    {app!.appearance ? (
+                      <p className="text-xs text-muted-foreground font-mono">
+                        style: {app!.appearance.style} · radius: {app!.appearance.radius} · scheme:{" "}
+                        {app!.appearance.colorScheme}
+                        {app!.appearance.fonts.display
+                          ? ` · display: ${app!.appearance.fonts.display}`
+                          : ""}
+                        {app!.appearance.fonts.sans ? ` · sans: ${app!.appearance.fonts.sans}` : ""}
+                        {app!.appearance.iconUrl ? " · icon" : ""}
+                        {app!.appearance.backgroundImageUrl
+                          ? " · blurred background"
+                          : app!.appearance.backgroundStyle !== "solid"
+                            ? ` · ${app!.appearance.backgroundStyle} backdrop`
+                            : ""}
+                      </p>
+                    ) : (
+                      <p className="text-xs text-muted-foreground">
+                        Default Bouncer theme. Set <code>appearance</code> in your app config to
+                        customize colors, surface style, allowlisted Google Fonts, or blurred
+                        same-origin imagery on sign-in screens.
+                      </p>
+                    )}
+                  </div>
+
                   <div className="flex items-center justify-between rounded-md border-2 border-border p-3">
                     <div className="space-y-0.5 pr-4">
                       <Label htmlFor="edit-remember" className="cursor-pointer">

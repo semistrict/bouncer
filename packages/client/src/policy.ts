@@ -1,9 +1,17 @@
 import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
 import { base64UrlDecode, base64UrlEncode } from "./pkce.js";
 import {
+  type AppearanceBackgroundStyle,
+  type AppearanceColorScheme,
+  type AppearanceFonts,
+  type AppearancePalette,
+  type AppearanceRadius,
+  type AppearanceStyle,
+  type BouncerAppearanceConfig,
   BouncerError,
   type BouncerClientConfig,
   type BouncerPolicy,
+  type BouncerPolicyAppearance,
   type JwksDocument,
   type PublicJwk,
   type SealedPolicy,
@@ -116,6 +124,198 @@ function normalizeDeviceReturnUris(input: unknown, origin: string): string[] {
   return [...new Set(input.map((entry) => normalizeDeviceReturnUri(entry, origin)))];
 }
 
+const APPEARANCE_STYLES = new Set<AppearanceStyle>(["brutal", "clean", "flat"]);
+const APPEARANCE_RADII = new Set<AppearanceRadius>(["none", "sm", "md", "lg", "full"]);
+const APPEARANCE_COLOR_SCHEMES = new Set<AppearanceColorScheme>(["auto", "light", "dark"]);
+const APPEARANCE_BACKGROUND_STYLES = new Set<AppearanceBackgroundStyle>(["solid", "gradient", "mesh"]);
+const APPEARANCE_PALETTE_KEYS = ["background", "card", "primary", "accent", "border"] as const;
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+const MAX_APPEARANCE_URL_LENGTH = 2048;
+
+const ALLOWED_SANS_FONTS = new Set([
+  "Albert Sans",
+  "Archivo Black",
+  "Bricolage Grotesque",
+  "Cabin",
+  "DM Sans",
+  "DM Serif Display",
+  "Figtree",
+  "Fraunces",
+  "Geist",
+  "IBM Plex Sans",
+  "Instrument Sans",
+  "Instrument Serif",
+  "Inter",
+  "Karla",
+  "Lato",
+  "Lexend",
+  "Libre Baskerville",
+  "Lora",
+  "Manrope",
+  "Merriweather",
+  "Montserrat",
+  "Newsreader",
+  "Nunito",
+  "Onest",
+  "Open Sans",
+  "Outfit",
+  "Playfair Display",
+  "Plus Jakarta Sans",
+  "Poppins",
+  "Raleway",
+  "Roboto",
+  "Roboto Slab",
+  "Rubik",
+  "Sora",
+  "Source Sans 3",
+  "Source Serif 4",
+  "Space Grotesk",
+  "Syne",
+  "Urbanist",
+  "Work Sans",
+]);
+
+const ALLOWED_MONO_FONTS = new Set([
+  "Fira Code",
+  "Geist Mono",
+  "IBM Plex Mono",
+  "Inconsolata",
+  "JetBrains Mono",
+  "Roboto Mono",
+  "Source Code Pro",
+  "Space Mono",
+]);
+
+function normalizeAppearanceAssetUrl(raw: unknown, origin: string, field: string): string {
+  const invalid = (rule: string) => new BouncerError("invalid_config", `${field} must ${rule}`);
+  if (typeof raw !== "string") throw invalid("be a string");
+  if (raw.length > MAX_APPEARANCE_URL_LENGTH) {
+    throw invalid(`be at most ${MAX_APPEARANCE_URL_LENGTH} characters`);
+  }
+  if (WHITESPACE_OR_CONTROL.test(raw)) {
+    throw invalid("not contain whitespace, backslashes or control characters");
+  }
+  let url: URL;
+  try {
+    if (!HTTP_URL_PREFIX.test(raw)) throw new TypeError("no http(s):// prefix");
+    url = new URL(raw);
+  } catch {
+    throw invalid(`be an absolute URL on the app's own origin ${origin}`);
+  }
+  if (url.origin !== origin) {
+    throw invalid(`be on the app's own origin ${origin}`);
+  }
+  if (url.username || url.password) {
+    throw invalid("not contain credentials");
+  }
+  if (url.href.length > MAX_APPEARANCE_URL_LENGTH) {
+    throw invalid(`be at most ${MAX_APPEARANCE_URL_LENGTH} characters once normalized`);
+  }
+  return url.href;
+}
+
+function normalizeAppearancePalette(
+  raw: AppearancePalette | undefined,
+  field: string,
+): AppearancePalette | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new BouncerError("invalid_config", `${field} must be an object`);
+  }
+  const out: AppearancePalette = {};
+  for (const key of APPEARANCE_PALETTE_KEYS) {
+    const val = raw[key];
+    if (val === undefined || val === null) continue;
+    if (typeof val !== "string" || !HEX_COLOR_RE.test(val)) {
+      throw new BouncerError("invalid_config", `${field}.${key} must be a 6-digit hex color like "#2563eb"`);
+    }
+    out[key] = val.toLowerCase();
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function normalizeAppearanceFonts(raw: AppearanceFonts | undefined): AppearanceFonts | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new BouncerError("invalid_config", "appearance.fonts must be an object");
+  }
+  const out: AppearanceFonts = {};
+  const check = (val: unknown, allowlist: Set<string>, field: string): string | undefined => {
+    if (val === undefined || val === null) return undefined;
+    if (typeof val !== "string") {
+      throw new BouncerError("invalid_config", `${field} must be a string`);
+    }
+    const trimmed = val.trim();
+    if (!trimmed) return undefined;
+    if (!allowlist.has(trimmed)) {
+      throw new BouncerError("invalid_config", `${field} must be an allowlisted Google Font name`);
+    }
+    return trimmed;
+  };
+  const display = check(raw.display, ALLOWED_SANS_FONTS, "appearance.fonts.display");
+  const sans = check(raw.sans, ALLOWED_SANS_FONTS, "appearance.fonts.sans");
+  const mono = check(raw.mono, ALLOWED_MONO_FONTS, "appearance.fonts.mono");
+  if (display) out.display = display;
+  if (sans) out.sans = sans;
+  if (mono) out.mono = mono;
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** Validates and normalizes `appearance` for the policy plaintext of the app at `origin`. */
+export function normalizeAppearanceConfig(
+  input: BouncerAppearanceConfig,
+  origin: string,
+): BouncerPolicyAppearance | undefined {
+  if (typeof input !== "object" || input === null || Array.isArray(input)) {
+    throw new BouncerError("invalid_config", "appearance must be an object");
+  }
+  const out: BouncerPolicyAppearance = {};
+  if (input.style !== undefined && input.style !== null) {
+    if (!APPEARANCE_STYLES.has(input.style)) {
+      throw new BouncerError("invalid_config", 'appearance.style must be "brutal", "clean", or "flat"');
+    }
+    if (input.style !== "brutal") out.style = input.style;
+  }
+  if (input.radius !== undefined && input.radius !== null) {
+    if (!APPEARANCE_RADII.has(input.radius)) {
+      throw new BouncerError("invalid_config", 'appearance.radius must be "none", "sm", "md", "lg", or "full"');
+    }
+    if (input.radius !== "md") out.radius = input.radius;
+  }
+  if (input.colorScheme !== undefined && input.colorScheme !== null) {
+    if (!APPEARANCE_COLOR_SCHEMES.has(input.colorScheme)) {
+      throw new BouncerError("invalid_config", 'appearance.colorScheme must be "auto", "light", or "dark"');
+    }
+    if (input.colorScheme !== "auto") out.color_scheme = input.colorScheme;
+  }
+  if (input.backgroundStyle !== undefined && input.backgroundStyle !== null) {
+    if (!APPEARANCE_BACKGROUND_STYLES.has(input.backgroundStyle)) {
+      throw new BouncerError(
+        "invalid_config",
+        'appearance.backgroundStyle must be "solid", "gradient", or "mesh"',
+      );
+    }
+    if (input.backgroundStyle !== "solid") out.background_style = input.backgroundStyle;
+  }
+  const fonts = normalizeAppearanceFonts(input.fonts);
+  if (fonts) out.fonts = fonts;
+  const light = normalizeAppearancePalette(input.light, "appearance.light");
+  if (light) out.light = light;
+  const dark = normalizeAppearancePalette(input.dark, "appearance.dark");
+  if (dark) out.dark = dark;
+  if (input.iconUrl !== undefined && input.iconUrl !== null) {
+    out.icon_url = normalizeAppearanceAssetUrl(input.iconUrl, origin, "appearance.iconUrl");
+  }
+  if (input.backgroundImageUrl !== undefined && input.backgroundImageUrl !== null) {
+    out.background_image_url = normalizeAppearanceAssetUrl(
+      input.backgroundImageUrl,
+      origin,
+      "appearance.backgroundImageUrl",
+    );
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /**
  * The version 1 policy plaintext for the config of the app at `origin` (normalized): `v` plus
  * every setting that is not its default, in the order docs/app-protocol.md lists them.
@@ -194,6 +394,10 @@ export function policyFromConfig(config: BouncerClientConfig, origin: string): B
     if (config.temporaryAccountTtlSec !== 3600) {
       policy.temporary_account_ttl_seconds = config.temporaryAccountTtlSec;
     }
+  }
+  if (config.appearance !== undefined && config.appearance !== null) {
+    const normalized = normalizeAppearanceConfig(config.appearance, origin);
+    if (normalized) policy.appearance = normalized;
   }
   return policy;
 }

@@ -88,6 +88,7 @@ describe("app policy (v1)", () => {
       impersonationSupported: true,
       temporaryAccounts: true,
       temporaryAccountTtlSec: 1800,
+      appearance: null,
     });
   });
 

@@ -125,6 +125,7 @@ error naming the field and rule, never its value).
 | `impersonation_supported` | The app's `admins` and Bouncer's superadmin may act as its users, or enter its organizations (see [Admin impersonation](#admin-impersonation)). Off when absent: then impossible by every path. |
 | `temporary_accounts` | Allow AI agents and CLIs to provision short-lived temporary ("burner") accounts without a browser login, and humans to claim them later at `/claim` (see [Temporary accounts](#temporary-accounts)). Needs `native_clients: true`, else a policy error. |
 | `temporary_account_ttl_seconds` | Lifetime in seconds for unclaimed temporary accounts (integer `300`–`86400`, default `3600`). Needs `temporary_accounts: true`, else a policy error. |
+| `appearance` | Optional safe visual customization for verified public apps on Bouncer's sign-in and consent screens (`style`, `radius`, `color_scheme`, `background_style`, allowlisted Google `fonts`, `#rrggbb` `light`/`dark` palettes with auto-derived WCAG AA text contrast, and same-origin proxied & blurred `icon_url` / `background_image_url`). Ignored for unverified/private apps. |
 
 **Skipping the waitlist.** Apart from its `admins`, nobody skips an invite-only app's waitlist
 without an admin's approval, except people on Bouncer's **global waitlist bypass**: emails and

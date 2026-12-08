@@ -139,6 +139,79 @@
   }
 }
 
+/* Scoped per-app surface and radius presets applied by AppThemeShell. */
+[data-app-style="clean"] .brutal-card,
+[data-app-style="clean"] .brutal-card-accent {
+  border: 1px solid color-mix(in srgb, var(--border) 22%, transparent);
+  box-shadow: 0 12px 32px -12px rgb(0 0 0 / 0.16), 0 2px 6px -1px rgb(0 0 0 / 0.06);
+}
+[data-app-style="clean"] .brutal-btn {
+  border: 1px solid color-mix(in srgb, var(--border) 22%, transparent);
+  box-shadow: 0 1px 2px 0 rgb(0 0 0 / 0.08);
+}
+[data-app-style="clean"] .brutal-btn:hover:not(:disabled) {
+  transform: translateY(-0.5px);
+  box-shadow: 0 4px 10px -2px rgb(0 0 0 / 0.14);
+}
+[data-app-style="clean"] .brutal-btn:active:not(:disabled) {
+  transform: translateY(0);
+  box-shadow: 0 1px 2px 0 rgb(0 0 0 / 0.08);
+}
+[data-app-style="clean"] .brutal-pill {
+  border: 1px solid color-mix(in srgb, var(--border) 25%, transparent);
+  box-shadow: none;
+}
+
+[data-app-style="flat"] .brutal-card,
+[data-app-style="flat"] .brutal-card-accent {
+  border: 1px solid color-mix(in srgb, var(--border) 28%, transparent);
+  box-shadow: none;
+}
+[data-app-style="flat"] .brutal-btn {
+  border: 1px solid color-mix(in srgb, var(--border) 28%, transparent);
+  box-shadow: none;
+}
+[data-app-style="flat"] .brutal-btn:hover:not(:disabled),
+[data-app-style="flat"] .brutal-btn:active:not(:disabled) {
+  transform: none;
+  box-shadow: none;
+}
+[data-app-style="flat"] .brutal-pill {
+  border: 1px solid color-mix(in srgb, var(--border) 28%, transparent);
+  box-shadow: none;
+}
+
+[data-app-radius="none"] {
+  --radius-sm: 0px;
+  --radius-md: 0px;
+  --radius-lg: 0px;
+  --radius-xl: 0px;
+}
+[data-app-radius="sm"] {
+  --radius-sm: 2px;
+  --radius-md: 4px;
+  --radius-lg: 6px;
+  --radius-xl: 8px;
+}
+[data-app-radius="md"] {
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 10px;
+}
+[data-app-radius="lg"] {
+  --radius-sm: 8px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-xl: 18px;
+}
+[data-app-radius="full"] {
+  --radius-sm: 12px;
+  --radius-md: 9999px;
+  --radius-lg: 20px;
+  --radius-xl: 24px;
+}
+
 @layer base {
   * {
     @apply border-border;
