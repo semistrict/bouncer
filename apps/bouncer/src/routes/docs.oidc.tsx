@@ -266,7 +266,8 @@ token=bat_...&resource=https%3A%2F%2Fmyapp.com%2Fmcp
       >
         <CodeBlock
           code={`// 1. Clear your own session and revoke tokens: POST ${base}/oauth/revoke (token=...)
-// 2. Send the browser to Bouncer so it clears its remembered session:
+// 2. Optionally send the browser to Bouncer to forget this app's remembered account choice
+//    (leaving the user signed in to Bouncer itself; omit client_id/id_token_hint to sign out of Bouncer):
 GET ${base}/oauth/logout
   ?client_id=https%3A%2F%2Fmyapp.com
   &post_logout_redirect_uri=https%3A%2F%2Fmyapp.com%2F

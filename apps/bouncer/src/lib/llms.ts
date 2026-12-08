@@ -214,7 +214,7 @@ How the web layer works:
 - The session cookie is \`__Host-bouncer_session\` (\`__Secure-\` with \`web.cookieDomain\`; unprefixed on a loopback http origin): \`HttpOnly; SameSite=Lax; Secure; Path=/\`. Cookie-authenticated POSTs and sign-out must come from the origin's own pages (\`Origin\`, else \`Sec-Fetch-Site\`).
 - Sign-in state lives in a per-sign-in cookie for 10 minutes. A failed sign-in lands on \`return_to\` with \`?bouncer_error=<code>\`. \`return_to\` must be a path on the origin (or an https URL on \`cookieDomain\`).
 - Bouncer refusing a refresh (4xx) ends the session and clears the cookie. Bouncer being unreachable keeps the session until its ID token would have expired.
-- Sign-out revokes the refresh token server-side and redirects once through \`/oauth/logout\`.
+- Sign-out revokes the refresh token server-side, clears the app's cookies, and redirects to \`afterLogoutPath\` without signing out of Bouncer itself.
 - Token mode, for clients without cookies (extensions, native apps through your backend): \`POST /auth/device/start\` (optional body \`{ return_uri, device_name }\`) returns \`{ user_code, verification_uri, verification_uri_complete, expires_in, interval, device_token }\` (the device code stays sealed); \`POST /auth/device/poll { device_token, mode: "token" }\` returns \`{ status: "pending", interval, slow_down }\` or \`{ status: "approved", user, session, refresh_at }\`. Send \`Authorization: Bearer <session>\`; before \`refresh_at\`, \`POST /auth/refresh\` with it returns a new one (\`401 { error: "session_ended" }\` once Bouncer refuses). The client side is \`BouncerTokenClient\` from \`@bouncer/client/token\` (fetch-only: \`startDeviceLogin\`, \`pollDeviceLogin\`, \`refresh\`, \`switchOrganization\`, \`getUser\`, \`logout\`). \`web.corsOrigins\` allows extension origins; \`web.cookieSessions: false\` keeps only token mode; \`web.offlineAccess: false\` skips refresh tokens for apps with their own session; \`web.errorPath\` is where failed sign-ins land.
 - Only Bouncer's verdicts on the grant (\`invalid_grant\`, \`access_denied\`, \`waitlist_pending\`, consent or login required) end a session; \`getSession\` then returns \`ended: true\`. Each session has a stable \`sessionId\` (kept across refreshes), and \`switchOrganization(request, orgId)\` re-scopes it from server code.
 
@@ -405,9 +405,9 @@ token=<access_token>&resource=<your RFC 8707 resource URI, or your origin for to
 - \`GET ${base}/oauth/userinfo\` with \`Authorization: Bearer <access_token>\` -> \`{ "sub", "app_role", "role", "roles", "permissions", "waitlisted", "org_id"?, "org_name"?, ... }\` (user tokens only; agent tokens are refused)
 - \`POST ${base}/oauth/revoke\` with \`token=<access_token or refresh_token>\` -> \`200 OK\`. A revoked access token stops introspecting as active within about a minute.
 - \`GET\` or \`POST ${base}/oauth/logout\` (\`end_session_endpoint\`):
-  - Revokes Bouncer's browser session and clears its cookie; optionally revokes a \`refresh_token\` / \`access_token\` / \`token\` passed in a \`POST\` body.
+  - When \`client_id\` or \`id_token_hint\` is given, revokes any submitted tokens and forgets the account chosen for that app while keeping the user's Bouncer browser sessions signed in. Without either, revokes all Bouncer browser sessions and clears their cookies.
   - \`post_logout_redirect_uri\` must match the origin of \`client_id\` and/or the verified \`aud\` of \`id_token_hint\` (expired hints accepted; if both are given they must agree); otherwise \`400 invalid_request\`.
   - Echoes \`state\` on the redirect (\`302\` for \`GET\`, \`303\` for \`POST\`); works with \`Origin: null\`.
-  - Without \`post_logout_redirect_uri\`, browsers go to \`${base}/login?logged_out=1\` and JSON callers get \`200 { "logged_out": true, "session_cleared": true, "session_revoked": boolean, "tokens_revoked": number }\`.
+  - Without \`post_logout_redirect_uri\`, browsers go to \`${base}/login?logged_out=1\` and JSON callers get \`200 { "logged_out": true, "session_cleared": boolean, "session_revoked": boolean, "tokens_revoked": number }\`.
 `;
 }

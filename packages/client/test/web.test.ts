@@ -453,7 +453,7 @@ describe("sessions", () => {
 });
 
 describe("sign-out and org switching", () => {
-  it("revokes the refresh token and redirects once through Bouncer's /oauth/logout", async () => {
+  it("revokes the refresh token, clears cookies, and redirects to afterLogoutPath without Bouncer logout", async () => {
     const { client, requests } = webApp({
       "POST /oauth/token": () => tokens("rt_1"),
       "POST /oauth/revoke": () => json({ revoked: true }),
@@ -464,9 +464,7 @@ describe("sign-out and org switching", () => {
       new Request(`${ORIGIN}/auth/logout`, { method: "POST", headers: { Cookie: session, Origin: ORIGIN } }),
     );
     expect(res.status).toBe(303);
-    expect(res.headers.get("Location")).toBe(
-      `${ISSUER}/oauth/logout?client_id=${encodeURIComponent(ORIGIN)}&post_logout_redirect_uri=${encodeURIComponent(`${ORIGIN}/`)}`,
-    );
+    expect(res.headers.get("Location")).toBe(`${ORIGIN}/`);
     // Sign-out clears everything: the session and any impersonation.
     expect(setCookies(res)).toEqual([CLEAR_SESSION, CLEAR_IMPERSONATION]);
     expect(formOf(requests.find((r) => r.url === `${ISSUER}/oauth/revoke`)!)).toEqual({ token: "rt_1" });

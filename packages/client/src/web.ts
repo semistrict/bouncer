@@ -846,27 +846,28 @@ export class BouncerWeb {
 
   private async logout(request: Request): Promise<Response> {
     const { source } = await this.readSession(request, {});
-    // A browser sign-out clears the cookie and Bouncer's session, so it must come from the
+    // A browser sign-out clears this app's cookie, so it must come from the
     // origin's own pages even when no cookie came along (a cross-site POST leaves it out).
     if (source?.mode !== "token" && !this.cookieSessions) return json({ error: "session_ended" }, 401);
     if (source?.mode !== "token" && !this.fromOwnPage(request, request.method === "GET")) {
       return json({ error: "forbidden" }, 403);
     }
-    // Sign-out completes locally even when a revocation call fails: the cookies are cleared
-    // and Bouncer's /oauth/logout below ends the Bouncer session either way.
+    // Sign-out completes locally even when a revocation call fails: the app's cookies are cleared
+    // and Bouncer's own browser session is left intact.
     const impersonation = source?.mode === "token" ? null : await this.readImpersonation(request);
     await Promise.all([
       source?.session.refreshToken ? this.revokeQuietly(source.session.refreshToken) : null,
       impersonation?.session.refreshToken ? this.revokeQuietly(impersonation.session.refreshToken) : null,
     ]);
-    const logoutUrl = await this.client.createLogoutUrl({
-      postLogoutRedirectUri: new URL(this.afterLogoutPath, this.client.origin).toString(),
-    });
+    const afterLogoutUrl = new URL(this.afterLogoutPath, this.client.origin).toString();
     if (source?.mode === "token") {
+      const logoutUrl = await this.client.createLogoutUrl({
+        postLogoutRedirectUri: afterLogoutUrl,
+      });
       const body: TokenLogoutResponse = { logged_out: true, logout_url: logoutUrl };
       return json(body);
     }
-    return redirect(logoutUrl, 303, [this.clearSessionCookie(), this.clearImpersonationCookie()]);
+    return redirect(afterLogoutUrl, 303, [this.clearSessionCookie(), this.clearImpersonationCookie()]);
   }
 
   // -------------------------------------------------------------------------

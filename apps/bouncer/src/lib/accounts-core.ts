@@ -129,6 +129,14 @@ export function withAccountChoice(
   );
 }
 
+/** `choices` without any remembered account for `context`. */
+export function withoutAccountChoice(
+  choices: readonly AccountChoice[],
+  context: string,
+): AccountChoice[] {
+  return choices.filter((c) => c.context !== context);
+}
+
 // --- Picking an account ---
 
 export interface AccountLike {

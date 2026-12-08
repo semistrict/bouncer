@@ -474,9 +474,9 @@ started from the app's authorization chooses the new account for it.
 - **Switching accounts**: send `prompt=select_account` (the SDKs' `prompt: "select_account"`, the
   web layer's `/auth/login?prompt=select_account`) to show the chooser whatever was chosen before.
   `prompt=login` still forces a fresh email sign-in.
-- **Logout**: `/oauth/logout` naming the app (`client_id` or an `id_token_hint`) signs out only the
-  account the app uses in that browser; the user's other accounts stay signed in. A logout naming
-  no app signs every account out.
+- **Logout**: `/oauth/logout` naming an app (`client_id` or an `id_token_hint`) revokes any
+  submitted tokens and forgets the account chosen for that app, leaving the user's Bouncer browser
+  sessions signed in. A logout naming no app signs every account out of Bouncer.
 
 The discovery document lists `prompt_values_supported: ["login", "select_account"]`.
 

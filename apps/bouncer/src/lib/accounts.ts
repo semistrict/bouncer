@@ -14,6 +14,7 @@ import {
   sessionCookieChanges,
   sessionCookieName,
   withAccountChoice,
+  withoutAccountChoice,
 } from "./accounts-core";
 import { type RecordAuditLogInput, recordAuditLog } from "./audit";
 import { isSecureRequest, parseCookieHeader } from "./cookies";
@@ -166,6 +167,14 @@ export class BrowserAccounts {
     const key = await accountContextKey(context);
     if (chosenAccount(this.choices, key) === userId && this.choices[0]?.context === key) return [];
     this.choices = withAccountChoice(this.choices, key, userId);
+    return [accountChoicesCookieHeader(this.choices, isSecureRequest(this.request))];
+  }
+
+  /** Forgets which account `context` used, without signing any account out of Bouncer. */
+  async forget(context: AccountContext): Promise<string[]> {
+    const key = await accountContextKey(context);
+    if (chosenAccount(this.choices, key) === null) return [];
+    this.choices = withoutAccountChoice(this.choices, key);
     return [accountChoicesCookieHeader(this.choices, isSecureRequest(this.request))];
   }
 

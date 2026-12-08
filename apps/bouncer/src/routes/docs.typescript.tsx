@@ -354,7 +354,7 @@ const METHODS: OptionRow[] = [
     name: "logout({ refreshToken?, accessToken?, idTokenHint?, postLogoutRedirectUri?, state? })",
     type: "Promise<{ url }>",
     description:
-      "Revokes the given tokens and returns the /oauth/logout URL that also clears Bouncer's browser session. await createLogoutUrl() builds the URL alone.",
+      "Revokes the given tokens and returns the /oauth/logout URL that forgets this app's remembered account choice on Bouncer without signing out of Bouncer itself. await createLogoutUrl() builds the URL alone.",
   },
   {
     name: "getClientId() / ensureRegistered()",

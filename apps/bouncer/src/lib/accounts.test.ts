@@ -137,6 +137,20 @@ describe("BrowserAccounts", () => {
     expect(emails).not.toContain("user0@example.com");
   });
 
+  it("forgets an app's account choice without signing anyone out of Bouncer", async () => {
+    const browser = new Browser();
+    await browser.signIn(alice);
+    await browser.signIn(bob, APP_B);
+    expect((await browser.accounts().resolve(APP_B))?.user.id).toBe(bob.id);
+
+    browser.apply(await browser.accounts().forget(APP_B));
+    expect(await browser.emails()).toEqual(["alice@example.com", "bob@example.com"]);
+    expect(await browser.accounts().resolve(APP_B)).toBeNull();
+    expect((await browser.accounts().resolve(CONSOLE_CONTEXT))?.user.id).toBe(alice.id);
+    // Forgetting an unchosen context is a no-op.
+    expect(await browser.accounts().forget(APP_B)).toEqual([]);
+  });
+
   it("uses exactly the account a page showed, while it is signed in", async () => {
     const browser = new Browser();
     await browser.signIn(alice);

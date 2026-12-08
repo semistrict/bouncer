@@ -602,8 +602,9 @@ export interface BouncerClientCache {
  * - `GET <basePath>/login`: redirects to Bouncer. Query: `return_to` (a path on the origin, or
  *   a URL on `cookieDomain`), `organization_id`, `login_hint`, `prompt` (`login` or `select_account`).
  * - `GET <basePath>/callback`: completes sign-in, sets the session cookie, redirects to `return_to`.
- * - `GET|POST <basePath>/logout`: revokes the session's refresh token, clears the cookie, and
- *   redirects through Bouncer's `/oauth/logout` (JSON `{ logout_url }` for a token-mode client).
+ * - `GET|POST <basePath>/logout`: revokes the session's refresh token, clears the app's cookies,
+ *   and redirects to `afterLogoutPath` without signing out of Bouncer itself (JSON `{ logout_url }`
+ *   for a token-mode client).
  * - `GET <basePath>/session`: the signed-in user as JSON (`401` when signed out).
  * - `POST <basePath>/refresh`: rotates a token-mode session (`Authorization: Bearer <session>`).
  * - `POST <basePath>/switch-org`: re-scopes the session to `organization_id` (`orgs: true`).
@@ -635,7 +636,7 @@ export interface BouncerWebOptions {
    * sign-in's `return_to` itself, with `?bouncer_error=<code>`).
    */
   errorPath?: string;
-  /** Where Bouncer sends the browser after sign-out (default `"/"`). */
+  /** Where the browser lands after sign-out (default `"/"`). */
   afterLogoutPath?: string;
   /** Serve `<basePath>/device/start` and `/device/poll` (default `false`; needs `nativeClients: true`). */
   deviceLogin?: boolean;

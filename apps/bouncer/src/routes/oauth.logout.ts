@@ -82,20 +82,31 @@ async function handleLogout(request: Request): Promise<Response> {
       });
     }
 
-    // An app signs out the account it uses in this browser (accounts-core.ts), leaving any other
-    // signed in; a logout naming no app signs every account out.
+    // An app's logout only ends that app's session (revokes its tokens and forgets the account
+    // chosen for it), leaving the user's Bouncer browser sessions intact; a logout naming no app
+    // signs every account out of Bouncer.
     const logoutClientId = params.clientId?.trim() || idTokenHintAud;
-    const leaving = logoutClientId
-      ? [await browser.resolve(clientContext(logoutClientId))].filter((a) => a !== null)
-      : await browser.all();
-    const [{ signedOut, setCookies }] = await Promise.all([
-      browser.signOut(leaving.map((a) => a.user.id)),
-      ...tokensToRevoke.map((tok) => revokeToken(tok)),
-    ]);
-    await recordSignOut(signedOut, request, {
-      via: "oauth_logout",
-      tokensSubmitted: tokensToRevoke.length,
-    });
+    let signedOutCount = 0;
+    let setCookies: string[] = [];
+    if (logoutClientId) {
+      const [choiceCookies] = await Promise.all([
+        browser.forget(clientContext(logoutClientId)),
+        ...tokensToRevoke.map((tok) => revokeToken(tok)),
+      ]);
+      setCookies = choiceCookies;
+    } else {
+      const leaving = await browser.all();
+      const [{ signedOut, setCookies: sessionCookies }] = await Promise.all([
+        browser.signOut(leaving.map((a) => a.user.id)),
+        ...tokensToRevoke.map((tok) => revokeToken(tok)),
+      ]);
+      signedOutCount = signedOut.length;
+      setCookies = sessionCookies;
+      await recordSignOut(signedOut, request, {
+        via: "oauth_logout",
+        tokensSubmitted: tokensToRevoke.length,
+      });
+    }
 
     const baseHeaders = new Headers({
       ...corsHeaders,
@@ -116,8 +127,8 @@ async function handleLogout(request: Request): Promise<Response> {
       return jsonResponse(
         {
           logged_out: true,
-          session_cleared: true,
-          session_revoked: signedOut.length > 0,
+          session_cleared: !logoutClientId,
+          session_revoked: signedOutCount > 0,
           tokens_revoked: tokensToRevoke.length,
         },
         { status: 200, headers: baseHeaders },

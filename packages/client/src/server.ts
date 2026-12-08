@@ -1060,8 +1060,9 @@ export class BouncerClient {
   }
 
   /**
-   * Builds an OIDC RP-Initiated Logout URL (`/oauth/logout`) that clears Bouncer's
-   * remembered browser session cookie and redirects back to `postLogoutRedirectUri`.
+   * Builds an OIDC RP-Initiated Logout URL (`/oauth/logout`) that forgets this app's
+   * remembered account choice on Bouncer and redirects back to `postLogoutRedirectUri`,
+   * leaving the user signed in to Bouncer itself.
    */
   async createLogoutUrl(options: CreateLogoutUrlOptions = {}): Promise<string> {
     const url = new URL(`${this.issuer}/oauth/logout`);
@@ -1080,8 +1081,8 @@ export class BouncerClient {
 
   /**
    * Server-side signout helper: revokes any provided `refreshToken` / `accessToken`
-   * via `/oauth/revoke` and returns the browser `/oauth/logout` URL to redirect to
-   * so Bouncer's remembered session cookie is also cleared.
+   * via `/oauth/revoke` and returns the browser `/oauth/logout` URL that forgets this
+   * app's remembered account choice on Bouncer without signing the user out of Bouncer itself.
    */
   async logout(options: LogoutOptions = {}): Promise<LogoutResult> {
     const tokens = Array.from(

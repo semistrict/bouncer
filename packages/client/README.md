@@ -86,7 +86,7 @@ All under `web.basePath` (default `/auth`):
 |---|---|
 | `GET /login` | Redirects to Bouncer (PKCE, `offline_access`). Query: `return_to` (a path on the origin, or an https URL on `web.cookieDomain`), `organization_id`, `login_hint`, `prompt` (`login`, or `select_account` for a "Switch account" link). |
 | `GET /callback` | Exchanges the code with a client assertion, sets the session cookie, lands on `return_to`. A failure lands there with `?bouncer_error=<code>` (or on `web.errorPath` with `?bouncer_error=<code>&return_to=<url>`); an expired sign-in with `bouncer_error=invalid_state`. |
-| `GET\|POST /logout` | Revokes the refresh token, clears the cookie, redirects once through Bouncer's `/oauth/logout` (`{ logged_out, logout_url }` for a token-mode session). |
+| `GET\|POST /logout` | Revokes the refresh token, clears the app's cookies, and redirects to `afterLogoutPath` without signing out of Bouncer itself (`{ logged_out, logout_url }` for a token-mode session). |
 | `GET /session` | `{ user, actor }` (`actor`: the admin, while one impersonates `user`), or `401 { user: null, actor: null }`. |
 | `POST /refresh` | Token mode: rotates `Authorization: Bearer <session>` into `{ user, session, refresh_at }` (`401 { error: "session_ended" }` once Bouncer refuses). |
 | `POST /switch-org` | `organization_id` (+ optional `return_to`): re-scopes the session to that organization. |

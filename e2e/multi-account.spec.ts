@@ -86,7 +86,7 @@ test.describe("Several accounts in one browser", () => {
     await expect(page.getByTestId("account-menu-email")).toHaveText(alice);
     expect(await subOf(page, appB, continueAs(bob))).toBe(bobInB);
 
-    // An app's logout signs out only its account: app B's bob goes, alice stays.
+    // An app's logout forgets that app's account choice without signing out of Bouncer: both stay.
     const { idToken } = await signInToApp(page, appB, { beforeContinue: continueAs(bob) });
     const { url: logoutUrl } = await appB.client.logout({
       idTokenHint: idToken,
@@ -94,21 +94,25 @@ test.describe("Several accounts in one browser", () => {
     });
     await page.goto(logoutUrl);
     await page.waitForURL(`${appB.origin}/signed-out`);
-    expect((await context.cookies(BASE)).filter(isBouncerSessionCookie)).toHaveLength(1);
+    expect((await context.cookies(BASE)).filter(isBouncerSessionCookie)).toHaveLength(2);
     expect(await consoleAccount(page)).toBe(alice);
 
-    // App B's account is gone: it asks rather than moving to alice unannounced.
+    // App B's remembered choice is gone: it asks which account to use, with both still available.
     await page.goto((await appB.client.createAuthorizationUrl()).url);
     await expect(page.getByTestId("account-chooser")).toBeVisible();
     await expect(page.getByTestId(`account-option-${alice}`)).toBeVisible();
-    await expect(page.getByTestId(`account-option-${bob}`)).toHaveCount(0);
+    await expect(page.getByTestId(`account-option-${bob}`)).toBeVisible();
 
-    // "Use another account" signs bob in again from there, for app B.
+    // "Use another account" lets you add another account from there, for app B.
     await page.getByTestId("add-account-button").click();
     await expect(page.getByTestId("email-input")).toBeVisible();
 
-    // Signing out of Bouncer's own account leaves no other behind here: alice was the only one.
+    // Signing out of Bouncer's own account leaves bob signed in; signing bob out too clears all.
     await page.goto(`${BASE}/`);
+    await page.getByTestId("account-menu-button").click();
+    await page.getByTestId("logout-button").click();
+    await expect(page.getByTestId("account-menu-email")).toHaveText(bob);
+    expect((await context.cookies(BASE)).filter(isBouncerSessionCookie)).toHaveLength(1);
     await page.getByTestId("account-menu-button").click();
     await page.getByTestId("logout-button").click();
     await expect(page.getByTestId("home-login-card")).toBeVisible();

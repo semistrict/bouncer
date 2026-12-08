@@ -1796,7 +1796,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     expect(validHttpsRedirect.status()).toBe(302);
     expect(validHttpsRedirect.headers()["location"]).toBe(`${httpsOrigin}/signed-out?state=ok_https`);
 
-    // 3) GET RP-Initiated Logout via BouncerClient.logout(): revokes tokens, clears Bouncer session cookie, redirects back with state
+    // 3) GET RP-Initiated Logout via BouncerClient.logout(): revokes tokens, keeps Bouncer session cookie, redirects back with state
     const { url: logoutUrl } = await rp.client.logout({
       refreshToken: auth1.refreshToken,
       accessToken: auth1.accessToken,
@@ -1808,8 +1808,8 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     await page.goto(logoutUrl);
     await page.waitForURL((u) => u.href === `${rpOrigin}/signed-out?state=bye_get`);
 
-    // Remembered cookie MUST be gone from browser AND tokens revoked server-side
-    expect(await sessionCookie()).toBeUndefined();
+    // Bouncer session cookie MUST stay intact, while app tokens are revoked server-side
+    expect((await sessionCookie())?.value).toMatch(/.{20,}/);
 
     const oldUserInfo = await request.get(`${BASE}/oauth/userinfo`, {
       headers: { Authorization: `Bearer ${auth1.accessToken}` },
@@ -1819,12 +1819,12 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       code: "invalid_grant",
     });
 
-    // Visiting /authorize now must prompt for email login (not remembered account)
+    // Visiting /authorize still has the user signed into Bouncer (shows consent screen, not email login)
     await page.goto((await rp.client.createAuthorizationUrl()).url);
-    await expect(page.getByTestId("email-input")).toBeVisible();
+    await expect(page.getByTestId("authorize-continue-button")).toContainText(userEmail);
 
     // 4) POST /oauth/logout with Origin: null (simulating Referrer-Policy: no-referrer form POST)
-    const auth2 = await signInAndAuthorize();
+    const auth2 = await signInToApp(page, rp);
     const cookieVal2 = (await sessionCookie())!.value;
 
     const postNullOriginRes = await request.post(`${BASE}/oauth/logout`, {
@@ -1844,28 +1844,25 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     });
     expect(postNullOriginRes.status()).toBe(303);
     expect(postNullOriginRes.headers()["location"]).toBe(`${rpOrigin}/after-post?state=bye_post`);
-    expect(postNullOriginRes.headers()["set-cookie"]).toContain("bouncer_session=");
-    expect(postNullOriginRes.headers()["set-cookie"]).toContain("Max-Age=0");
+    expect(postNullOriginRes.headers()["set-cookie"] ?? "").not.toContain("bouncer_session=");
 
     // Refresh token passed in POST body must be revoked
     await expect(rp.client.refresh({ refreshToken: auth2.refreshToken! })).rejects.toMatchObject({
       code: "invalid_grant",
     });
 
-    // Server-side Bouncer session from cookieVal2 must also be revoked (reloading /login shows login form, not redirect to /)
+    // Server-side Bouncer session stays active (reloading /login redirects back to /)
     await page.goto("/login");
-    await expect(page.getByTestId("email-input")).toBeVisible();
+    await page.waitForURL((u) => u.pathname === "/");
 
     // 5) Real browser HTML <form method="POST"> from a Referrer-Policy: no-referrer page (Chromium sends Origin: null)
-    await signInWithMagicLink(page, request, userEmail, true);
     await page.goto(`${rpOrigin}/app-no-referrer`);
     await page.getByRole("button", { name: "Sign out" }).click();
     await page.waitForURL((u) => u.href === `${rpOrigin}/post-form-done?state=no_ref_ok`);
-    expect(await sessionCookie()).toBeUndefined();
+    expect((await sessionCookie())?.value).toMatch(/.{20,}/);
     expect(rp.requests).toContain("/post-form-done?state=no_ref_ok");
 
-    // 6) Cross-origin JSON POST without post_logout_redirect_uri returns 200 JSON + CORS credentials
-    await signInWithMagicLink(page, request, userEmail, false);
+    // 6) Cross-origin JSON POST without post_logout_redirect_uri or client_id clears Bouncer's session and returns 200 JSON + CORS credentials
     const cookieVal3 = (await sessionCookie())!.value;
     const jsonLogoutRes = await request.post(`${BASE}/oauth/logout`, {
       headers: {
@@ -2636,7 +2633,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     expect(rotatedCookie).toMatch(/^bws1\./);
     expect(rotatedCookie).not.toBe(firstCookie);
 
-    // 20c. Sign-out revokes the refresh token and goes once through Bouncer's /oauth/logout
+    // 20c. Sign-out revokes the refresh token and clears the app's cookies without signing out of Bouncer
     await page.goto(`${fresh.origin}/auth/logout`);
     await page.waitForURL(`${fresh.origin}/`);
     expect(await sessionCookie(fresh.origin)).toBeUndefined();
@@ -2644,7 +2641,8 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     // The cookie from before sign-out no longer refreshes: its refresh token was revoked
     await page.context().addCookies([{ name: "bouncer_session", value: rotatedCookie!, url: fresh.origin }]);
     expect((await me(fresh.origin)).user).toBeNull();
-    await signInWithMagicLink(page, request, email);
+    // Bouncer's own session is still signed in (no magic link needed for device approval below)
+    expect((await page.context().cookies(BASE)).filter(isBouncerSessionCookie)).toHaveLength(1);
 
     // 20d. Token mode: device login through the app's backend; the device code never leaves it
     const startRes = await request.post(`${app.origin}/auth/device/start`);
