@@ -2328,39 +2328,33 @@ export async function resolveUserInfoFromAccessToken(
   const short = isShortAccessToken(rawAccessToken);
   const tokenHash = await hashAccessToken(rawAccessToken);
 
-  let chargedMiss = false;
-  const chargeMiss = async (): Promise<void> => {
-    if (!request || chargedMiss) return;
-    chargedMiss = true;
-    if (short) {
-      await enforceIpRateLimit(request, RATE_LIMITS.shortTokenMissIp);
-    }
-    await enforceIpRateLimit(request, RATE_LIMITS.oauthUserInfoMissIp);
-  };
-
-  // Peek KV before hitting RegistryDO so random / guessed tokens are strictly rate-limited
-  // per IP before touching the global registry.
-  const kv = getEnv().CONFIG_KV ?? null;
-  if (kv) {
-    const cached = parseAccessTokenCacheEntry(
-      await kv.get(accessTokenKvKey(tokenHash), {
-        type: "json",
-        cacheTtl: INTROSPECTION_CACHE_TTL_SEC,
-      }),
-    );
-    if (cached?.active === false) {
-      await chargeMiss();
-      return null;
-    }
-    if (!cached) {
-      await chargeMiss();
+  // Only short 60-bit tokens need a tight per-IP unknown-lookup gate on /oauth/userinfo;
+  // standard 256-bit `bat_` tokens and ML-DSA-65 JWTs rely on RL_OAUTH_USERINFO_IP so busy app
+  // backends on shared egress IPs are never locked out by routine KV propagation misses.
+  if (short) {
+    const kv = getEnv().CONFIG_KV ?? null;
+    if (kv) {
+      const cached = parseAccessTokenCacheEntry(
+        await kv.get(accessTokenKvKey(tokenHash), {
+          type: "json",
+          cacheTtl: INTROSPECTION_CACHE_TTL_SEC,
+        }),
+      );
+      if (cached?.active === false) {
+        return null;
+      }
+      if (!cached && request) {
+        await enforceIpRateLimit(request, RATE_LIMITS.shortTokenMissIp);
+      }
     }
   }
 
   const row = await getRegistryStub().getValidAccessToken(tokenHash);
   // Agent (client_credentials) tokens have no user; their claims come from introspection.
   if (!row || row.grantType === "client_credentials") {
-    await chargeMiss();
+    if (short && request && !getEnv().CONFIG_KV) {
+      await enforceIpRateLimit(request, RATE_LIMITS.shortTokenMissIp);
+    }
     return null;
   }
 
@@ -2369,10 +2363,7 @@ export async function resolveUserInfoFromAccessToken(
     getAppStub(row.appId).getConfig(),
     getSigningKey(),
   ]);
-  if (!user || !app) {
-    await chargeMiss();
-    return null;
-  }
+  if (!user || !app) return null;
   let policy: AppPolicy;
   try {
     // Resolved as redemption resolved it, from the grant's client and resource.
@@ -2381,10 +2372,7 @@ export async function resolveUserInfoFromAccessToken(
       grantManifestRequirement(row.clientId, app.clientId, row.resource ?? null),
     );
   } catch (err) {
-    if (err instanceof AppManifestError) {
-      await chargeMiss();
-      return null;
-    }
+    if (err instanceof AppManifestError) return null;
     throw err;
   }
   if (row.impersonationId) {
@@ -2394,10 +2382,7 @@ export async function resolveUserInfoFromAccessToken(
       const { act, ...claims } = live.claims;
       return { sub: live.sub, waitlisted: false, ...claims, act };
     } catch (err) {
-      if (err instanceof ImpersonationRefused) {
-        await chargeMiss();
-        return null;
-      }
+      if (err instanceof ImpersonationRefused) return null;
       throw err;
     }
   }
@@ -2407,10 +2392,7 @@ export async function resolveUserInfoFromAccessToken(
       policy,
       temporaryAccountId: row.temporaryAccountId,
     });
-    if (!live.ok) {
-      await chargeMiss();
-      return null;
-    }
+    if (!live.ok) return null;
     const sub = await computePairwiseSub(
       signingKey.pairwiseSecret,
       app.clientId,

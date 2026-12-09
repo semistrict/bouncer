@@ -1050,7 +1050,7 @@ export interface CreateTemporaryAccountOptions {
   agentName?: string;
   /** Optional post-claim return link (must be in the app's `deviceReturnUris`). */
   returnUri?: string;
-  /** Optional access token format override (`"default"` or `"short"`; defaults to policy's `temporary_token_format`). */
+  /** Optional access token format override for the initial token (`"default"` or `"short"`; defaults to policy's `temporary_token_format`, which also governs subsequent refreshes). */
   tokenFormat?: TemporaryTokenFormat;
   /** Clock skew tolerance in seconds for ID token verification (default `60`). */
   clockSkewSec?: number;
@@ -1074,7 +1074,7 @@ export interface ProvisionTemporaryAccountOptions {
   agentName?: string;
   /** Optional post-claim return link (must be in the app's `deviceReturnUris`). */
   returnUri?: string;
-  /** Optional access token format override (`"default"` or `"short"`; defaults to policy's `temporary_token_format`). */
+  /** Optional access token format override for the initial token (`"default"` or `"short"`; defaults to policy's `temporary_token_format`, which also governs subsequent refreshes). */
   tokenFormat?: TemporaryTokenFormat;
   /** Clock skew tolerance in seconds for ID token verification when `id_token` is present (default `60`). */
   clockSkewSec?: number;

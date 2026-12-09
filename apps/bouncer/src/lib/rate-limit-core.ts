@@ -28,12 +28,12 @@ export const RATE_LIMITS = {
   oauthTokenIp: "RL_OAUTH_TOKEN_IP",
   oauthDeviceIp: "RL_OAUTH_DEVICE_IP",
   oauthUserInfoIp: "RL_OAUTH_USERINFO_IP",
-  oauthUserInfoMissIp: "RL_OAUTH_USERINFO_MISS_IP",
   oauthRevokeIp: "RL_OAUTH_REVOKE_IP",
   // Introspection KV misses (unknown or not-yet-propagated tokens) fall through to RegistryDO
   oauthIntrospectMissIp: "RL_OAUTH_INTROSPECT_MISS_IP",
-  // Failed lookups for 12-char Crockford Base32 short tokens (shared across introspect & userinfo)
+  // Unknown 12-char Crockford Base32 short-token lookups: per IP on /oauth/userinfo, per app on /oauth/introspect
   shortTokenMissIp: "RL_SHORT_TOKEN_MISS_IP",
+  shortTokenMissApp: "RL_SHORT_TOKEN_MISS_APP",
   oauthLogoutIp: "RL_OAUTH_LOGOUT_IP",
   oauthRegisterIp: "RL_OAUTH_REGISTER_IP",
   managementApiIp: "RL_MANAGEMENT_API_IP",
@@ -47,6 +47,7 @@ export const RATE_LIMITS = {
   tempChallengeOrigin: "RL_TEMP_CHALLENGE_ORIGIN",
   tempCreateIp: "RL_TEMP_CREATE_IP",
   tempCreateOrigin: "RL_TEMP_CREATE_ORIGIN",
+  tempCreateProxyIp: "RL_TEMP_CREATE_PROXY_IP",
   tempClaimIp: "RL_TEMP_CLAIM_IP",
 
   // Per email address

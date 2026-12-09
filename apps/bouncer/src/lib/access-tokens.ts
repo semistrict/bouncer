@@ -30,7 +30,7 @@ import { getAppStub, getEnv, getRegistryStub } from "./db";
 import { grantManifestRequirement } from "./grant-rules";
 import { ImpersonationRefused, requireLiveImpersonation } from "./impersonation";
 import { resolvePermissionsForRoles } from "./policy";
-import { RATE_LIMITS, enforceIpRateLimit } from "./rate-limit";
+import { RATE_LIMITS, enforceIpRateLimit, enforceOriginRateLimit } from "./rate-limit";
 import { MAX_TEMP_ACCOUNT_TTL_SEC } from "./temporary-account-core";
 import { resolveLiveTemporaryAccount } from "./temporary-accounts";
 
@@ -275,7 +275,11 @@ export async function introspectAccessToken(params: {
     found = cached.active ? cached : null;
   } else {
     if (short) {
-      await enforceIpRateLimit(params.request, RATE_LIMITS.shortTokenMissIp);
+      await enforceOriginRateLimit(
+        params.request,
+        RATE_LIMITS.shortTokenMissApp,
+        params.caller.clientId,
+      );
       chargedShortMiss = true;
     }
     await enforceIpRateLimit(params.request, RATE_LIMITS.oauthIntrospectMissIp);
@@ -285,8 +289,13 @@ export async function introspectAccessToken(params: {
   const response = buildIntrospectionResponse(found, params, nowSec());
   const finalResponse =
     response.active && found ? await applyLiveBinding(response, found.claims, found.binding) : response;
-  if (!finalResponse.active && short && !chargedShortMiss) {
-    await enforceIpRateLimit(params.request, RATE_LIMITS.shortTokenMissIp);
+  // Also bound cross-app short-token probing (where KV hit an active token belonging to another app).
+  if (!finalResponse.active && short && !chargedShortMiss && found && found.binding.appId !== params.caller.appId) {
+    await enforceOriginRateLimit(
+      params.request,
+      RATE_LIMITS.shortTokenMissApp,
+      params.caller.clientId,
+    );
   }
   return finalResponse;
 }

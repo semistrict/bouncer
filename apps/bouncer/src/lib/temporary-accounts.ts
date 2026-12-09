@@ -50,6 +50,7 @@ import {
 } from "./oidc";
 import { type ResolvedOrgClaims, resolveOrgClaimsForToken, slugifyOrgName } from "./orgs";
 import { resolvePermissionsForRoles } from "./policy";
+import { isPrivateClientId } from "./private-app-core";
 import {
   RATE_LIMITS,
   RateLimitError,
@@ -1331,14 +1332,22 @@ export async function handleTemporaryAccountPost(request: Request): Promise<Resp
         );
       }
       clientId = requestedClientId || appClaims.client_id;
-      // Only honor Bouncer-Client-IP when authenticated with a valid app token matching client_id.
-      clientIpOverride = parseStrictClientIp(request.headers.get(CLIENT_IP_HEADER));
       await enforceOriginRateLimit(request, RATE_LIMITS.tempCreateOrigin, clientId);
-      await enforceRateLimit({
-        request,
-        binding: RATE_LIMITS.tempCreateIp,
-        key: clientIpOverride ?? getClientIp(request),
-      });
+      if (isPrivateClientId(clientId)) {
+        // Private apps can be registered at will, so Bouncer-Client-IP is never trusted to bypass
+        // the real connecting IP's per-IP temporary account creation budget.
+        await enforceIpRateLimit(request, RATE_LIMITS.tempCreateIp);
+      } else {
+        // Verified public app: honor strictly parsed Bouncer-Client-IP for the per-agent-IP budget
+        // while also bounding the real connecting IP via tempCreateProxyIp.
+        clientIpOverride = parseStrictClientIp(request.headers.get(CLIENT_IP_HEADER));
+        await enforceIpRateLimit(request, RATE_LIMITS.tempCreateProxyIp);
+        await enforceRateLimit({
+          request,
+          binding: RATE_LIMITS.tempCreateIp,
+          key: clientIpOverride ?? getClientIp(request),
+        });
+      }
     } else {
       await enforceIpRateLimit(request, RATE_LIMITS.tempCreateIp);
       body = await parseTemporaryCreateBody(request);
