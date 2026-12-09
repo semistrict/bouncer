@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { UserProfileRecord } from "@/do";
 import { installTestEnv } from "@/do/testing/harness";
 import { ISSUER, type Key, assertedClientAuth, key, register } from "@/do/testing/private-apps";
-import { evaluateAccess } from "./apps";
+import { UNBOUND_CLIENTS_ORIGIN, appDisplayName, evaluateAccess, getAppForOrigin } from "./apps";
 import { upsertUserByEmail } from "./auth";
 import {
   DEFAULT_APP_AVATAR_CONFIG,
@@ -12,7 +12,7 @@ import {
   avatarSvgResponse,
   effectiveAvatarChoice,
 } from "./avatar";
-import { AvatarChoiceError, avatarPicker, saveAvatarChoice } from "./avatar-picker";
+import { AvatarChoiceError, avatarPicker, offersAvatarChoice, saveAvatarChoice } from "./avatar-picker";
 import { base64UrlDecode, computeAvatarSeed, sha256Base64Url } from "./crypto";
 import { getMembershipStub, getUserStub } from "./db";
 import {
@@ -163,6 +163,7 @@ describe("avatars in tokens", () => {
       choice: { style: null, variant: null },
       page: 0,
     }))!;
+    expect(picker.appName).toBe(appDisplayName(a.client.app, a.client.policy));
     expect(picker.current).toMatchObject({ style: "critter", variant: 0 });
     const pick = picker.options.find((o) => o.style === "bubbles")!;
     await saveAvatarChoice({ app: a.client.app, policy: a.client.policy, user: ada, style: pick.style, variant: pick.variant });
@@ -189,5 +190,19 @@ describe("avatars in tokens", () => {
       }),
     ).rejects.toBeInstanceOf(AvatarChoiceError);
     expect((await getMembershipStub(a.client.app.id, ada.email).get())?.avatarVariant).toBe(pick.variant);
+  });
+
+  it("offers no pick in the placeholder app of dynamic clients without a resource", async () => {
+    const ada = await user("ada@example.com");
+    const placeholder = await getAppForOrigin(UNBOUND_CLIENTS_ORIGIN);
+    const policy = (await app({})).client.policy;
+    expect(offersAvatarChoice(placeholder)).toBe(false);
+    expect(
+      await avatarPicker({ app: placeholder, policy, user: ada, choice: { style: null, variant: null }, page: 0 }),
+    ).toBeNull();
+    // Unrelated clients share it: one's pick must never carry over to another.
+    await expect(
+      saveAvatarChoice({ app: placeholder, policy, user: ada, style: "critter", variant: 1 }),
+    ).rejects.toBeInstanceOf(AvatarChoiceError);
   });
 });

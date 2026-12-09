@@ -94,11 +94,14 @@ function AuthorizePage() {
   const [username, setUsername] = useState("");
   const [debouncedUsername, setDebouncedUsername] = useState("");
   const [dateOfBirth, setDateOfBirth] = useState("");
-  // The avatar the user picked here (null: keep theirs), and the choices "Shuffle" loaded.
-  const [pickedAvatar, setPickedAvatar] = useState<AvatarPickerOption | null>(null);
-  const [avatarChoices, setAvatarChoices] = useState<{ choices: AvatarPickerChoices; page: number } | null>(
-    null,
-  );
+  // The avatar the user picked here (none: keep theirs), and the choices "Shuffle" loaded: each for
+  // the account and app it was drawn for, and used only while the page still shows them.
+  const [pickedAvatar, setPickedAvatar] = useState<{ scope: string; option: AvatarPickerOption } | null>(null);
+  const [avatarChoices, setAvatarChoices] = useState<{
+    scope: string;
+    choices: AvatarPickerChoices;
+    page: number;
+  } | null>(null);
   const [blockedResult, setBlockedResult] = useState<{
     status: "waitlisted" | "denied" | "age_restricted";
     appName: string;
@@ -187,18 +190,17 @@ function AuthorizePage() {
   });
 
   const avatarPicker = ctx?.valid && ctx.avatar && ctx.currentUser ? ctx.avatar : null;
-  const shownAvatarChoices = avatarChoices?.choices ?? avatarPicker;
+  // Whose avatars these are: the account shown, in the app signed in to.
+  const avatarScope =
+    avatarPicker && ctx?.valid && ctx.currentUser ? `${ctx.currentUser.id} ${ctx.client.appId}` : null;
+  const scopedChoices = avatarChoices && avatarChoices.scope === avatarScope ? avatarChoices : null;
+  const shownAvatarChoices = scopedChoices?.choices ?? avatarPicker;
+  const picked = pickedAvatar && pickedAvatar.scope === avatarScope ? pickedAvatar.option : null;
   const shuffleAvatarMutation = useMutation({
-    mutationFn: () =>
-      getAvatarCandidatesFn({
-        data: {
-          ...search,
-          account: ctx?.valid && ctx.currentUser ? ctx.currentUser.id : "",
-          page: (avatarChoices?.page ?? avatarPicker?.page ?? 0) + 1,
-        },
-      }),
-    onSuccess: (res) => {
-      if (res) setAvatarChoices({ choices: res, page: res.page });
+    mutationFn: (vars: { scope: string; account: string; page: number }) =>
+      getAvatarCandidatesFn({ data: { ...search, account: vars.account, page: vars.page } }),
+    onSuccess: (res, vars) => {
+      if (res) setAvatarChoices({ scope: vars.scope, choices: res, page: res.page });
     },
   });
 
@@ -208,7 +210,7 @@ function AuthorizePage() {
         data: {
           ...search,
           // Exactly the account this page shows, whatever another tab chose meanwhile.
-          account: ctx?.valid ? ctx.currentUser?.id : undefined,
+          account: ctx?.valid && ctx.currentUser ? ctx.currentUser.id : "",
           // A requested organization_id (in `search`) wins; otherwise the user's pick, if any.
           ...(ctx?.valid && !ctx.requestedOrgId && selectedOrgId ? { org_choice: selectedOrgId } : {}),
           // Tells Bouncer which disclosures this page showed: approval releases no more.
@@ -226,7 +228,7 @@ function AuthorizePage() {
             ? { date_of_birth: dateOfBirth.trim() }
             : {}),
           // Saved for exactly the account shown above, whose avatars these are.
-          ...(pickedAvatar ? { avatar_style: pickedAvatar.style, avatar_variant: pickedAvatar.variant } : {}),
+          ...(picked ? { avatar_style: picked.style, avatar_variant: picked.variant } : {}),
         },
       }),
     onSuccess: (res) => {
@@ -853,11 +855,20 @@ function AuthorizePage() {
 
                       {avatarPicker && shownAvatarChoices && (
                         <AvatarPickerCard
-                          appLabel={hostInfo.fullHostname}
+                          appLabel={avatarPicker.appName}
                           choices={shownAvatarChoices}
-                          picked={pickedAvatar ?? avatarPicker.current}
-                          onPick={setPickedAvatar}
-                          onShuffle={() => shuffleAvatarMutation.mutate()}
+                          picked={picked ?? avatarPicker.current}
+                          onPick={(option) => {
+                            if (avatarScope) setPickedAvatar({ scope: avatarScope, option });
+                          }}
+                          onShuffle={() => {
+                            if (!avatarScope || !ctx?.valid || !ctx.currentUser) return;
+                            shuffleAvatarMutation.mutate({
+                              scope: avatarScope,
+                              account: ctx.currentUser.id,
+                              page: (scopedChoices?.page ?? avatarPicker.page) + 1,
+                            });
+                          }}
                           shuffling={shuffleAvatarMutation.isPending}
                         />
                       )}

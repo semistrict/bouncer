@@ -937,7 +937,8 @@ export const getAvatarCandidatesFn = createServerFn({ method: "POST" })
   });
 
 export const approveAuthorizeFn = createServerFn({ method: "POST" })
-  .validator(authorizeInputSchema)
+  // Exactly the account the page showed: never whichever one the app uses by now.
+  .validator(authorizeInputSchema.extend({ account: z.string().min(1).max(64) }))
   .handler(async ({ data }) => {
     const request = getRequest();
     const params = toOidcAuthorizeRequest(data);
@@ -1022,8 +1023,7 @@ export const approveAuthorizeFn = createServerFn({ method: "POST" })
       });
     }
     if (data.avatar_style !== undefined || data.avatar_variant !== undefined) {
-      // Only for the account the page showed: the pick was drawn for it.
-      if (!data.account || data.avatar_style === undefined || data.avatar_variant === undefined) {
+      if (data.avatar_style === undefined || data.avatar_variant === undefined) {
         throw new Error("Choose your avatar again");
       }
       await saveAvatarChoice({

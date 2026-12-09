@@ -7,7 +7,7 @@
 import type { AvatarSpec, AvatarStyle } from "@bouncer/client/avatar";
 import type { AppRecord } from "@/do";
 import type { AppPolicy } from "./app-policy";
-import { getAppPairwiseSub } from "./apps";
+import { UNBOUND_CLIENTS_ORIGIN, appDisplayName, getAppPairwiseSub } from "./apps";
 import {
   type AvatarChoice,
   avatarSpecFor,
@@ -26,6 +26,8 @@ export interface AvatarOption {
 }
 
 export interface AvatarPicker {
+  /** The app whose avatar this is: the app signed in to, by the name Bouncer shows for it. */
+  appName: string;
   /** The avatar the app gets now (their pick, or the app's default). */
   current: AvatarOption;
   /** Alternatives: this page's variants, cycling through the app's styles. */
@@ -38,17 +40,26 @@ export const AVATAR_PICKER_PAGE_SIZE = 8;
 export const MAX_AVATAR_PICKER_PAGE = Math.floor(2 ** 31 / AVATAR_PICKER_PAGE_SIZE) - 2;
 
 /**
+ * Whether users pick their avatar in `app`. Not in the placeholder app every dynamic client without
+ * a resource signs in to: those clients are unrelated, so one's pick must not carry over to another.
+ */
+export function offersAvatarChoice(app: Pick<AppRecord, "clientId">): boolean {
+  return app.clientId !== UNBOUND_CLIENTS_ORIGIN;
+}
+
+/**
  * The picker for `user` in `app` (the app signed in to: an RFC 8707 resource's), with their saved
- * pick there. Null for a temporary account, which never consents.
+ * pick there. Null for a temporary account, which never consents, and where users pick none
+ * ({@link offersAvatarChoice}).
  */
 export async function avatarPicker(params: {
-  app: Pick<AppRecord, "id" | "clientId">;
+  app: Pick<AppRecord, "id" | "clientId" | "origin" | "name">;
   policy: AppPolicy;
   user: { id: string };
   choice: AvatarChoice;
   page: number;
 }): Promise<AvatarPicker | null> {
-  if (isTemporaryUserId(params.user.id)) return null;
+  if (isTemporaryUserId(params.user.id) || !offersAvatarChoice(params.app)) return null;
   const config = params.policy.avatar;
   const page = Math.min(Math.max(0, Math.floor(params.page)), MAX_AVATAR_PICKER_PAGE);
   const { pairwiseSecret } = await getSigningKey();
@@ -72,7 +83,7 @@ export async function avatarPicker(params: {
     option(chosen.style, chosen.variant),
     ...candidates.map((c) => option(c.style, c.variant)),
   ]);
-  return { current, options, page };
+  return { appName: appDisplayName(params.app, params.policy), current, options, page };
 }
 
 export class AvatarChoiceError extends Error {
@@ -87,12 +98,13 @@ export class AvatarChoiceError extends Error {
  * (their app membership exists). Rejects a style the app does not offer or a variant out of range.
  */
 export async function saveAvatarChoice(params: {
-  app: Pick<AppRecord, "id">;
+  app: Pick<AppRecord, "id" | "clientId">;
   policy: AppPolicy;
   user: { id: string; email: string };
   style: string;
   variant: number;
 }): Promise<void> {
+  if (!offersAvatarChoice(params.app)) throw new AvatarChoiceError("This app does not offer avatar choices");
   const style = params.policy.avatar.styles.find((s) => s === params.style);
   if (!style) throw new AvatarChoiceError("This app does not offer that avatar style");
   if (!isAvatarVariant(params.variant)) throw new AvatarChoiceError("Invalid avatar choice");
