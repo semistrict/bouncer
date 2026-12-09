@@ -302,7 +302,7 @@ const METHODS: OptionRow[] = [
     name: "createTemporaryAccount({ scope?, resource?, workspaceName?, agentName?, returnUri?, tokenFormat?, signal? })",
     type: "Promise<TemporaryAccountResult>",
     description:
-      "AI agents and CLIs (temporaryAccounts: true): solves Bouncer's proof-of-work challenge and provisions a temporary account without a browser. Returns { accessToken, refreshToken?, idToken?, user?, claims?, temporary: true, temporaryExpiresAt, claimUrl, orgId? }; a human opens claimUrl to keep the account (returnUri, one of your device_return_uris, is where /claim sends them after).",
+      "AI agents and CLIs (temporaryAccounts: true): solves Bouncer's proof-of-work challenge and provisions a temporary account without a browser. Returns { accessToken, refreshToken?, idToken?, user?, claims?, temporary: true, temporaryExpiresAt, claimUrl, orgId? }; a human opens claimUrl to keep the account. returnUri (one of your device_return_uris) puts a link back to your app on the claimed page; nothing redirects or calls back on its own. refreshToken comes with offline_access and idToken with openid on an org account (the default scope asks for both).",
   },
   {
     name: "provisionTemporaryAccount({ clientIp?, scope?, resource?, workspaceName?, agentName?, returnUri?, tokenFormat?, signal? })",
@@ -428,6 +428,7 @@ const HELPERS: OptionRow[] = [
     description:
       "Draws user.avatar as an SVG document, exactly what its url serves, with no request (also from @bouncer/client/avatar, without the post-quantum dependency).",
   },
+  {
     name: "verifyIdToken / verifyAccessToken / introspectToken / verifyDeviceCert / fetchJwks / claimsToUser",
     type: "standalone",
     description: "Token and device-certificate verification without a BouncerClient, e.g. in a resource server.",

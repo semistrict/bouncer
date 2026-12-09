@@ -392,7 +392,9 @@ console.log("Claim this workspace:", temp.claimUrl);
 const forAgent = await bouncer.provisionTemporaryAccount({ clientIp: agentIp, agentName: "My CLI Agent" });
 
 // 3. Server: verifyBearerRequest / verifyAccessToken works unchanged; claims.temporary is true
-// (and user.temporary from claimsToUser) while unclaimed, omitted once the human claims it.`;
+// (and user.temporary from claimsToUser) while unclaimed. Tokens issued after the claim omit it;
+// a JWT issued before keeps it until it expires, and introspection may answer from its cache
+// for about a minute.`;
 
 export const TS_DEVICE_CERTS = `// Device certificates: Bouncer certifies each device's public keys at device login, so the
 // user's devices trust each other's keys without trusting your backend. Talk to Bouncer directly
@@ -574,10 +576,12 @@ Content-Type: application/json
   # all optional: "workspace_name": "Agent Preview", "agent_name": "My CLI", "scope": "openid offline_access",
   # "resource": "https://myapp.com/mcp", "token_format": "short", "return_uri": "<one of device_return_uris>"
 }
--> { "access_token", "token_type": "Bearer", "expires_in", "scope", "refresh_token", "id_token"?,
+-> { "access_token", "token_type": "Bearer", "expires_in", "scope", "refresh_token"?, "id_token"?,
      "temporary": true, "temporary_expires_at": <unix_s>, "claim_url": "${base}/claim?token=...", "org_id"?: "org_..." }
-# id_token and org_id come with orgs: true; an unclaimed personal account (orgs: false) gets opaque
-# tokens only (12-character Crockford Base32 with "token_format": "short", else bat_...).
+# The default scope is "openid offline_access": refresh_token comes with offline_access, and
+# id_token with openid on an org account (orgs: true, which also returns org_id). An unclaimed
+# personal account (orgs: false) never gets an id_token and its access tokens are opaque
+# (12-character Crockford Base32 with "token_format": "short", else bat_...).
 
 # Pure curl (policy temporary_account_pow: "optional"): one call, no challenge or solution
 curl -s ${base}/oauth/temporary -H 'Content-Type: application/json' \\
