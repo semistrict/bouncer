@@ -37,7 +37,13 @@ import {
   isPrivateApp,
 } from "./apps";
 import { recordAuditLog } from "./audit";
-import { type AvatarClaim, NO_AVATAR_CHOICE, avatarClaim, avatarClaims } from "./avatar";
+import {
+  type AvatarClaim,
+  NO_AVATAR_CHOICE,
+  avatarClaim,
+  avatarClaims,
+  grantAvatarSubject,
+} from "./avatar";
 import { authenticateAppClient } from "./client-assertion";
 import {
   BOUNCER_SIGNING_ALG,
@@ -875,7 +881,7 @@ async function mintTokens(params: {
     issuer,
     await avatarClaim({
       config: policy.avatar,
-      sub,
+      subject: grantAvatarSubject(sub, params.clientId, app.clientId === UNBOUND_CLIENTS_ORIGIN),
       choice: access.avatarChoice,
       pairwiseSecret: signingKey.pairwiseSecret,
     }),
@@ -2420,7 +2426,7 @@ export async function resolveUserInfoFromAccessToken(
       issuer,
       await avatarClaim({
         config: policy.avatar,
-        sub,
+        subject: sub,
         choice: NO_AVATAR_CHOICE,
         pairwiseSecret: signingKey.pairwiseSecret,
       }),
@@ -2474,7 +2480,7 @@ export async function resolveUserInfoFromAccessToken(
     issuer,
     await avatarClaim({
       config: policy.avatar,
-      sub,
+      subject: grantAvatarSubject(sub, row.clientId, app.clientId === UNBOUND_CLIENTS_ORIGIN),
       choice: access.avatarChoice,
       pairwiseSecret: signingKey.pairwiseSecret,
     }),

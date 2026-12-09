@@ -483,7 +483,7 @@ describe("ending an impersonation", () => {
     const { tokens } = await impersonate(w);
     const expected = await avatarClaim({
       config: w.policy.avatar,
-      sub: await subOf(w.app, w.target),
+      subject: await subOf(w.app, w.target),
       choice: { style: "critter", variant: 5 },
       pairwiseSecret: (await getSigningKey()).pairwiseSecret,
     });

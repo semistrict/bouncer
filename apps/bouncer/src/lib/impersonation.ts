@@ -209,7 +209,7 @@ async function evaluate(params: {
   }
   const avatar = await avatarClaim({
     config: policy.avatar,
-    sub,
+    subject: sub,
     choice: avatarChoiceOf(subjectMembership),
     pairwiseSecret: signingKey.pairwiseSecret,
   });

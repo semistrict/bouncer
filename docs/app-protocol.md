@@ -860,6 +860,10 @@ The seed is the canonical base64url encoding of the first 16 bytes of
 `HMAC-SHA256(Bouncer's pairwise secret, "avatar:v1:" + sub + ":" + variant)`: 22 characters, the
 last one of `A`, `Q`, `g` or `w`.
 - `sub` is the user's pairwise subject in the app, so the seed differs in every app.
+- Dynamic clients registered without a resource all sign in to one shared placeholder app, so
+  they share its `sub`. For them the key is `sub + ":" + client_id`, because avatars are shown
+  to other users and two unrelated clients must never show the same one. Users pick no avatar
+  there.
 - Neither the `sub` nor the user can be recovered from a seed or URL without Bouncer's secret.
 - `variant` is the avatar the user picked in this app on Bouncer's consent screen (0 until they
   pick one). It is stored with their app membership and applies to the tokens of that sign-in

@@ -143,10 +143,13 @@ export function effectiveAvatarChoice(
   };
 }
 
-/** The spec of a user's avatar in an app, from the `sub` that app sees. */
+/**
+ * The spec of a user's avatar in an app, keyed on `subject`: the pairwise `sub` that app sees (for
+ * a grant, {@link grantAvatarSubject}).
+ */
 export async function avatarSpecFor(params: {
   config: AppAvatarConfig;
-  sub: string;
+  subject: string;
   style: AvatarStyle;
   variant: number;
   pairwiseSecret: string;
@@ -155,8 +158,18 @@ export async function avatarSpecFor(params: {
     style: params.style,
     shape: params.config.shape,
     palette: [...params.config.palette],
-    seed: await computeAvatarSeed(params.pairwiseSecret, params.sub, params.variant),
+    seed: await computeAvatarSeed(params.pairwiseSecret, params.subject, params.variant),
   };
+}
+
+/**
+ * What a grant's avatar is keyed on: the user's pairwise `sub`, and, for the placeholder app that
+ * unrelated dynamic clients without a resource share (`sharedByClients`), also the grant's client.
+ * Those clients share the `sub`, which stays with each app; an avatar is shown to other users, so
+ * two of them must never show the same one.
+ */
+export function grantAvatarSubject(sub: string, clientId: string, sharedByClients: boolean): string {
+  return sharedByClients ? `${sub}:${clientId}` : sub;
 }
 
 /** The `avatar` claim: the spec, versioned, with its main color. */
@@ -172,12 +185,12 @@ export interface AvatarClaims {
 }
 
 /**
- * The `avatar` claim of the user whose pairwise subject in the app is `sub`, with their pick there
- * (`choice`; temporary accounts have none).
+ * The `avatar` claim of the user whose avatar is keyed on `subject` (see {@link avatarSpecFor}),
+ * with their pick there (`choice`; temporary accounts have none).
  */
 export async function avatarClaim(params: {
   config: AppAvatarConfig;
-  sub: string;
+  subject: string;
   choice: AvatarChoice;
   pairwiseSecret: string;
 }): Promise<AvatarClaim> {

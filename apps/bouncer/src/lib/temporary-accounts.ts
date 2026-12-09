@@ -579,7 +579,7 @@ export async function mintTemporaryGrantTokens(params: {
     issuer,
     await avatarClaim({
       config: policy.avatar,
-      sub,
+      subject: sub,
       choice: NO_AVATAR_CHOICE,
       pairwiseSecret: signingKey.pairwiseSecret,
     }),

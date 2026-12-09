@@ -67,7 +67,7 @@ export async function avatarPicker(params: {
   const option = async (style: AvatarStyle, variant: number): Promise<AvatarOption> => ({
     style,
     variant,
-    spec: await avatarSpecFor({ config, sub, style, variant, pairwiseSecret }),
+    spec: await avatarSpecFor({ config, subject: sub, style, variant, pairwiseSecret }),
   });
 
   const chosen = effectiveAvatarChoice(config, params.choice);

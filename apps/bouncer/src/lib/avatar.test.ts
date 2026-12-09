@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { UserProfileRecord } from "@/do";
 import { installTestEnv } from "@/do/testing/harness";
 import { ISSUER, type Key, assertedClientAuth, key, register } from "@/do/testing/private-apps";
-import { UNBOUND_CLIENTS_ORIGIN, appDisplayName, evaluateAccess, getAppForOrigin } from "./apps";
+import { UNBOUND_CLIENTS_ORIGIN, appDisplayName, evaluateAccess } from "./apps";
 import { upsertUserByEmail } from "./auth";
 import {
   DEFAULT_APP_AVATAR_CONFIG,
@@ -15,6 +15,7 @@ import {
 import { AvatarChoiceError, avatarPicker, offersAvatarChoice, saveAvatarChoice } from "./avatar-picker";
 import { base64UrlDecode, computeAvatarSeed, sha256Base64Url } from "./crypto";
 import { getMembershipStub, getUserStub } from "./db";
+import { registerDynamicClient } from "./oauth-clients";
 import {
   exchangeAuthorizationCode,
   issueAuthorizationCode,
@@ -49,7 +50,7 @@ describe("avatar claims", () => {
   it("name the SVG the route serves, byte for byte what the spec renders", async () => {
     const avatar = await avatarClaim({
       config: { ...DEFAULT_APP_AVATAR_CONFIG, shape: "squircle" },
-      sub: "usr_abc",
+      subject: "usr_abc",
       choice: { style: null, variant: null },
       pairwiseSecret: "secret",
     });
@@ -192,15 +193,50 @@ describe("avatars in tokens", () => {
     expect((await getMembershipStub(a.client.app.id, ada.email).get())?.avatarVariant).toBe(pick.variant);
   });
 
-  it("offers no pick in the placeholder app of dynamic clients without a resource", async () => {
+  // One test: lib/ caches the placeholder app per isolate, while every test has a fresh registry.
+  it("differs between unrelated dynamic clients without a resource, which share the sub and offer no pick", async () => {
     const ada = await user("ada@example.com");
-    const placeholder = await getAppForOrigin(UNBOUND_CLIENTS_ORIGIN);
-    const policy = (await app({})).client.policy;
+    const redirect = "http://127.0.0.1:9123/callback";
+    const signInDynamic = async () => {
+      const { client_id } = await registerDynamicClient({
+        client_name: "Some MCP client",
+        redirect_uris: [redirect],
+        token_endpoint_auth_method: "none",
+      });
+      const client = await resolveOidcClient(client_id, redirect);
+      const code = await issueAuthorizationCode({
+        client,
+        user: { id: ada.id },
+        redirectUri: redirect,
+        scope: "openid",
+        nonce: null,
+        codeChallenge: await sha256Base64Url(VERIFIER),
+        authTimeSec: Math.floor(Date.now() / 1000),
+        shareName: false,
+      });
+      const tokens = await exchangeAuthorizationCode({
+        request,
+        code,
+        redirectUri: redirect,
+        codeVerifier: VERIFIER,
+        clientAuth: { clientId: client_id, clientSecret: null, clientAssertion: null, authMethod: "none" },
+      });
+      const claims = payload(tokens.id_token!);
+      expect(await resolveUserInfoFromAccessToken(tokens.access_token)).toMatchObject({ picture: claims.picture });
+      return { claims, client };
+    };
+    const first = await signInDynamic();
+    const second = await signInDynamic();
+    expect(second.claims.sub).toBe(first.claims.sub);
+    expect(second.claims.avatar.seed).not.toBe(first.claims.avatar.seed);
+
+    // Unrelated clients share the placeholder app: one's pick must never carry over to another.
+    const { app: placeholder, policy } = first.client;
+    expect(placeholder.clientId).toBe(UNBOUND_CLIENTS_ORIGIN);
     expect(offersAvatarChoice(placeholder)).toBe(false);
     expect(
       await avatarPicker({ app: placeholder, policy, user: ada, choice: { style: null, variant: null }, page: 0 }),
     ).toBeNull();
-    // Unrelated clients share it: one's pick must never carry over to another.
     await expect(
       saveAvatarChoice({ app: placeholder, policy, user: ada, style: "critter", variant: 1 }),
     ).rejects.toBeInstanceOf(AvatarChoiceError);
