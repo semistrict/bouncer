@@ -58,18 +58,15 @@ function parseIpv6Groups(input: string): number[] | null {
 }
 
 /**
- * Canonicalizes a client IP address for binding short-lived sign-in codes and polling tokens:
- * - IPv4 (including IPv4-mapped IPv6 `::ffff:a.b.c.d`) binds to the exact IPv4 address.
- * - Global unicast IPv6 (`2000::/3`) binds to its `/64` prefix so RFC 8981 privacy address
- *   rotation on the same device/network does not break sign-in, while any other network is denied.
- * - Non-global IPv6 (loopback `::1`, ULA, link-local) binds to the exact full address.
+ * Strictly parses and normalizes a client IPv4 or IPv6 address (returning `null` for any
+ * non-IP string). Used for authenticated app-forwarded `Bouncer-Client-IP` headers so malformed
+ * values cannot spoof arbitrary rate-limit keys.
  */
-export function normalizeIpForBinding(rawIp: string | null | undefined): string | null {
+export function parseStrictClientIp(rawIp: string | null | undefined): string | null {
   if (!rawIp) return null;
   let cleaned = rawIp.trim();
   if (!cleaned || cleaned.toLowerCase() === "unknown") return null;
 
-  // Strip optional brackets [::1] and IPv6 zone identifier %eth0
   if (cleaned.startsWith("[") && cleaned.endsWith("]")) {
     cleaned = cleaned.slice(1, -1);
   }
@@ -82,12 +79,8 @@ export function normalizeIpForBinding(rawIp: string | null | undefined): string 
   if (ipv4) return ipv4;
 
   const groups = parseIpv6Groups(cleaned);
-  if (!groups) {
-    // Fallback for any unexpected proxy format: normalize case/length
-    return cleaned.toLowerCase().slice(0, 128);
-  }
+  if (!groups) return null;
 
-  // Unwrap IPv4-mapped IPv6 (::ffff:a.b.c.d)
   const isIpv4Mapped =
     groups[0] === 0 &&
     groups[1] === 0 &&
@@ -103,7 +96,6 @@ export function normalizeIpForBinding(rawIp: string | null | undefined): string 
     return `${a}.${b}.${c}.${d}`;
   }
 
-  // Global unicast IPv6 (2000::/3) -> /64 prefix
   if ((groups[0] & 0xe000) === 0x2000) {
     return `${groups
       .slice(0, 4)
@@ -115,11 +107,40 @@ export function normalizeIpForBinding(rawIp: string | null | undefined): string 
 }
 
 /**
+ * Canonicalizes a client IP address for binding short-lived sign-in codes and polling tokens:
+ * - IPv4 (including IPv4-mapped IPv6 `::ffff:a.b.c.d`) binds to the exact IPv4 address.
+ * - Global unicast IPv6 (`2000::/3`) binds to its `/64` prefix so RFC 8981 privacy address
+ *   rotation on the same device/network does not break sign-in, while any other network is denied.
+ * - Non-global IPv6 (loopback `::1`, ULA, link-local) binds to the exact full address.
+ */
+export function normalizeIpForBinding(rawIp: string | null | undefined): string | null {
+  if (!rawIp) return null;
+  let cleaned = rawIp.trim();
+  if (!cleaned || cleaned.toLowerCase() === "unknown") return null;
+
+  const strict = parseStrictClientIp(cleaned);
+  if (strict) return strict;
+
+  // Fallback for any unexpected proxy format: normalize case/length
+  if (cleaned.startsWith("[") && cleaned.endsWith("]")) {
+    cleaned = cleaned.slice(1, -1);
+  }
+  const zoneIdx = cleaned.indexOf("%");
+  if (zoneIdx !== -1) {
+    cleaned = cleaned.slice(0, zoneIdx);
+  }
+  return cleaned.toLowerCase().slice(0, 128);
+}
+
+/**
  * Hashes the request's normalized client IP binding so raw IP addresses are never persisted
  * in Durable Object SQLite tables.
  */
-export async function computeIpBindingHash(request?: Request): Promise<string> {
-  const normalized = normalizeIpForBinding(getClientIp(request)) ?? "unknown";
+export async function computeIpBindingHash(
+  request?: Request,
+  ipOverride?: string | null,
+): Promise<string> {
+  const normalized = normalizeIpForBinding(ipOverride ?? getClientIp(request)) ?? "unknown";
   return sha256Base64Url(`ip-bind:v1:${normalized}`);
 }
 

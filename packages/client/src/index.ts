@@ -1,6 +1,9 @@
 export {
   introspectToken,
   isJwtAccessToken,
+  isOpaqueAccessToken,
+  isShortAccessToken,
+  normalizeShortAccessToken,
   verifyAccessToken,
 } from "./access-token.js";
 export { BouncerClient, WELL_KNOWN_BOUNCER_PATH, createBouncerClientCache } from "./server.js";
@@ -124,14 +127,17 @@ export {
   type OidcDiscoveryDocument,
   type OrgMembershipStatus,
   type PollDeviceLoginParams,
+  type ProvisionTemporaryAccountOptions,
   type PublicJwk,
   type RefreshAccessTokenResult,
   type RefreshTokenParams,
   type SealedPolicy,
   type StandaloneVerifyAccessTokenOptions,
   type StartDeviceLoginOptions,
+  type TemporaryAccountPow,
   type TemporaryAccountResult,
   type TemporaryChallengeResponse,
+  type TemporaryTokenFormat,
   type TokenLogoutResponse,
   type TokenResponse,
   type TokenSessionResponse,

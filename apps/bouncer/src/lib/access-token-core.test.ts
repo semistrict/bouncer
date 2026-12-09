@@ -7,11 +7,16 @@ import {
   audienceMatches,
   buildIntrospectionResponse,
   currentProtocolClaims,
+  hashAccessToken,
   isCallerAudience,
+  isOpaqueAccessToken,
   isResourceOnOrigin,
+  isShortAccessToken,
+  normalizeShortAccessToken,
   parseAccessTokenCacheEntry,
 } from "./access-token-core";
 import { DEFAULT_APP_POLICY } from "./app-policy";
+import { sha256Base64Url } from "./crypto";
 
 const ORIGIN = "https://mcp.example.com";
 const RESOURCE = `${ORIGIN}/mcp`;
@@ -165,5 +170,37 @@ describe("KV cache entries", () => {
     expect(accessTokenKvExpirationTtl(4_600, 1_000)).toBe(3_600);
     expect(accessTokenKvExpirationTtl(1_030, 1_000)).toBe(60);
     expect(accessTokenKvExpirationTtl(900, 1_000)).toBe(60);
+  });
+});
+
+describe("short Crockford Base32 access tokens", () => {
+  it("normalizes hyphens, whitespace, case, and I/L/O confusables while rejecting U, wrong length, and non-ASCII", () => {
+    expect(normalizeShortAccessToken("7K3M9P2Q4R8V")).toBe("7K3M9P2Q4R8V");
+    expect(normalizeShortAccessToken(" 7k3m-9p2q 4r8v\n")).toBe("7K3M9P2Q4R8V");
+    expect(normalizeShortAccessToken("7k3m-iLo0-4r8v")).toBe("7K3M11004R8V");
+    expect(isShortAccessToken("7k3m-iLo0-4r8v")).toBe(true);
+
+    expect(normalizeShortAccessToken("7K3M9P2Q4R8U")).toBeNull();
+    expect(normalizeShortAccessToken("7K3M9P2Q4R8u")).toBeNull();
+    expect(normalizeShortAccessToken("7K3M9P2Q4R8")).toBeNull();
+    expect(normalizeShortAccessToken("7K3M9P2Q4R8VX")).toBeNull();
+    expect(normalizeShortAccessToken("7K3M9P2Q4R8\u0131")).toBeNull();
+    expect(normalizeShortAccessToken("7K3M9P2Q4R8\u212a")).toBeNull();
+    expect(normalizeShortAccessToken("bat_12345678")).toBeNull();
+
+    expect(isOpaqueAccessToken("bat_q2VQ8vY0m6dJrFj3")).toBe(true);
+    expect(isOpaqueAccessToken("7k3m-9p2q-4r8v")).toBe(true);
+    expect(isOpaqueAccessToken("bat_")).toBe(false);
+    expect(isOpaqueAccessToken("hdr.pay.sig")).toBe(false);
+    expect(isOpaqueAccessToken("bapp_abc.def")).toBe(false);
+  });
+
+  it("hashes short tokens with a dedicated domain separator disjoint from raw SHA-256", async () => {
+    const canonicalHash = await hashAccessToken("7K3M9P2Q4R8V");
+    const variantHash = await hashAccessToken("7k3m-9p2q-4r8v");
+    const rawHash = await sha256Base64Url("7K3M9P2Q4R8V");
+    expect(variantHash).toBe(canonicalHash);
+    expect(canonicalHash).not.toBe(rawHash);
+    expect(canonicalHash).toBe(await sha256Base64Url("bouncer-short-token:v1:7K3M9P2Q4R8V"));
   });
 });

@@ -5,17 +5,21 @@ import type {
   TemporaryAccountRecord,
   UserProfileRecord,
 } from "@/do";
-import { accessTokenFormatFor } from "./access-token-core";
+import { type IssuedAccessTokenFormat, accessTokenFormatFor } from "./access-token-core";
 import { issueAccessToken } from "./access-tokens";
 import { meetsMinAge, validateDateOfBirth } from "./age";
 import { loadAppManifest, loadAppManifestFresh, manifestOAuthError } from "./app-manifest";
+import { readBodyWithLimit } from "./app-manifest-core";
 import { type AppPolicy, AppPolicyError, parseDeviceReturnUri } from "./app-policy";
+import { authenticateAppToken, isAppTokenRejection, readBearerToken } from "./app-token";
 import { appDisplayName, evaluateAccess, getAppForClient, isCanonicalApp, isPrivateApp } from "./apps";
 import { recordAuditLog } from "./audit";
 import { shouldEnforceBotHeuristics } from "./bot-guard";
 import { extractEdgeSignals, verifyPowSolution } from "./bot-guard-core";
 import {
+  SHORT_TOKEN_LENGTH,
   computePairwiseSub,
+  randomCrockfordBase32,
   randomId,
   randomToken,
   sha256Base64Url,
@@ -31,31 +35,47 @@ import {
   getUserStub,
   isDevMode,
 } from "./db";
-import { computeIpBindingHash, matchesIpBindingHash } from "./ip-binding";
+import { computeIpBindingHash, matchesIpBindingHash, parseStrictClientIp } from "./ip-binding";
 import { getSigningKey } from "./issuer-keys";
-import { normalizeResourceUri } from "./oauth-clients";
+import { OAuthClientError, normalizeResourceUri } from "./oauth-clients";
 import { OAuthError } from "./oauth-error";
 import {
   ACCESS_TOKEN_TTL_SEC,
+  CORS_HEADERS,
   ID_TOKEN_TTL_SEC,
   REFRESH_TOKEN_TTL_MS,
   isAppClientId,
+  jsonResponse,
   normalizeScopes,
 } from "./oidc";
 import { type ResolvedOrgClaims, resolveOrgClaimsForToken, slugifyOrgName } from "./orgs";
 import { resolvePermissionsForRoles } from "./policy";
+import { isPrivateClientId } from "./private-app-core";
+import {
+  RATE_LIMITS,
+  RateLimitError,
+  enforceIpRateLimit,
+  enforceOriginRateLimit,
+  enforceRateLimit,
+  getClientIp,
+  rateLimitJsonResponse,
+} from "./rate-limit";
 import { mintUserToken } from "./routed-token";
 import {
   DEFAULT_TEMP_WORKSPACE_NAME,
+  MAX_TEMP_ACCOUNT_TTL_SEC,
   TEMP_CHALLENGE_TTL_MS,
   TEMP_JWT_ACCESS_TTL_WITH_REFRESH_SEC,
   TemporaryInputError,
+  type TemporaryTokenFormat,
   chooseTemporaryPowDifficulty,
+  hashTemporaryClaimToken,
   parseAgentName,
   parseWorkspaceName,
   signTemporaryChallengeToken,
   temporaryEmailForUserId,
   temporaryTokenExp,
+  validateTemporaryTokenFormat,
   verifyTemporaryChallengeToken,
 } from "./temporary-account-core";
 
@@ -153,18 +173,14 @@ function validateTemporaryReturnUri(
   return normalized;
 }
 
-/**
- * Issues a short-lived, IP-bound and `client_id`-bound SHA-256 Proof-of-Work challenge for
- * provisioning a temporary account (`POST /oauth/temporary/challenge`).
- */
-export async function issueTemporaryChallenge(
+async function issueTemporaryChallengeForApp(
   request: Request,
-  rawClientId: string,
+  app: AppRecord,
+  clientIpOverride?: string | null,
 ): Promise<TemporaryChallengeResponse> {
-  const { app } = await loadTemporaryEnabledApp(rawClientId);
   const [secret, ipHash] = await Promise.all([
     getChallengeSigningSecret(),
-    computeIpBindingHash(request),
+    computeIpBindingHash(request, clientIpOverride),
   ]);
   const signals = extractEdgeSignals(request);
   const difficulty = chooseTemporaryPowDifficulty(signals, {
@@ -196,28 +212,52 @@ export async function issueTemporaryChallenge(
 }
 
 /**
- * Redeems a solved PoW challenge to provision a temporary ("burner") account, optionally creating
- * a temporary organization when the app has `orgs: true`, and issues initial OAuth 2.1 tokens +
- * a single-use Claim URL (`POST /oauth/temporary`).
+ * Issues a short-lived, IP-bound and `client_id`-bound SHA-256 Proof-of-Work challenge for
+ * provisioning a temporary account (`POST /oauth/temporary/challenge`).
+ */
+export async function issueTemporaryChallenge(
+  request: Request,
+  rawClientId: string,
+): Promise<TemporaryChallengeResponse> {
+  const { app } = await loadTemporaryEnabledApp(rawClientId);
+  return issueTemporaryChallengeForApp(request, app);
+}
+
+/**
+ * Provisions a temporary ("burner") account, optionally creating a temporary organization when the
+ * app has `orgs: true`, and issues initial OAuth 2.1 tokens + a single-use Claim URL
+ * (`POST /oauth/temporary`).
+ *
+ * When `policy.temporaryAccountPow === "optional"`, callers may omit `challenge`/`solution` unless
+ * the request originates from a Tor exit (`country === "T1"`), in which case Bouncer returns
+ * `error: "pow_required"` with an inline fresh challenge object.
  */
 export async function provisionTemporaryAccount(params: {
   request: Request;
   clientId: string;
-  challenge: string;
-  solution: string;
+  challenge?: string | null;
+  solution?: string | null;
   scope?: string | null;
   resource?: string | null;
   workspaceName?: unknown;
   agentName?: unknown;
   returnUri?: string | null;
+  tokenFormat?: unknown;
+  /** End-user IP forwarded by an app authenticated with a valid app token matching `clientId`. */
+  clientIpOverride?: string | null;
 }): Promise<TemporaryAccountTokenResponse> {
   const { app, policy } = await loadTemporaryEnabledApp(params.clientId);
 
   let workspaceName: string | null;
   let agentName: string | null;
+  let effectiveTokenFormat: TemporaryTokenFormat;
   try {
     workspaceName = parseWorkspaceName(params.workspaceName);
     agentName = parseAgentName(params.agentName);
+    effectiveTokenFormat =
+      params.tokenFormat !== undefined && params.tokenFormat !== null
+        ? validateTemporaryTokenFormat(params.tokenFormat, '"token_format"')
+        : policy.temporaryTokenFormat;
   } catch (err) {
     if (err instanceof TemporaryInputError) {
       throw new OAuthError("invalid_request", err.message);
@@ -260,35 +300,72 @@ export async function provisionTemporaryAccount(params: {
   }
 
   const effectiveScope = normalizeScopes(params.scope ?? "openid offline_access", {
-    preserveExact: Boolean(normalizedResource),
+    preserveExact: true,
     defaultScope: "openid offline_access",
   });
 
-  // Validate signed challenge, IP binding, client_id binding, and PoW BEFORE burning the nonce.
-  const [secret, ipHash] = await Promise.all([
-    getChallengeSigningSecret(),
-    computeIpBindingHash(params.request),
-  ]);
   const now = Date.now();
-  const payload = await verifyTemporaryChallengeToken(params.challenge.trim(), secret, now);
-  if (!payload) {
-    throw new OAuthError("invalid_grant", "Challenge token is invalid or expired");
-  }
-  if (payload.cid !== app.clientId) {
-    throw new OAuthError("invalid_grant", "Challenge token was not issued for this client_id");
-  }
-  if (!matchesIpBindingHash(payload.ip, ipHash)) {
-    throw new OAuthError("invalid_grant", "Challenge token does not match requester network");
-  }
-  if (!verifyPowSolution(payload.n, params.solution.trim(), payload.bits)) {
-    throw new OAuthError("invalid_grant", "Invalid proof-of-work solution");
+  const rawChallenge = params.challenge?.trim() ?? "";
+  const rawSolution = params.solution?.trim() ?? "";
+  const hasPow = Boolean(rawChallenge || rawSolution);
+
+  if (hasPow && (!rawChallenge || !rawSolution)) {
+    throw new OAuthError(
+      "invalid_request",
+      "Both challenge and solution must be provided together",
+    );
   }
 
-  // Single-use consumption (rejects expired or replayed nonces atomically in RegistryDO).
-  const nonceHash = await sha256Base64Url(`temp-nonce:v1:${payload.n}`);
-  const fresh = await getRegistryStub().consumeBotNonce(nonceHash, payload.exp);
-  if (!fresh) {
-    throw new OAuthError("invalid_grant", "Challenge token was already used or expired");
+  if (hasPow) {
+    // Validate signed challenge, IP binding, client_id binding, and PoW BEFORE burning the nonce.
+    const [secret, ipHash] = await Promise.all([
+      getChallengeSigningSecret(),
+      computeIpBindingHash(params.request, params.clientIpOverride),
+    ]);
+    const payload = await verifyTemporaryChallengeToken(rawChallenge, secret, now);
+    if (!payload) {
+      throw new OAuthError("invalid_grant", "Challenge token is invalid or expired");
+    }
+    if (payload.cid !== app.clientId) {
+      throw new OAuthError("invalid_grant", "Challenge token was not issued for this client_id");
+    }
+    if (!matchesIpBindingHash(payload.ip, ipHash)) {
+      throw new OAuthError("invalid_grant", "Challenge token does not match requester network");
+    }
+    if (!verifyPowSolution(payload.n, rawSolution, payload.bits)) {
+      throw new OAuthError("invalid_grant", "Invalid proof-of-work solution");
+    }
+
+    // Single-use consumption (rejects expired or replayed nonces atomically in RegistryDO).
+    const nonceHash = await sha256Base64Url(`temp-nonce:v1:${payload.n}`);
+    const fresh = await getRegistryStub().consumeBotNonce(nonceHash, payload.exp);
+    if (!fresh) {
+      throw new OAuthError("invalid_grant", "Challenge token was already used or expired");
+    }
+  } else {
+    if (policy.temporaryAccountPow !== "optional") {
+      throw new OAuthError(
+        "invalid_request",
+        "challenge and solution are required (obtain a challenge from POST /oauth/temporary/challenge)",
+      );
+    }
+    // Never require PoW merely for low Cloudflare botScore (curl itself scores low),
+    // but still require PoW for Tor exits (`country === "T1"`) with an inline fresh challenge.
+    const signals = extractEdgeSignals(params.request);
+    if (signals.country?.toUpperCase() === "T1") {
+      const freshChallenge = await issueTemporaryChallengeForApp(
+        params.request,
+        app,
+        params.clientIpOverride,
+      );
+      throw new OAuthError(
+        "pow_required",
+        "Proof-of-work challenge is required for this request",
+        400,
+        undefined,
+        { challenge: freshChallenge },
+      );
+    }
   }
 
   // Pre-generate all cleanup identifiers and write the authoritative AppDO record FIRST
@@ -302,8 +379,8 @@ export async function provisionTemporaryAccount(params: {
     mode === "org"
       ? workspaceName ?? (agentName ? `${agentName} Workspace` : DEFAULT_TEMP_WORKSPACE_NAME)
       : workspaceName;
-  const rawClaimToken = randomToken(32);
-  const claimTokenHash = await sha256Base64Url(rawClaimToken);
+  const rawClaimToken = randomCrockfordBase32(SHORT_TOKEN_LENGTH);
+  const claimTokenHash = await hashTemporaryClaimToken(rawClaimToken);
   const expiresAt = now + policy.temporaryAccountTtlSec * 1000;
   const expiresAtSec = Math.floor(expiresAt / 1000);
 
@@ -371,16 +448,20 @@ export async function provisionTemporaryAccount(params: {
       };
     }
 
-    // 3. Register global claim lookup index.
-    await getRegistryStub().registerTemporaryClaimIndex({
+    // 3. Register global claim lookup index (refusing collision instead of overwriting).
+    const registeredClaim = await getRegistryStub().registerTemporaryClaimIndex({
       claimTokenHash,
       tempAccountId: tempId,
       appId: app.id,
       expiresAt,
       createdAt: now,
     });
+    if (!registeredClaim) {
+      throw new Error("Could not allocate a unique claim token");
+    }
 
-    // 4. Mint tokens (for `mode === "personal"`, opaque-only & no `id_token` while unclaimed).
+    // 4. Mint tokens (for `mode === "personal"`, opaque-only & no `id_token` while unclaimed;
+    //    for `tokenFormat === "short"`, 12-char Crockford Base32 opaque covering the temp TTL).
     const issued = await mintTemporaryGrantTokens({
       request: params.request,
       app,
@@ -394,6 +475,7 @@ export async function provisionTemporaryAccount(params: {
       authTime: Math.floor(now / 1000),
       grantType: "temporary_account",
       issueRefreshToken: effectiveScope.split(/\s+/).includes("offline_access"),
+      tokenFormat: effectiveTokenFormat,
     });
 
     if (issued.familyId) {
@@ -421,6 +503,8 @@ export async function provisionTemporaryAccount(params: {
       metadata: {
         mode,
         ttlSeconds: policy.temporaryAccountTtlSec,
+        tokenFormat: effectiveTokenFormat,
+        powVerified: hasPow,
         resource: normalizedResource,
         agentName: agentName ?? undefined,
       },
@@ -472,6 +556,7 @@ export async function mintTemporaryGrantTokens(params: {
   grantType: "temporary_account" | "refresh_token";
   issueRefreshToken: boolean;
   refreshFamilyId?: string;
+  tokenFormat?: TemporaryTokenFormat;
 }): Promise<{
   access_token: string;
   token_type: "Bearer";
@@ -496,14 +581,21 @@ export async function mintTemporaryGrantTokens(params: {
     : resolvePermissionsForRoles(["member"], policy.roles);
 
   const isPersonalUnclaimed = account.mode === "personal" && params.temporary;
-  const requestedFormat = isPersonalUnclaimed
-    ? "opaque"
-    : accessTokenFormatFor(policy, params.resource);
+  const useShortAccessToken =
+    params.temporary &&
+    params.temporaryExpiresAtSec !== undefined &&
+    (params.tokenFormat ?? policy.temporaryTokenFormat) === "short";
+  const requestedFormat: IssuedAccessTokenFormat = useShortAccessToken
+    ? "short"
+    : isPersonalUnclaimed
+      ? "opaque"
+      : accessTokenFormatFor(policy, params.resource);
 
   let accessExp: number;
   if (params.temporary && params.temporaryExpiresAtSec !== undefined) {
-    const maxAccessTtl =
-      requestedFormat === "jwt" && params.issueRefreshToken
+    const maxAccessTtl = useShortAccessToken
+      ? MAX_TEMP_ACCOUNT_TTL_SEC
+      : requestedFormat === "jwt" && params.issueRefreshToken
         ? TEMP_JWT_ACCESS_TTL_WITH_REFRESH_SEC
         : ACCESS_TOKEN_TTL_SEC;
     accessExp = temporaryTokenExp(iat, params.temporaryExpiresAtSec * 1000, maxAccessTtl);
@@ -897,7 +989,7 @@ export async function executeTemporaryAccountClaim(params: {
   if (!token) {
     return { status: "invalid", error: "Missing claim token." };
   }
-  const claimTokenHash = await sha256Base64Url(token);
+  const claimTokenHash = await hashTemporaryClaimToken(token);
   const index = await getRegistryStub().getTemporaryClaimIndex(claimTokenHash);
   if (!index) {
     return { status: "invalid", error: "This claim link is invalid or has expired." };
@@ -1146,4 +1238,160 @@ export async function executeTemporaryAccountClaim(params: {
     returnUri: account.returnUri,
     agentTokensRevoked: true,
   };
+}
+
+const MAX_TEMP_CREATE_BODY_BYTES = 16 * 1024;
+const CLIENT_IP_HEADER = "bouncer-client-ip";
+
+async function parseTemporaryCreateBody(request: Request): Promise<Record<string, unknown>> {
+  const bytes = await readBodyWithLimit(request, MAX_TEMP_CREATE_BODY_BYTES);
+  if (!bytes) {
+    throw new OAuthError(
+      "invalid_request",
+      `Request body is larger than ${MAX_TEMP_CREATE_BODY_BYTES} bytes`,
+      413,
+    );
+  }
+  const text = new TextDecoder().decode(bytes);
+  if (!text.trim()) return {};
+  const ct = request.headers.get("content-type") || "";
+  if (ct.includes("application/json")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      throw new OAuthError("invalid_request", "Invalid JSON body");
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new OAuthError("invalid_request", "JSON body must be an object");
+    }
+    return parsed as Record<string, unknown>;
+  }
+  const out: Record<string, string> = {};
+  for (const [k, v] of new URLSearchParams(text).entries()) out[k] = v;
+  return out;
+}
+
+function optionalBodyString(body: Record<string, unknown>, key: string): string | null {
+  const value = body[key];
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string") {
+    throw new OAuthError("invalid_request", `${key} must be a string`);
+  }
+  return value;
+}
+
+function invalidAppTokenResponse(description: string): Response {
+  return jsonResponse(
+    { error: "invalid_client", error_description: description },
+    {
+      status: 401,
+      headers: { ...CORS_HEADERS, "WWW-Authenticate": 'Bearer error="invalid_token"' },
+    },
+  );
+}
+
+/**
+ * HTTP handler for `POST /oauth/temporary`. Supports both direct unauthenticated callers (with
+ * PoW, or without PoW when `temporary_account_pow: "optional"` and not a Tor exit) and
+ * app-proxied callers authenticated with `Authorization: Bearer bapp_...` (honoring
+ * `Bouncer-Client-IP` strictly when the app token matches `client_id`).
+ */
+export async function handleTemporaryAccountPost(request: Request): Promise<Response> {
+  try {
+    let clientId: string;
+    let clientIpOverride: string | null = null;
+    let body: Record<string, unknown>;
+
+    if (request.headers.has("authorization")) {
+      const appToken = readBearerToken(request);
+      if (!appToken) {
+        await enforceIpRateLimit(request, RATE_LIMITS.tempCreateIp);
+        return invalidAppTokenResponse(
+          "Authorization header must be a Bearer app token (bapp_...)",
+        );
+      }
+      let appClaims: Awaited<ReturnType<typeof authenticateAppToken>>;
+      try {
+        appClaims = await authenticateAppToken(appToken);
+      } catch (err) {
+        if (isAppTokenRejection(err)) {
+          await enforceIpRateLimit(request, RATE_LIMITS.tempCreateIp);
+          return invalidAppTokenResponse(err.message);
+        }
+        throw err;
+      }
+      body = await parseTemporaryCreateBody(request);
+      const requestedClientId =
+        typeof body.client_id === "string" ? body.client_id.trim() : "";
+      if (requestedClientId && requestedClientId !== appClaims.client_id) {
+        throw new OAuthError(
+          "unauthorized_client",
+          "App token does not match the requested client_id",
+          403,
+        );
+      }
+      clientId = requestedClientId || appClaims.client_id;
+      await enforceOriginRateLimit(request, RATE_LIMITS.tempCreateOrigin, clientId);
+      if (isPrivateClientId(clientId)) {
+        // Private apps can be registered at will, so Bouncer-Client-IP is never trusted to bypass
+        // the real connecting IP's per-IP temporary account creation budget.
+        await enforceIpRateLimit(request, RATE_LIMITS.tempCreateIp);
+      } else {
+        // Verified public app: honor strictly parsed Bouncer-Client-IP for the per-agent-IP budget
+        // while also bounding both the app (30/60s) and the real connecting IP (60/60s via
+        // tempCreateProxyIp, capping multi-subdomain amplification to 2x one app's origin budget).
+        clientIpOverride = parseStrictClientIp(request.headers.get(CLIENT_IP_HEADER));
+        await enforceIpRateLimit(request, RATE_LIMITS.tempCreateProxyIp);
+        await enforceRateLimit({
+          request,
+          binding: RATE_LIMITS.tempCreateIp,
+          key: clientIpOverride ?? getClientIp(request),
+        });
+      }
+    } else {
+      await enforceIpRateLimit(request, RATE_LIMITS.tempCreateIp);
+      body = await parseTemporaryCreateBody(request);
+      clientId = typeof body.client_id === "string" ? body.client_id.trim() : "";
+      if (!clientId) {
+        throw new OAuthError("invalid_request", "Missing client_id");
+      }
+      await enforceOriginRateLimit(request, RATE_LIMITS.tempCreateOrigin, clientId);
+    }
+
+    const result = await provisionTemporaryAccount({
+      request,
+      clientId,
+      challenge: optionalBodyString(body, "challenge"),
+      solution: optionalBodyString(body, "solution"),
+      scope: optionalBodyString(body, "scope"),
+      resource: optionalBodyString(body, "resource"),
+      workspaceName: body.workspace_name,
+      agentName: body.agent_name,
+      returnUri: optionalBodyString(body, "return_uri"),
+      tokenFormat: optionalBodyString(body, "token_format"),
+      clientIpOverride,
+    });
+    return jsonResponse(result, { headers: CORS_HEADERS });
+  } catch (err) {
+    if (err instanceof RateLimitError) {
+      return rateLimitJsonResponse(err, CORS_HEADERS);
+    }
+    if (err instanceof OAuthError) {
+      return jsonResponse(err.body(), { status: err.status, headers: CORS_HEADERS });
+    }
+    if (err instanceof OAuthClientError) {
+      return jsonResponse(
+        { error: err.errorCode, error_description: err.errorDescription },
+        { status: err.status, headers: CORS_HEADERS },
+      );
+    }
+    return jsonResponse(
+      {
+        error: "server_error",
+        error_description: err instanceof Error ? err.message : "Unexpected error",
+      },
+      { status: 500, headers: CORS_HEADERS },
+    );
+  }
 }

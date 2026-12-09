@@ -3,6 +3,11 @@
  * login with certified keys, refresh, revocation, checking other devices' certificates), and
  * nothing of the web app, server or policy code. Runs in Node, browsers and MV3 service workers.
  */
+export {
+  isOpaqueAccessToken,
+  isShortAccessToken,
+  normalizeShortAccessToken,
+} from "./access-token.js";
 export { BouncerDeviceClient, type BouncerDeviceClientOptions } from "./device-client.js";
 export { createTemporaryAccount, solvePowChallenge } from "./temporary.js";
 export {
@@ -35,7 +40,9 @@ export {
   type RefreshAccessTokenResult,
   type RefreshTokenParams,
   type StartDeviceLoginOptions,
+  type TemporaryAccountPow,
   type TemporaryAccountResult,
   type TemporaryChallengeResponse,
+  type TemporaryTokenFormat,
   type VerifiedDeviceCert,
 } from "./types.js";

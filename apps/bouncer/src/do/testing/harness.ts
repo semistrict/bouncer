@@ -1,5 +1,6 @@
 import { env as workerEnv } from "cloudflare:workers";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { RATE_LIMITS } from "@/lib/rate-limit-core";
 import { AppDO } from "../app";
 import { AuditLogDO } from "../audit-log";
 import { MembershipDO } from "../membership";
@@ -195,8 +196,17 @@ export function createTestEnv(): TestEnv {
     ORG_DO: new TestNamespace(OrgDO, getEnv),
     AUDIT_LOG_DO: new TestNamespace(AuditLogDO, getEnv),
   };
+  const allowAllRateLimit: RateLimit = {
+    async limit() {
+      return { success: true };
+    },
+  };
+  const rateLimits = Object.fromEntries(
+    Object.values(RATE_LIMITS).map((binding) => [binding, allowAllRateLimit]),
+  );
   env = {
     ...namespaces,
+    ...rateLimits,
     CONFIG_KV: createMemoryKv(),
     ISSUER_URL: "https://bouncer.semistrict.com",
     SUPERADMIN_EMAIL: TEST_SUPERADMIN_EMAIL,

@@ -55,6 +55,7 @@ import {
   getUserStub,
 } from "./db";
 import { sha256Base64Url } from "./crypto";
+import { hashTemporaryClaimToken } from "./temporary-account-core";
 import { AppManifestError, forgetAppManifest } from "./app-manifest";
 import type { AppPolicy } from "./app-policy";
 import {
@@ -1466,7 +1467,7 @@ export const getTemporaryClaimContextFn = createServerFn({ method: "POST" })
       };
     }
 
-    const claimTokenHash = await sha256Base64Url(rawToken);
+    const claimTokenHash = await hashTemporaryClaimToken(rawToken);
     const index = await getRegistryStub().getTemporaryClaimIndex(claimTokenHash);
     if (!index) {
       return {
@@ -1605,7 +1606,7 @@ export const claimTemporaryAccountFn = createServerFn({ method: "POST" })
     if (!rawToken) {
       return { status: "invalid" as const, error: "Missing claim token." };
     }
-    const claimTokenHash = await sha256Base64Url(rawToken);
+    const claimTokenHash = await hashTemporaryClaimToken(rawToken);
     const index = await getRegistryStub().getTemporaryClaimIndex(claimTokenHash);
     if (!index) {
       return { status: "invalid" as const, error: "This claim link is invalid or has expired." };

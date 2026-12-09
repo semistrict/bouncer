@@ -32,7 +32,15 @@ async function handleUserInfo(request: Request): Promise<Response> {
   }
 
   const rawToken = auth.slice(7).trim();
-  const info = await resolveUserInfoFromAccessToken(rawToken);
+  let info: Awaited<ReturnType<typeof resolveUserInfoFromAccessToken>>;
+  try {
+    info = await resolveUserInfoFromAccessToken(rawToken, request);
+  } catch (err) {
+    if (err instanceof RateLimitError) {
+      return rateLimitJsonResponse(err, CORS_HEADERS);
+    }
+    throw err;
+  }
   if (!info) {
     return jsonResponse(
       { error: "invalid_token", error_description: "Access token is invalid or expired" },

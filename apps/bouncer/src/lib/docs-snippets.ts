@@ -165,6 +165,22 @@ export const POLICY_FIELDS: PolicyField[] = [
     description:
       "With temporary_accounts: lifetime in seconds before an unclaimed temporary account (and temporary org, when orgs: true) expires and is cleaned up.",
   },
+  {
+    field: "temporary_token_format",
+    option: "temporaryTokenFormat",
+    type: '"default" | "short"',
+    defaultValue: '"default"',
+    description:
+      'With temporary_accounts: "short" mints 12-character Crockford Base32 opaque access tokens bounded to the temporary account TTL so pure-curl AI agents never transcribe long tokens.',
+  },
+  {
+    field: "temporary_account_pow",
+    option: "temporaryAccountPow",
+    type: '"required" | "optional"',
+    defaultValue: '"required"',
+    description:
+      'With temporary_accounts: "optional" accepts single-call POST /oauth/temporary requests without PoW (still requiring PoW on Tor exits via an inline pow_required challenge) and pairs with BouncerClient.provisionTemporaryAccount().',
+  },
 ];
 
 export const TS_IMPERSONATION = `// Policy: impersonationSupported: true (admins as usual). Then, on an admin page:

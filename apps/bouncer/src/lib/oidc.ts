@@ -5,7 +5,14 @@ import type {
   OAuthClientRecord,
   UserProfileRecord,
 } from "@/do";
-import { accessTokenFormatFor } from "./access-token-core";
+import {
+  INTROSPECTION_CACHE_TTL_SEC,
+  accessTokenFormatFor,
+  accessTokenKvKey,
+  hashAccessToken,
+  isShortAccessToken,
+  parseAccessTokenCacheEntry,
+} from "./access-token-core";
 import { issueAccessToken, revokeAccessToken } from "./access-tokens";
 import { meetsMinAge } from "./age";
 import {
@@ -44,6 +51,7 @@ import {
 } from "./crypto";
 import {
   getAppStub,
+  getEnv,
   getIssuer,
   getMembershipStub,
   getOrgStub,
@@ -77,6 +85,7 @@ import { OAuthError } from "./oauth-error";
 import { type ResolvedOrgClaims, listUserOrgsInApp, resolveOrgClaimsForToken } from "./orgs";
 import { resolvePermissionsForRoles } from "./policy";
 import { isPrivateClientId } from "./private-app-core";
+import { RATE_LIMITS, enforceIpRateLimit } from "./rate-limit";
 import { isRoutedToken, mintUserToken, userOfToken } from "./routed-token";
 import {
   ImpersonationRefused,
@@ -2312,12 +2321,42 @@ export interface UserInfoClaims {
 
 export async function resolveUserInfoFromAccessToken(
   rawAccessToken: string,
+  request?: Request,
 ): Promise<UserInfoClaims | null> {
   // An app token authenticates the app, not a user.
   if (isAppTokenShaped(rawAccessToken)) return null;
-  const row = await getRegistryStub().getValidAccessToken(await sha256Base64Url(rawAccessToken));
+  const short = isShortAccessToken(rawAccessToken);
+  const tokenHash = await hashAccessToken(rawAccessToken);
+
+  // Only short 60-bit tokens need a tight per-IP unknown-lookup gate on /oauth/userinfo;
+  // standard 256-bit `bat_` tokens and ML-DSA-65 JWTs rely on RL_OAUTH_USERINFO_IP so busy app
+  // backends on shared egress IPs are never locked out by routine KV propagation misses.
+  if (short) {
+    const kv = getEnv().CONFIG_KV ?? null;
+    if (kv) {
+      const cached = parseAccessTokenCacheEntry(
+        await kv.get(accessTokenKvKey(tokenHash), {
+          type: "json",
+          cacheTtl: INTROSPECTION_CACHE_TTL_SEC,
+        }),
+      );
+      if (cached?.active === false) {
+        return null;
+      }
+      if (!cached && request) {
+        await enforceIpRateLimit(request, RATE_LIMITS.shortTokenMissIp);
+      }
+    }
+  }
+
+  const row = await getRegistryStub().getValidAccessToken(tokenHash);
   // Agent (client_credentials) tokens have no user; their claims come from introspection.
-  if (!row || row.grantType === "client_credentials") return null;
+  if (!row || row.grantType === "client_credentials") {
+    if (short && request && !getEnv().CONFIG_KV) {
+      await enforceIpRateLimit(request, RATE_LIMITS.shortTokenMissIp);
+    }
+    return null;
+  }
 
   const [user, app, signingKey] = await Promise.all([
     getUserStub(row.userId).getProfile(),
@@ -2455,6 +2494,10 @@ async function refreshTokenOwner(rawToken: string, tokenHash: string): Promise<s
 
 /** RFC 7009 revocation of an access or refresh token (a refresh token's whole family). */
 export async function revokeToken(rawToken: string): Promise<void> {
+  if (isShortAccessToken(rawToken)) {
+    await revokeAccessToken(await hashAccessToken(rawToken));
+    return;
+  }
   const tokenHash = await sha256Base64Url(rawToken);
   const refreshOwner = await refreshTokenOwner(rawToken, tokenHash);
   const [family] = await Promise.all([
@@ -2560,7 +2603,7 @@ export function buildDiscoveryDocument(issuer: string): Record<string, unknown> 
 export const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Authorization, Content-Type, Bouncer-Act-Sub",
+  "Access-Control-Allow-Headers": "Authorization, Content-Type, Bouncer-Act-Sub, Bouncer-Client-IP",
   "Access-Control-Expose-Headers": "Retry-After, WWW-Authenticate",
   "Access-Control-Max-Age": "7200",
 };

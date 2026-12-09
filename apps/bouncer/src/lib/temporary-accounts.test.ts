@@ -1,12 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppRecord, UserProfileRecord } from "@/do";
 import { installTestEnv } from "@/do/testing/harness";
-import { ISSUER, assertedClientAuth, key, register } from "@/do/testing/private-apps";
+import { ISSUER, KID, assertedClientAuth, key, register, sealed } from "@/do/testing/private-apps";
 import { introspectAccessToken } from "./access-tokens";
+import { isShortAccessToken } from "./access-token-core";
 import { evaluateAccess } from "./apps";
 import { upsertUserByEmail } from "./auth";
 import { solvePowChallenge } from "./bot-guard-core";
-import { base64UrlDecode, sha256Base64Url } from "./crypto";
+import { base64UrlDecode, base64UrlEncode, randomToken, sha256Base64Url } from "./crypto";
 import {
   getAppStub,
   getEnv,
@@ -26,6 +27,7 @@ import {
   issueAuthorizationCode,
   resolveOidcClient,
   resolveUserInfoFromAccessToken,
+  revokeToken,
 } from "./oidc";
 import {
   ApiError,
@@ -33,11 +35,14 @@ import {
   listUserOrgsInApp,
   resolveOrgClaimsForToken,
 } from "./orgs";
+import { RATE_LIMITS, RateLimitError } from "./rate-limit";
 import { createSession } from "./sessions";
+import { hashTemporaryClaimToken } from "./temporary-account-core";
 import {
   cleanupExpiredTemporaryAccount,
   executeTemporaryAccountClaim,
   finalizeTemporaryAccountClaim,
+  handleTemporaryAccountPost,
   issueTemporaryChallenge,
   provisionTemporaryAccount,
 } from "./temporary-accounts";
@@ -500,7 +505,7 @@ describe("temporary accounts", () => {
     });
     const temp = await provisionWithPow(clientId);
     const index = await getRegistryStub().getTemporaryClaimIndex(
-      await sha256Base64Url(tokenFromClaimUrl(temp.claim_url)),
+      await hashTemporaryClaimToken(tokenFromClaimUrl(temp.claim_url)),
     );
     const ta = await getAppStub(app.id).getTemporaryAccount(index!.tempAccountId);
     expect(ta).not.toBeNull();
@@ -559,7 +564,7 @@ describe("temporary accounts", () => {
     const { clientId, app } = await registerApp({ orgs: true });
     const temp = await provisionWithPow(clientId);
     const index = await getRegistryStub().getTemporaryClaimIndex(
-      await sha256Base64Url(tokenFromClaimUrl(temp.claim_url)),
+      await hashTemporaryClaimToken(tokenFromClaimUrl(temp.claim_url)),
     );
     const ta = (await getAppStub(app.id).getTemporaryAccount(index!.tempAccountId))!;
     const human = await createHuman("pendingfin@example.com");
@@ -648,7 +653,7 @@ describe("temporary accounts", () => {
     const { clientId, app } = await registerApp({ orgs: true });
     const temp = await provisionWithPow(clientId);
     const index = await getRegistryStub().getTemporaryClaimIndex(
-      await sha256Base64Url(tokenFromClaimUrl(temp.claim_url)),
+      await hashTemporaryClaimToken(tokenFromClaimUrl(temp.claim_url)),
     );
     const ta = (await getAppStub(app.id).getTemporaryAccount(index!.tempAccountId))!;
     const human = await createHuman("clock-and-destroy@example.com");
@@ -683,5 +688,468 @@ describe("temporary accounts", () => {
     await getAppStub(app.id).destroy();
     expect(await getAppStub(app.id).getTemporaryAccount(ta.id)).toBeNull();
     expect(await getUserStub(ta.tempUserId).getProfile()).toBeNull();
+  });
+
+  it("issues 12-char Crockford Base32 short access & claim tokens covering full TTL, normalizes variants, and enforces live state + revocation", async () => {
+    const { clientId, app } = await registerApp({
+      orgs: true,
+      access_token_format: "jwt", // short tokens must remain opaque even when policy prefers jwt
+      temporary_account_ttl_seconds: 86400,
+      temporary_token_format: "short",
+      temporary_account_pow: "optional",
+    });
+
+    const temp = await provisionTemporaryAccount({
+      request: req("/oauth/temporary"),
+      clientId,
+      scope: "api", // omit openid & offline_access for minimal pure-curl response
+      workspaceName: "Curl Sandbox",
+      agentName: "Curl Agent",
+    });
+
+    expect(temp.access_token).toMatch(/^[0-9A-HJKMNP-TV-Z]{12}$/);
+    expect(isShortAccessToken(temp.access_token)).toBe(true);
+    expect(temp.id_token).toBeUndefined();
+    expect(temp.refresh_token).toBeUndefined();
+    expect(temp.scope).toBe("api");
+    expect(temp.expires_in).toBeGreaterThan(86000);
+    expect(temp.expires_in).toBeLessThanOrEqual(86400);
+
+    const claimToken = tokenFromClaimUrl(temp.claim_url);
+    expect(claimToken).toMatch(/^[0-9A-HJKMNP-TV-Z]{12}$/);
+
+    // Hyphenated + lowercase variant works on /oauth/introspect and /oauth/userinfo.
+    const dashedAccess = `${temp.access_token.slice(0, 4).toLowerCase()}-${temp.access_token.slice(4, 8)}-${temp.access_token.slice(8).toLowerCase()}`;
+    const beforeIntro = await introspectAccessToken({
+      request: req("/oauth/introspect"),
+      token: dashedAccess,
+      resource: clientId,
+      caller: { clientId, appId: app.id },
+    });
+    expect(beforeIntro).toMatchObject({
+      active: true,
+      temporary: true,
+      org_id: temp.org_id,
+      org_name: "Curl Sandbox",
+      role: "admin",
+      app_role: "member",
+    });
+    const beforeUserInfo = await resolveUserInfoFromAccessToken(dashedAccess, req("/oauth/userinfo"));
+    expect(beforeUserInfo).toMatchObject({
+      temporary: true,
+      org_id: temp.org_id,
+      org_name: "Curl Sandbox",
+      role: "admin",
+    });
+
+    // Claiming with hyphenated/lowercase claim token lifts `temporary` immediately on live introspection.
+    const dashedClaim = `${claimToken.slice(0, 4).toLowerCase()}-${claimToken.slice(4, 8)}-${claimToken.slice(8)}`;
+    const human = await createHuman("short-claim@example.com");
+    const claimed = await executeTemporaryAccountClaim({
+      request: req("/claim"),
+      rawToken: dashedClaim,
+      user: human,
+      workspaceName: "Production Workspace",
+      revokeAgentTokens: false,
+    });
+    expect(claimed).toMatchObject({ status: "claimed", workspaceName: "Production Workspace" });
+
+    const afterIntro = await introspectAccessToken({
+      request: req("/oauth/introspect"),
+      token: temp.access_token,
+      resource: clientId,
+      caller: { clientId, appId: app.id },
+    });
+    expect(afterIntro.active).toBe(true);
+    if (afterIntro.active) {
+      expect(afterIntro.temporary).toBeUndefined();
+      expect(afterIntro.org_name).toBe("Production Workspace");
+    }
+
+    // Revoking via hyphenated short token immediately deactivates both introspect & userinfo.
+    await revokeToken(dashedAccess);
+    expect(
+      await introspectAccessToken({
+        request: req("/oauth/introspect"),
+        token: temp.access_token,
+        resource: clientId,
+        caller: { clientId, appId: app.id },
+      }),
+    ).toEqual({ active: false });
+    expect(await resolveUserInfoFromAccessToken(temp.access_token, req("/oauth/userinfo"))).toBeNull();
+  });
+
+  it("keeps backwards compatibility with legacy 43-char claim tokens", async () => {
+    const { clientId, app } = await registerApp({ orgs: true, temporary_account_pow: "optional" });
+    const legacyRawToken = randomToken(32); // 43-char base64url
+    const legacyHash = await sha256Base64Url(legacyRawToken);
+    const now = Date.now();
+    const orgId = "org_legacyclaim1";
+    const tempId = "ta_legacyclaim1";
+    const tempUserId = "tmp_legacyclaim1";
+    const tempEmail = `${tempUserId}@temporary.bouncer.invalid`;
+
+    await getAppStub(app.id).createTemporaryAccount({
+      id: tempId,
+      mode: "org",
+      tempUserId,
+      tempEmail,
+      clientId,
+      orgId,
+      resource: null,
+      scope: "openid",
+      agentName: "Legacy CLI",
+      workspaceName: "Legacy Workspace",
+      returnUri: null,
+      claimTokenHash: legacyHash,
+      expiresAt: now + 3600_000,
+      createdAt: now,
+    });
+    await getOrgStub(orgId).init({
+      id: orgId,
+      appId: app.id,
+      name: "Legacy Workspace",
+      slug: "legacy-workspace",
+      domains: [],
+      autoJoinDomains: false,
+      temporaryAccountId: tempId,
+      temporaryExpiresAt: now + 3600_000,
+      metadata: {},
+      createdAt: now,
+    });
+    await getRegistryStub().registerTemporaryClaimIndex({
+      claimTokenHash: legacyHash,
+      tempAccountId: tempId,
+      appId: app.id,
+      expiresAt: now + 3600_000,
+      createdAt: now,
+    });
+
+    const human = await createHuman("legacy-claimer@example.com");
+    const claimed = await executeTemporaryAccountClaim({
+      request: req("/claim"),
+      rawToken: legacyRawToken,
+      user: human,
+    });
+    expect(claimed).toMatchObject({ status: "claimed", orgId });
+  });
+
+  it("retries short access token insertion on collision in RegistryDO", async () => {
+    const { clientId } = await registerApp({
+      orgs: false,
+      temporary_token_format: "short",
+      temporary_account_pow: "optional",
+    });
+    const registry = getRegistryStub();
+    const spy = vi.spyOn(registry, "tryCreateAccessToken").mockResolvedValueOnce(false);
+    try {
+      const temp = await provisionTemporaryAccount({
+        request: req("/oauth/temporary"),
+        clientId,
+        scope: "api",
+      });
+      expect(spy).toHaveBeenCalledTimes(2);
+      expect(temp.access_token).toMatch(/^[0-9A-HJKMNP-TV-Z]{12}$/);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("rate-limits unknown short-token lookups per app on /oauth/introspect and per IP on /oauth/userinfo without affecting bat_ tokens", async () => {
+    const { clientId, app } = await registerApp({
+      orgs: true,
+      temporary_token_format: "short",
+      temporary_account_pow: "optional",
+    });
+    const appMissKeys: string[] = [];
+    const ipMissKeys: string[] = [];
+    Object.assign(getEnv(), {
+      [RATE_LIMITS.shortTokenMissApp]: {
+        async limit({ key }: { key: string }) {
+          appMissKeys.push(key);
+          return { success: appMissKeys.length <= 2 };
+        },
+      },
+      [RATE_LIMITS.shortTokenMissIp]: {
+        async limit({ key }: { key: string }) {
+          ipMissKeys.push(key);
+          return { success: ipMissKeys.length <= 1 };
+        },
+      },
+    });
+
+    const enforcedReq = (path: string, ip: string) =>
+      new Request(`${ISSUER}${path}`, {
+        method: "POST",
+        headers: { "cf-connecting-ip": ip, "x-bouncer-enforce-ratelimit": "1" },
+      });
+
+    // Introspect short-token misses are keyed on caller.clientId (not shared egress IP).
+    expect(
+      await introspectAccessToken({
+        request: enforcedReq("/oauth/introspect", "198.51.100.42"),
+        token: "7K3M9P2Q4R8V",
+        resource: clientId,
+        caller: { clientId, appId: app.id },
+      }),
+    ).toEqual({ active: false });
+    expect(
+      await introspectAccessToken({
+        request: enforcedReq("/oauth/introspect", "198.51.100.43"),
+        token: "7K3M9P2Q4R8W",
+        resource: clientId,
+        caller: { clientId, appId: app.id },
+      }),
+    ).toEqual({ active: false });
+    await expect(
+      introspectAccessToken({
+        request: enforcedReq("/oauth/introspect", "198.51.100.44"),
+        token: "7K3M9P2Q4R8X",
+        resource: clientId,
+        caller: { clientId, appId: app.id },
+      }),
+    ).rejects.toBeInstanceOf(RateLimitError);
+    expect(appMissKeys).toEqual([
+      clientId.toLowerCase(),
+      clientId.toLowerCase(),
+      clientId.toLowerCase(),
+    ]);
+
+    // Standard bat_ KV misses on /oauth/userinfo never touch RL_SHORT_TOKEN_MISS_IP.
+    expect(
+      await resolveUserInfoFromAccessToken("bat_unknown_standard_token", enforcedReq("/oauth/userinfo", "198.51.100.42")),
+    ).toBeNull();
+    expect(ipMissKeys).toEqual([]);
+
+    // Unknown short tokens on /oauth/userinfo hit RL_SHORT_TOKEN_MISS_IP before RegistryDO.
+    expect(
+      await resolveUserInfoFromAccessToken("7K3M9P2Q4R8W", enforcedReq("/oauth/userinfo", "198.51.100.42")),
+    ).toBeNull();
+    await expect(
+      resolveUserInfoFromAccessToken("7K3M9P2Q4R8Z", enforcedReq("/oauth/userinfo", "198.51.100.42")),
+    ).rejects.toBeInstanceOf(RateLimitError);
+    expect(ipMissKeys).toEqual(["198.51.100.42", "198.51.100.42"]);
+  });
+
+  it("supports optional PoW for curl (even with low botScore) while still requiring PoW on Tor exits with an inline challenge", async () => {
+    const { clientId } = await registerApp({
+      orgs: true,
+      temporary_token_format: "short",
+      temporary_account_pow: "optional",
+    });
+
+    // Low botScore + curl UA succeeds without PoW.
+    const curlReq = new Request(`${ISSUER}/oauth/temporary`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "User-Agent": "curl/8.7.1",
+        "cf-connecting-ip": "203.0.113.20",
+      },
+      body: JSON.stringify({ client_id: clientId, scope: "api" }),
+    }) as Request & { cf?: Record<string, unknown> };
+    curlReq.cf = { botManagement: { score: 5, verifiedBot: false }, clientTrustScore: 10, country: "US" };
+
+    const okRes = await handleTemporaryAccountPost(curlReq);
+    expect(okRes.status).toBe(200);
+    const okBody = (await okRes.json()) as Record<string, unknown>;
+    expect(String(okBody.access_token)).toMatch(/^[0-9A-HJKMNP-TV-Z]{12}$/);
+    expect(okBody.id_token).toBeUndefined();
+    expect(okBody.refresh_token).toBeUndefined();
+
+    // Tor exit (country === "T1") requires PoW and returns an inline fresh challenge.
+    const torReq = new Request(`${ISSUER}/oauth/temporary`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "cf-connecting-ip": "198.51.100.99",
+        "cf-ipcountry": "T1",
+      },
+      body: JSON.stringify({ client_id: clientId, scope: "api" }),
+    });
+    const torRes = await handleTemporaryAccountPost(torReq);
+    expect(torRes.status).toBe(400);
+    const torBody = (await torRes.json()) as {
+      error: string;
+      challenge: { challenge: string; algorithm: string; salt: string; difficulty: number; expires_in: number };
+    };
+    expect(torBody.error).toBe("pow_required");
+    expect(torBody.challenge.algorithm).toBe("sha256");
+
+    // Solving the inline challenge succeeds from the same Tor IP.
+    const solution = await solvePowChallenge(torBody.challenge.salt, torBody.challenge.difficulty);
+    const torSolvedReq = new Request(`${ISSUER}/oauth/temporary`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "cf-connecting-ip": "198.51.100.99",
+        "cf-ipcountry": "T1",
+      },
+      body: JSON.stringify({
+        client_id: clientId,
+        scope: "api",
+        challenge: torBody.challenge.challenge,
+        solution,
+      }),
+    });
+    const torSolvedRes = await handleTemporaryAccountPost(torSolvedReq);
+    expect(torSolvedRes.status).toBe(200);
+  });
+
+  it("honors Bouncer-Client-IP only for verified public apps (and bounds connecting IP); private apps always rate-limit connecting IP", async () => {
+    const priv = await registerApp({
+      orgs: true,
+      temporary_token_format: "short",
+      temporary_account_pow: "optional",
+    });
+    const other = await registerApp({
+      orgs: true,
+      temporary_token_format: "short",
+      temporary_account_pow: "optional",
+    });
+
+    // Verified public app whose /.well-known/bouncer.json opts in to optional PoW & short tokens.
+    const pubOrigin = "https://public-proxy.example";
+    const pubKey = key();
+    const pubDoc = {
+      origin: pubOrigin,
+      keys: [{ kid: KID, alg: "ML-DSA-65", use: "sig", public_key: base64UrlEncode(pubKey.publicKey) }],
+      policy: await sealed(pubOrigin, {
+        orgs: true,
+        native_clients: true,
+        temporary_accounts: true,
+        temporary_token_format: "short",
+        temporary_account_pow: "optional",
+      }),
+    };
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === `${pubOrigin}/.well-known/bouncer.json`) {
+        return new Response(JSON.stringify(pubDoc), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new Error(`Unexpected fetch in test: ${url}`);
+    });
+
+    try {
+      const ipRateKeys: string[] = [];
+      const proxyIpRateKeys: string[] = [];
+      const originRateKeys: string[] = [];
+      Object.assign(getEnv(), {
+        [RATE_LIMITS.tempCreateIp]: {
+          async limit({ key }: { key: string }) {
+            ipRateKeys.push(key);
+            return { success: true };
+          },
+        },
+        [RATE_LIMITS.tempCreateProxyIp]: {
+          async limit({ key }: { key: string }) {
+            proxyIpRateKeys.push(key);
+            return { success: true };
+          },
+        },
+        [RATE_LIMITS.tempCreateOrigin]: {
+          async limit({ key }: { key: string }) {
+            originRateKeys.push(key);
+            return { success: true };
+          },
+        },
+      });
+
+      const pubAppToken = await exchangeClientCredentials({
+        request: req("/oauth/token"),
+        clientAuth: assertedClientAuth(pubOrigin, pubKey),
+      });
+      const privAppToken = await exchangeClientCredentials({
+        request: req("/oauth/token"),
+        clientAuth: assertedClientAuth(priv.clientId, priv.k),
+      });
+
+      // 1. Verified public app + Bouncer-Client-IP -> rate-limits forwarded IP on tempCreateIp,
+      //    real connecting IP on tempCreateProxyIp, and origin on tempCreateOrigin.
+      const pubProxiedRes = await handleTemporaryAccountPost(
+        new Request(`${ISSUER}/oauth/temporary`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${pubAppToken.access_token}`,
+            "Bouncer-Client-IP": "203.0.113.77",
+            "cf-connecting-ip": "198.51.100.1",
+            "x-bouncer-enforce-ratelimit": "1",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ client_id: pubOrigin, scope: "api" }),
+        }),
+      );
+      expect(pubProxiedRes.status).toBe(200);
+      expect(ipRateKeys).toEqual(["203.0.113.77"]);
+      expect(proxyIpRateKeys).toEqual(["198.51.100.1"]);
+      expect(originRateKeys).toEqual([pubOrigin]);
+
+      // 2. Private app cannot spoof Bouncer-Client-IP to bypass the real connecting IP's tempCreateIp limit.
+      const privProxiedRes = await handleTemporaryAccountPost(
+        new Request(`${ISSUER}/oauth/temporary`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${privAppToken.access_token}`,
+            "Bouncer-Client-IP": "203.0.113.88",
+            "cf-connecting-ip": "198.51.100.2",
+            "x-bouncer-enforce-ratelimit": "1",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ client_id: priv.clientId, scope: "api" }),
+        }),
+      );
+      expect(privProxiedRes.status).toBe(200);
+      expect(ipRateKeys).toEqual(["203.0.113.77", "198.51.100.2"]);
+
+      // 3. Unauthenticated caller trying to spoof Bouncer-Client-IP -> header ignored; real IP rate-limited.
+      const unauthRes = await handleTemporaryAccountPost(
+        new Request(`${ISSUER}/oauth/temporary`, {
+          method: "POST",
+          headers: {
+            "Bouncer-Client-IP": "203.0.113.99",
+            "cf-connecting-ip": "198.51.100.5",
+            "x-bouncer-enforce-ratelimit": "1",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ client_id: priv.clientId, scope: "api" }),
+        }),
+      );
+      expect(unauthRes.status).toBe(200);
+      expect(ipRateKeys).toEqual(["203.0.113.77", "198.51.100.2", "198.51.100.5"]);
+
+      // 4. App token for App A cannot provision for App B's client_id.
+      const mismatchRes = await handleTemporaryAccountPost(
+        new Request(`${ISSUER}/oauth/temporary`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${privAppToken.access_token}`,
+            "Bouncer-Client-IP": "203.0.113.99",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ client_id: other.clientId, scope: "api" }),
+        }),
+      );
+      expect(mismatchRes.status).toBe(403);
+      expect(await mismatchRes.json()).toMatchObject({ error: "unauthorized_client" });
+
+      // 5. Invalid Bearer app token returns 401 invalid_client.
+      const badAuthRes = await handleTemporaryAccountPost(
+        new Request(`${ISSUER}/oauth/temporary`, {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer bapp_invalid.mac",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ client_id: priv.clientId, scope: "api" }),
+        }),
+      );
+      expect(badAuthRes.status).toBe(401);
+      expect(await badAuthRes.json()).toMatchObject({ error: "invalid_client" });
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });
