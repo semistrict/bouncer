@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { useRememberMe } from "@/components/use-remember-me";
 import { TURNSTILE_LOGIN_ACTION, solvePowChallenge } from "@/lib/bot-guard-core";
 import {
   getLoginChallengeFn,
@@ -56,7 +57,7 @@ export function MagicLoginCard({
   const [honeypot, setHoneypot] = useState("");
   const [hydrated, setHydrated] = useState(false);
   const emailInputRef = useRef<HTMLInputElement>(null);
-  const [rememberMe, setRememberMe] = useState(false);
+  const [rememberMe, setRememberMe] = useRememberMe();
 
   const [turnstileSiteKey, setTurnstileSiteKey] = useState<string | null>(null);
   const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
