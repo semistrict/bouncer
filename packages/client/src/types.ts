@@ -1102,7 +1102,7 @@ export interface CreateTemporaryAccountOptions {
   resource?: string;
   /** Optional initial temporary workspace name (1–80 chars, used when `orgs: true`). */
   workspaceName?: string;
-  /** Optional agent/CLI label shown on `/claim` (1–80 chars). */
+  /** Optional agent/CLI label shown on `/claim` (1–64 chars). */
   agentName?: string;
   /** Optional post-claim return link (must be in the app's `deviceReturnUris`). */
   returnUri?: string;
@@ -1237,8 +1237,8 @@ export interface ClientCredentialsTokenResult {
 
 export interface CreateLogoutUrlOptions {
   /**
-   * Optional URL on your app origin to return to after Bouncer clears its session cookie
-   * (e.g. `"https://myapp.com/"` or `"https://myapp.com/signed-out"`).
+   * Optional URL on your app origin to return to after Bouncer forgets this app's remembered
+   * account choice (e.g. `"https://myapp.com/"` or `"https://myapp.com/signed-out"`).
    */
   postLogoutRedirectUri?: string;
   /** Optional previously issued ML-DSA-65 ID token JWT for this client (expired tokens are accepted). */
@@ -1255,7 +1255,7 @@ export interface LogoutOptions extends CreateLogoutUrlOptions {
 }
 
 export interface LogoutResult {
-  /** Browser redirect URL on Bouncer (`/oauth/logout?...`) that clears Bouncer's session cookie. */
+  /** Browser redirect URL on Bouncer (`/oauth/logout?...`) that forgets this app's remembered account choice (the user stays signed in to Bouncer). */
   url: string;
 }
 

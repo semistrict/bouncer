@@ -62,9 +62,9 @@ const CONSTRUCTOR_OPTIONS: OptionRow[] = [
   {
     name: "redirectUri",
     type: "string",
-    defaultValue: "<origin>/auth/callback",
+    defaultValue: "<origin>/auth/callback (handleRequest only)",
     description:
-      "Callback URL: on origin for the web app (handleRequest serves its path), http://127.0.0.1:<port>/... or http://localhost:<port>/... for a native client. Not needed for device login.",
+      "Callback URL: on origin for the web app (handleRequest serves its path), http://127.0.0.1:<port>/... or http://localhost:<port>/... for a native client. Not needed for device login. createAuthorizationUrl and exchangeCode called directly have no default and throw missing_redirect_uri without it.",
   },
   {
     name: "web",
@@ -259,22 +259,28 @@ const METHODS: OptionRow[] = [
     description: "Builds the /oauth/authorize URL with PKCE S256. No network call.",
   },
   {
-    name: "exchangeCode({ code, codeVerifier, redirectUri?, maxAge? })",
+    name: "exchangeCode({ code, codeVerifier, redirectUri?, maxAge?, nonce?, clockSkewSec? })",
     type: "Promise<BouncerAuthResult>",
     description:
-      "Exchanges the code (PKCE, plus a client assertion for the web app) and verifies the ML-DSA-65 id_token (signature, typ, iss, aud, sub, exp). Returns { user, claims, idToken, accessToken, refreshToken?, expiresIn }.",
+      "Exchanges the code (PKCE, plus a client assertion for the web app) and verifies the ML-DSA-65 id_token (signature, typ, iss, aud, sub, exp, and nonce when given). Returns { user, claims, idToken, accessToken, refreshToken?, expiresIn, scope, deviceCert?, device? }.",
   },
   {
-    name: "refresh({ refreshToken, organizationId? })",
+    name: "refresh({ refreshToken, organizationId?, resource?, deviceKeys?, clockSkewSec? })",
     type: "Promise<BouncerAuthResult>",
     description:
-      "Rotates a refresh token (single use) and verifies the new id_token. organizationId switches the active org. Fails once the user is denied, deactivated or revoked.",
+      "Rotates a refresh token (single use) and verifies the new id_token. organizationId switches the active org; resource asks for a token for an RFC 8707 resource on your origin; deviceKeys renews a keyed device's certificate. Fails once the user is denied, deactivated or revoked.",
   },
   {
-    name: "startDeviceLogin({ offlineAccess? })",
+    name: "refreshAccessToken(params)",
+    type: "Promise<{ accessToken, tokenType, expiresIn, scope, refreshToken?, idToken?, claims?, user? }>",
+    description:
+      "refresh() for grants that may carry no id_token (an unclaimed personal temporary account): same parameters, and the identity fields are present only when Bouncer issued an id_token.",
+  },
+  {
+    name: "startDeviceLogin({ offlineAccess?, deviceName?, returnUri?, organizationId?, deviceKeys?, signDeviceProof? })",
     type: "Promise<DeviceAuthorizationResponse>",
     description:
-      "Native clients: starts RFC 8628 device login. Returns { device_code, user_code, verification_uri, verification_uri_complete, expires_in, interval }.",
+      "Native clients: starts RFC 8628 device login. deviceName shows on the approval page; returnUri (one of your device_return_uris) makes the approved card link back to your app; organizationId targets an org; deviceKeys with signDeviceProof asks Bouncer to certify the device (result.deviceCert). Returns { device_code, user_code, verification_uri, verification_uri_complete, expires_in, interval }.",
   },
   {
     name: "pollDeviceLogin({ deviceCode, intervalSec?, signal? })",
@@ -285,6 +291,30 @@ const METHODS: OptionRow[] = [
     name: "pollDeviceLoginOnce({ deviceCode, intervalSec? })",
     type: 'Promise<{ status: "pending", intervalSec, slowDown } | { status: "approved", result }>',
     description: "One poll, for apps that proxy device login through their own backend.",
+  },
+  {
+    name: "verifyDeviceCert(cert, { expectedSub, maxAgeSec?, clockSkewSec? })",
+    type: "Promise<VerifiedDeviceCert>",
+    description:
+      "Checks a certificate another of the user's devices presents: issued by Bouncer for this app, to expectedSub (your own sub, from your own verified sign-in), unexpired.",
+  },
+  {
+    name: "createTemporaryAccount({ scope?, resource?, workspaceName?, agentName?, returnUri?, tokenFormat?, signal? })",
+    type: "Promise<TemporaryAccountResult>",
+    description:
+      "AI agents and CLIs (temporaryAccounts: true): solves Bouncer's proof-of-work challenge and provisions a temporary account without a browser. Returns { accessToken, refreshToken?, idToken?, user?, claims?, temporary: true, temporaryExpiresAt, claimUrl, orgId? }; a human opens claimUrl to keep the account (returnUri, one of your device_return_uris, is where /claim sends them after).",
+  },
+  {
+    name: "provisionTemporaryAccount({ clientIp?, scope?, resource?, workspaceName?, agentName?, returnUri?, tokenFormat?, signal? })",
+    type: "Promise<TemporaryAccountResult>",
+    description:
+      "The same from your backend, authenticated with your app token (needs originKey) and without proof-of-work, so it needs temporaryAccountPow: \"optional\". Your own route calls it for an agent (handleRequest serves no such route), forwarding the agent's IP as clientIp (sent as Bouncer-Client-IP, honored for verified public apps) for per-agent rate limiting.",
+  },
+  {
+    name: "createImpersonationUrl({ targetSub?, organizationId?, redirectUri?, state? })",
+    type: "Promise<{ url, state, codeVerifier, codeChallenge, nonce }>",
+    description:
+      "For apps that don't use handleRequest: the /impersonate URL that starts an impersonation; keep state, codeVerifier and nonce for exchangeCode at your callback.",
   },
   {
     name: "getAppToken()",
@@ -328,7 +358,7 @@ const METHODS: OptionRow[] = [
     name: "verifyAccessToken(token, { resource?, audience?, requiredScopes? })",
     type: "Promise<BouncerAccessTokenClaims>",
     description:
-      "Verifies an access token in a resource server (e.g. an MCP server): opaque bat_ tokens by introspection (authenticated with this app's app token, so it needs originKey), at+jwt offline via cached JWKS. The token must be issued for resource/audience (default: this origin). Pair with claimsToUser(claims); decide app-wide admin rights from app_role.",
+      "Verifies an access token in a resource server (e.g. an MCP server): opaque tokens (bat_..., or a temporary account's 12-character Crockford Base32 token) by introspection (authenticated with this app's app token, so it needs originKey), at+jwt offline via cached JWKS. The token must be issued for resource/audience (default: this origin). Pair with claimsToUser(claims); decide app-wide admin rights from app_role.",
   },
   {
     name: "introspectToken(token, { resource? })",
@@ -398,10 +428,21 @@ const HELPERS: OptionRow[] = [
     description:
       "Draws user.avatar as an SVG document, exactly what its url serves, with no request (also from @bouncer/client/avatar, without the post-quantum dependency).",
   },
-  {
-    name: "verifyIdToken / verifyAccessToken / fetchJwks / claimsToUser",
+    name: "verifyIdToken / verifyAccessToken / introspectToken / verifyDeviceCert / fetchJwks / claimsToUser",
     type: "standalone",
-    description: "Token verification without a BouncerClient, e.g. in a resource server.",
+    description: "Token and device-certificate verification without a BouncerClient, e.g. in a resource server.",
+  },
+  {
+    name: "isOpaqueAccessToken / isJwtAccessToken / isShortAccessToken / normalizeShortAccessToken",
+    type: "(token) => boolean | string | null",
+    description:
+      "Classify an access token. normalizeShortAccessToken accepts a 12-character Crockford Base32 token typed by hand (any case, dashes or spaces, I/L for 1, O for 0) and returns its canonical form, or null.",
+  },
+  {
+    name: "createTemporaryAccount({ clientId, issuer?, ... }) / solvePowChallenge(salt, difficulty, signal?)",
+    type: "Promise<TemporaryAccountResult> / Promise<string>",
+    description:
+      "Temporary accounts without a BouncerClient (a CLI that knows only the app's client_id), and the proof-of-work solver it uses: a solution s with SHA-256(\"salt:s\") starting with difficulty zero bits.",
   },
 ];
 
