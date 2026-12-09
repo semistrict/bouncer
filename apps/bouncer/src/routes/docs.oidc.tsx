@@ -42,12 +42,19 @@ const GRANTS: OptionRow[] = [
   {
     name: "client_credentials",
     type: "client assertion",
-    description: "Returns an app token (bapp_..., 10 minutes) for the management API.",
+    description: "An app: returns an app token (bapp_..., 10 minutes) for the management API.",
+  },
+  {
+    name: "client_credentials",
+    type: "client_secret_basic / client_secret_post",
+    description:
+      "A static confidential (agent) client registered with client_credentials: returns an agent access token for its allowed_resources.",
   },
   {
     name: "urn:ietf:params:oauth:grant-type:device_code",
-    type: "none",
-    description: "Native clients only (native_clients: true).",
+    type: "none, or the client's own",
+    description:
+      "An app's native clients (native_clients: true) send client_id alone; a registered OAuth client authenticates as it does at the token endpoint and is held to its scopes and allowed_resources.",
   },
 ];
 
@@ -60,15 +67,22 @@ function DocsOidcPage() {
 
   const endpoints = [
     ["Discovery", `${base}/.well-known/openid-configuration`],
+    ["Authorization server metadata (RFC 8414)", `${base}/.well-known/oauth-authorization-server`],
     ["JWKS (ML-DSA-65 sig, ML-KEM-768 enc)", `${base}/.well-known/jwks.json`],
     ["Authorize", `${base}/oauth/authorize`],
     ["Token", `${base}/oauth/token`],
     ["Device Authorization", `${base}/oauth/device_authorization`],
     ["Device Verification UI", `${base}/device`],
+    ["Temporary account challenge (AI agents)", `${base}/oauth/temporary/challenge`],
+    ["Temporary account", `${base}/oauth/temporary`],
+    ["Temporary account claim UI", `${base}/claim`],
     ["UserInfo", `${base}/oauth/userinfo`],
     ["Introspect (RFC 7662, app token)", `${base}/oauth/introspect`],
     ["Revoke", `${base}/oauth/revoke`],
     ["End Session (Logout)", `${base}/oauth/logout`],
+    ["Dynamic client registration (RFC 7591)", `${base}/oauth/register`],
+    ["Private app registration", `${base}/oauth/private-app`],
+    ["Impersonation confirm UI", `${base}/impersonate`],
     ["Management API (app token)", `${base}/api/v1`],
     ["Invitation Accept UI", `${base}/invite?token=...`],
   ];
@@ -184,10 +198,14 @@ function DocsOidcPage() {
             private app&apos;s URN), <C>exp</C> is in the future (allow 60 s of skew).
           </li>
           <li>
-            Read <C>sub</C> (pairwise per app), <C>role</C>, <C>roles</C>, <C>permissions</C>,{" "}
-            <C>waitlisted</C>, <C>org_id</C> / <C>org_name</C>, <C>client_auth</C> (
-            <C>{`"none"`}</C> for native clients), the user&apos;s avatar (<C>picture</C>, an SVG
-            URL, and <C>avatar</C>, its spec), and the profile claims your policy requested.
+            Read <C>sub</C> (pairwise per app), <C>app_role</C> (decide app-wide admin rights from
+            this), <C>role</C>, <C>roles</C>, <C>permissions</C> (org-scoped whenever{" "}
+            <C>org_id</C> is set), <C>waitlisted</C>, <C>org_id</C> / <C>org_name</C>,{" "}
+            <C>client_auth</C> (<C>{`"none"`}</C> for native clients), the user&apos;s avatar (
+            <C>picture</C>, an SVG URL, and <C>avatar</C>, its spec) and the profile claims your
+            policy requested. Also present when they apply: <C>act</C> (an admin impersonating{" "}
+            <C>sub</C>), <C>temporary</C> / <C>temporary_expires_at</C> (an unclaimed temporary
+            account) and <C>device_id</C> (a certified device).
           </li>
         </ol>
         <p>
@@ -202,9 +220,10 @@ function DocsOidcPage() {
         description={
           <>
             Access tokens are opaque by default: ~47-character <C>bat_...</C> strings instead of
-            ~4.6KB ML-DSA-65 JWTs. Check them with the SDK&apos;s <C>verifyAccessToken</C>{" "}
-            (TypeScript, Go, Rust), which does everything below; the wire protocol is for languages
-            without one.
+            ~4.6KB ML-DSA-65 JWTs (temporary accounts can get 12-character Crockford Base32 tokens
+            instead, with <C>token_format: &quot;short&quot;</C>; both introspect the same way).
+            Check them with the TypeScript SDK&apos;s <C>verifyAccessToken</C>, which does
+            everything below; the wire protocol is for other languages.
           </>
         }
       >

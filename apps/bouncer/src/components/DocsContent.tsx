@@ -220,16 +220,17 @@ export function HomeLandingOverview() {
           </p>
         </div>
         <div className="rounded-lg bg-card p-4 brutal-card space-y-1.5">
-          <div className="font-display text-sm">Web &amp; CLIs</div>
+          <div className="font-display text-sm">Web, CLIs &amp; AI agents</div>
           <p className="text-xs text-muted-foreground leading-relaxed">
-            Refresh tokens, loopback and device login for your CLIs.
+            Refresh tokens, loopback and device login for your CLIs, and temporary accounts an AI
+            agent can open without a browser and a human can claim later.
           </p>
         </div>
       </div>
 
       <CodeCard
         title="TypeScript server quickstart"
-        description="exchangeCode() signs the client assertion and verifies the post-quantum ML-DSA-65 id_token for you."
+        description="handleRequest() serves sign-in and getSession() returns the verified user; every token request is signed with your ML-DSA-65 origin key and every id_token verified for you."
         code={TS_SERVER_QUICKSTART}
       />
 

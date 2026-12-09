@@ -189,6 +189,13 @@ export const POLICY_FIELDS: PolicyField[] = [
     description:
       'How users\' generated avatars look in your app: style "critter" | "pixel" | "bubbles", the styles users may pick from on the consent screen (styles, default [style]), 2–8 distinct #rrggbb palette colors, and the plate shape "circle" | "squircle" | "square" | "none" (transparent). Every user gets one, different in every app.',
   },
+  {
+    field: "appearance",
+    option: "appearance",
+    type: "object",
+    description:
+      'How your sign-in and consent screens look on Bouncer, verified public apps only: style ("brutal" | "clean" | "flat"), radius ("none" | "sm" | "md" | "lg" | "full"), color_scheme / colorScheme ("auto" | "light" | "dark"), background_style / backgroundStyle ("solid" | "gradient" | "mesh"), fonts { display, sans, mono } from an allowlist of Google Fonts, light and dark palettes { background, card, primary, accent, border } as #rrggbb, and icon_url / iconUrl and background_image_url / backgroundImageUrl on your own origin (PNG, JPEG or WebP, proxied and blurred). Bouncer derives text contrast itself and never themes security notices.',
+  },
 ];
 
 export const TS_AVATARS = `// Every user has an avatar, generated for your app alone: two apps can't link it.
@@ -214,7 +221,8 @@ if (user?.act) {
   // <form method="post" action="/auth/impersonate/stop"><button>Stop</button></form>
 }
 // Writes: bind forms to sessionId; a form rendered for the other side is refused.
-const write = await bouncer.getSession(request, { expectSessionId: form.get("session_id") });
+const sid = form.get("session_id");
+const write = await bouncer.getSession(request, { expectSessionId: typeof sid === "string" ? sid : "" });
 if (!write.user) return new Response("Forbidden", { status: 403 });`;
 
 // ---------------------------------------------------------------------------
@@ -363,7 +371,9 @@ const bouncer = new BouncerClient({
   orgs: true,
   nativeClients: true,
   temporaryAccounts: true,
-  temporaryAccountTtlSec: 3600, // 300..86400 (default 3600)
+  temporaryAccountTtlSec: 3600,     // 300..86400 (default 3600)
+  temporaryTokenFormat: "short",    // optional: 12-character tokens an agent can type
+  temporaryAccountPow: "optional",  // optional: no proof-of-work (pure curl, provisionTemporaryAccount)
 });
 
 // 2. Agent / CLI: provision a temporary account without a browser
@@ -378,16 +388,21 @@ const temp = await createTemporaryAccount({
 console.log("Claim this workspace:", temp.claimUrl);
 // temp.orgId (when orgs: true) is promoted in-place when claimed — zero data migration.
 
-// 3. Server: verifyBearerRequest / verifyAccessToken works unchanged; user.temporary is true
-// while unclaimed, and omitted (undefined) immediately after the human claims the workspace.`;
+// 2b. Or from your backend, for an agent calling your own route (needs temporaryAccountPow: "optional"):
+const forAgent = await bouncer.provisionTemporaryAccount({ clientIp: agentIp, agentName: "My CLI Agent" });
+
+// 3. Server: verifyBearerRequest / verifyAccessToken works unchanged; claims.temporary is true
+// (and user.temporary from claimsToUser) while unclaimed. Tokens issued after the claim omit it;
+// a JWT issued before keeps it until it expires, and introspection may answer from its cache
+// for about a minute.`;
 
 export const TS_DEVICE_CERTS = `// Device certificates: Bouncer certifies each device's public keys at device login, so the
 // user's devices trust each other's keys without trusting your backend. Talk to Bouncer directly
 // (never through your backend). The slim entry runs in Node, browsers and MV3 service workers.
-import { BouncerDeviceClient, mlDsaDeviceProofSigner } from "@bouncer/client/device";
+import { BouncerDeviceClient, type DeviceKeys, mlDsaDeviceProofSigner } from "@bouncer/client/device";
 
 const bouncer = new BouncerDeviceClient({ clientId: "https://myapp.com" });
-const deviceKeys = {
+const deviceKeys: DeviceKeys = {
   suite: "myapp-v1", key_id: "k_2026-12",
   sig: { alg: "ML-DSA-87", pub: sigPublicKeyB64 },     // Bouncer checks the device holds this key
   kem: { alg: "ML-KEM-1024+P-384", pub: kemPublicKeyB64 }, // yours: certified as-is
@@ -557,9 +572,29 @@ Content-Type: application/json
 # Solve: find solution where SHA-256(salt + ":" + solution) has <difficulty> leading zero bits
 POST ${base}/oauth/temporary
 Content-Type: application/json
-{ "client_id": "https://myapp.com", "challenge": "...", "solution": "...", "workspace_name": "Agent Preview" }
--> { "access_token", "token_type": "Bearer", "expires_in", "scope", "refresh_token",
-     "temporary": true, "temporary_expires_at": <unix_s>, "claim_url": "${base}/claim?token=...", "org_id": "org_..." }`;
+{ "client_id": "https://myapp.com", "challenge": "...", "solution": "...",
+  # all optional: "workspace_name": "Agent Preview", "agent_name": "My CLI", "scope": "openid offline_access",
+  # "resource": "https://myapp.com/mcp", "token_format": "short", "return_uri": "<one of device_return_uris>"
+}
+-> { "access_token", "token_type": "Bearer", "expires_in", "scope", "refresh_token"?, "id_token"?,
+     "temporary": true, "temporary_expires_at": <unix_s>, "claim_url": "${base}/claim?token=...", "org_id"?: "org_..." }
+# The default scope is "openid offline_access": refresh_token comes with offline_access, and
+# id_token with openid on an org account (orgs: true, which also returns org_id). An unclaimed
+# personal account (orgs: false) never gets an id_token and its access tokens are opaque
+# (12-character Crockford Base32 with "token_format": "short", else bat_...).
+
+# Pure curl (policy temporary_account_pow: "optional"): one call, no challenge or solution
+curl -s ${base}/oauth/temporary -H 'Content-Type: application/json' \\
+  -d '{"client_id":"https://myapp.com","token_format":"short"}'
+# From a Tor exit Bouncer still asks for proof-of-work, inline:
+-> 400 { "error": "pow_required", "challenge": { "challenge", "algorithm", "salt", "difficulty", "expires_in" } }
+#    solve it and resend with "challenge" and "solution"
+
+# App-proxied (also needs temporary_account_pow: "optional"): your backend calls for an agent
+POST ${base}/oauth/temporary
+Authorization: Bearer bapp_...            # your app token
+Bouncer-Client-IP: 203.0.113.7            # the agent's IP, for its rate limit (verified public apps)
+{ "workspace_name": "Agent Preview" }      # client_id defaults to the app token's`;
 }
 
 export function managementRequests(issuer: string): string {
@@ -595,9 +630,16 @@ export const MANAGEMENT_ERRORS: { code: string; status: string; description: str
     code: "forbidden",
     status: "403",
     description:
-      "The acting user lacks the permission (e.g. org:members:manage), is waitlisted or denied, or the change needs the app itself or an app admin.",
+      "The acting user lacks the permission (e.g. org:members:manage), is waitlisted or denied, is an unclaimed temporary account, is under the policy's min_age, or the change needs the app itself or an app admin.",
   },
   { code: "not_found", status: "404", description: "No such org, member, role, invitation or client in this app." },
+  { code: "conflict", status: "409", description: "A client with that custom client_id already exists." },
+  {
+    code: "invalid_client_metadata",
+    status: "400",
+    description: "A client's grant_types, response_types, scopes or other metadata are invalid.",
+  },
+  { code: "invalid_redirect_uri", status: "400", description: "A client's redirect_uris are not allowed." },
   {
     code: "invalid_request",
     status: "400",

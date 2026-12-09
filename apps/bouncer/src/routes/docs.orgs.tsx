@@ -117,7 +117,8 @@ const REST_ENDPOINTS: OptionRow[] = [
   {
     name: "GET / POST /api/v1/orgs/:orgId/invitations",
     type: "org:members:manage",
-    description: "List invitations (masked invited_hint) or send one.",
+    description:
+      "List invitations (masked invited_hint) or send one ({ email, role_slug? | role_slugs?, expires_in_days?, send_email? (default true) }). The 201 response carries accept_invitation_url and email_sent: false when Bouncer could not email it (the invitation stands; share the link yourself).",
   },
   {
     name: "DELETE /api/v1/orgs/:orgId/invitations/:invitationId",
@@ -128,7 +129,7 @@ const REST_ENDPOINTS: OptionRow[] = [
     name: "GET / POST /api/v1/clients, GET / PATCH / DELETE /api/v1/clients/:clientId",
     type: "app admin (org-scoped clients: org:manage)",
     description:
-      "Static OAuth clients (public PKCE apps or confidential agents); GET /api/v1/orgs/:orgId/clients lists one org's.",
+      "Static OAuth clients (public PKCE apps or confidential agents); GET /api/v1/orgs/:orgId/clients lists one org's. A client is held to its scopes (at authorization and device login) and its allowed_resources (at code exchange and refresh, else invalid_target).",
   },
 ];
 
@@ -176,9 +177,9 @@ function DocsOrgsPage() {
           key that signed the assertion is still in your <C>bouncer.json</C>.
         </p>
         <p>
-          The SDKs do this for you (TypeScript <C>getAppToken()</C>, Go <C>AppToken</C>, Rust{" "}
-          <C>app_token</C>): they cache the token until a minute before it expires and retry once
-          with a new one on 401. User access tokens are not accepted by the management API.
+          The TypeScript SDK does this for you (<C>getAppToken()</C>): it caches the token until a
+          minute before it expires and retries once with a new one on 401. User access tokens are
+          not accepted by the management API.
         </p>
       </ProseCard>
 
@@ -187,13 +188,19 @@ function DocsOrgsPage() {
           Without extra headers a call runs as the app, with full control of the app&apos;s
           organizations. Add <C>Bouncer-Act-Sub: &lt;sub&gt;</C> (the user&apos;s <C>sub</C> from
           their ID token) to run it with that user&apos;s permissions: their organizations, their
-          org roles, and an org they create makes them its admin. In the SDKs: <C>{`{ actSub }`}</C>{" "}
-          (TypeScript), <C>bouncer.ActingUser(sub)</C> (Go), <C>management(Some(&sub))</C> (Rust).
+          org roles, and an org they create makes them its admin. In the SDK, pass{" "}
+          <C>{`{ actSub }`}</C>.
         </p>
         <p>
           Users listed in your policy&apos;s <C>admins</C> act with app-level rights. A{" "}
           <C>sub</C> Bouncer never issued to your app is rejected with{" "}
-          <C>403 invalid_act_sub</C>; a waitlisted or denied user with <C>403 forbidden</C>.
+          <C>403 invalid_act_sub</C>; a waitlisted or denied user, an unclaimed temporary account,
+          or a user under your policy&apos;s <C>min_age</C> with <C>403 forbidden</C>.
+        </p>
+        <p>
+          Organizations an unclaimed temporary account created carry <C>temporary: true</C> and{" "}
+          <C>temporary_expires_at</C> (Unix seconds); they become ordinary organizations when the
+          account is claimed and are deleted with it otherwise.
         </p>
       </ProseCard>
 

@@ -322,7 +322,8 @@ const bouncer = new BouncerClient({
   temporaryAccountPow: "optional", // optional: single-call curl creation without PoW
 });
 
-// Optional: app-proxied POST /auth/temporary (works identically in prod, previews, and private dev apps)
+// Optional, app-proxied: a route you write yourself (handleRequest serves none) creates accounts for
+// agents with your app token; needs temporaryAccountPow: "optional"
 const provisioned = await bouncer.provisionTemporaryAccount({
   clientIp: request.headers.get("cf-connecting-ip") ?? undefined,
   scope: "api",
@@ -350,8 +351,8 @@ const next = await cli.refreshAccessToken({ refreshToken: temp.refreshToken! });
   exact same `org_id` to permanent (zero data migration) and adds the human as active org `admin`.
   If the human leaves agent tokens active, the agent remains scoped strictly to that `org_id` and
   `user.temporary` is omitted (`undefined`) immediately on introspection and refresh.
-- **`orgs: false`**: Bouncer issues opaque-only `bat_...` access tokens (and omits `id_token`)
-  while unclaimed. Claiming transfers the pairwise `sub` to a human who has no prior account on the
+- **`orgs: false`**: Bouncer issues opaque-only access tokens (`bat_...`, or 12-character tokens
+  with `temporaryTokenFormat: "short"`) and omits `id_token` while unclaimed. Claiming transfers the pairwise `sub` to a human who has no prior account on the
   app and immediately revokes the agent's tokens.
 - Server-side `verifyBearerRequest` / `verifyAccessToken` / `verifyIdToken` work unchanged and
   populate `user.temporary` and `user.temporaryExpiresAt`.
@@ -365,10 +366,10 @@ end-to-end encrypted messages never has to be trusted with keys. Devices talk to
 policy code: it runs in Node, browsers and MV3 service workers.
 
 ```ts
-import { BouncerDeviceClient, mlDsaDeviceProofSigner } from "@bouncer/client/device";
+import { BouncerDeviceClient, type DeviceKeys, mlDsaDeviceProofSigner } from "@bouncer/client/device";
 
 const bouncer = new BouncerDeviceClient({ clientId: "https://myapp.com" });
-const deviceKeys = {
+const deviceKeys: DeviceKeys = {
   suite: "myapp-v1",
   key_id: "k_2026-12",
   sig: { alg: "ML-DSA-87", pub: sigPublicKeyB64 },          // the device proves it holds this key
@@ -489,8 +490,21 @@ A resource server without the origin key needs `accessTokenFormat: "jwt"` and ve
 - Short 12-character Crockford Base32 temporary access & claim tokens and pure-`curl` temporary sign-in:
   - Policy options `temporaryTokenFormat` (`"default" | "short"`, sealed as `temporary_token_format`) and `temporaryAccountPow` (`"required" | "optional"`, sealed as `temporary_account_pow`), both requiring `temporaryAccounts: true`.
   - Exported helpers `isShortAccessToken`, `normalizeShortAccessToken`, and `isOpaqueAccessToken` (matching `bat_...` and 12-char Crockford Base32), with transparent canonicalization and introspection in `verifyAccessToken`, `introspectToken`, `getUserInfo`, and `revokeToken`.
-  - Server-side `BouncerClient.provisionTemporaryAccount(options)` authenticating with the app's ML-DSA-65 app token (`bapp_...`) and forwarding `Bouncer-Client-IP` so apps can expose single-origin `POST /auth/temporary` on production, previews, and private local dev apps.
+  - Server-side `BouncerClient.provisionTemporaryAccount(options)` authenticating with the app's ML-DSA-65 app token (`bapp_...`) and forwarding `Bouncer-Client-IP`, for a temporary-account route the app writes itself (`handleRequest` serves none); it needs `temporaryAccountPow: "optional"`.
   - Optional `tokenFormat?: "default" | "short"` on `CreateTemporaryAccountOptions`.
+
+## Changes in 0.17.1
+
+- App logout keeps the user signed in to Bouncer: `logout()` / `createLogoutUrl()` and the
+  `<basePath>/logout` route now send the browser to `/oauth/logout` only to forget this app's
+  remembered account choice. Signing out of Bouncer itself happens on Bouncer.
+
+## Changes in 0.17.0
+
+- Policy option `appearance` (sealed as `appearance`): style, corner radius, color scheme,
+  background style, allowlisted Google Fonts, light and dark palettes, and a same-origin icon and
+  background image for your sign-in and consent screens on Bouncer. Verified public apps only;
+  Bouncer derives text contrast and never themes security notices.
 
 ## Changes in 0.16.0
 
@@ -499,8 +513,8 @@ A resource server without the origin key needs `accessTokenFormat: "jwt"` and ve
   `temporary_account_ttl_seconds`, `300`–`86400`, default `3600`).
 - Zero-dependency `solvePowChallenge(salt, difficulty, signal?)`, standalone
   `createTemporaryAccount(options)`, `BouncerClient.createTemporaryAccount` /
-  `BouncerDeviceClient.createTemporaryAccount`, and `refreshAccessToken(params)` (also exported
-  from `@bouncer/client/device`). `RefreshTokenParams` also accepts optional `resource`.
+  `BouncerDeviceClient.createTemporaryAccount`, and the `refreshAccessToken(params)` method on
+  both `BouncerClient` and `BouncerDeviceClient`. `RefreshTokenParams` also accepts optional `resource`.
 - `BouncerUser` gains `temporary?: boolean` and `temporaryExpiresAt?: number`; token claim types,
   `UserInfoResponse`, `BouncerOrganization`, and `OidcDiscoveryDocument` gain the matching
   temporary-account fields. `verifyIdToken` and `verifyAccessToken` also enforce
