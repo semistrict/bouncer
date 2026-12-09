@@ -171,6 +171,7 @@ const bouncer = new BouncerClient({
   waitlistMode: "bouncer",           // optional: "bouncer" (hosted queue) or "app" (user.waitlisted: true)
   requestName: true,                 // optional: first & last name (email is still never shared)
   requestUsername: true,             // optional: per-app unique username (preferred_username)
+  avatar: { styles: ["critter", "pixel"] }, // optional: generated avatars (user.avatar, picture claim)
   minAge: 18,                        // optional: private DOB check (1-120)
   nativeClients: true,               // optional: allow this app's CLIs (loopback + device login)
   web: {                             // optional: the web layer
@@ -376,7 +377,7 @@ Two apps on one origin with different keys are different apps (own users, subs, 
 1. Header \`alg === "ML-DSA-65"\`; find \`kid\` among the \`use: "sig"\` keys of \`GET ${base}/.well-known/jwks.json\` (\`kty: "AKP"\`, \`pub\`: 1952-byte public key); refetch once on an unknown \`kid\`.
 2. Verify the ML-DSA-65 signature (3309 bytes) over ASCII \`header.payload\` with an empty context.
 3. \`iss === "${base}"\`, \`aud === <your client_id>\` (your origin, or a private app's URN), \`exp\` in the future (60 s skew).
-4. Read \`sub\` (pairwise per app), \`role\`, \`roles\`, \`permissions\`, \`waitlisted\`, \`org_id\` / \`org_name\`, \`client_auth\` (\`"none"\` for native clients), and the profile claims the policy requested (\`given_name\`, \`family_name\`, \`name\`, \`preferred_username\`, \`age_verified\`, \`min_age_verified\`).
+4. Read \`sub\` (pairwise per app), \`role\`, \`roles\`, \`permissions\`, \`waitlisted\`, \`org_id\` / \`org_name\`, \`client_auth\` (\`"none"\` for native clients), the user's per-app avatar (\`picture\`: an immutable SVG URL; \`avatar\`: \`{ v: 1, style, shape, palette, seed, color }\`, drawn locally by \`renderAvatarSvg\`), and the profile claims the policy requested (\`given_name\`, \`family_name\`, \`name\`, \`preferred_username\`, \`age_verified\`, \`min_age_verified\`).
 
 Nothing else needs checking: the policy reaches Bouncer only from the app itself (its origin, or its own signed registration).
 
@@ -393,7 +394,7 @@ token=<access_token>&resource=<your RFC 8707 resource URI, or your origin for to
 \`\`\`
 
 - The caller is the resource's own app, authenticated by its app token (\`client_credentials\` with its client assertion, cached for 10 minutes), so one signature covers many introspections. Missing or rejected app token: \`401 invalid_client\`.
-- Active: \`200 { "active": true, "token_type": "Bearer", "iss", "sub", "aud", "client_id", "client_auth"?, "scope", "exp", "iat", "jti", "actor_type": "user" | "agent", "app_role", "role", "roles", "permissions", "org_id"?, "org_name"?, "waitlisted"?, "given_name"?, "family_name"?, "name"?, "preferred_username"?, "agent_name"?, "agent_kind"? }\`
+- Active: \`200 { "active": true, "token_type": "Bearer", "iss", "sub", "aud", "client_id", "client_auth"?, "scope", "exp", "iat", "jti", "actor_type": "user" | "agent", "app_role", "role", "roles", "permissions", "org_id"?, "org_name"?, "waitlisted"?, "given_name"?, "family_name"?, "name"?, "preferred_username"?, "picture"?, "avatar"?, "agent_name"?, "agent_kind"? }\`
 - Anything else (unknown, expired, revoked, minted for a different \`resource\`, or a \`resource\` that is not on the caller's own origin): \`200 { "active": false }\`. Missing \`token\` or \`resource\`: \`400 invalid_request\`.
 - A token is active only for the exact audience it was minted for (string equality, as for a JWT \`aud\`), only when its grant is bound to the calling app, and only while that app is still its \`client_id\`'s app with a document that still resolves.
 - Claims are fixed at mint time (like a JWT): role and org changes apply on the next refresh; names appear only with the consent the grant carried. Decide app-wide admin rights from \`app_role\`.

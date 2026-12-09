@@ -181,7 +181,28 @@ export const POLICY_FIELDS: PolicyField[] = [
     description:
       'With temporary_accounts: "optional" accepts single-call POST /oauth/temporary requests without PoW (still requiring PoW on Tor exits via an inline pow_required challenge) and pairs with BouncerClient.provisionTemporaryAccount().',
   },
+  {
+    field: "avatar",
+    option: "avatar",
+    type: "{ style?, styles?, palette?, shape? }",
+    defaultValue: '{ style: "critter", shape: "circle" }',
+    description:
+      'How users\' generated avatars look in your app: style "critter" | "pixel" | "bubbles", the styles users may pick from on the consent screen (styles, default [style]), 2–8 distinct #rrggbb palette colors, and the plate shape "circle" | "squircle" | "square" | "none" (transparent). Every user gets one, different in every app.',
+  },
 ];
+
+export const TS_AVATARS = `// Every user has an avatar, generated for your app alone: two apps can't link it.
+// Tune it in the policy: avatar: { styles: ["critter", "pixel"], palette: ["#ff8fab", "#5ccfe6"], shape: "none" }
+const { user } = await bouncer.getSession(request);
+user?.avatar?.url;   // <img src={user.avatar.url}>: an immutable SVG on Bouncer (the picture claim)
+user?.avatar?.color; // its main color, for cursors, pins and name tags
+
+// Or draw it yourself, no request: the same SVG, byte for byte (also @bouncer/client/avatar).
+import { renderAvatarSvg } from "@bouncer/client";
+const svg = renderAvatarSvg(user.avatar, { size: 32, title: user.username });
+
+// user.avatar is plain JSON: send it with presence or chat messages to show other users.
+// Users pick another on Bouncer's consent screen: "Change avatar" = sign in again.`;
 
 export const TS_IMPERSONATION = `// Policy: impersonationSupported: true (admins as usual). Then, on an admin page:
 //   <a href={bouncer.impersonationPath({ sub: user.sub, organizationId: user.orgId })}>Act as</a>

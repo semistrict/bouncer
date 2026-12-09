@@ -10,6 +10,7 @@ import {
 } from "@/components/DocsContent";
 import {
   DEFAULT_DOCS_ISSUER,
+  TS_AVATARS,
   TS_GENERATE_KEY,
   TS_IMPERSONATION,
   TS_LOW_LEVEL_SIGN_IN,
@@ -392,6 +393,12 @@ const HELPERS: OptionRow[] = [
     description: "Computes and recognizes a private app's client_id (urn:bouncer:private:...).",
   },
   {
+    name: "renderAvatarSvg(avatar, { size?, title? }) / avatarColor(avatar)",
+    type: "string",
+    description:
+      "Draws user.avatar as an SVG document, exactly what its url serves, with no request (also from @bouncer/client/avatar, without the post-quantum dependency).",
+  },
+  {
     name: "verifyIdToken / verifyAccessToken / fetchJwks / claimsToUser",
     type: "standalone",
     description: "Token verification without a BouncerClient, e.g. in a resource server.",
@@ -461,6 +468,11 @@ function DocsTypeScriptPage() {
         title="Extensions and native apps (token mode)"
         description="The same sealed session, carried as a bearer token instead of a cookie."
         code={TS_TOKEN_MODE}
+      />
+      <CodeCard
+        title="Avatars"
+        description="A cute generated avatar per user and app, as user.avatar and the picture / avatar claims. No uploads and no third parties; each app sees a different one."
+        code={TS_AVATARS}
       />
       <CodeCard
         title="Admin impersonation"

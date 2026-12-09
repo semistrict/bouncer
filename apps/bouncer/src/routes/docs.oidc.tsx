@@ -186,7 +186,8 @@ function DocsOidcPage() {
           <li>
             Read <C>sub</C> (pairwise per app), <C>role</C>, <C>roles</C>, <C>permissions</C>,{" "}
             <C>waitlisted</C>, <C>org_id</C> / <C>org_name</C>, <C>client_auth</C> (
-            <C>{`"none"`}</C> for native clients) and the profile claims your policy requested.
+            <C>{`"none"`}</C> for native clients), the user&apos;s avatar (<C>picture</C>, an SVG
+            URL, and <C>avatar</C>, its spec), and the profile claims your policy requested.
           </li>
         </ol>
         <p>
