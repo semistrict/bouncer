@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { DEFAULT_APP_AVATAR_CONFIG } from "./avatar";
 import {
   AppPolicyError,
   DEFAULT_APP_POLICY,
@@ -69,6 +70,7 @@ describe("app policy (v1)", () => {
         temporary_account_ttl_seconds: 1800,
         temporary_token_format: "short",
         temporary_account_pow: "optional",
+        avatar: { style: "pixel", styles: ["critter", "pixel", "critter"], palette: ["#FF8FAB", "#112233"], shape: "none" },
       }),
     ).toEqual({
       name: "Flamingo",
@@ -93,7 +95,31 @@ describe("app policy (v1)", () => {
       temporaryTokenFormat: "short",
       temporaryAccountPow: "optional",
       appearance: null,
+      avatar: { style: "pixel", styles: ["critter", "pixel"], palette: ["#ff8fab", "#112233"], shape: "none" },
     });
+  });
+
+  it("defaults and validates avatar", () => {
+    expect(parse({ v: 1 }).avatar).toEqual(DEFAULT_APP_AVATAR_CONFIG);
+    expect(parse({ v: 1, avatar: { style: "bubbles" } }).avatar).toEqual({
+      ...DEFAULT_APP_AVATAR_CONFIG,
+      style: "bubbles",
+      styles: ["bubbles"],
+    });
+    expect(parse({ v: 1, avatar: { styles: ["pixel", "bubbles"] } }).avatar.style).toBe("pixel");
+    for (const [avatar, message] of [
+      ["critter", '"avatar" must be a JSON object'],
+      [{ style: "dragon" }, '"avatar.style" must be one of "critter", "pixel", "bubbles"'],
+      [{ styles: [] }, '"avatar.styles" must be a non-empty array'],
+      [{ style: "pixel", styles: ["critter"] }, '"avatar.styles" must include "avatar.style"'],
+      [{ palette: ["#ff8fab"] }, '"avatar.palette" must be an array of 2 to 8 distinct'],
+      [{ palette: ["#ff8fab", "#FF8FAB"] }, '"avatar.palette" must be an array of 2 to 8 distinct'],
+      [{ palette: ["#ff8fab", "red"] }, '"avatar.palette" must be an array of 2 to 8 distinct'],
+      [{ palette: Array.from({ length: 9 }, (_, i) => `#00000${i}`) }, '"avatar.palette" must be'],
+      [{ shape: "hexagon" }, '"avatar.shape" must be one of "circle", "squircle", "square", "none"'],
+    ] as const) {
+      expect(() => parse({ v: 1, avatar })).toThrow(message);
+    }
   });
 
   it("validates temporary_accounts, ttl, temporary_token_format, and temporary_account_pow", () => {

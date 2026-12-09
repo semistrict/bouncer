@@ -28,6 +28,8 @@ function toRecord(row: typeof schema.membership.$inferSelect): MembershipRecord 
     status: (row.status as MembershipStatus) || "waitlisted",
     note: row.note,
     username: row.username ?? null,
+    avatarStyle: row.avatarStyle ?? null,
+    avatarVariant: row.avatarVariant ?? null,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -372,6 +374,21 @@ export class MembershipDO extends DurableObject<Env> {
     };
     await this.syncPointers();
     return { previousStatus, record };
+  }
+
+  /**
+   * Records the avatar this user picked in the app (lib/avatar.ts; validated by the caller). Only
+   * on their own app-level membership: false when there is none, or it belongs to another account.
+   */
+  async setAvatarChoice(input: { userId: string; style: string; variant: number }): Promise<boolean> {
+    const existing = this.db.select().from(schema.membership).limit(1).get();
+    if (!existing || existing.orgId || existing.userId !== input.userId) return false;
+    this.db
+      .update(schema.membership)
+      .set({ avatarStyle: input.style, avatarVariant: input.variant, updatedAt: Date.now() })
+      .where(eq(schema.membership.id, existing.id))
+      .run();
+    return true;
   }
 
   async linkUserId(userId: string): Promise<MembershipRecord | null> {

@@ -12,7 +12,8 @@
     "isolatedModules": true,
     "baseUrl": ".",
     "paths": {
-      "@/*": ["./src/*"]
+      "@/*": ["./src/*"],
+      "@bouncer/client/avatar": ["../../packages/client/src/avatar.ts"]
     },
     "types": ["vite/client"],
     "allowImportingTsExtensions": true

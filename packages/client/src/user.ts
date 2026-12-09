@@ -1,3 +1,4 @@
+import { type BouncerAvatar, avatarColor, parseAvatarSpec } from "./avatar.js";
 import type { BouncerAccessTokenClaims, BouncerActor, BouncerIdTokenClaims, BouncerUser } from "./types.js";
 
 function nonEmptyString(value: unknown): string | undefined {
@@ -14,6 +15,18 @@ function actorOf(value: unknown): BouncerActor | null {
   const act = value as { sub?: unknown; app_role?: unknown };
   const sub = nonEmptyString(act.sub);
   return sub && act.app_role === "admin" ? { sub, appRole: "admin" } : null;
+}
+
+/**
+ * The user's avatar from verified `avatar` and `picture` claims: only a `v: 1` spec this SDK can
+ * draw, so a newer renderer's avatar is never redrawn (or its URL rebuilt) with the v1 renderer.
+ */
+function avatarOf(avatar: unknown, picture: unknown): BouncerAvatar | undefined {
+  if (!avatar || typeof avatar !== "object" || (avatar as { v?: unknown }).v !== 1) return undefined;
+  const url = nonEmptyString(picture);
+  const spec = parseAvatarSpec(avatar);
+  if (!spec || !url) return undefined;
+  return { ...spec, url, color: avatarColor(spec) };
 }
 
 /**
@@ -42,6 +55,7 @@ export function claimsToUser(claims: BouncerIdTokenClaims | BouncerAccessTokenCl
   const ageVerified = fields.age_verified === true ? true : undefined;
   const minAgeVerified =
     typeof fields.min_age_verified === "number" ? fields.min_age_verified : undefined;
+  const avatar = avatarOf(fields.avatar, fields.picture);
 
   return {
     sub: claims.sub,
@@ -62,5 +76,6 @@ export function claimsToUser(claims: BouncerIdTokenClaims | BouncerAccessTokenCl
     act,
     ...(temporary ? { temporary: true } : {}),
     ...(temporaryExpiresAt !== undefined ? { temporaryExpiresAt } : {}),
+    ...(avatar ? { avatar } : {}),
   };
 }

@@ -1,3 +1,4 @@
+import type { AvatarClaim } from "@/lib/avatar";
 import type { PrivateJwk, PublicJwk } from "@/lib/crypto";
 import type { ImpersonationKind, SessionAuthMethod } from "@/lib/impersonation-core";
 import type { LoginTransferStatus } from "@/lib/login-transfer-core";
@@ -91,6 +92,10 @@ export interface MembershipRecord {
   status: MembershipStatus;
   note: string | null;
   username?: string | null;
+  /** The avatar style this user picked in the app (lib/avatar.ts), or null. */
+  avatarStyle?: string | null;
+  /** The avatar variant this user picked in the app, or null. */
+  avatarVariant?: number | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -319,6 +324,10 @@ export interface AccessTokenClaims {
   temporary?: boolean;
   /** Unix timestamp (seconds) when the unclaimed temporary account expires. */
   temporary_expires_at?: number;
+  /** A user's avatar SVG URL (lib/avatar.ts); never on agent tokens. */
+  picture?: string;
+  /** A user's avatar spec, to render locally (lib/avatar.ts); never on agent tokens. */
+  avatar?: AvatarClaim;
 }
 
 /** The `act` claim of an impersonated grant: the admin's pairwise sub for the app. */

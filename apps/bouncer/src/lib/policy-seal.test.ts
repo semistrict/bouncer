@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parseAppPolicy } from "./app-policy";
+import { DEFAULT_APP_AVATAR_CONFIG } from "./avatar";
 import { base64UrlDecode } from "./crypto";
 import {
   PolicySealError,
@@ -113,6 +114,7 @@ describe("policy sealing (ML-KEM-768 + HKDF-SHA256 + AES-256-GCM)", () => {
       temporaryTokenFormat: "default",
       temporaryAccountPow: "required",
       appearance: null,
+      avatar: DEFAULT_APP_AVATAR_CONFIG,
     });
   });
 });

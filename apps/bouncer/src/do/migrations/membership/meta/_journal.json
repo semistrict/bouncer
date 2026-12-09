@@ -29,6 +29,13 @@
       "when": 1796590683478,
       "tag": "0003_membership_grants",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1796784898691,
+      "tag": "0004_membership_avatar",
+      "breakpoints": true
     }
   ]
 }

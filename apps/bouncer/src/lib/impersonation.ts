@@ -1,8 +1,16 @@
-import type { ActorClaim, AppRecord, ImpersonationRecord, SharedName, UserProfileRecord } from "@/do";
+import type {
+  ActorClaim,
+  AppRecord,
+  ImpersonationRecord,
+  MembershipRecord,
+  SharedName,
+  UserProfileRecord,
+} from "@/do";
 import { meetsMinAge } from "./age";
 import type { AppPolicy } from "./app-policy";
 import { ensureAppPairwiseSub, isAppAdmin } from "./apps";
 import { recordAuditLog } from "./audit";
+import { type AvatarClaim, avatarChoiceOf, avatarClaim } from "./avatar";
 import { randomId } from "./crypto";
 import { getAppStub, getMembershipStub, getOrgStub, getUserStub, isSuperadminEmail } from "./db";
 import {
@@ -43,6 +51,8 @@ export interface ImpersonatedClaims {
   age_verified?: true;
   min_age_verified?: number;
   act: ActorClaim;
+  /** The subject's avatar in the app, with their own pick there (lib/avatar.ts). */
+  avatar: AvatarClaim;
 }
 
 /** A live impersonation, checked: what its grants and tokens may carry right now. */
@@ -130,12 +140,13 @@ async function evaluate(params: {
   };
 
   let orgClaims: Awaited<ReturnType<typeof resolveOrgClaimsForToken>> = null;
+  let userMembership: MembershipRecord | null = null;
   if (kind === "user") {
     const signedIn = standing !== null && standing.userId === subject.id && standing.signedInAt !== null;
     // Read only: their membership as it stands, approved (an admin removing or denying them, or
     // waitlisting them, is never undone by checking whether they may be impersonated).
-    const membership = signedIn ? await getMembershipStub(app.id, subject.email).get() : null;
-    const allowed = membership?.status === "approved" && meetsAge(subject);
+    userMembership = signedIn ? await getMembershipStub(app.id, subject.email).get() : null;
+    const allowed = userMembership?.status === "approved" && meetsAge(subject);
     const [claimsInOrg, personalSelectable] = await Promise.all([
       orgId && orgExists ? resolveOrgClaimsForToken(app, policy, subject.email, orgId) : Promise.resolve(null),
       orgId ? Promise.resolve(false) : personalWorkspaceSelectable(app, policy, subject),
@@ -154,7 +165,7 @@ async function evaluate(params: {
   const refusal = impersonationRefusal(facts);
   if (refusal) return { refusal };
 
-  const claims: ImpersonatedClaims = {
+  const claims: Omit<ImpersonatedClaims, "avatar"> = {
     app_role: "member",
     role: "member",
     roles: ["member"],
@@ -185,15 +196,24 @@ async function evaluate(params: {
     claims.family_name = shared.familyName;
     claims.name = `${shared.givenName} ${shared.familyName}`;
   }
+  // The subject's app membership: read above for a user, and once here for an org entry.
+  const subjectMembership =
+    kind === "user" ? userMembership : await getMembershipStub(app.id, subject.email).get();
   if (policy.requestUsername) {
-    const username = (await getMembershipStub(app.id, subject.email).get())?.username?.trim();
+    const username = subjectMembership?.username?.trim();
     if (username) claims.preferred_username = username;
   }
   if (policy.minAge) {
     claims.age_verified = true;
     claims.min_age_verified = policy.minAge;
   }
-  return { refusal: null, claims, sub };
+  const avatar = await avatarClaim({
+    config: policy.avatar,
+    sub,
+    choice: avatarChoiceOf(subjectMembership),
+    pairwiseSecret: signingKey.pairwiseSecret,
+  });
+  return { refusal: null, claims: { ...claims, avatar }, sub };
 }
 
 async function requireProfile(userId: string): Promise<UserProfileRecord | null> {

@@ -1,6 +1,7 @@
 import type { AppRecord, MembershipStatus } from "@/do";
 import { loadAppManifest, loadOptionalAppManifest, tryLoadAppManifest } from "./app-manifest";
 import { type AppPolicy, DEFAULT_APP_POLICY, isPolicyAdmin } from "./app-policy";
+import { type AvatarChoice, avatarChoiceOf } from "./avatar";
 import { background } from "./background";
 import { sha256Base64Url, computePairwiseSub } from "./crypto";
 import {
@@ -187,6 +188,8 @@ export interface AccessResult {
   passthroughWaitlisted: boolean;
   /** The app membership this decision was recorded on. */
   membershipId: string;
+  /** The avatar the user picked in this app, from that membership (lib/avatar.ts). */
+  avatarChoice: AvatarChoice;
 }
 
 /**
@@ -214,6 +217,7 @@ export async function evaluateAccess(
     role: isAdmin ? "admin" : "member",
     passthroughWaitlisted: decision.status === "waitlisted" && policy.waitlistMode === "app",
     membershipId: decision.membership.id,
+    avatarChoice: avatarChoiceOf(decision.membership),
   };
 }
 

@@ -123,11 +123,8 @@ export async function verifyPkceS256(
   return timingSafeEqual(computed, codeChallenge);
 }
 
-export async function computePairwiseSub(
-  pairwiseSecret: string,
-  clientId: string,
-  userId: string,
-): Promise<string> {
+/** HMAC-SHA256 of `message` under Bouncer's pairwise secret. */
+async function pairwiseHmac(pairwiseSecret: string, message: string): Promise<Uint8Array> {
   const key = await crypto.subtle.importKey(
     "raw",
     encoder.encode(pairwiseSecret),
@@ -135,12 +132,16 @@ export async function computePairwiseSub(
     false,
     ["sign"],
   );
-  const sig = await crypto.subtle.sign(
-    "HMAC",
-    key,
-    encoder.encode(`pairwise:v1:${clientId}:${userId}`),
-  );
-  return `usr_${base64UrlEncode(sig).slice(0, 28)}`;
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(message)));
+}
+
+export async function computePairwiseSub(
+  pairwiseSecret: string,
+  clientId: string,
+  userId: string,
+): Promise<string> {
+  const mac = await pairwiseHmac(pairwiseSecret, `pairwise:v1:${clientId}:${userId}`);
+  return `usr_${base64UrlEncode(mac).slice(0, 28)}`;
 }
 
 /**
@@ -154,19 +155,26 @@ export async function computeDeviceId(
   userId: string,
   deviceKeysSha256: string,
 ): Promise<string> {
-  const key = await crypto.subtle.importKey(
-    "raw",
-    encoder.encode(pairwiseSecret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
+  const mac = await pairwiseHmac(
+    pairwiseSecret,
+    `device:v1:${appClientId}:${userId}:${deviceKeysSha256}`,
   );
-  const sig = await crypto.subtle.sign(
-    "HMAC",
-    key,
-    encoder.encode(`device:v1:${appClientId}:${userId}:${deviceKeysSha256}`),
-  );
-  return `dev_${base64UrlEncode(sig).slice(0, 28)}`;
+  return `dev_${base64UrlEncode(mac).slice(0, 28)}`;
+}
+
+/**
+ * The seed of a user's avatar in one app (lib/avatar.ts): keyed from the pairwise `sub` that app
+ * sees and the user's pick for it, so it differs per app and per pick, and neither the `sub` nor
+ * the user can be recovered from it (or from the avatar's URL) without Bouncer's secret. The first
+ * 16 bytes of the MAC, canonical base64url (22 characters; the last carries 4 zero bits).
+ */
+export async function computeAvatarSeed(
+  pairwiseSecret: string,
+  sub: string,
+  variant: number,
+): Promise<string> {
+  const mac = await pairwiseHmac(pairwiseSecret, `avatar:v1:${sub}:${variant}`);
+  return base64UrlEncode(mac.subarray(0, 16));
 }
 
 /**

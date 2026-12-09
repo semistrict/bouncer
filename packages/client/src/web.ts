@@ -1,3 +1,4 @@
+import { type AvatarSpec, avatarColor, avatarUrl, parseAvatarSpec } from "./avatar.js";
 import { generateRandomString } from "./pkce.js";
 import type { BouncerClient } from "./server.js";
 import { claimsToUser } from "./user.js";
@@ -84,6 +85,22 @@ interface SessionPayload {
 }
 
 /**
+ * A session as sealed: the user's avatar as its spec alone, since `url` and `color` follow from it
+ * and a session cookie has 4096 bytes in all (`validSession` rebuilds them).
+ */
+type SealedSession = Omit<SessionPayload, "user"> & {
+  user: Omit<BouncerUser, "avatar"> & { avatar?: AvatarSpec };
+};
+
+/** `session` to seal: with its avatar as a spec, or (`keepAvatar: false`) without one. */
+function sealedSession(session: SessionPayload, keepAvatar = true): SealedSession {
+  const { avatar, ...user } = session.user;
+  if (!avatar || !keepAvatar) return { ...session, user };
+  const { style, shape, palette, seed } = avatar;
+  return { ...session, user: { ...user, avatar: { style, shape, palette, seed } } };
+}
+
+/**
  * What the impersonation cookie holds: the impersonated session, bound to the admin's own session
  * (its `sessionId` and `sub`), which stays in the session cookie untouched.
  */
@@ -97,7 +114,7 @@ interface ImpersonationPayload {
 }
 
 /** An impersonation as sealed: until its cookie expires (`deadline` plus a grace period). */
-type SealedImpersonation = ImpersonationPayload & { exp: number };
+type SealedImpersonation = Omit<ImpersonationPayload, "session"> & { session: SealedSession; exp: number };
 
 /** The request's own session, resolved (and refreshed when due) before any impersonation is applied. */
 interface ResolvedSession {
@@ -534,12 +551,22 @@ export class BouncerWeb {
   }
 
   /**
-   * A session sealed before it carried an id does not open, so no two users share an undefined id.
-   * One sealed before users carried `act` gets `act: null`.
+   * A session as it opened: one sealed before it carried an id does not open, so no two users share
+   * an undefined id. One sealed before users carried `act` gets `act: null`. The avatar's `url` and
+   * `color` are rebuilt from its sealed spec.
    */
-  private validSession(session: SessionPayload | null): SessionPayload | null {
+  private validSession(session: SealedSession | null): SessionPayload | null {
     if (!session || typeof session.sessionId !== "string" || !session.sessionId) return null;
-    return session.user.act === undefined ? { ...session, user: { ...session.user, act: null } } : session;
+    const { avatar: sealedAvatar, ...user } = session.user;
+    const spec = sealedAvatar ? parseAvatarSpec(sealedAvatar) : null;
+    return {
+      ...session,
+      user: {
+        ...user,
+        act: user.act === undefined ? null : user.act,
+        ...(spec ? { avatar: { ...spec, url: avatarUrl(this.client.issuer, spec), color: avatarColor(spec) } } : {}),
+      },
+    };
   }
 
   /** When verified claims are due for a refresh: never past their ID token, nor (with no refresh token to use) before it. */
@@ -566,12 +593,12 @@ export class BouncerWeb {
       bearerToken(request) ??
       (options.allowQueryToken ? new URL(request.url).searchParams.get(SESSION_QUERY_PARAM) : null);
     if (token?.startsWith(SEALED_PREFIX)) {
-      const session = this.validSession(await this.sealer.open<SessionPayload>("session", token, nowSec()));
+      const session = this.validSession(await this.sealer.open<SealedSession>("session", token, nowSec()));
       return { source: session ? { mode: "token", session } : null, badCookie: false };
     }
     const cookie = this.cookieSessions ? readCookie(request, this.sessionCookieName) : null;
     if (!cookie) return { source: null, badCookie: false };
-    const session = this.validSession(await this.sealer.open<SessionPayload>("session", cookie, nowSec()));
+    const session = this.validSession(await this.sealer.open<SealedSession>("session", cookie, nowSec()));
     return { source: session ? { mode: "cookie", session } : null, badCookie: !session };
   }
 
@@ -805,7 +832,7 @@ export class BouncerWeb {
   private async tokenSessionBody(session: SessionPayload): Promise<TokenSessionResponse> {
     return {
       user: session.user,
-      session: await this.sealer.seal("session", session, session.exp),
+      session: await this.sealer.seal("session", sealedSession(session), session.exp),
       refresh_at: this.refreshDue(session),
     };
   }
@@ -813,7 +840,7 @@ export class BouncerWeb {
   private async refreshRoute(request: Request): Promise<Response> {
     const token = bearerToken(request);
     const session = token?.startsWith(SEALED_PREFIX)
-      ? this.validSession(await this.sealer.open<SessionPayload>("session", token, nowSec()))
+      ? this.validSession(await this.sealer.open<SealedSession>("session", token, nowSec()))
       : null;
     if (!session) return json({ error: "session_ended" }, 401);
     const outcome = await this.refreshSession(session);
@@ -952,15 +979,9 @@ export class BouncerWeb {
 
   private async impersonationCookie(payload: ImpersonationPayload): Promise<string> {
     const exp = payload.deadline + IMPERSONATION_COOKIE_GRACE_SEC;
-    const sealed = await this.sealer.seal("impersonation", payload, exp);
-    const cookie = this.cookie(this.impersonationCookieName, sealed, exp - nowSec(), true);
-    if (cookie.length > MAX_COOKIE_BYTES) {
-      throw new BouncerError(
-        "session_too_large",
-        `The impersonation cookie is ${cookie.length} bytes, over the ${MAX_COOKIE_BYTES}-byte cookie limit (too many roles or permissions?)`,
-      );
-    }
-    return cookie;
+    return this.sessionCookieWithin("impersonation", this.impersonationCookieName, exp, (keepAvatar) =>
+      this.sealer.seal("impersonation", { ...payload, session: sealedSession(payload.session, keepAvatar) }, exp),
+    );
   }
 
   private clearImpersonationCookie(): string {
@@ -1164,12 +1185,29 @@ export class BouncerWeb {
   }
 
   private async sessionCookie(session: SessionPayload): Promise<string> {
-    const sealed = await this.sealer.seal("session", session, session.exp);
-    const cookie = this.cookie(this.sessionCookieName, sealed, session.exp - nowSec(), true);
+    return this.sessionCookieWithin("session", this.sessionCookieName, session.exp, (keepAvatar) =>
+      this.sealer.seal("session", sealedSession(session, keepAvatar), session.exp),
+    );
+  }
+
+  /**
+   * A session or impersonation cookie (`seal` builds its value), within the cookie limit: the
+   * avatar is optional, so one that alone pushes the cookie over is left out of it (that session's
+   * `user.avatar` is then unset). Too large even without it is `session_too_large`.
+   */
+  private async sessionCookieWithin(
+    what: "session" | "impersonation",
+    name: string,
+    exp: number,
+    seal: (keepAvatar: boolean) => Promise<string>,
+  ): Promise<string> {
+    const build = async (keepAvatar: boolean) => this.cookie(name, await seal(keepAvatar), exp - nowSec(), true);
+    let cookie = await build(true);
+    if (cookie.length > MAX_COOKIE_BYTES) cookie = await build(false);
     if (cookie.length > MAX_COOKIE_BYTES) {
       throw new BouncerError(
         "session_too_large",
-        `The session cookie is ${cookie.length} bytes, over the ${MAX_COOKIE_BYTES}-byte cookie limit (too many roles or permissions?)`,
+        `The ${what} cookie is ${cookie.length} bytes, over the ${MAX_COOKIE_BYTES}-byte cookie limit (too many roles or permissions?)`,
       );
     }
     return cookie;

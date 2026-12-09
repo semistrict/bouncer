@@ -23,6 +23,10 @@
     "./device": {
       "types": "./dist/device-entry.d.ts",
       "default": "./dist/device-entry.js"
+    },
+    "./avatar": {
+      "types": "./dist/avatar.d.ts",
+      "default": "./dist/avatar.js"
     }
   },
   "main": "./dist/index.js",
