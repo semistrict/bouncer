@@ -1339,7 +1339,8 @@ export async function handleTemporaryAccountPost(request: Request): Promise<Resp
         await enforceIpRateLimit(request, RATE_LIMITS.tempCreateIp);
       } else {
         // Verified public app: honor strictly parsed Bouncer-Client-IP for the per-agent-IP budget
-        // while also bounding the real connecting IP via tempCreateProxyIp.
+        // while also bounding both the app (30/60s) and the real connecting IP (60/60s via
+        // tempCreateProxyIp, capping multi-subdomain amplification to 2x one app's origin budget).
         clientIpOverride = parseStrictClientIp(request.headers.get(CLIENT_IP_HEADER));
         await enforceIpRateLimit(request, RATE_LIMITS.tempCreateProxyIp);
         await enforceRateLimit({

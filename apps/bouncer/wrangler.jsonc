@@ -92,8 +92,8 @@
     { "name": "RL_TEMP_CREATE_ORIGIN",       "namespace_id": "2026120527", "simple": { "limit": 30, "period": 60 } }, // temporary account creation, per app
     { "name": "RL_TEMP_CLAIM_IP",            "namespace_id": "2026120528", "simple": { "limit": 30, "period": 60 } }, // /claim lookups and submissions, per IP
     { "name": "RL_SHORT_TOKEN_MISS_IP",      "namespace_id": "2026120529", "simple": { "limit": 30, "period": 60 } }, // unknown short-token lookups on /oauth/userinfo, per IP
-    { "name": "RL_SHORT_TOKEN_MISS_APP",     "namespace_id": "2026120530", "simple": { "limit": 60, "period": 60 } }, // unknown/foreign short-token lookups on /oauth/introspect, per app
-    { "name": "RL_TEMP_CREATE_PROXY_IP",     "namespace_id": "2026120531", "simple": { "limit": 120, "period": 60 } }, // app-proxied temporary account creation (public apps), per connecting IP
+    { "name": "RL_SHORT_TOKEN_MISS_APP",     "namespace_id": "2026120530", "simple": { "limit": 120, "period": 60 } }, // short-token KV misses / cross-app probes on /oauth/introspect, per app (4x RL_TEMP_CREATE_ORIGIN)
+    { "name": "RL_TEMP_CREATE_PROXY_IP",     "namespace_id": "2026120531", "simple": { "limit": 60, "period": 60 } }, // app-proxied temporary account creation (verified public apps), per connecting IP
   ],
   "kv_namespaces": [
     {

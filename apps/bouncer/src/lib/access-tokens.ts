@@ -275,6 +275,8 @@ export async function introspectAccessToken(params: {
     found = cached.active ? cached : null;
   } else {
     if (short) {
+      // Charged BEFORE RegistryDO so callers ignoring 429s cannot test guesses at higher rates;
+      // budget (120/60s per app) is 4x RL_TEMP_CREATE_ORIGIN (30/60s) to absorb cross-region KV lag.
       await enforceOriginRateLimit(
         params.request,
         RATE_LIMITS.shortTokenMissApp,

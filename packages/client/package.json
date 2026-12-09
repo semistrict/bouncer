@@ -1,6 +1,6 @@
 {
   "name": "@bouncer/client",
-  "version": "0.17.1",
+  "version": "0.18.0",
   "description": "Post-Quantum (ML-DSA-65) TypeScript client for Bouncer (bouncer.semistrict.com) OpenID Connect & magic-link auth",
   "license": "BSD-3-Clause",
   "homepage": "https://bouncer.semistrict.com/docs/typescript",
