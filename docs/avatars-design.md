@@ -127,9 +127,11 @@ storage and no lookup.
 Bouncer shows its consent screen on every web sign-in, so that screen is where the user picks:
 - It shows "Your avatar in <App>" with the current avatar and a few candidates (variants and
   the allowed styles), plus a "Shuffle" button that loads more.
-- The candidates come from the authorize context and from a `getAvatarCandidatesFn`. Both
-  resolve the account (`requireAppAccount` with the page's `account`) and the target app
-  (`resolveOidcClient` with the resource) exactly as approval does.
+- The first candidates are built inside `getAuthorizeContextFn` from its own `activeUser` and
+  resolved client, with none while no account is active (signed out, the account picker, or a
+  forced reauth). "Shuffle" (`getAvatarCandidatesFn`) and approval require the explicit account
+  id the page shows. They resolve it with `requireAppAccount` and the target app with
+  `resolveOidcClient` (with the resource), exactly as approval already does.
 - Previews compute the sub read-only (`getAppPairwiseSub`) and write nothing.
 - The pick (`avatar_style`, `avatar_variant`) is posted with the consent form. After access is
   established, `approveAuthorizeFn` validates it (an allowed style; an integer variant in
@@ -147,11 +149,15 @@ Bouncer shows its consent screen on every web sign-in, so that screen is where t
     `BouncerAvatarClaim = { v: 1, style, shape, palette, seed, color }`.
   - Introspection's active type inherits them.
 - `BouncerUser.avatar?: BouncerAvatar = { url, color, style, shape, palette, seed }` is plain
-  JSON. `claimsToUser` builds it only from a valid `avatar` claim (`parseAvatarSpec`) and takes
-  `url` from `picture`.
+  JSON. `claimsToUser` builds it only from an `avatar` claim with `v === 1` and a valid v1 spec
+  (`parseAvatarSpec`), taking `url` from `picture`. An unknown version leaves `avatar` unset, so
+  this SDK version never rebuilds or redraws a future-version avatar with the v1 renderer.
 - Session cookies (4096-byte limit): the web SDK seals the avatar's spec only (style, shape,
-  palette, seed) and rebuilds `url` and `color` from the issuer when it reads a session. A test
-  covers an 8-color palette with a large role set near the limit.
+  palette, seed) and rebuilds `url` and `color` from the issuer when it reads a session.
+  - If the compact avatar would still push the regular or impersonation cookie over the limit,
+    the SDK seals the session without it (`user.avatar` is then unset in that session).
+  - A session that is oversized on its own keeps today's `session_too_large` error.
+  - Tests cover a session just under the limit and an 8-color palette.
 - `renderAvatarSvg`, `avatarColor`, `avatarUrl`, `parseAvatarSpec` and the types are exported
   from `@bouncer/client` and from the new subpath `@bouncer/client/avatar` (browser-light, no
   post-quantum dependency).
