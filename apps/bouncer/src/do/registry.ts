@@ -114,6 +114,7 @@ function toDeviceCodeRecord(row: typeof schema.deviceCodes.$inferSelect): Device
     ...row,
     orgId: row.orgId ?? null,
     resource: row.resource ?? null,
+    additionalResources: parseStringArray(row.additionalResourcesJson, []),
     shareName: row.shareName === 1,
     deviceName: row.deviceName ?? null,
     deviceKeys: row.deviceKeys ?? null,
@@ -1223,6 +1224,10 @@ export class RegistryDO extends DurableObject<Env> {
         appId: input.appId,
         orgId: input.orgId ?? null,
         resource: input.resource ?? null,
+        additionalResourcesJson:
+          input.additionalResources && input.additionalResources.length > 0
+            ? JSON.stringify(input.additionalResources)
+            : null,
         scope: input.scope,
         status: input.status,
         userId: input.userId,

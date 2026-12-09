@@ -13,9 +13,11 @@ import {
   buildAuthResult,
   deviceAuthorizationForm,
   parseDeviceAuthorizationResponse,
+  parseTokenExchangeResponse,
   pollDeviceCodeOnce,
   postBouncerForm,
   toDeviceLoginPollResult,
+  tokenExchangeForm,
 } from "./native-flow.js";
 import { sleep } from "./sleep.js";
 import { runCreateTemporaryAccount } from "./temporary.js";
@@ -28,6 +30,8 @@ import {
   type DeviceAuthorizationResponse,
   type DeviceKeys,
   type DeviceLoginPollResult,
+  type ExchangeForAppParams,
+  type ExchangeForAppResult,
   type JwksCacheEntry,
   type JwksDocument,
   type PollDeviceLoginParams,
@@ -183,6 +187,18 @@ export class BouncerDeviceClient {
       ...(idToken ? { idToken } : {}),
       ...(claims ? { claims, user: claimsToUser(claims) } : {}),
     };
+  }
+
+  /**
+   * Exchanges this app's live refresh token (from a login that requested `additionalResources`)
+   * for an access token for an allowlisted target app (whose policy lists this app in
+   * `trusted_clients`). Does not rotate `refreshToken`.
+   */
+  async exchangeForApp(params: ExchangeForAppParams): Promise<ExchangeForAppResult> {
+    const body = tokenExchangeForm(params);
+    body.set("client_id", this.clientId);
+    const data = await this.post("/oauth/token", body, "token_exchange_failed", params.signal);
+    return parseTokenExchangeResponse(data);
   }
 
   /**

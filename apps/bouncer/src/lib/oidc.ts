@@ -93,6 +93,7 @@ import { type ResolvedOrgClaims, listUserOrgsInApp, resolveOrgClaimsForToken } f
 import { resolvePermissionsForRoles } from "./policy";
 import { isPrivateClientId } from "./private-app-core";
 import { RATE_LIMITS, enforceIpRateLimit } from "./rate-limit";
+import { decideRefreshRotation } from "./refresh-rotation";
 import { isRoutedToken, mintUserToken, userOfToken } from "./routed-token";
 import {
   ImpersonationRefused,
@@ -114,6 +115,17 @@ export const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 export const DEVICE_CODE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 export const DEVICE_POLL_INTERVAL_SEC = 2;
 export const ORG_ID_PATTERN = /^org_[a-zA-Z0-9_-]{8,64}$/;
+export const TOKEN_EXCHANGE_GRANT = "urn:ietf:params:oauth:grant-type:token-exchange";
+export const REFRESH_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:refresh_token";
+export const ACCESS_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:access_token";
+const MAX_ADDITIONAL_RESOURCES = 10;
+const MAX_DELEGATED_TARGET_APPS = 5;
+
+export interface ResolvedDelegatedTarget {
+  app: AppRecord;
+  policy: AppPolicy;
+  resources: string[];
+}
 
 /** An `organization_id` request parameter: absent, or a well-formed Bouncer org id. */
 function parseOrganizationIdParam(raw: string | null | undefined): string | null {
@@ -153,6 +165,10 @@ export interface ResolvedClient {
   publicClient: boolean;
   resource: string | null;
   resourceOrigin: string | null;
+  /** Additional target app resources consented for cross-app token exchange. */
+  additionalResources: string[];
+  /** Verified target apps for `additionalResources` (each trusts `clientId`). */
+  delegatedTargets: ResolvedDelegatedTarget[];
   grantTypes: string[];
   allowedScopes: string[];
   pinnedOrgId: string | null;
@@ -173,6 +189,15 @@ export interface OidcAuthorizeRequest {
   maxAge: number | null;
   organizationId?: string | null;
   resource?: string | null;
+  additionalResources?: string | string[] | null;
+}
+
+export interface TokenExchangeResponsePayload {
+  access_token: string;
+  issued_token_type: typeof ACCESS_TOKEN_TYPE;
+  token_type: "Bearer";
+  expires_in: number;
+  scope: string;
 }
 
 export interface TokenResponsePayload {
@@ -473,16 +498,115 @@ function parseResourceParam(rawResource: string | null | undefined): {
   return { resource, resourceOrigin: new URL(resource).origin };
 }
 
+/**
+ * Parses `additional_resources` (space-separated string or string array) into deduplicated
+ * normalized RFC 8707 URIs.
+ */
+export function parseAdditionalResourcesParam(
+  raw: string | string[] | null | undefined,
+): string[] {
+  if (!raw) return [];
+  const rawTokens = Array.isArray(raw)
+    ? raw.flatMap((entry) => entry.split(/\s+/))
+    : raw.split(/\s+/);
+  const tokens = rawTokens.map((t) => t.trim()).filter(Boolean);
+  if (tokens.length === 0) return [];
+  if (tokens.length > MAX_ADDITIONAL_RESOURCES) {
+    throw new OAuthError(
+      "invalid_target",
+      `At most ${MAX_ADDITIONAL_RESOURCES} additional_resources may be requested`,
+    );
+  }
+  const normalized: string[] = [];
+  for (const token of tokens) {
+    const uri = normalizeResourceUri(token);
+    if (!uri) {
+      throw new OAuthError(
+        "invalid_target",
+        "Invalid additional_resources URI (must be an https:// or loopback http:// URI without fragment)",
+      );
+    }
+    normalized.push(uri);
+  }
+  return [...new Set(normalized)];
+}
+
+/**
+ * Validates and resolves every target app named in `additionalResources`:
+ * - only a public app (`https://` origin, or dev loopback) may request them;
+ * - cannot be combined with a cross-origin primary `resource`;
+ * - each target must be a distinct public app origin (at most 5), never the requesting app itself;
+ * - each target's current `/.well-known/bouncer.json` policy must list `clientId` in `trusted_clients`.
+ */
+export async function resolveDelegatedTargets(params: {
+  clientId: string;
+  primaryResourceOrigin: string | null;
+  additionalResources: string[];
+}): Promise<ResolvedDelegatedTarget[]> {
+  if (params.additionalResources.length === 0) return [];
+  if (!parseOriginClientId(params.clientId)) {
+    throw new OAuthError(
+      "invalid_request",
+      "additional_resources is only supported for public apps",
+    );
+  }
+  if (params.primaryResourceOrigin && params.primaryResourceOrigin !== params.clientId) {
+    throw new OAuthError(
+      "invalid_request",
+      "additional_resources cannot be combined with a cross-origin resource",
+    );
+  }
+  const byOrigin = new Map<string, string[]>();
+  for (const uri of params.additionalResources) {
+    const origin = new URL(uri).origin;
+    if (origin === params.clientId) {
+      throw new OAuthError(
+        "invalid_target",
+        "additional_resources must target another app's origin",
+      );
+    }
+    if (!parseOriginClientId(origin)) {
+      throw new OAuthError(
+        "invalid_target",
+        "Each additional_resources target must be on a public app origin",
+      );
+    }
+    const list = byOrigin.get(origin) ?? [];
+    list.push(uri);
+    byOrigin.set(origin, list);
+  }
+  if (byOrigin.size > MAX_DELEGATED_TARGET_APPS) {
+    throw new OAuthError(
+      "invalid_target",
+      `At most ${MAX_DELEGATED_TARGET_APPS} distinct target apps may be requested in additional_resources`,
+    );
+  }
+  return Promise.all(
+    Array.from(byOrigin.entries()).map(async ([targetOrigin, resources]) => {
+      const { app, policy } = await loadResourceApp(targetOrigin);
+      if (!policy.trustedClients.includes(params.clientId)) {
+        throw new OAuthError(
+          "invalid_target",
+          `Target app ${targetOrigin} does not allow delegated tokens for ${params.clientId}`,
+        );
+      }
+      return { app, policy, resources };
+    }),
+  );
+}
+
 export async function resolveOidcClient(
   clientId: string,
   redirectUri: string,
   rawResource?: string | null,
+  rawAdditionalResources?: string | string[] | null,
 ): Promise<ResolvedClient> {
   if (!clientId || !clientId.trim()) {
     throw new OAuthError("invalid_request", "Missing client_id");
   }
   const trimmedClientId = clientId.trim();
   const { resource, resourceOrigin } = parseResourceParam(rawResource);
+  const additionalResources = parseAdditionalResourcesParam(rawAdditionalResources);
 
   // 1. An app client: a public app (its origin publishes /.well-known/bouncer.json) or a private
   //    app (its registered document).
@@ -510,6 +634,12 @@ export async function resolveOidcClient(
       );
     }
 
+    const delegatedTargets = await resolveDelegatedTargets({
+      clientId: trimmedClientId,
+      primaryResourceOrigin: resourceOrigin,
+      additionalResources,
+    });
+
     // A private app owns no URL, so any resource is a public app's, even on its claimed origin.
     const target =
       resourceOrigin && (unverified || resourceOrigin !== origin)
@@ -528,10 +658,19 @@ export async function resolveOidcClient(
       publicClient,
       resource,
       resourceOrigin,
+      additionalResources,
+      delegatedTargets,
       grantTypes: ["authorization_code", "refresh_token"],
       allowedScopes: [],
       pinnedOrgId: null,
     };
+  }
+
+  if (additionalResources.length > 0) {
+    throw new OAuthError(
+      "invalid_request",
+      "additional_resources is only supported for public apps",
+    );
   }
 
   // 2. Client ID Metadata Document (CIMD — https:// URL with non-root path)
@@ -598,6 +737,8 @@ export async function resolveOidcClient(
       publicClient: false,
       resource,
       resourceOrigin,
+      additionalResources: [],
+      delegatedTargets: [],
       grantTypes: cimd.grantTypes,
       allowedScopes: cimd.scopes,
       pinnedOrgId: null,
@@ -670,6 +811,8 @@ export async function resolveOidcClient(
     publicClient: false,
     resource,
     resourceOrigin,
+    additionalResources: [],
+    delegatedTargets: [],
     grantTypes: registered.grantTypes,
     allowedScopes: registered.scopes,
     pinnedOrgId: registered.orgId,
@@ -700,13 +843,21 @@ export function validateAuthorizeRequest(
     client && client.allowedScopes.length > 0 && preserveExact
       ? client.allowedScopes.join(" ")
       : "openid";
-  return {
-    effectiveScope: normalizeScopes(params.scope, {
-      preserveExact,
-      allowedScopes: client?.allowedScopes,
-      defaultScope,
-    }),
-  };
+  const effectiveScope = normalizeScopes(params.scope, {
+    preserveExact,
+    allowedScopes: client?.allowedScopes,
+    defaultScope,
+  });
+  const hasAdditionalResources =
+    (client?.additionalResources.length ?? 0) > 0 ||
+    parseAdditionalResourcesParam(params.additionalResources).length > 0;
+  if (hasAdditionalResources && !effectiveScope.split(/\s+/).includes("offline_access")) {
+    throw new OAuthError(
+      "invalid_scope",
+      "additional_resources requires the offline_access scope",
+    );
+  }
+  return { effectiveScope };
 }
 
 export async function issueAuthorizationCode(params: {
@@ -732,6 +883,7 @@ export async function issueAuthorizationCode(params: {
     appId: params.client.app.id,
     orgId: params.orgId ?? null,
     resource: params.client.resource,
+    additionalResources: params.impersonationId ? [] : params.client.additionalResources,
     redirectUri: params.redirectUri,
     scope: params.scope,
     nonce: params.nonce,
@@ -774,7 +926,9 @@ async function mintTokens(params: {
   policy: AppPolicy;
   orgId?: string | null;
   resource?: string | null;
-  grantType: "authorization_code" | "refresh_token" | "device_code";
+  /** Additional target app resources consented during login (carried across refresh rotations). */
+  additionalResources?: string[];
+  grantType: "authorization_code" | "refresh_token" | "device_code" | "token_exchange";
   /** The family of the refresh token being rotated; a new grant starts its own family. */
   refreshFamilyId?: string;
   allowRefreshToken?: boolean;
@@ -1007,6 +1161,7 @@ async function mintTokens(params: {
         appId: app.id,
         orgId,
         resource: normalizedResource,
+        additionalResources: params.additionalResources ?? [],
         publicClient: params.publicClient,
         nameConsent: params.shareName,
         authTime: params.authTime,
@@ -1465,6 +1620,7 @@ export async function exchangeAuthorizationCode(params: {
     policy,
     orgId: codeRow.orgId,
     resource,
+    additionalResources: codeRow.additionalResources ?? [],
     grantType: "authorization_code",
     staticClientOfApp: isStaticClientOf(registered, app),
     allowRefreshToken: registered ? registered.grantTypes.includes("refresh_token") : true,
@@ -1691,6 +1847,7 @@ export async function exchangeRefreshToken(params: {
     orgId,
     selectSoleOrg: !orgId && policy.orgs,
     resource,
+    additionalResources: record.additionalResources ?? [],
     grantType: "refresh_token",
     staticClientOfApp: isStaticClientOf(registered, app),
     allowRefreshToken: true,
@@ -1706,6 +1863,183 @@ export async function exchangeRefreshToken(params: {
     device: record.device,
     impersonation,
   });
+}
+
+/**
+ * RFC 8693 Token Exchange (`grant_type=urn:ietf:params:oauth:grant-type:token-exchange`):
+ * exchanges a public app's live refresh token (from a login that consented to
+ * `additional_resources`) for an access token for a target public app whose current policy lists
+ * this client in `trusted_clients`.
+ *
+ * Does not rotate the primary refresh token and issues no new refresh token, so revoking the
+ * primary device or refresh family immediately stops any further delegated token minting.
+ */
+export async function exchangeToken(params: {
+  request: Request;
+  subjectToken: string;
+  subjectTokenType: string;
+  resource: string;
+  organizationId?: string | null;
+  scope?: string | null;
+  clientAuth: ExtractedClientAuth;
+}): Promise<TokenExchangeResponsePayload> {
+  if (params.subjectTokenType !== REFRESH_TOKEN_TYPE) {
+    throw new OAuthError(
+      "invalid_request",
+      `Unsupported subject_token_type (expected ${REFRESH_TOKEN_TYPE})`,
+    );
+  }
+  const normalizedResource = normalizeResourceUri(params.resource);
+  if (!normalizedResource) {
+    throw new OAuthError(
+      "invalid_target",
+      "Invalid or missing RFC 8707 resource parameter (must be an https:// or loopback http:// URI without fragment)",
+    );
+  }
+  const targetOrigin = new URL(normalizedResource).origin;
+  if (!parseOriginClientId(targetOrigin)) {
+    throw new OAuthError(
+      "invalid_target",
+      "Target resource must be on a public app origin",
+    );
+  }
+  const requestedOrgId = parseOrganizationIdParam(params.organizationId);
+
+  const tokenHash = await sha256Base64Url(params.subjectToken);
+  const userId = await refreshTokenOwner(params.subjectToken, tokenHash);
+  if (!userId) {
+    throw new OAuthError("invalid_grant", "Refresh token is invalid or expired");
+  }
+  const userStub = getUserStub(userId);
+  const record = await userStub.getRefreshToken(tokenHash);
+  if (!record) {
+    throw new OAuthError("invalid_grant", "Refresh token is invalid or expired");
+  }
+
+  const appClient = isAppClientId(record.clientId);
+  const legacy = record.authTime === null;
+  if (legacy && appClient && params.clientAuth.authMethod !== "private_key_jwt") {
+    throw new OAuthError(
+      "invalid_grant",
+      "This sign-in predates the app's /.well-known/bouncer.json — sign in again",
+    );
+  }
+  const authTime = record.authTime ?? 0;
+  const registered = appClient ? null : await getRegistryStub().getOAuthClient(record.clientId);
+  await authenticateGrantClient({
+    request: params.request,
+    grantClientId: record.clientId,
+    clientAuth: params.clientAuth,
+    publicClient: record.publicClient,
+    registered,
+  });
+
+  if (!parseOriginClientId(record.clientId)) {
+    throw new OAuthError(
+      "unauthorized_client",
+      "Token exchange is only supported for public apps",
+    );
+  }
+  if (record.publicClient) {
+    await requireNativeClientsEnabled(record.clientId);
+  }
+  if (record.impersonationId) {
+    throw new OAuthError("invalid_grant", "Impersonated grants cannot be exchanged for another app");
+  }
+  if (record.temporaryAccountId) {
+    throw new OAuthError("invalid_grant", "Temporary account grants cannot be exchanged for another app");
+  }
+
+  const [user, primaryApp] = await Promise.all([userStub.getProfile(), requireGrantApp(record.appId)]);
+  if (!user) {
+    throw new OAuthError("invalid_grant", "Account no longer exists");
+  }
+  const primaryPolicy = await requireAppPolicy(primaryApp);
+
+  // Reject stale rotated tokens (replay past the 30s overlap window revokes the family).
+  const rotation = decideRefreshRotation(record.rotatedAt, Date.now());
+  if (rotation === "reused") {
+    await userStub.revokeRefreshFamilyById(record.familyId);
+    await recordAuditLog({
+      action: "oauth.refresh_reuse_detected",
+      category: "oauth",
+      app: { id: primaryApp.id, name: appDisplayName(primaryApp, primaryPolicy), origin: primaryApp.origin },
+      actor: { type: "user", id: user.id, email: user.email, label: user.email },
+      target: { type: "client", id: record.clientId, label: record.clientId },
+      orgId: record.orgId,
+      request: params.request,
+      metadata: { familyId: record.familyId, grantType: TOKEN_EXCHANGE_GRANT },
+    });
+    throw new OAuthError(
+      "invalid_grant",
+      "Refresh token was already used; the session was revoked — sign in again",
+    );
+  }
+
+  if (targetOrigin === record.clientId) {
+    throw new OAuthError(
+      "invalid_target",
+      "Use grant_type=refresh_token for resources on your own origin",
+    );
+  }
+  const approvedResources = record.additionalResources ?? [];
+  if (approvedResources.length === 0 || !resourceMatchesAllowed(normalizedResource, approvedResources)) {
+    throw new OAuthError(
+      "invalid_target",
+      `Resource ${normalizedResource} was not authorized during sign-in`,
+    );
+  }
+
+  const { app: targetApp, policy: targetPolicy } = await loadResourceApp(targetOrigin);
+  if (!targetPolicy.trustedClients.includes(record.clientId)) {
+    throw new OAuthError(
+      "invalid_target",
+      `Target app ${targetOrigin} does not allow delegated tokens for ${record.clientId}`,
+    );
+  }
+
+  let effectiveScope: string;
+  if (params.scope && params.scope.trim()) {
+    let parsed: string[];
+    try {
+      parsed = parseScopeList(params.scope);
+    } catch (err) {
+      toOAuthClientError(err);
+    }
+    effectiveScope = parsed.filter((s) => s !== "offline_access").join(" ") || "openid";
+  } else {
+    effectiveScope =
+      record.scope
+        .split(/\s+/)
+        .filter((s) => s && s !== "offline_access")
+        .join(" ") || "openid";
+  }
+
+  const minted = await mintTokens({
+    request: params.request,
+    clientId: record.clientId,
+    app: targetApp,
+    policy: targetPolicy,
+    orgId: requestedOrgId,
+    selectSoleOrg: !requestedOrgId && targetPolicy.orgs,
+    resource: normalizedResource,
+    grantType: "token_exchange",
+    allowRefreshToken: false,
+    publicClient: record.publicClient,
+    shareName: record.nameConsent,
+    user,
+    scope: effectiveScope,
+    authTime,
+    device: null,
+  });
+
+  return {
+    access_token: minted.access_token,
+    issued_token_type: ACCESS_TOKEN_TYPE,
+    token_type: "Bearer",
+    expires_in: minted.expires_in,
+    scope: minted.scope,
+  };
 }
 
 // --- OAuth 2.1 Client Credentials Grant ---
@@ -2076,6 +2410,8 @@ export async function startDeviceAuthorization(params: {
   clientAuth: ExtractedClientAuth;
   scope?: string | null;
   resource?: string | null;
+  /** Additional target app resources to authorize for cross-app token exchange. */
+  additionalResources?: string | string[] | null;
   organizationId?: string | null;
   /** The device's own name, shown on the approval page (and certified, with keys). */
   deviceName?: string | null;
@@ -2095,6 +2431,7 @@ export async function startDeviceAuthorization(params: {
   device_fingerprint?: string;
 }> {
   const { resource, resourceOrigin } = parseResourceParam(params.resource);
+  const additionalResources = parseAdditionalResourcesParam(params.additionalResources);
   const requestedOrgId = parseOrganizationIdParam(params.organizationId);
   const deviceName =
     params.deviceName === null || params.deviceName === undefined
@@ -2162,6 +2499,19 @@ export async function startDeviceAuthorization(params: {
     preserveExact: Boolean(resource),
     allowedScopes,
   });
+  if (additionalResources.length > 0) {
+    if (!scope.split(/\s+/).includes("offline_access")) {
+      throw new OAuthError(
+        "invalid_scope",
+        "additional_resources requires the offline_access scope",
+      );
+    }
+    await resolveDelegatedTargets({
+      clientId,
+      primaryResourceOrigin: resourceOrigin,
+      additionalResources,
+    });
+  }
   const enrollment = await parseDeviceEnrollment({
     request: params.request,
     clientId,
@@ -2182,6 +2532,7 @@ export async function startDeviceAuthorization(params: {
     appId: app.id,
     orgId,
     resource,
+    additionalResources,
     scope,
     status: "pending",
     userId: null,
@@ -2304,6 +2655,7 @@ export async function exchangeDeviceCode(params: {
     policy,
     orgId,
     resource: row.resource ?? null,
+    additionalResources: row.additionalResources ?? [],
     grantType: "device_code",
     publicClient: appClient,
     staticClientOfApp: isStaticClientOf(registered, app),
@@ -2398,6 +2750,9 @@ export async function resolveUserInfoFromAccessToken(
   } catch (err) {
     if (err instanceof AppManifestError) return null;
     throw err;
+  }
+  if (row.grantType === "token_exchange" && !policy.trustedClients.includes(row.clientId)) {
+    return null;
   }
   if (row.impersonationId) {
     // The claims a live impersonation carries now, `act` included; none once it has ended.
@@ -2590,6 +2945,7 @@ export function buildDiscoveryDocument(issuer: string): Record<string, unknown> 
       "refresh_token",
       "client_credentials",
       "urn:ietf:params:oauth:grant-type:device_code",
+      TOKEN_EXCHANGE_GRANT,
     ],
     subject_types_supported: ["pairwise"],
     // `select_account`: choose among the accounts signed in to the browser (accounts-core.ts).

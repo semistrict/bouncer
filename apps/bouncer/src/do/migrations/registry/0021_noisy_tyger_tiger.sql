@@ -1,0 +1,1 @@
+ALTER TABLE `device_codes` ADD `additional_resources_json` text;

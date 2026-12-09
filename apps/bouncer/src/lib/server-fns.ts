@@ -112,8 +112,10 @@ import {
 import {
   OAuthError,
   type OidcAuthorizeRequest,
+  type ResolvedDelegatedTarget,
   buildRedirectUrl,
   issueAuthorizationCode,
+  resolveDelegatedTargets,
   resolveRequestedOrg,
   normalizeUserCode,
   resolveOidcClient,
@@ -660,6 +662,7 @@ const authorizeInputSchema = z.object({
   /** The org picker's choice (an org id, or "auto_domain"); `organization_id` wins over it. */
   org_choice: z.string().max(80).optional(),
   resource: z.string().optional(),
+  additional_resources: z.string().optional(),
   requested_name: z.boolean().optional(),
   first_name: z.string().optional(),
   last_name: z.string().optional(),
@@ -694,7 +697,18 @@ function toOidcAuthorizeRequest(
     maxAge: data.max_age ?? null,
     organizationId: data.organization_id ?? null,
     resource: data.resource ?? null,
+    additionalResources: data.additional_resources ?? null,
   };
+}
+
+function summarizeDelegatedTargets(targets: ResolvedDelegatedTarget[]) {
+  return targets.map(({ app, policy }) => ({
+    name: appDisplayName(app, policy),
+    origin: app.origin,
+    privacyPolicy: appPrivacyPolicy(app, policy),
+    impersonationSupported: policy.impersonationSupported,
+    waitlist: policy.waitlist,
+  }));
 }
 
 export const getLoginAppearanceFn = createServerFn({ method: "POST" })
@@ -736,7 +750,12 @@ export const getAuthorizeContextFn = createServerFn({ method: "POST" })
     let effectiveRequestedOrgId: string | null;
     try {
       await enforceAuthorizeRateLimits(request, params);
-      client = await resolveOidcClient(params.clientId, params.redirectUri, params.resource);
+      client = await resolveOidcClient(
+        params.clientId,
+        params.redirectUri,
+        params.resource,
+        params.additionalResources,
+      );
       const validated = validateAuthorizeRequest(params, client);
       effectiveScope = validated.effectiveScope;
       effectiveRequestedOrgId = resolveRequestedOrg(params.organizationId, client.pinnedOrgId);
@@ -856,6 +875,7 @@ export const getAuthorizeContextFn = createServerFn({ method: "POST" })
       },
       resource: client.resource,
       resourceOrigin: client.resourceOrigin,
+      delegatedApps: summarizeDelegatedTargets(client.delegatedTargets),
       // The privacy policy of the app signed in to (the resource's app for RFC 8707 flows).
       privacyPolicy: appPrivacyPolicy(client.app, client.policy),
       appearance: appAppearance(client.app, client.policy),
@@ -924,7 +944,12 @@ export const getAvatarCandidatesFn = createServerFn({ method: "POST" })
     const browser = BrowserAccounts.fromRequest(request);
     const current = await requireAppAccount(browser, params.clientId, data.account);
     await enforceAuthorizeRateLimits(request, params);
-    const client = await resolveOidcClient(params.clientId, params.redirectUri, params.resource);
+    const client = await resolveOidcClient(
+      params.clientId,
+      params.redirectUri,
+      params.resource,
+      params.additionalResources,
+    );
     validateAuthorizeRequest(params, client);
     const membership = await getMembershipStub(client.app.id, current.user.email).get();
     return avatarPicker({
@@ -946,7 +971,12 @@ export const approveAuthorizeFn = createServerFn({ method: "POST" })
     const current = await requireAppAccount(browser, params.clientId, data.account);
 
     await enforceAuthorizeRateLimits(request, params);
-    const client = await resolveOidcClient(params.clientId, params.redirectUri, params.resource);
+    const client = await resolveOidcClient(
+      params.clientId,
+      params.redirectUri,
+      params.resource,
+      params.additionalResources,
+    );
     const { effectiveScope } = validateAuthorizeRequest(params, client);
     const { policy } = client;
 
@@ -1240,11 +1270,22 @@ export const getDeviceCodeContextFn = createServerFn({ method: "POST" })
       return { valid: false as const, error: "App not found." };
     }
     let policy: AppPolicy;
+    let delegatedTargets: ResolvedDelegatedTarget[] = [];
     try {
       policy = await getAppPolicy(app);
+      if (row.additionalResources && row.additionalResources.length > 0) {
+        delegatedTargets = await resolveDelegatedTargets({
+          clientId: row.clientId,
+          primaryResourceOrigin: row.resource ? new URL(row.resource).origin : null,
+          additionalResources: row.additionalResources,
+        });
+      }
     } catch (err) {
       if (err instanceof AppManifestError) {
         return { valid: false as const, error: err.message };
+      }
+      if (err instanceof OAuthError) {
+        return { valid: false as const, error: err.errorDescription };
       }
       throw err;
     }
@@ -1308,6 +1349,7 @@ export const getDeviceCodeContextFn = createServerFn({ method: "POST" })
       requestedOrgId: row.orgId,
       requestedOrgBlocked,
       userOrgs,
+      delegatedApps: summarizeDelegatedTargets(delegatedTargets),
     };
   });
 
@@ -1394,6 +1436,13 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
       throw new Error("App not found");
     }
     const policy = await getAppPolicy(app);
+    if (row.additionalResources && row.additionalResources.length > 0) {
+      await resolveDelegatedTargets({
+        clientId: row.clientId,
+        primaryResourceOrigin: row.resource ? new URL(row.resource).origin : null,
+        additionalResources: row.additionalResources,
+      });
+    }
     const appName = appDisplayName(app, policy);
 
     const { dob, shareName, sharedName } = await collectConsentedProfile(user, policy, data);

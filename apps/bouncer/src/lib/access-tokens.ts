@@ -141,6 +141,7 @@ export async function issueAccessToken(params: {
       resource: grant.resource ?? null,
       impersonationId: grant.impersonationId ?? null,
       temporaryAccountId: grant.temporaryAccountId ?? null,
+      delegated: grant.grantType === "token_exchange",
     };
     try {
       await putCacheEntry(kv, tokenHash, { active: true, claims, binding }, claims.exp);
@@ -170,6 +171,7 @@ async function loadFromRegistry(
       resource: row.resource ?? null,
       impersonationId: row.impersonationId ?? null,
       temporaryAccountId: row.temporaryAccountId ?? null,
+      delegated: row.grantType === "token_exchange",
     },
   };
 }
@@ -196,6 +198,9 @@ async function applyLiveBinding(
   } catch (err) {
     if (err instanceof AppManifestError) return { active: false };
     throw err;
+  }
+  if (binding.delegated && !policy.trustedClients.includes(claims.client_id)) {
+    return { active: false };
   }
   if (!binding.impersonationId && !binding.temporaryAccountId) return response;
   const record = await getAppStub(app.id).getConfig();

@@ -35,6 +35,8 @@ export {
   type DeviceLoginPollResult,
   type DeviceProofSigner,
   type DeviceSigAlg,
+  type ExchangeForAppParams,
+  type ExchangeForAppResult,
   type JwksDocument,
   type PollDeviceLoginParams,
   type RefreshAccessTokenResult,

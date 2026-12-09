@@ -107,6 +107,7 @@ describe("policy sealing (ML-KEM-768 + HKDF-SHA256 + AES-256-GCM)", () => {
       nativeClients: true,
       deviceReturnUris: [],
       accessTokenFormat: "opaque",
+      trustedClients: [],
       privacyPolicyUri: null,
       impersonationSupported: false,
       temporaryAccounts: false,

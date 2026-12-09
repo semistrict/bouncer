@@ -57,6 +57,12 @@ export interface AppPolicy {
   /** Format of access tokens minted for this app's resources and agents. */
   accessTokenFormat: AccessTokenFormat;
   /**
+   * Other public apps' origins (e.g. `https://loopin.semistrict.com`) allowed to obtain delegated
+   * access tokens for this app from their own single user login (via `additional_resources` + RFC
+   * 8693 token exchange). Normalized, deduplicated, never includes this app's own origin.
+   */
+  trustedClients: string[];
+  /**
    * The app's privacy policy, linked on the consent pages (`parsePrivacyPolicyUri`), or null when
    * it publishes none.
    */
@@ -99,6 +105,7 @@ export const DEFAULT_APP_POLICY: AppPolicy = Object.freeze({
   nativeClients: false,
   deviceReturnUris: [],
   accessTokenFormat: "opaque",
+  trustedClients: [],
   privacyPolicyUri: null,
   impersonationSupported: false,
   temporaryAccounts: false,
@@ -116,6 +123,9 @@ export const MAX_PRIVACY_POLICY_URI_LENGTH = 2048;
 /** The longest `device_return_uris` entry, as written and as normalized. */
 export const MAX_DEVICE_RETURN_URI_LENGTH = 2048;
 const MAX_DEVICE_RETURN_URIS = 10;
+/** The longest `trusted_clients` entry, as written and as normalized. */
+export const MAX_TRUSTED_CLIENT_ORIGIN_LENGTH = 2048;
+export const MAX_TRUSTED_CLIENTS = 20;
 
 export class AppPolicyError extends Error {
   constructor(message: string) {
@@ -254,6 +264,90 @@ function parseDeviceReturnUris(obj: Record<string, unknown>, appOrigin: string):
   return [...new Set(uris)];
 }
 
+function isLoopbackHost(hostname: string): boolean {
+  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]";
+}
+
+function isLoopbackHttpOrigin(origin: string): boolean {
+  try {
+    const url = new URL(origin);
+    return url.protocol === "http:" && isLoopbackHost(url.hostname) && url.port !== "";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validates one entry of `trusted_clients` for the app at `appOrigin` and returns it normalized
+ * (`url.origin`, lowercased ASCII/punycode host, default port dropped). Must be an exact
+ * `https://` origin on port 443 with no path, trailing slash, query, fragment, credentials,
+ * wildcards, whitespace, backslashes, or control characters (or a loopback `http://` origin with
+ * a port, strictly when `appOrigin` itself is a loopback `http://` origin).
+ * Test vector: docs/testdata/trusted-client-origin-v1.json.
+ */
+export function parseTrustedClientOrigin(raw: unknown, appOrigin: string, field: string): string {
+  const invalid = (rule: string) => new AppPolicyError(`${field} must ${rule}`);
+  if (typeof raw !== "string") throw invalid("be a string");
+  if (raw.length > MAX_TRUSTED_CLIENT_ORIGIN_LENGTH) {
+    throw invalid(`be at most ${MAX_TRUSTED_CLIENT_ORIGIN_LENGTH} characters`);
+  }
+  if (WHITESPACE_OR_CONTROL.test(raw)) {
+    throw invalid("not contain whitespace, backslashes or control characters");
+  }
+  if (raw.includes("*")) {
+    throw invalid("not contain wildcards");
+  }
+  let url: URL;
+  try {
+    if (!HTTP_URL_PREFIX.test(raw)) throw new TypeError("no http(s):// prefix");
+    url = new URL(raw);
+  } catch {
+    throw invalid("be an exact https:// origin");
+  }
+  if (url.username || url.password) {
+    throw invalid("not contain credentials");
+  }
+  const afterScheme = raw.slice(url.protocol.length + 2);
+  if (/[/?#]/.test(afterScheme)) {
+    throw invalid("be an exact origin without path, query, fragment or trailing slash");
+  }
+  if (url.protocol === "https:") {
+    if (url.port !== "") {
+      throw invalid("use default HTTPS port 443");
+    }
+  } else if (url.protocol === "http:") {
+    if (!(isLoopbackHttpOrigin(appOrigin) && isLoopbackHost(url.hostname) && url.port !== "")) {
+      throw invalid("be an exact https:// origin");
+    }
+  } else {
+    throw invalid("be an exact https:// origin");
+  }
+  if (url.origin.length > MAX_TRUSTED_CLIENT_ORIGIN_LENGTH) {
+    throw invalid(`be at most ${MAX_TRUSTED_CLIENT_ORIGIN_LENGTH} characters once normalized`);
+  }
+  return url.origin;
+}
+
+/**
+ * The policy's `trusted_clients`, normalized, without duplicates or self-entry, in the order
+ * written.
+ */
+function parseTrustedClients(obj: Record<string, unknown>, appOrigin: string): string[] {
+  const entries = optionalStringArray(obj, "trusted_clients", MAX_TRUSTED_CLIENTS);
+  let normalizedAppOrigin = appOrigin;
+  try {
+    normalizedAppOrigin = new URL(appOrigin).origin;
+  } catch {
+    // Keep appOrigin as passed if not a URL.
+  }
+  const origins = entries
+    .map((entry, index) =>
+      parseTrustedClientOrigin(entry, appOrigin, `"trusted_clients" entry ${index + 1}`),
+    )
+    .filter((origin) => origin !== normalizedAppOrigin);
+  return [...new Set(origins)];
+}
+
 /**
  * Fields Bouncer no longer reads. A policy may still carry one (published by an older SDK): it is
  * ignored, never an error, so the app keeps working until it republishes.
@@ -371,6 +465,7 @@ export function parseAppPolicy(raw: unknown, appOrigin: string): AppPolicy {
   if (deviceReturnUris.length > 0 && !nativeClients) {
     throw new AppPolicyError('"device_return_uris" needs "native_clients": true');
   }
+  const trustedClients = parseTrustedClients(obj, appOrigin);
 
   const orgs = optionalBoolean(obj, "orgs");
   const autoDomainOrgs = optionalBoolean(obj, "auto_domain_orgs");
@@ -472,6 +567,7 @@ export function parseAppPolicy(raw: unknown, appOrigin: string): AppPolicy {
     nativeClients,
     deviceReturnUris,
     accessTokenFormat,
+    trustedClients,
     privacyPolicyUri,
     impersonationSupported: optionalBoolean(obj, "impersonation_supported"),
     temporaryAccounts,

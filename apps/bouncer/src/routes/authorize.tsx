@@ -28,6 +28,7 @@ import { z } from "zod";
 import { AccountCard, AccountChooser } from "@/components/AccountChooser";
 import { AppIconBadge, AppThemeShell } from "@/components/AppThemeShell";
 import { BouncerLogo } from "@/components/BouncerLogo";
+import { DelegatedAppsPanel } from "@/components/DelegatedAppsPanel";
 import { HostUrlDisplay } from "@/components/HostUrlDisplay";
 import { ImpersonationNotice } from "@/components/ImpersonationNotice";
 import { UnverifiedAppNotice, UnverifiedBadge } from "@/components/UnverifiedAppNotice";
@@ -71,6 +72,7 @@ const authorizeSearchSchema = z.object({
   max_age: z.coerce.number().int().nonnegative().optional(),
   organization_id: z.string().optional(),
   resource: z.string().optional(),
+  additional_resources: z.string().optional(),
 });
 
 export const Route = createFileRoute("/authorize")({
@@ -125,6 +127,7 @@ function AuthorizePage() {
     if (search.max_age !== undefined) params.set("max_age", String(search.max_age));
     if (search.organization_id) params.set("organization_id", search.organization_id);
     if (search.resource) params.set("resource", search.resource);
+    if (search.additional_resources) params.set("additional_resources", search.additional_resources);
     return `/authorize?${params.toString()}`;
   }, [search]);
 
@@ -549,6 +552,10 @@ function AuthorizePage() {
 
               <UnverifiedAppNotice
                 party={ctx.client.party}
+              />
+              <DelegatedAppsPanel
+                primaryAppName={showSeparateDisplayName ? ctx.client.displayName : hostInfo.fullHostname}
+                apps={ctx.delegatedApps}
               />
               {ctx.client.impersonationApp && <ImpersonationNotice appName={ctx.client.impersonationApp} />}
 

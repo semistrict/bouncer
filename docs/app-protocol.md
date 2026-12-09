@@ -99,6 +99,7 @@ rotation; SDKs should re-seal when the JWKS `enc` key changes.
   "native_clients": true,
   "device_return_uris": ["com.example.app:/signed-in"],
   "access_token_format": "opaque",
+  "trusted_clients": ["https://companion.example.com"],
   "impersonation_supported": false,
   "temporary_accounts": false,
   "temporary_account_ttl_seconds": 3600,
@@ -124,6 +125,7 @@ error naming the field and rule, never its value).
 | `native_clients` | Allow public native clients (see below) for this origin. |
 | `device_return_uris` | Where a device login may send the user back once they approve it (≤ 10; see [Back to the app](#back-to-the-app)). Needs `native_clients: true`, else a policy error. |
 | `access_token_format` | `"opaque"` (default) or `"jwt"`: the format of access tokens minted for this origin's RFC 8707 resources and its agents (see below). |
+| `trusted_clients` | Public app `client_id` origins (≤ 20, exact `https://` origins, no wildcards) allowed to obtain delegated access tokens for this app from their own single user login (see [Cross-app delegation](#cross-app-delegation)). |
 | `impersonation_supported` | The app's `admins` and Bouncer's superadmin may act as its users, or enter its organizations (see [Admin impersonation](#admin-impersonation)). Off when absent: then impossible by every path. |
 | `temporary_accounts` | Allow AI agents and CLIs to provision short-lived temporary ("burner") accounts without a browser login, and humans to claim them later at `/claim` (see [Temporary accounts](#temporary-accounts)). Needs `native_clients: true`, else a policy error. |
 | `temporary_account_ttl_seconds` | Lifetime in seconds for unclaimed temporary accounts (integer `300`–`86400`, default `3600`). Needs `temporary_accounts: true`, else a policy error. |
@@ -196,6 +198,7 @@ on `POST <issuer>/oauth/token`. One signature per token request; never per API c
 | `refresh_token` | Client assertion required if the original exchange used one. |
 | `client_credentials` | Client assertion required. Returns an **app token** (below). |
 | `urn:ietf:params:oauth:grant-type:device_code` | Native clients only; no assertion. |
+| `urn:ietf:params:oauth:grant-type:token-exchange` | Client assertion required if the primary grant used one; no assertion for a native public grant. |
 
 ## App token and the management API
 
@@ -397,8 +400,9 @@ device_proof=<JWS>
   and no bidirectional formatting (U+061C, U+200E–U+200F, U+202A–U+202E, U+2066–U+2069). It is the
   device's own claim, labelled as such.
 - `device_keys` only for a **native client of an app** (`client_id` an app with `native_clients`;
-  registered clients are refused), **without `resource`**, and with the scope **`openid
-  offline_access`** (every certificate comes with an ID token and a refresh family).
+  registered clients are refused), **without `resource`** (it may still carry
+  `additional_resources` for [Cross-app delegation](#cross-app-delegation)), and with the scope
+  **`openid offline_access`** (every certificate comes with an ID token and a refresh family).
 - `device_proof` (required with keys), signed with the private key of `device_keys.sig`:
 
   ```
@@ -706,6 +710,136 @@ under `waitlist_mode: "app"`, waitlisted users cannot claim):
 - Unclaimed temporary accounts expire automatically at `temporary_expires_at`: introspection returns
   `{ "active": false }`, refresh fails with `invalid_grant`, `/claim` rejects the link, and a
   Durable Object alarm destroys the temporary user and temporary organization.
+
+## Cross-app delegation
+
+Normally each Bouncer app has its own sign-in and pairwise `sub`. When two public apps work
+together (for example, an extension signed in to `https://loopin.semistrict.com` that hands off
+sessions to `https://browsish.semistrict.com`), the target app can opt in to letting the primary
+app obtain delegated access tokens from a single user login — including a keyed device login with
+`device_keys`.
+
+Cross-app delegation requires **three-party agreement**:
+
+1. **Target app opt-in (`trusted_clients`)**: the target app lists the requesting app's `client_id`
+   origin in its sealed `/.well-known/bouncer.json` policy.
+2. **Primary app declaration (`additional_resources`)**: the requesting app declares the target
+   app's origin or resource URI(s) when starting `/oauth/device_authorization` or `/oauth/authorize`.
+3. **Explicit single-login user consent**: Bouncer shows the verified target app(s) (name, origin,
+   waitlist status, privacy policy link, and impersonation notice if any) on the single `/device`
+   or `/authorize` approval card before the user approves.
+
+Why declare targets at authorization time rather than allowing silent exchange at token time:
+Bouncer guarantees pairwise isolation across apps, so a target app adding another app to
+`trusted_clients` later must never retroactively let an existing sign-in mint tokens for a second
+app the user never consented to. Declaring `additional_resources` up front preserves one-click
+single-login UX while keeping consent explicit and letting users choose the right account when
+several are signed in to their browser.
+
+### Target app policy (`trusted_clients`)
+
+```json
+{
+  "v": 1,
+  "trusted_clients": ["https://loopin.semistrict.com"]
+}
+```
+
+- At most 20 entries. Each must be an exact `https://` origin on default port 443 without a path,
+  trailing slash, query, fragment, credentials, wildcards (`*`), whitespace, backslashes, or
+  control characters. When the target app itself is a loopback `http://localhost:<port>` or
+  `http://127.0.0.1:<port>` origin (development mode), loopback `http://` origins with a port are
+  also accepted.
+- Stored normalized via WHATWG URL `origin` (lowercased scheme and ASCII/punycode host, default
+  port 443 dropped). Duplicates collapse and the app's own origin is harmlessly ignored. Test
+  vector: `docs/testdata/trusted-client-origin-v1.json`.
+- Only public apps can be targets of cross-app delegation (private apps own no URL resource).
+
+### Requesting delegation (`additional_resources`)
+
+A public app (confidential web backend or native client with `native_clients: true`) sends
+`additional_resources` as a space-separated list of RFC 8707 resource URIs (or repeated form fields
+/ JSON string array on `/oauth/device_authorization`):
+
+```
+POST <issuer>/oauth/device_authorization
+
+client_id=https://loopin.semistrict.com
+scope=openid offline_access
+device_keys=<JSON text>
+device_proof=<JWS>
+additional_resources=https://browsish.semistrict.com
+```
+
+- Only public apps (`https://` origin, or loopback `http://` in development mode) may send
+  `additional_resources`.
+- Requires the `offline_access` scope (token exchange anchors to the live refresh family so
+  revocation takes effect immediately).
+- Cannot be combined with a cross-origin primary `resource` (or with impersonation or temporary
+  accounts). **May** be combined with `device_keys`: the primary grant still certifies the device
+  for the requesting app while carrying consented `additional_resources` across refresh rotations.
+- At most 10 entries across at most 5 distinct target app origins; self-origin entries are refused.
+- Bouncer fetches and verifies every target app's `/.well-known/bouncer.json` before returning a
+  device code or rendering `/authorize`, and refuses with `400 invalid_target` if any target does
+  not list `client_id` in `trusted_clients`.
+
+### Exchanging for a target-app token (RFC 8693)
+
+To obtain an access token for a consented target app, the requesting app presents its live primary
+refresh token at `/oauth/token` with `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`:
+
+```
+POST <issuer>/oauth/token
+
+grant_type=urn:ietf:params:oauth:grant-type:token-exchange
+client_id=https://loopin.semistrict.com
+[client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer&client_assertion=<JWS>]
+subject_token=<primary refresh_token>
+subject_token_type=urn:ietf:params:oauth:token-type:refresh_token
+resource=https://browsish.semistrict.com
+[organization_id=<target org_id>]
+[scope=<space-separated scopes>]
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "access_token": "<bat_... or at+jwt per target app's access_token_format>",
+  "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+  "token_type": "Bearer",
+  "expires_in": 3600,
+  "scope": "openid"
+}
+```
+
+- **Client authentication**: confidential web grants require a valid `private_key_jwt` client
+  assertion; native public grants send `client_id` alone and require `native_clients: true` to
+  still be enabled on the requesting app.
+- **No refresh rotation, no new refresh token**: exchanging does not rotate `subject_token` (so
+  on-demand calls never race primary refresh rotation), and returns no `refresh_token` or
+  `id_token`. A token rotated past the 30-second overlap window is refused as replay and revokes
+  the family.
+- **Matching**: `resource` must match an approved entry in the grant's `additional_resources` (an
+  origin entry such as `https://browsish.semistrict.com` matches both the origin and any sub-path
+  URI on that origin; a path entry matches that exact URI).
+- **Live target policy enforcement**: Bouncer re-fetches the target app's `/.well-known/bouncer.json`
+  and confirms `client_id` is still in `trusted_clients`, then enforces the target app's own
+  `waitlist`, `waitlist_mode`, `min_age`, `request_name`, `request_username`, and org membership
+  rules. (Name claims are disclosed only when the primary grant carried name consent; if the target
+  requires a name or per-app username the user has not provided, exchange returns
+  `403 interaction_required`.)
+- **Claims and verification**: the minted token respects the target app's `access_token_format`
+  (`opaque` or `jwt`), carries `aud` = the normalized `resource`, `sub` = the user's **pairwise
+  `sub` for the target app**, `client_id` = the requesting app (for provenance/audit), and
+  `app_role`/`role`/`roles`/`permissions`/`waitlisted`/`picture`/`avatar` evaluated for the target
+  app (never `device_id`, which stays scoped to the primary app). The target app verifies it with
+  standard `verifyAccessToken` / `/oauth/introspect` with zero special-casing.
+- **Revocation**: revoking the primary grant (`/oauth/revoke`, refresh reuse detection, or removing
+  a certified device in **Your devices**) immediately blocks all further token exchanges. Removing
+  `client_id` from the target app's `trusted_clients` blocks all further exchanges and also causes
+  already-minted opaque delegated tokens to stop introspecting as active (and `/oauth/userinfo` to
+  reject them) once the manifest cache expires.
 
 ## Introspection (resource servers)
 

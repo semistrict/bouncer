@@ -7,6 +7,8 @@ import {
   type DeviceAuthorizationResponse,
   type DeviceKeys,
   type DeviceLoginPollResult,
+  type ExchangeForAppParams,
+  type ExchangeForAppResult,
   type StartDeviceLoginOptions,
   type TokenResponse,
   type VerifiedDeviceCert,
@@ -22,6 +24,9 @@ import {
 export const DEFAULT_DEVICE_POLL_INTERVAL_SEC = 5;
 
 export const DEVICE_CODE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
+export const TOKEN_EXCHANGE_GRANT = "urn:ietf:params:oauth:grant-type:token-exchange";
+export const REFRESH_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:refresh_token";
+export const ACCESS_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:access_token";
 
 /** Turns a failed Bouncer response's OAuth-style error body into a `BouncerError`. */
 export async function errorFromResponse(res: Response, fallbackCode: string, what: string): Promise<BouncerError> {
@@ -80,6 +85,18 @@ export async function deviceAuthorizationForm(params: {
   if (options.deviceName !== undefined) body.set("device_name", options.deviceName);
   if (options.organizationId) body.set("organization_id", options.organizationId);
   if (options.returnUri !== undefined) body.set("return_uri", options.returnUri);
+  const additionalResources = (options.additionalResources ?? [])
+    .map((r) => r.trim())
+    .filter(Boolean);
+  if (additionalResources.length > 0) {
+    if (!offline) {
+      throw new BouncerError(
+        "invalid_request",
+        "additionalResources requires offlineAccess (delegated token exchange uses the refresh token)",
+      );
+    }
+    body.set("additional_resources", additionalResources.join(" "));
+  }
   if (!options.deviceKeys) {
     if (options.signDeviceProof) {
       throw new BouncerError("invalid_request", "signDeviceProof is only used with deviceKeys");
@@ -257,4 +274,50 @@ async function verifyIssuedDeviceCert(params: {
     throw new BouncerError("invalid_token_response", "device_cert certifies other keys than this device's");
   }
   return device;
+}
+
+/** Builds the RFC 8693 token exchange form body for `exchangeForApp`. */
+export function tokenExchangeForm(params: ExchangeForAppParams): URLSearchParams {
+  const refreshToken = params.refreshToken?.trim();
+  const resource = params.resource?.trim();
+  if (!refreshToken) {
+    throw new BouncerError("invalid_request", "exchangeForApp requires a refreshToken");
+  }
+  if (!resource) {
+    throw new BouncerError("invalid_request", "exchangeForApp requires a target resource");
+  }
+  const body = new URLSearchParams({
+    grant_type: TOKEN_EXCHANGE_GRANT,
+    subject_token: refreshToken,
+    subject_token_type: REFRESH_TOKEN_TYPE,
+    resource,
+  });
+  if (params.organizationId) body.set("organization_id", params.organizationId);
+  if (params.scope !== undefined) {
+    const scope = Array.isArray(params.scope) ? params.scope.join(" ") : params.scope;
+    if (scope.trim()) body.set("scope", scope.trim());
+  }
+  return body;
+}
+
+/** Parses an RFC 8693 token exchange response from `/oauth/token`. */
+export function parseTokenExchangeResponse(data: Record<string, unknown>): ExchangeForAppResult {
+  if (typeof data.access_token !== "string" || !data.access_token) {
+    throw new BouncerError(
+      "invalid_token_response",
+      "Token exchange response has no access_token",
+      undefined,
+      data,
+    );
+  }
+  return {
+    accessToken: data.access_token,
+    tokenType: "Bearer",
+    issuedTokenType:
+      typeof data.issued_token_type === "string" && data.issued_token_type
+        ? data.issued_token_type
+        : ACCESS_TOKEN_TYPE,
+    expiresIn: typeof data.expires_in === "number" ? data.expires_in : 3600,
+    scope: typeof data.scope === "string" ? data.scope : "",
+  };
 }

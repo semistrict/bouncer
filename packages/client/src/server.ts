@@ -42,9 +42,11 @@ import {
   deviceAuthorizationForm,
   errorFromResponse,
   parseDeviceAuthorizationResponse,
+  parseTokenExchangeResponse,
   pollDeviceCodeOnce,
   postBouncerForm,
   toDeviceLoginPollResult,
+  tokenExchangeForm,
 } from "./native-flow.js";
 import { sleep } from "./sleep.js";
 import { runCreateTemporaryAccount, runProvisionTemporaryAccount } from "./temporary.js";
@@ -88,6 +90,8 @@ import {
   type DeviceKeys,
   type DeviceLoginPollResult,
   type ExchangeCodeParams,
+  type ExchangeForAppParams,
+  type ExchangeForAppResult,
   type GetSessionOptions,
   type ImpersonationUrlResult,
   type JwksDocument,
@@ -655,6 +659,18 @@ export class BouncerClient {
     if (options.loginHint) url.searchParams.set("login_hint", options.loginHint);
     if (options.maxAge !== undefined) url.searchParams.set("max_age", String(options.maxAge));
     if (options.organizationId) url.searchParams.set("organization_id", options.organizationId);
+    const additionalResources = (options.additionalResources ?? [])
+      .map((r) => r.trim())
+      .filter(Boolean);
+    if (additionalResources.length > 0) {
+      if (!useOffline) {
+        throw new BouncerError(
+          "invalid_request",
+          "additionalResources requires offlineAccess (delegated token exchange uses the refresh token)",
+        );
+      }
+      url.searchParams.set("additional_resources", additionalResources.join(" "));
+    }
 
     return {
       url: url.toString(),
@@ -782,6 +798,23 @@ export class BouncerClient {
       ...(idToken ? { idToken } : {}),
       ...(claims ? { claims, user: claimsToUser(claims) } : {}),
     };
+  }
+
+  /**
+   * Exchanges this app's live refresh token (from a login that requested `additionalResources`)
+   * for an access token for an allowlisted target app (whose policy lists this app in
+   * `trusted_clients`). Authenticates with a client assertion when `originKey` is configured,
+   * or as a public native client without one. Does not rotate `refreshToken`.
+   */
+  async exchangeForApp(params: ExchangeForAppParams): Promise<ExchangeForAppResult> {
+    const body = tokenExchangeForm(params);
+    const data = await this.retryUnregistered(async () => {
+      await this.authenticateClient(body);
+      return this.postForm("/oauth/token", body, "token_exchange_failed", {
+        signal: params.signal,
+      });
+    });
+    return parseTokenExchangeResponse(data);
   }
 
   /**

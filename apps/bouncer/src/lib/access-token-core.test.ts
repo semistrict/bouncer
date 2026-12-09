@@ -48,6 +48,7 @@ const binding: AccessTokenBinding = {
   resource: RESOURCE,
   impersonationId: null,
   temporaryAccountId: null,
+  delegated: false,
 };
 const found = { claims, binding };
 
@@ -156,6 +157,13 @@ describe("KV cache entries", () => {
       active: true,
       claims,
       binding,
+    });
+    expect(
+      parseAccessTokenCacheEntry({ active: true, claims, binding: { ...binding, delegated: true } }),
+    ).toEqual({
+      active: true,
+      claims,
+      binding: { ...binding, delegated: true },
     });
     expect(parseAccessTokenCacheEntry({ active: false })).toEqual({ active: false });
     expect(parseAccessTokenCacheEntry(null)).toBeNull();

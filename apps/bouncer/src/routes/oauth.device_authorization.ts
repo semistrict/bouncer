@@ -45,13 +45,35 @@ async function parseBody(request: Request): Promise<Record<string, string>> {
     }
     const out: Record<string, string> = {};
     for (const [k, v] of Object.entries(json && typeof json === "object" ? json : {})) {
-      if (typeof v === "string") out[k] = v;
-      else if (Object.hasOwn(STRING_ONLY_PARAMS, k)) throw new OAuthError("invalid_request", STRING_ONLY_PARAMS[k]);
+      if (typeof v === "string") {
+        out[k] = v;
+      } else if (k === "additional_resources") {
+        if (Array.isArray(v) && v.every((item) => typeof item === "string")) {
+          out[k] = v.join(" ");
+        } else if (v !== undefined && v !== null) {
+          throw new OAuthError(
+            "invalid_request",
+            "additional_resources must be a string or an array of strings",
+          );
+        }
+      } else if (Object.hasOwn(STRING_ONLY_PARAMS, k)) {
+        throw new OAuthError("invalid_request", STRING_ONLY_PARAMS[k]);
+      }
     }
     return out;
   }
   const out: Record<string, string> = {};
-  for (const [k, v] of new URLSearchParams(text).entries()) out[k] = v;
+  const additionalResources: string[] = [];
+  for (const [k, v] of new URLSearchParams(text).entries()) {
+    if (k === "additional_resources") {
+      additionalResources.push(v);
+    } else {
+      out[k] = v;
+    }
+  }
+  if (additionalResources.length > 0) {
+    out.additional_resources = additionalResources.join(" ");
+  }
   return out;
 }
 
@@ -73,6 +95,7 @@ export const Route = createFileRoute("/oauth/device_authorization")({
             clientAuth,
             scope: body.scope ?? "openid offline_access",
             resource: body.resource ?? null,
+            additionalResources: body.additional_resources ?? null,
             organizationId: body.organization_id ?? null,
             deviceName: body.device_name ?? null,
             deviceKeys: body.device_keys ?? null,

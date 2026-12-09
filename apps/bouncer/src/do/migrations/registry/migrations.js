@@ -20,6 +20,7 @@ import m0017 from './0017_light_joshua_kane.sql';
 import m0018 from './0018_wet_blockbuster.sql';
 import m0019 from './0019_device_return_uri.sql';
 import m0020 from './0020_shiny_human_fly.sql';
+import m0021 from './0021_noisy_tyger_tiger.sql';
 
   export default {
     journal,
@@ -44,7 +45,8 @@ m0016,
 m0017,
 m0018,
 m0019,
-m0020
+m0020,
+m0021
     }
   }
   

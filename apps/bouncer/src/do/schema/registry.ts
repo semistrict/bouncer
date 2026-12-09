@@ -180,6 +180,8 @@ export const deviceCodes = sqliteTable(
     appId: text("app_id").notNull(),
     orgId: text("org_id"),
     resource: text("resource"),
+    // JSON array of additional target app resources requested for cross-app token exchange, or NULL.
+    additionalResourcesJson: text("additional_resources_json"),
     scope: text("scope").notNull(),
     status: text("status").notNull().default("pending"),
     userId: text("user_id"),

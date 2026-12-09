@@ -3,10 +3,12 @@ import { OAuthClientError, extractClientAuth } from "@/lib/oauth-clients";
 import {
   CORS_HEADERS,
   OAuthError,
+  TOKEN_EXCHANGE_GRANT,
   exchangeAuthorizationCode,
   exchangeClientCredentials,
   exchangeDeviceCode,
   exchangeRefreshToken,
+  exchangeToken,
   jsonResponse,
 } from "@/lib/oidc";
 import {
@@ -107,9 +109,28 @@ export const Route = createFileRoute("/oauth/token")({
             return jsonResponse(tokens, { headers: CORS_HEADERS });
           }
 
+          if (grantType === TOKEN_EXCHANGE_GRANT) {
+            if (!body.subject_token || !body.subject_token_type || !body.resource) {
+              throw new OAuthError(
+                "invalid_request",
+                "Missing subject_token, subject_token_type, or resource",
+              );
+            }
+            const tokens = await exchangeToken({
+              request,
+              subjectToken: body.subject_token,
+              subjectTokenType: body.subject_token_type,
+              resource: body.resource,
+              organizationId: body.organization_id ?? null,
+              scope: body.scope ?? null,
+              clientAuth,
+            });
+            return jsonResponse(tokens, { headers: CORS_HEADERS });
+          }
+
           throw new OAuthError(
             "unsupported_grant_type",
-            "Supported grant types: authorization_code, refresh_token, client_credentials, urn:ietf:params:oauth:grant-type:device_code",
+            `Supported grant types: authorization_code, refresh_token, client_credentials, urn:ietf:params:oauth:grant-type:device_code, ${TOKEN_EXCHANGE_GRANT}`,
           );
         } catch (err) {
           if (err instanceof RateLimitError) {

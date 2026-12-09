@@ -7,10 +7,13 @@ import {
   DEFAULT_APP_POLICY,
   MAX_DEVICE_RETURN_URI_LENGTH,
   MAX_PRIVACY_POLICY_URI_LENGTH,
+  MAX_TRUSTED_CLIENTS,
+  MAX_TRUSTED_CLIENT_ORIGIN_LENGTH,
   isPolicyAdmin,
   parseAppPolicy,
   parseDeviceReturnUri,
   parsePrivacyPolicyUri,
+  parseTrustedClientOrigin,
   retiredPolicyFields,
 } from "./app-policy";
 
@@ -32,6 +35,14 @@ const returnVector = JSON.parse(
     "utf8",
   ),
 ) as typeof privacyVector;
+
+/** docs/testdata/trusted-client-origin-v1.json: what every implementation must accept and reject. */
+const trustedClientsVector = JSON.parse(
+  readFileSync(
+    resolve(import.meta.dirname, "../../../../docs/testdata/trusted-client-origin-v1.json"),
+    "utf8",
+  ),
+) as typeof privacyVector & { max_entries: number };
 
 const ORIGIN = "https://app.example.com";
 
@@ -64,6 +75,7 @@ describe("app policy (v1)", () => {
         native_clients: true,
         device_return_uris: ["Flamingo://signed-in", "flamingo://signed-in", "https://APP.example.com/done"],
         access_token_format: "jwt",
+        trusted_clients: ["https://Loopin.Example.com", "https://loopin.example.com", "https://app.example.com"],
         privacy_policy_uri: "https://APP.example.com/privacy",
         impersonation_supported: true,
         temporary_accounts: true,
@@ -88,6 +100,7 @@ describe("app policy (v1)", () => {
       nativeClients: true,
       deviceReturnUris: ["flamingo://signed-in", "https://app.example.com/done"],
       accessTokenFormat: "jwt",
+      trustedClients: ["https://loopin.example.com"],
       privacyPolicyUri: "https://app.example.com/privacy",
       impersonationSupported: true,
       temporaryAccounts: true,
@@ -243,6 +256,8 @@ describe("app policy (v1)", () => {
       { v: 1, privacy_policy_uri: `https://${secrets[1]}:pw@example.com/privacy` },
       { v: 1, native_clients: true, device_return_uris: [`https://${secrets[1]}.example/done`] },
       { v: 1, native_clients: true, device_return_uris: [`${secrets[1]}://user:pw@done`] },
+      { v: 1, trusted_clients: [`http://${secrets[1]}.example`] },
+      { v: 1, trusted_clients: [`https://*.${secrets[1]}.example`] },
     ];
     for (const attempt of attempts) {
       let message = "";
@@ -352,6 +367,67 @@ describe("device_return_uris", () => {
     expect(withUris(Array.from({ length: 10 }, (_, i) => `browsish://${i}`)).deviceReturnUris).toHaveLength(10);
     expect(() => withUris(Array.from({ length: 11 }, (_, i) => `browsish://${i}`))).toThrow(
       'At most 10 "device_return_uris" may be configured',
+    );
+  });
+});
+
+describe("trusted_clients", () => {
+  it("accepts and normalizes exactly the cross-language vector's valid cases", () => {
+    expect(trustedClientsVector.max_length).toBe(MAX_TRUSTED_CLIENT_ORIGIN_LENGTH);
+    expect(trustedClientsVector.max_entries).toBe(MAX_TRUSTED_CLIENTS);
+    for (const c of trustedClientsVector.cases) {
+      if (c.valid) {
+        expect(parseTrustedClientOrigin(c.input, c.origin, "x"), c.input).toBe(c.normalized);
+      } else {
+        expect(() => parseTrustedClientOrigin(c.input, c.origin, "x"), c.input).toThrow(AppPolicyError);
+      }
+    }
+  });
+
+  it("deduplicates, ignores self-entry, and enforces the 20-entry limit", () => {
+    expect(parse({ v: 1 }).trustedClients).toEqual([]);
+    expect(parse({ v: 1, trusted_clients: null }).trustedClients).toEqual([]);
+    expect(
+      parse({
+        v: 1,
+        trusted_clients: [
+          "https://APP.example.com",
+          "https://loopin.example.com",
+          "HTTPS://LOOPIN.example.com:443",
+          "https://other.example.com",
+        ],
+      }).trustedClients,
+    ).toEqual(["https://loopin.example.com", "https://other.example.com"]);
+
+    expect(
+      parse({
+        v: 1,
+        trusted_clients: Array.from({ length: 20 }, (_, i) => `https://app-${i}.example.com`),
+      }).trustedClients,
+    ).toHaveLength(20);
+    expect(() =>
+      parse({
+        v: 1,
+        trusted_clients: Array.from({ length: 21 }, (_, i) => `https://app-${i}.example.com`),
+      }),
+    ).toThrow('At most 20 "trusted_clients" may be configured');
+  });
+
+  it("rejects non-array values, wildcards, paths, ports, and http on https apps", () => {
+    expect(() => parse({ v: 1, trusted_clients: "https://loopin.example.com" })).toThrow(
+      '"trusted_clients" must be an array of strings',
+    );
+    expect(() => parse({ v: 1, trusted_clients: ["https://*.example.com"] })).toThrow(
+      '"trusted_clients" entry 1 must not contain wildcards',
+    );
+    expect(() => parse({ v: 1, trusted_clients: ["https://loopin.example.com/path"] })).toThrow(
+      '"trusted_clients" entry 1 must be an exact origin without path, query, fragment or trailing slash',
+    );
+    expect(() => parse({ v: 1, trusted_clients: ["https://loopin.example.com:8443"] })).toThrow(
+      '"trusted_clients" entry 1 must use default HTTPS port 443',
+    );
+    expect(() => parse({ v: 1, trusted_clients: ["http://localhost:3002"] })).toThrow(
+      '"trusted_clients" entry 1 must be an exact https:// origin',
     );
   });
 });

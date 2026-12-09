@@ -63,6 +63,8 @@ export const refreshTokens = sqliteTable(
     appId: text("app_id").notNull(),
     orgId: text("org_id"),
     resource: text("resource"),
+    // JSON array of additional target app resources consented during login for cross-app token exchange.
+    additionalResourcesJson: text("additional_resources_json"),
     // 1 when issued to a public native client of an origin app (no client authentication).
     publicClient: integer("public_client").notNull().default(0),
     // 1 when the user agreed, at the original authorization, to share their name with the app.
@@ -140,6 +142,8 @@ export const authCodes = sqliteTable(
     appId: text("app_id").notNull(),
     orgId: text("org_id"),
     resource: text("resource"),
+    // JSON array of additional target app resources consented during authorization.
+    additionalResourcesJson: text("additional_resources_json"),
     redirectUri: text("redirect_uri").notNull(),
     scope: text("scope").notNull(),
     nonce: text("nonce"),

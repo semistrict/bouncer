@@ -200,6 +200,8 @@ export interface RefreshTokenRecord {
   appId: string;
   orgId: string | null;
   resource?: string | null;
+  /** Additional target app resources consented during this login for cross-app token exchange. */
+  additionalResources?: string[];
   /** Issued to a public native client of an origin app (refresh needs no client authentication). */
   publicClient: boolean;
   /** The user agreed, at the original authorization, to share their name with the app. */
@@ -263,6 +265,8 @@ export interface AuthCodeRecord {
   appId: string;
   orgId: string | null;
   resource: string | null;
+  /** Additional target app resources consented during authorization for cross-app token exchange. */
+  additionalResources?: string[];
   redirectUri: string;
   scope: string;
   nonce: string | null;
@@ -366,6 +370,8 @@ export interface DeviceCodeRecord {
   appId: string;
   orgId: string | null;
   resource?: string | null;
+  /** Additional target app resources requested for cross-app token exchange on this device login. */
+  additionalResources?: string[];
   scope: string;
   status: string;
   userId: string | null;

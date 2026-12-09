@@ -386,6 +386,7 @@ export interface BouncerPolicy {
   native_clients?: boolean;
   device_return_uris?: string[];
   access_token_format?: AccessTokenFormat;
+  trusted_clients?: string[];
   impersonation_supported?: boolean;
   temporary_accounts?: boolean;
   temporary_account_ttl_seconds?: number;
@@ -961,6 +962,13 @@ export interface BouncerClientConfig {
    */
   accessTokenFormat?: AccessTokenFormat;
   /**
+   * Public Bouncer app origins (e.g. `["https://loopin.semistrict.com"]`, at most 20) trusted to
+   * obtain delegated access tokens for this app from their own single user login (when the user
+   * approves it on Bouncer's consent screen). Entries must be exact `https://` origins (no path,
+   * port, credentials, or wildcards); duplicates collapse and this app's own origin is ignored.
+   */
+  trustedClients?: string[];
+  /**
    * Let this app's `admins` (and Bouncer's superadmin) impersonate its users, and enter its
    * organizations without being members, after confirming at Bouncer (default `false`). Their
    * tokens carry `act` (`user.act`) and `app_role: "member"`. Without it impersonation is
@@ -1037,6 +1045,13 @@ export interface CreateAuthorizationUrlOptions {
   maxAge?: number;
   /** Pre-select a specific organization ID during `/oauth/authorize` (skips org picker). */
   organizationId?: string;
+  /**
+   * Other Bouncer apps' origins or resource URIs (e.g. `["https://browsish.semistrict.com"]`)
+   * that this single login should also authorize delegated access tokens for (via `exchangeForApp`).
+   * Each target app must list this app's origin in its policy's `trusted_clients`. Requires
+   * `offlineAccess: true`.
+   */
+  additionalResources?: string[];
 }
 
 export interface AuthorizationUrlResult {
@@ -1192,6 +1207,38 @@ export interface StartDeviceLoginOptions {
   deviceKeys?: DeviceKeys;
   /** Signs the device proof with the private key of `deviceKeys.sig` (required with `deviceKeys`). */
   signDeviceProof?: DeviceProofSigner;
+  /**
+   * Other Bouncer apps' origins or resource URIs (e.g. `["https://browsish.semistrict.com"]`)
+   * that this single device login should also authorize delegated access tokens for (via
+   * `exchangeForApp`). Works alongside `deviceKeys`. Each target app must list this app's origin
+   * in its policy's `trusted_clients`. Requires `offlineAccess: true`.
+   */
+  additionalResources?: string[];
+}
+
+export interface ExchangeForAppParams {
+  /** The primary app's live refresh token from a login that requested `additionalResources`. */
+  refreshToken: string;
+  /** Target app origin or resource URI on that origin (e.g. `"https://browsish.semistrict.com"`). */
+  resource: string;
+  /** Optional organization ID in the target app (when the target app has `orgs: true`). */
+  organizationId?: string;
+  /** Optional space-separated scopes (or list) for the delegated access token. */
+  scope?: string | string[];
+  /** Optional AbortSignal to cancel the token exchange request. */
+  signal?: AbortSignal;
+}
+
+export interface ExchangeForAppResult {
+  /** Access token for the target app (opaque `bat_...` or `at+jwt` per the target app's policy). */
+  accessToken: string;
+  tokenType: "Bearer";
+  /** RFC 8693 `issued_token_type` (`"urn:ietf:params:oauth:token-type:access_token"`). */
+  issuedTokenType: string;
+  /** Lifetime in seconds. */
+  expiresIn: number;
+  /** Granted scope string. */
+  scope: string;
 }
 
 export interface PollDeviceLoginParams {

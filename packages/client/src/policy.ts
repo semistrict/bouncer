@@ -127,6 +127,87 @@ function normalizeDeviceReturnUris(input: unknown, origin: string): string[] {
   return [...new Set(input.map((entry) => normalizeDeviceReturnUri(entry, origin)))];
 }
 
+const MAX_TRUSTED_CLIENT_ORIGIN_LENGTH = 2048;
+const MAX_TRUSTED_CLIENTS = 20;
+
+function isLoopbackHost(hostname: string): boolean {
+  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]";
+}
+
+function isLoopbackHttpOrigin(origin: string): boolean {
+  try {
+    const url = new URL(origin);
+    return url.protocol === "http:" && isLoopbackHost(url.hostname) && url.port !== "";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validates a `trustedClients` entry for the app at `origin` exactly as Bouncer does, and returns
+ * it normalized (`url.origin`, lowercased ASCII/punycode host, default port 443 dropped). Must be
+ * an exact `https://` origin on port 443 without path, trailing slash, query, fragment,
+ * credentials, wildcards, whitespace, backslashes, or control characters (or a loopback `http://`
+ * origin with a port, strictly when `origin` itself is a loopback `http://` origin).
+ * Test vector: docs/testdata/trusted-client-origin-v1.json.
+ */
+export function normalizeTrustedClientOrigin(input: unknown, origin: string): string {
+  const invalid = (rule: string) => new BouncerError("invalid_config", `trustedClients entries must ${rule}`);
+  if (typeof input !== "string") throw invalid("be strings");
+  if (input.length > MAX_TRUSTED_CLIENT_ORIGIN_LENGTH) {
+    throw invalid(`be at most ${MAX_TRUSTED_CLIENT_ORIGIN_LENGTH} characters`);
+  }
+  if (WHITESPACE_OR_CONTROL.test(input)) {
+    throw invalid("not contain whitespace, backslashes or control characters");
+  }
+  if (input.includes("*")) {
+    throw invalid("not contain wildcards");
+  }
+  let url: URL;
+  try {
+    if (!HTTP_URL_PREFIX.test(input)) throw new TypeError("no http(s):// prefix");
+    url = new URL(input);
+  } catch {
+    throw invalid("be exact https:// origins");
+  }
+  if (url.username || url.password) throw invalid("not contain credentials");
+  const afterScheme = input.slice(url.protocol.length + 2);
+  if (/[/?#]/.test(afterScheme)) {
+    throw invalid("be exact origins without path, query, fragment or trailing slash");
+  }
+  if (url.protocol === "https:") {
+    if (url.port !== "") throw invalid("use default HTTPS port 443");
+  } else if (url.protocol === "http:") {
+    if (!(isLoopbackHttpOrigin(origin) && isLoopbackHost(url.hostname) && url.port !== "")) {
+      throw invalid("be exact https:// origins");
+    }
+  } else {
+    throw invalid("be exact https:// origins");
+  }
+  if (url.origin.length > MAX_TRUSTED_CLIENT_ORIGIN_LENGTH) {
+    throw invalid(`be at most ${MAX_TRUSTED_CLIENT_ORIGIN_LENGTH} characters once normalized`);
+  }
+  return url.origin;
+}
+
+/** `trustedClients` normalized, without duplicates or self-entry, in the order written. */
+function normalizeTrustedClients(input: unknown, origin: string): string[] {
+  if (!Array.isArray(input)) throw new BouncerError("invalid_config", "trustedClients must be an array of strings");
+  if (input.length > MAX_TRUSTED_CLIENTS) {
+    throw new BouncerError("invalid_config", `trustedClients has at most ${MAX_TRUSTED_CLIENTS} entries`);
+  }
+  let normalizedOrigin = origin;
+  try {
+    normalizedOrigin = new URL(origin).origin;
+  } catch {
+    // Keep as passed.
+  }
+  const origins = input
+    .map((entry) => normalizeTrustedClientOrigin(entry, origin))
+    .filter((entry) => entry !== normalizedOrigin);
+  return [...new Set(origins)];
+}
+
 const APPEARANCE_STYLES = new Set<AppearanceStyle>(["brutal", "clean", "flat"]);
 const APPEARANCE_RADII = new Set<AppearanceRadius>(["none", "sm", "md", "lg", "full"]);
 const APPEARANCE_COLOR_SCHEMES = new Set<AppearanceColorScheme>(["auto", "light", "dark"]);
@@ -421,6 +502,13 @@ export function policyFromConfig(config: BouncerClientConfig, origin: string): B
       throw new BouncerError("invalid_config", 'accessTokenFormat must be "opaque" or "jwt"');
     }
     policy.access_token_format = "jwt";
+  }
+  const trustedClients =
+    config.trustedClients === undefined || config.trustedClients === null
+      ? []
+      : normalizeTrustedClients(config.trustedClients, origin);
+  if (trustedClients.length > 0) {
+    policy.trusted_clients = trustedClients;
   }
   if (config.impersonationSupported) policy.impersonation_supported = true;
   if (config.temporaryAccounts) {

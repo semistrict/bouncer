@@ -19,6 +19,7 @@ import { z } from "zod";
 import { AccountChooser } from "@/components/AccountChooser";
 import { AppThemeShell } from "@/components/AppThemeShell";
 import { BouncerLogo } from "@/components/BouncerLogo";
+import { DelegatedAppsPanel } from "@/components/DelegatedAppsPanel";
 import { HostUrlDisplay } from "@/components/HostUrlDisplay";
 import { ImpersonationNotice } from "@/components/ImpersonationNotice";
 import { type PartyTrust, UnverifiedAppNotice, UnverifiedBadge } from "@/components/UnverifiedAppNotice";
@@ -354,6 +355,7 @@ function DevicePage() {
                   appName={ctx.target.name}
                 />
               )}
+              <DelegatedAppsPanel primaryAppName={ctx.requester.name} apps={ctx.delegatedApps} />
               <UnverifiedAppNotice party={ctx.requester} testId="device-requester-notice" />
               {!ctx.sameParty && (
                 <UnverifiedAppNotice party={ctx.target} testId="device-target-notice" />

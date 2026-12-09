@@ -48,6 +48,16 @@ function toSession(
   };
 }
 
+function parseStringArray(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
 function toRefreshTokenRecord(
   row: typeof schema.refreshTokens.$inferSelect,
   device: DeviceBinding | null,
@@ -58,6 +68,7 @@ function toRefreshTokenRecord(
     appId: row.appId,
     orgId: row.orgId ?? null,
     resource: row.resource ?? null,
+    additionalResources: parseStringArray(row.additionalResourcesJson),
     publicClient: row.publicClient === 1,
     nameConsent: row.nameConsent === 1,
     authTime: row.authTime ?? null,
@@ -79,6 +90,7 @@ function toAuthCodeRecord(row: typeof schema.authCodes.$inferSelect): AuthCodeRe
     appId: row.appId,
     orgId: row.orgId ?? null,
     resource: row.resource ?? null,
+    additionalResources: parseStringArray(row.additionalResourcesJson),
     redirectUri: row.redirectUri,
     scope: row.scope,
     nonce: row.nonce ?? null,
@@ -485,6 +497,10 @@ export class UserDO extends DurableObject<Env> {
         appId: input.appId,
         orgId: input.orgId,
         resource: input.resource,
+        additionalResourcesJson:
+          input.additionalResources && input.additionalResources.length > 0
+            ? JSON.stringify(input.additionalResources)
+            : null,
         redirectUri: input.redirectUri,
         scope: input.scope,
         nonce: input.nonce,
@@ -579,6 +595,10 @@ export class UserDO extends DurableObject<Env> {
         appId: input.appId,
         orgId: input.orgId ?? null,
         resource: input.resource ?? null,
+        additionalResourcesJson:
+          input.additionalResources && input.additionalResources.length > 0
+            ? JSON.stringify(input.additionalResources)
+            : null,
         publicClient: input.publicClient ? 1 : 0,
         nameConsent: input.nameConsent ? 1 : 0,
         authTime: input.authTime,

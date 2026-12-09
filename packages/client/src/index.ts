@@ -70,7 +70,12 @@ export {
   type GeneratedOriginKeyPair,
   type SignClientAssertionParams,
 } from "./origin-key.js";
-export { findPolicyEncryptionKey, sealPolicy, type PolicyEncryptionKey } from "./policy.js";
+export {
+  findPolicyEncryptionKey,
+  normalizeTrustedClientOrigin,
+  sealPolicy,
+  type PolicyEncryptionKey,
+} from "./policy.js";
 export { derivePrivateClientId, isPrivateClientId } from "./private-app.js";
 export {
   BouncerError,
@@ -135,6 +140,8 @@ export {
   type DeviceStartResponse,
   type DeviceLoginPollResult,
   type ExchangeCodeParams,
+  type ExchangeForAppParams,
+  type ExchangeForAppResult,
   type GetSessionOptions,
   type ImpersonationUrlResult,
   type IntrospectTokenOptions,

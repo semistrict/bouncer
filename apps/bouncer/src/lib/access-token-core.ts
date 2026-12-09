@@ -71,6 +71,8 @@ export interface AccessTokenBinding {
   impersonationId: string | null;
   /** The temporary account the grant belongs to (checked live on every introspection), or null. */
   temporaryAccountId: string | null;
+  /** True when minted via cross-app token exchange (introspection re-checks `trusted_clients`). */
+  delegated?: boolean;
 }
 
 /** What KV holds for a token hash: its claims and binding, or a tombstone once it is revoked. */
@@ -124,8 +126,9 @@ function parseBinding(raw: unknown): AccessTokenBinding | null {
   if (b.appClientId !== undefined && typeof b.appClientId !== "string") return null;
   if (b.impersonationId !== undefined && b.impersonationId !== null && typeof b.impersonationId !== "string") return null;
   if (b.temporaryAccountId !== undefined && b.temporaryAccountId !== null && typeof b.temporaryAccountId !== "string") return null;
+  if (b.delegated !== undefined && typeof b.delegated !== "boolean") return null;
   // Every entry written before private apps belongs to a public app, whose client_id is its origin;
-  // every entry written before impersonation / temporary accounts belongs to none.
+  // every entry written before impersonation / temporary accounts / delegation belongs to none.
   return {
     appId: b.appId,
     appClientId: b.appClientId ?? b.appOrigin,
@@ -133,6 +136,7 @@ function parseBinding(raw: unknown): AccessTokenBinding | null {
     resource: b.resource,
     impersonationId: b.impersonationId ?? null,
     temporaryAccountId: b.temporaryAccountId ?? null,
+    delegated: b.delegated ?? false,
   };
 }
 
