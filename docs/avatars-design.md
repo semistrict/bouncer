@@ -7,13 +7,17 @@ structured fields. The avatar reaches the app as claims and as `user.avatar` in 
 ## Privacy model
 
 - An app only ever sees a pairwise `sub`. The avatar must not let two apps link one user.
-- `seed = base64url(HMAC-SHA256(pairwiseSecret, "avatar:v1:" + sub + ":" + variant))[0..22]`
-  (128 bits). `sub` is the app's pairwise sub (`ensureAppPairwiseSub`, or the temporary
-  account's), so the seed differs for every app. The key means a seed cannot be computed from a
-  `sub`, and a `sub` cannot be recovered from a seed or a URL. Other users of the app see the
-  avatar URL without learning the sub.
-- `variant` is the user's per-app pick (0 by default). It lives on the user's app membership
-  row, beside the per-app username, so choosing an avatar in one app reveals nothing to another.
+- The seed is the base64url encoding of the first 16 bytes of
+  `HMAC-SHA256(pairwiseSecret, "avatar:v1:" + sub + ":" + variant)`. That is 22 characters, and
+  the last one carries 4 zero pad bits, so it is always one of `A`, `Q`, `g` or `w`. Parsers
+  reject a non-canonical seed, so each renderer input has exactly one URL.
+  - `sub` is the pairwise sub of the app the grant is for (`ensureAppPairwiseSub`, or the
+    temporary account's), so the seed differs for every app.
+  - The key means a seed cannot be computed from a `sub`, and a `sub` cannot be recovered from
+    a seed or a URL. Other users of the app see the avatar URL without learning the sub.
+- `variant` is the user's per-app pick (0 by default). It lives on the user's app-level
+  membership row, beside the per-app username, so a choice in one app reveals nothing to
+  another.
 - The rendered SVG is a pure function of `(style, shape, palette, seed)`. The served URL holds
   only those values: no sub, email, user id or app id.
 
@@ -27,46 +31,48 @@ no phishing risk, so every app may set it.
 "avatar": {
   "style": "critter",              // default style: "critter" | "pixel" | "bubbles" (default "critter")
   "styles": ["critter", "pixel"],  // styles users may pick from; must include style (default [style])
-  "palette": ["#ff8fab", "#ffd166", "#06d6a0", "#4cc9f0", "#b388eb"], // 2..8 #rrggbb (default: Bouncer pastels)
+  "palette": ["#ff8fab", "#ffd166", "#06d6a0"], // 2..8 distinct #rrggbb (default: Bouncer pastels)
   "shape": "circle"                // "circle" | "squircle" | "square" | "none" (none = transparent)
 }
 ```
 
-- The server parses it in `lib/avatar-config.ts`, called from `parseAppPolicy`. Errors name the
-  field and the rule, never the rejected value, as `appearance` errors do.
+- The server parses it in `lib/avatar.ts`, called from `parseAppPolicy`. Colors are lowercased
+  before the distinctness check. Errors name the field and the rule, never the rejected value.
 - The SDK takes camelCase `avatar: { style, styles, palette, shape }` in `BouncerConfig` and
-  normalizes it into the policy plaintext.
-- Unknown keys are ignored, as elsewhere in v1 policies.
+  normalizes it into the policy plaintext with the same rules.
 
 ## Generator (shared code)
 
 `packages/client/src/avatar.ts` is pure, synchronous and dependency-free:
 
 - `renderAvatarSvg(spec, { size?, title? }): string` (default size 64; `title` is XML-escaped)
-- `avatarColor(spec): string`, the main (body) color
-- `avatarUrl(issuer, spec)` / `parseAvatarPath(path)`, to build and strictly parse the URL form
-- the style, shape and palette constants, and their validation
+- `avatarColor(spec): string`, the main color
+- `avatarUrl(issuer, spec)` / `avatarPath` / `parseAvatarPath`, to build and strictly parse the
+  URL form
+- `parseAvatarSpec`, the constants, and their validation
 
-PRNG: sfc32 seeded from the 16 bytes of the seed. Each style draws from it in a fixed order.
-Every attribute in the output is a number, a validated `#rrggbb` color or a literal from the
-code, so nothing can be injected. The output is `<svg xmlns viewBox="0 0 64 64">` and contains
-no scripts, no external references and no `style` elements.
+A palette must hold 2–8 distinct lowercase colors everywhere: in the policy, in URLs and in
+specs. The figure and the plate therefore always come from two different palette entries, by
+index, with no retry loop.
+
+PRNG: sfc32 seeded from the seed's 16 bytes. Each style draws from it in a fixed order. Every
+attribute in the output is a number, a validated `#rrggbb` color, an escaped title or a literal
+from the code, so nothing can be injected. The output contains no scripts, no external
+references and no `style` elements. Clip ids include the shape and the seed, so several avatars
+inlined in one page never collide.
 
 Styles:
-- `critter`: a round blob creature. Body color and plate color come from the palette (never
-  the same color). It varies eyes (dots, shiny ovals, happy arcs, sleepy, winks), mouth (smile,
-  open, cat "w", "o", tongue), blush on or off, a top feature (none, cat ears, bunny ears,
-  antenna, sprout, tiny horns) and a slight wobble of the body shape.
-- `pixel`: an 8×8 horizontally mirrored sprite with two eye pixels guaranteed, in body and
-  plate colors.
-- `bubbles`: 3–5 overlapping soft circles in palette colors, clipped to the plate.
+- `critter`: a round blob creature. Body and plate (a tint) come from different palette
+  entries. It varies eyes, mouth, blush, a top feature (ears, antenna, sprout, horns) and the
+  body's proportions.
+- `pixel`: an 8×8 horizontally mirrored sprite with eyes.
+- `bubbles`: one big bubble with smaller ones clustered around its rim.
 
-Shapes clip the plate to a circle, a squircle or a square. `none` drops the plate and leaves the
-background transparent (cursors, pins).
-
-`apps/bouncer` takes `@bouncer/client` as a `workspace:*` dependency and imports
-`@bouncer/client/avatar`. The server, the URL endpoint and the SDK then render byte-identical
-SVGs from one source. `pnpm run build` already builds the client first, and so does CI.
+`apps/bouncer` imports `@bouncer/client/avatar`. It resolves to `packages/client/src/avatar.ts`
+through a Vite and Vitest alias plus a tsconfig `paths` entry, the same mechanism as the
+existing `@` alias. That works on a clean checkout, in dev, in e2e and in CI without building
+the SDK first, and edits are picked up live. The SDK's published `./avatar` export points at
+`dist` as usual.
 
 ## Claims
 
@@ -77,27 +83,35 @@ get it.
   `palette` is the hex colors without `#`, joined by `.`.
 - `avatar`: `{ "v": 1, "style", "shape", "palette": ["#rrggbb", ...], "seed", "color" }`
 
-Where they are issued:
-- `mintTokens`: id_token and access-token claims (JWT access tokens and the stored claims that
-  opaque-token introspection returns).
-- `resolveUserInfoFromAccessToken`: regular, temporary and impersonated users. An impersonated
-  user gets the target's avatar, built from the target's sub and membership.
-- Org member listings (`BouncerOrgMember.avatar`, null until the member has a sub).
+One server helper, `avatarClaims({ policy, sub, choice, pairwiseSecret, issuer })`, builds the
+pair. Every writer of user claims calls it:
+- `mintTokens`: the id_token and access-token claims, which become JWT access tokens and the
+  stored claims that opaque-token introspection returns. This covers code exchange, refresh
+  and device grants.
+- `mintTemporaryGrantTokens`: provisioning and refresh of temporary accounts, with the default
+  choice. Temporary accounts never see the consent picker.
+- `mintImpersonatedTokens` and live impersonation evaluation (`ImpersonatedClaims`): the
+  target's sub and the target's choice. The user path already reads the target's membership.
+  The org path reads it once more, and only when impersonating, which is rare.
+- `resolveUserInfoFromAccessToken`: regular, temporary and impersonated users, as above.
 - `claims_supported` gains `picture` and `avatar`.
 
-Resolution (`lib/avatar.ts`, server):
-`resolveAvatar({ policy, sub, membership }) -> AvatarClaim`. The style is the user's pick if
-the app still allows it, else the app's default style. The variant is the user's pick or 0. The
-palette and shape come from the app config, or Bouncer's defaults. Membership is already loaded
-by `evaluateAccess`, whose decision carries the membership record, so this costs no extra
-Durable Object call. Temporary accounts use variant 0 and the default style.
+Resolving the choice:
+- `MembershipRecord` gains `avatarStyle` and `avatarVariant`.
+- `evaluateAccess` returns `avatarChoice` from the membership record that the MembershipDO
+  decision already carries, so mint and userinfo add no Durable Object call.
+- The style is the user's pick if the app still allows it, else the app's default style. The
+  variant is the user's pick, or 0.
 
-Size: about 230 bytes in each token, on top of ML-DSA signatures of about 4.4 KB.
+Org member listings do not carry avatars in v1. App and org memberships live in different
+objects, and the roster would need the choice mirrored into AppDO under the existing
+disclosure rule. This is tracked as follow-up work. Multiplayer apps get each peer's avatar
+from that peer's own session.
 
 ## Serving `/avatar/v1/...svg`
 
-A GET route parses the path strictly (enum style and shape, 2–8 hex colors, a 22-char base64url
-seed) and returns 404 for anything else. It answers with:
+A GET route parses the path with `parseAvatarPath` (enum style and shape, 2–8 distinct
+lowercase hex colors, a canonical seed) and returns 404 for anything else. It answers with:
 - `Content-Type: image/svg+xml`
 - `Content-Security-Policy: default-src 'none'; sandbox`
 - `X-Content-Type-Options: nosniff`
@@ -108,43 +122,59 @@ seed) and returns 404 for anything else. It answers with:
 It sets no cookies and never reads any. Rendering is a pure, cheap string build, so there is no
 storage and no lookup.
 
-## User choice
+## User choice (on the consent screen)
 
-Membership gets two nullable columns, added by a MembershipDO migration: `avatar_style` and
-`avatar_variant`.
-
-- Page `/avatar?client_id=<client id>&return_to=<url>` needs a Bouncer session. It resolves the
-  app the way authorize does and requires the user to already have an app membership (they have
-  signed in to it). It shows the current avatar and a grid of candidates: the allowed styles ×
-  random variants, plus a "Shuffle" button. Saving writes the membership.
-- `return_to` must be on the app's own origin (or a registered redirect URI). Otherwise there is
-  no return link.
-- The consent screen shows "Your avatar in <App>" next to what the app receives. A "Change"
-  link opens the picker in a dialog, so the authorize flow stays intact.
-- New tokens carry the choice. Apps see it after their next refresh, or on the next userinfo
-  call.
-- SDK: `bouncer.avatarSettingsUrl({ returnTo })`.
+Bouncer shows its consent screen on every web sign-in, so that screen is where the user picks:
+- It shows "Your avatar in <App>" with the current avatar and a few candidates (variants and
+  the allowed styles), plus a "Shuffle" button that loads more.
+- The candidates come from the authorize context and from a `getAvatarCandidatesFn`. Both
+  resolve the account (`requireAppAccount` with the page's `account`) and the target app
+  (`resolveOidcClient` with the resource) exactly as approval does.
+- Previews compute the sub read-only (`getAppPairwiseSub`) and write nothing.
+- The pick (`avatar_style`, `avatar_variant`) is posted with the consent form. After access is
+  established, `approveAuthorizeFn` validates it (an allowed style; an integer variant in
+  `[0, 2^31)`) and stores it on that account's membership in the target app, as it does for the
+  username. The code it then issues mints tokens that already carry the new avatar.
+- To offer "Change avatar", an app sends the user through sign-in again. There is no separate
+  page, no stale tokens, and no second place to bind account and app.
+- Device consent shows no picker in v1. Device grants carry the saved choice.
 
 ## SDK surface (`@bouncer/client` minor bump)
 
-- `BouncerUser.avatar?: BouncerAvatar`, where `BouncerAvatar = { url, color, style, shape,
-  palette, seed }`. It is plain JSON, safe to broadcast in presence payloads. `claimsToUser`
-  reads `avatar` and `picture` and drops malformed values.
-- `renderAvatarSvg`, `avatarColor` and the types, from `@bouncer/client` and the new subpath
-  `@bouncer/client/avatar` (browser-light, without the post-quantum dependency).
-- Config `avatar`, as above. `avatarSettingsUrl`.
+- Raw types:
+  - `BouncerIdTokenClaims`, `BouncerAccessTokenClaims` and `UserInfoResponse` gain optional
+    `picture?: string` and `avatar?: BouncerAvatarClaim`, where
+    `BouncerAvatarClaim = { v: 1, style, shape, palette, seed, color }`.
+  - Introspection's active type inherits them.
+- `BouncerUser.avatar?: BouncerAvatar = { url, color, style, shape, palette, seed }` is plain
+  JSON. `claimsToUser` builds it only from a valid `avatar` claim (`parseAvatarSpec`) and takes
+  `url` from `picture`.
+- Session cookies (4096-byte limit): the web SDK seals the avatar's spec only (style, shape,
+  palette, seed) and rebuilds `url` and `color` from the issuer when it reads a session. A test
+  covers an 8-color palette with a large role set near the limit.
+- `renderAvatarSvg`, `avatarColor`, `avatarUrl`, `parseAvatarSpec` and the types are exported
+  from `@bouncer/client` and from the new subpath `@bouncer/client/avatar` (browser-light, no
+  post-quantum dependency).
+- Config `avatar`, as above.
 - Docs: the TypeScript and OIDC docs pages, `docs-snippets.ts` and `docs/app-protocol.md`.
 
 ## Tests
 
-- Generator: deterministic output for fixed seeds (snapshot), every style and shape renders,
-  a palette of exactly 2 colors still separates body from plate, and a `title` with `<&"` is
-  escaped.
-- Seed: different subs give different seeds, the same sub and variant are stable, and the
-  variant changes the seed.
-- Config parsing on both server and SDK: defaults, rejections and the `styles`-includes-`style`
-  rule.
-- Claims: present in id_token and userinfo, absent for agents. The `picture` URL round-trips
-  through the route to the same SVG as `renderAvatarSvg`.
-- Route: strict 404s and the headers.
-- e2e: sign in to the example app, the avatar claim is present, and the picker changes it.
+- Generator:
+  - golden hashes for fixed specs
+  - every style and shape renders with no injection surface
+  - a 2-color palette still separates figure and plate
+  - the title is escaped
+  - invalid specs (duplicate colors, non-canonical seeds) are rejected
+- Seed: a frozen test vector, different subs and variants give different seeds, and the output
+  is canonical.
+- Config parsing on both server and SDK: defaults, rejections, and the
+  `styles`-includes-`style` rule.
+- Claims: present in the id_token, JWT access token, introspection and userinfo for regular,
+  temporary and impersonated users, and absent for agents.
+- Route: the `picture` URL serves the same SVG as `renderAvatarSvg`, strict 404s, and the
+  headers.
+- Consent: a pick is stored on approval for the chosen account and target app, and the minted
+  tokens carry it.
+- e2e: sign in to the example app, the avatar claim is present, and picking another avatar on
+  consent changes it.
