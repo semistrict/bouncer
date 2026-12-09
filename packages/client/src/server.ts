@@ -1,4 +1,10 @@
-import { introspectToken, isJwtAccessToken, verifyOpaqueAccessToken } from "./access-token.js";
+import {
+  introspectToken,
+  isJwtAccessToken,
+  isOpaqueAccessToken,
+  normalizeShortAccessToken,
+  verifyOpaqueAccessToken,
+} from "./access-token.js";
 import {
   bouncerJwksUri,
   fetchJwks,
@@ -41,7 +47,7 @@ import {
   toDeviceLoginPollResult,
 } from "./native-flow.js";
 import { sleep } from "./sleep.js";
-import { runCreateTemporaryAccount } from "./temporary.js";
+import { runCreateTemporaryAccount, runProvisionTemporaryAccount } from "./temporary.js";
 import { claimsToUser } from "./user.js";
 import { BouncerWeb } from "./web.js";
 import {
@@ -91,6 +97,7 @@ import {
   type OidcDiscoveryDocument,
   type OriginKeyMaterial,
   type PollDeviceLoginParams,
+  type ProvisionTemporaryAccountOptions,
   type RefreshAccessTokenResult,
   type RefreshTokenParams,
   type StartDeviceLoginOptions,
@@ -798,6 +805,33 @@ export class BouncerClient {
   }
 
   /**
+   * Server-side app-proxied temporary account provisioning (requires `originKey` and policy
+   * `temporaryAccounts: true`, `temporaryAccountPow: "optional"`). Authenticates to Bouncer with
+   * this app's ML-DSA-65 app token (`Authorization: Bearer bapp_...`) and optionally forwards the
+   * end-user/agent IP via `Bouncer-Client-IP` so per-IP rate limits apply to the agent. Works
+   * identically for public origins, preview deployments, and private local dev apps.
+   */
+  async provisionTemporaryAccount(
+    options: ProvisionTemporaryAccountOptions = {},
+  ): Promise<TemporaryAccountResult> {
+    await this.originKey("provisionTemporaryAccount");
+    const [clientId] = await Promise.all([this.getClientId(), this.ensureRegistered()]);
+    return this.retryUnregistered(() =>
+      this.withAppToken((appToken) =>
+        runProvisionTemporaryAccount({
+          issuer: this.issuer,
+          clientId,
+          appToken,
+          options,
+          fetchImpl: (input, init) => this.fetchImpl(input, init),
+          loadDiscovery: () => this.getDiscovery(),
+          loadJwks: (forceRefresh) => this.getJwks(forceRefresh),
+        }),
+      ),
+    );
+  }
+
+  /**
    * Starts the RFC 8628 Device Authorization Flow (native clients: CLIs and headless devices).
    * With `deviceKeys` and `signDeviceProof`, Bouncer certifies the device's keys once the user
    * approves (docs/app-protocol.md, "Device certificates"): show `device_fingerprint` too.
@@ -967,10 +1001,10 @@ export class BouncerClient {
 
   /**
    * Verifies a Bouncer access token issued for an RFC 8707 `resource` or a `client_credentials`
-   * grant: JWTs (`typ: "at+jwt"`) offline via cached JWKS, opaque `bat_...` tokens by
-   * introspection with this app's app token (which needs `originKey`). Defaults `audience` to
-   * this app's `client_id` when neither `audience` nor `resource` is passed; a private app accepts
-   * no other audience.
+   * grant: JWTs (`typ: "at+jwt"`) offline via cached JWKS, opaque tokens (`bat_...` and 12-char
+   * Crockford Base32 short tokens) by introspection with this app's app token (which needs
+   * `originKey`). Defaults `audience` to this app's `client_id` when neither `audience` nor
+   * `resource` is passed; a private app accepts no other audience.
    */
   async verifyAccessToken(
     accessToken: string,
@@ -982,15 +1016,25 @@ export class BouncerClient {
       audience: await this.ownAudience(options.audience ?? options.resource),
       resource: undefined,
     };
-    return isJwtAccessToken(accessToken)
-      ? verifyWithJwksRefresh(
-          (forceRefresh) => this.getJwks(forceRefresh),
-          (jwks) => verifyAccessTokenWithJwks(accessToken, jwks, verifyOptions),
-        )
-      : verifyOpaqueAccessToken({
-          ...verifyOptions,
-          introspect: (resource) => this.introspectToken(accessToken, { resource }),
-        });
+    const trimmed = accessToken.trim();
+    if (isJwtAccessToken(trimmed)) {
+      return verifyWithJwksRefresh(
+        (forceRefresh) => this.getJwks(forceRefresh),
+        (jwks) => verifyAccessTokenWithJwks(trimmed, jwks, verifyOptions),
+      );
+    }
+    if (!isOpaqueAccessToken(trimmed)) {
+      throw new BouncerError(
+        "invalid_token",
+        "Access token is malformed: expected a JWT, bat_... token, or 12-character Crockford Base32 token",
+        401,
+      );
+    }
+    const normalizedToken = normalizeShortAccessToken(trimmed) ?? trimmed;
+    return verifyOpaqueAccessToken({
+      ...verifyOptions,
+      introspect: (resource) => this.introspectToken(normalizedToken, { resource }),
+    });
   }
 
   /**
@@ -1020,8 +1064,9 @@ export class BouncerClient {
     options: { resource?: string } = {},
   ): Promise<BouncerIntrospectionResponse> {
     const resource = await this.ownAudience(options.resource);
+    const normalizedToken = normalizeShortAccessToken(token) ?? token.trim();
     return this.withAppToken((appToken) =>
-      introspectToken(token, {
+      introspectToken(normalizedToken, {
         issuer: this.issuer,
         resource,
         appToken,
@@ -1031,9 +1076,10 @@ export class BouncerClient {
   }
 
   async getUserInfo(accessToken: string): Promise<UserInfoResponse> {
+    const normalizedToken = normalizeShortAccessToken(accessToken) ?? accessToken.trim();
     const res = await this.fetchImpl(`${this.issuer}/oauth/userinfo`, {
       headers: {
-        Authorization: `Bearer ${accessToken}`,
+        Authorization: `Bearer ${normalizedToken}`,
         Accept: "application/json",
       },
     });
@@ -1048,11 +1094,12 @@ export class BouncerClient {
   }
 
   async revokeToken(token: string): Promise<void> {
+    const normalizedToken = normalizeShortAccessToken(token) ?? token.trim();
     const res = await this.fetchImpl(`${this.issuer}/oauth/revoke`, {
       method: "POST",
       credentials: "omit",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ token }).toString(),
+      body: new URLSearchParams({ token: normalizedToken }).toString(),
     });
     if (!res.ok) {
       throw new BouncerError("revoke_failed", `Failed to revoke token (${res.status})`, res.status);

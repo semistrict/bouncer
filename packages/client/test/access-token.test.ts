@@ -4,6 +4,9 @@ import {
   BouncerError,
   introspectToken,
   isJwtAccessToken,
+  isOpaqueAccessToken,
+  isShortAccessToken,
+  normalizeShortAccessToken,
   verifyAccessToken,
 } from "../src/index.js";
 import {
@@ -74,10 +77,75 @@ function webApp(fetchImpl: typeof fetch) {
   return isolatedClient({ issuer: ISSUER, origin: ORIGIN, originKey: { seed: SEED }, fetch: fetchImpl });
 }
 
-describe("isJwtAccessToken", () => {
-  it("tells JWTs from opaque bat_ tokens", () => {
+describe("isJwtAccessToken & short opaque token helpers", () => {
+  it("tells JWTs from opaque bat_ and 12-char Crockford Base32 tokens", () => {
     expect(isJwtAccessToken("aGVhZGVy.cGF5bG9hZA.c2ln")).toBe(true);
     expect(isJwtAccessToken(OPAQUE)).toBe(false);
+    expect(isJwtAccessToken("7K3M9P2Q4R8V")).toBe(false);
+
+    expect(normalizeShortAccessToken("7K3M9P2Q4R8V")).toBe("7K3M9P2Q4R8V");
+    expect(normalizeShortAccessToken(" 7k3m-9p2q 4r8v\n")).toBe("7K3M9P2Q4R8V");
+    expect(normalizeShortAccessToken("7k3m-iLo0-4r8v")).toBe("7K3M11004R8V");
+    expect(normalizeShortAccessToken("7K3M9P2Q4R8U")).toBeNull();
+    expect(normalizeShortAccessToken("7K3M9P2Q4R8")).toBeNull();
+    expect(normalizeShortAccessToken("7K3M9P2Q4R8VX")).toBeNull();
+    expect(normalizeShortAccessToken("7K3M9P2Q4R8\u0131")).toBeNull();
+    expect(normalizeShortAccessToken("7K3M9P2Q4R8\u212a")).toBeNull();
+    expect(normalizeShortAccessToken(OPAQUE)).toBeNull();
+
+    expect(isShortAccessToken("7k3m-9p2q-4r8v")).toBe(true);
+    expect(isShortAccessToken(OPAQUE)).toBe(false);
+    expect(isShortAccessToken("7K3M9P2Q4R8U")).toBe(false);
+
+    expect(isOpaqueAccessToken(OPAQUE)).toBe(true);
+    expect(isOpaqueAccessToken("7k3m-9p2q-4r8v")).toBe(true);
+    expect(isOpaqueAccessToken("aGVhZGVy.cGF5bG9hZA.c2ln")).toBe(false);
+    expect(isOpaqueAccessToken("bapp_xyz.abc")).toBe(false);
+    expect(isOpaqueAccessToken("bat_")).toBe(false);
+  });
+
+  it("canonicalizes 12-char Crockford Base32 tokens during introspectToken and verifyAccessToken", async () => {
+    const SHORT = "7K3M11004R8V";
+    const { fetchImpl, requests } = fakeBouncer(ISSUER, {
+      "POST /oauth/token": () => json({ access_token: "bapp__1", token_type: "Bearer", expires_in: 600 }),
+      "POST /oauth/introspect": (req) => {
+        const form = formOf(req);
+        return json(
+          form.resource === RESOURCE && form.token === SHORT
+            ? { active: true, token_type: "Bearer", ...claims }
+            : { active: false },
+        );
+      },
+    });
+
+    const client = webApp(fetchImpl);
+    expect(await client.introspectToken("7k3m-iLo0-4r8v", { resource: RESOURCE })).toEqual({
+      active: true,
+      token_type: "Bearer",
+      ...claims,
+    });
+    expect(await client.verifyAccessToken("7k3m-iLo0-4r8v", { resource: RESOURCE })).toEqual(claims);
+    expect(
+      await verifyAccessToken(" 7k3m iLo0 4r8v ", {
+        issuer: ISSUER,
+        resource: RESOURCE,
+        appToken: "bapp__1",
+        fetch: fetchImpl,
+      }),
+    ).toEqual(claims);
+    expect(
+      requests
+        .filter((r) => r.url === `${ISSUER}/oauth/introspect`)
+        .map((r) => formOf(r).token),
+    ).toEqual([SHORT, SHORT, SHORT]);
+
+    // Malformed tokens fail fast without calling /oauth/introspect.
+    const countBefore = requests.length;
+    await expect(client.verifyAccessToken("7K3M9P2Q4R8U", { resource: RESOURCE })).rejects.toMatchObject({
+      code: "invalid_token",
+      status: 401,
+    });
+    expect(requests.length).toBe(countBefore);
   });
 });
 

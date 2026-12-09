@@ -1,3 +1,4 @@
+import { normalizeShortAccessToken } from "./access-token.js";
 import { verifyDeviceCertWithJwks } from "./device.js";
 import {
   bouncerJwksUri,
@@ -202,7 +203,8 @@ export class BouncerDeviceClient {
 
   /** Revokes an access token, or a refresh token with its whole family (signing the device out). */
   async revoke(token: string): Promise<void> {
-    await this.post("/oauth/revoke", new URLSearchParams({ token }), "revoke_failed");
+    const normalizedToken = normalizeShortAccessToken(token) ?? token.trim();
+    await this.post("/oauth/revoke", new URLSearchParams({ token: normalizedToken }), "revoke_failed");
   }
 
   /**

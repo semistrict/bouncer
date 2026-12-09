@@ -5,7 +5,14 @@ import type {
   OAuthClientRecord,
   UserProfileRecord,
 } from "@/do";
-import { accessTokenFormatFor } from "./access-token-core";
+import {
+  INTROSPECTION_CACHE_TTL_SEC,
+  accessTokenFormatFor,
+  accessTokenKvKey,
+  hashAccessToken,
+  isShortAccessToken,
+  parseAccessTokenCacheEntry,
+} from "./access-token-core";
 import { issueAccessToken, revokeAccessToken } from "./access-tokens";
 import { meetsMinAge } from "./age";
 import {
@@ -44,6 +51,7 @@ import {
 } from "./crypto";
 import {
   getAppStub,
+  getEnv,
   getIssuer,
   getMembershipStub,
   getOrgStub,
@@ -77,6 +85,7 @@ import { OAuthError } from "./oauth-error";
 import { type ResolvedOrgClaims, listUserOrgsInApp, resolveOrgClaimsForToken } from "./orgs";
 import { resolvePermissionsForRoles } from "./policy";
 import { isPrivateClientId } from "./private-app-core";
+import { RATE_LIMITS, enforceIpRateLimit } from "./rate-limit";
 import { isRoutedToken, mintUserToken, userOfToken } from "./routed-token";
 import {
   ImpersonationRefused,
@@ -2312,19 +2321,58 @@ export interface UserInfoClaims {
 
 export async function resolveUserInfoFromAccessToken(
   rawAccessToken: string,
+  request?: Request,
 ): Promise<UserInfoClaims | null> {
   // An app token authenticates the app, not a user.
   if (isAppTokenShaped(rawAccessToken)) return null;
-  const row = await getRegistryStub().getValidAccessToken(await sha256Base64Url(rawAccessToken));
+  const short = isShortAccessToken(rawAccessToken);
+  const tokenHash = await hashAccessToken(rawAccessToken);
+
+  let chargedMiss = false;
+  const chargeMiss = async (): Promise<void> => {
+    if (!request || chargedMiss) return;
+    chargedMiss = true;
+    if (short) {
+      await enforceIpRateLimit(request, RATE_LIMITS.shortTokenMissIp);
+    }
+    await enforceIpRateLimit(request, RATE_LIMITS.oauthUserInfoMissIp);
+  };
+
+  // Peek KV before hitting RegistryDO so random / guessed tokens are strictly rate-limited
+  // per IP before touching the global registry.
+  const kv = getEnv().CONFIG_KV ?? null;
+  if (kv) {
+    const cached = parseAccessTokenCacheEntry(
+      await kv.get(accessTokenKvKey(tokenHash), {
+        type: "json",
+        cacheTtl: INTROSPECTION_CACHE_TTL_SEC,
+      }),
+    );
+    if (cached?.active === false) {
+      await chargeMiss();
+      return null;
+    }
+    if (!cached) {
+      await chargeMiss();
+    }
+  }
+
+  const row = await getRegistryStub().getValidAccessToken(tokenHash);
   // Agent (client_credentials) tokens have no user; their claims come from introspection.
-  if (!row || row.grantType === "client_credentials") return null;
+  if (!row || row.grantType === "client_credentials") {
+    await chargeMiss();
+    return null;
+  }
 
   const [user, app, signingKey] = await Promise.all([
     getUserStub(row.userId).getProfile(),
     getAppStub(row.appId).getConfig(),
     getSigningKey(),
   ]);
-  if (!user || !app) return null;
+  if (!user || !app) {
+    await chargeMiss();
+    return null;
+  }
   let policy: AppPolicy;
   try {
     // Resolved as redemption resolved it, from the grant's client and resource.
@@ -2333,7 +2381,10 @@ export async function resolveUserInfoFromAccessToken(
       grantManifestRequirement(row.clientId, app.clientId, row.resource ?? null),
     );
   } catch (err) {
-    if (err instanceof AppManifestError) return null;
+    if (err instanceof AppManifestError) {
+      await chargeMiss();
+      return null;
+    }
     throw err;
   }
   if (row.impersonationId) {
@@ -2343,7 +2394,10 @@ export async function resolveUserInfoFromAccessToken(
       const { act, ...claims } = live.claims;
       return { sub: live.sub, waitlisted: false, ...claims, act };
     } catch (err) {
-      if (err instanceof ImpersonationRefused) return null;
+      if (err instanceof ImpersonationRefused) {
+        await chargeMiss();
+        return null;
+      }
       throw err;
     }
   }
@@ -2353,7 +2407,10 @@ export async function resolveUserInfoFromAccessToken(
       policy,
       temporaryAccountId: row.temporaryAccountId,
     });
-    if (!live.ok) return null;
+    if (!live.ok) {
+      await chargeMiss();
+      return null;
+    }
     const sub = await computePairwiseSub(
       signingKey.pairwiseSecret,
       app.clientId,
@@ -2455,6 +2512,10 @@ async function refreshTokenOwner(rawToken: string, tokenHash: string): Promise<s
 
 /** RFC 7009 revocation of an access or refresh token (a refresh token's whole family). */
 export async function revokeToken(rawToken: string): Promise<void> {
+  if (isShortAccessToken(rawToken)) {
+    await revokeAccessToken(await hashAccessToken(rawToken));
+    return;
+  }
   const tokenHash = await sha256Base64Url(rawToken);
   const refreshOwner = await refreshTokenOwner(rawToken, tokenHash);
   const [family] = await Promise.all([
@@ -2560,7 +2621,7 @@ export function buildDiscoveryDocument(issuer: string): Record<string, unknown> 
 export const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Authorization, Content-Type, Bouncer-Act-Sub",
+  "Access-Control-Allow-Headers": "Authorization, Content-Type, Bouncer-Act-Sub, Bouncer-Client-IP",
   "Access-Control-Expose-Headers": "Retry-After, WWW-Authenticate",
   "Access-Control-Max-Age": "7200",
 };

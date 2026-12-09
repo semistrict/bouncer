@@ -30,26 +30,34 @@ function leadingZeroBits(buf: Uint8Array): number {
 }
 
 describe("temporary accounts policy config", () => {
-  it("emits temporary_accounts and non-default temporary_account_ttl_seconds", () => {
+  it("emits temporary_accounts and non-default ttl, token format, and pow options", () => {
     const client = isolatedClient({
       origin: ORIGIN,
       nativeClients: true,
       temporaryAccounts: true,
       temporaryAccountTtlSec: 1800,
+      temporaryTokenFormat: "short",
+      temporaryAccountPow: "optional",
     });
     expect(client.policy.temporary_accounts).toBe(true);
     expect(client.policy.temporary_account_ttl_seconds).toBe(1800);
+    expect(client.policy.temporary_token_format).toBe("short");
+    expect(client.policy.temporary_account_pow).toBe("optional");
   });
 
-  it("omits temporary_account_ttl_seconds when equal to default 3600", () => {
+  it("omits temporary policy fields when equal to their defaults", () => {
     const client = isolatedClient({
       origin: ORIGIN,
       nativeClients: true,
       temporaryAccounts: true,
       temporaryAccountTtlSec: 3600,
+      temporaryTokenFormat: "default",
+      temporaryAccountPow: "required",
     });
     expect(client.policy.temporary_accounts).toBe(true);
     expect(client.policy.temporary_account_ttl_seconds).toBeUndefined();
+    expect(client.policy.temporary_token_format).toBeUndefined();
+    expect(client.policy.temporary_account_pow).toBeUndefined();
   });
 
   it("rejects invalid temporary account policy combinations", () => {
@@ -67,6 +75,40 @@ describe("temporary accounts policy config", () => {
         temporaryAccountTtlSec: 600,
       }),
     ).toThrow("temporaryAccountTtlSec needs temporaryAccounts: true");
+
+    expect(() =>
+      isolatedClient({
+        origin: ORIGIN,
+        nativeClients: true,
+        temporaryTokenFormat: "short",
+      }),
+    ).toThrow("temporaryTokenFormat needs temporaryAccounts: true");
+
+    expect(() =>
+      isolatedClient({
+        origin: ORIGIN,
+        nativeClients: true,
+        temporaryAccountPow: "optional",
+      }),
+    ).toThrow("temporaryAccountPow needs temporaryAccounts: true");
+
+    expect(() =>
+      isolatedClient({
+        origin: ORIGIN,
+        nativeClients: true,
+        temporaryAccounts: true,
+        temporaryTokenFormat: "tiny" as "short",
+      }),
+    ).toThrow('temporaryTokenFormat must be "default" or "short"');
+
+    expect(() =>
+      isolatedClient({
+        origin: ORIGIN,
+        nativeClients: true,
+        temporaryAccounts: true,
+        temporaryAccountPow: "none" as "optional",
+      }),
+    ).toThrow('temporaryAccountPow must be "required" or "optional"');
 
     expect(() =>
       isolatedClient({
@@ -346,5 +388,82 @@ describe("createTemporaryAccount & refreshAccessToken", () => {
     expect(user.isAdmin).toBe(false);
     expect(user.temporary).toBe(true);
     expect(user.temporaryExpiresAt).toBe(now + 600);
+  });
+
+  it("provisionTemporaryAccount authenticates with app token, forwards Bouncer-Client-IP, and works without PoW", async () => {
+    const SEED = new Uint8Array(32).fill(9);
+    const tempExp = Math.floor(Date.now() / 1000) + 86400;
+    let tempCalls = 0;
+
+    const { fetchImpl, requests } = fakeBouncer(ISSUER, {
+      "POST /oauth/token": (_req, call) =>
+        json({ access_token: `bapp_${call}`, token_type: "Bearer", expires_in: 600 }),
+      "POST /oauth/temporary": (req) => {
+        tempCalls++;
+        if (tempCalls === 1) {
+          // Simulate expired cached app token -> client refreshes app token & retries once.
+          return json({ error: "invalid_client", error_description: "expired" }, 401);
+        }
+        expect(req.headers.get("Authorization")).toBe("Bearer bapp_2");
+        expect(req.headers.get("Bouncer-Client-IP")).toBe("203.0.113.55");
+        expect(JSON.parse(req.body)).toEqual({
+          client_id: ORIGIN,
+          scope: "api",
+          resource: `${ORIGIN}/api`,
+          workspace_name: "Curl Space",
+          agent_name: "curl",
+          token_format: "short",
+        });
+        return json({
+          access_token: "7K3M9P2Q4R8V",
+          token_type: "Bearer",
+          expires_in: 86400,
+          scope: "api",
+          temporary: true,
+          temporary_expires_at: tempExp,
+          claim_url: `${ISSUER}/claim?token=9W4X2Y6Z8A3B`,
+          org_id: "org_short1",
+        });
+      },
+    });
+
+    const client = isolatedClient({
+      issuer: ISSUER,
+      origin: ORIGIN,
+      originKey: { seed: SEED },
+      orgs: true,
+      nativeClients: true,
+      temporaryAccounts: true,
+      temporaryTokenFormat: "short",
+      temporaryAccountPow: "optional",
+      fetch: fetchImpl,
+    });
+
+    const res = await client.provisionTemporaryAccount({
+      clientIp: "203.0.113.55",
+      scope: "api",
+      resource: `${ORIGIN}/api`,
+      workspaceName: "Curl Space",
+      agentName: "curl",
+      tokenFormat: "short",
+    });
+
+    expect(res).toEqual({
+      accessToken: "7K3M9P2Q4R8V",
+      tokenType: "Bearer",
+      expiresIn: 86400,
+      scope: "api",
+      temporary: true,
+      temporaryExpiresAt: tempExp,
+      claimUrl: `${ISSUER}/claim?token=9W4X2Y6Z8A3B`,
+      orgId: "org_short1",
+    });
+    expect(requests.some((r) => r.url.includes("/oauth/temporary/challenge"))).toBe(false);
+
+    // Keyless native client cannot call provisionTemporaryAccount (requires originKey).
+    const native = isolatedClient({ issuer: ISSUER, origin: ORIGIN, fetch: fetchImpl });
+    await expect(native.provisionTemporaryAccount()).rejects.toMatchObject({
+      code: "invalid_config",
+    });
   });
 });

@@ -72,7 +72,7 @@ export function buildLlmsTxt(issuer: string): string {
    - Open access: nothing to set. Invite-only: \`waitlist: true\`, \`admins: ["owner@example.com"]\`, \`waitlistMode: "bouncer" | "app"\` (\`"app"\` returns queued users with \`user.waitlisted === true\`).
    - Organizations and RBAC: \`orgs: true\`, \`roles: { editor: ["posts:write"] }\`, \`defaultRole\`, \`multipleRoles\`, \`autoDomainOrgs\` (default true with orgs: an organization per work email domain; \`false\` opts out).
    - Profile: \`requestName\`, \`requestUsername\`, \`minAge\` (1-120, private date-of-birth check).
-   - Resource servers (MCP): \`accessTokenFormat: "jwt"\` opts out of opaque access tokens. CLIs: \`nativeClients: true\`. Temporary agent accounts: \`temporaryAccounts: true\` (+ optional \`temporaryAccountTtlSec: 300..86400\`, default \`3600\`). Long sessions: \`offlineAccess: true\` (rotating 30-day refresh tokens).
+   - Resource servers (MCP): \`accessTokenFormat: "jwt"\` opts out of opaque access tokens. CLIs: \`nativeClients: true\`. Temporary agent accounts: \`temporaryAccounts: true\` (+ optional \`temporaryAccountTtlSec: 300..86400\`, \`temporaryTokenFormat: "default" | "short"\`, \`temporaryAccountPow: "required" | "optional"\`, and server-side \`provisionTemporaryAccount({ clientIp, ... })\`). Long sessions: \`offlineAccess: true\` (rotating 30-day refresh tokens).
    - Support access: \`impersonationSupported: true\` lets your \`admins\` (and Bouncer's administrator) act as a user after confirming on Bouncer; never hand-roll an impersonation cookie.
    - Done when: the options are in code; no dashboard step exists.
 4. **Serve \`/.well-known/bouncer.json\`**: \`const res = await bouncer.handleWellKnownRequest(request); if (res) return res;\`.

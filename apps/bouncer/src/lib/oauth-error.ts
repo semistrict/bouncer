@@ -10,17 +10,24 @@ export class OAuthError extends Error {
     public readonly errorDescription: string,
     public readonly status = 400,
     public readonly reason?: OAuthErrorReason,
+    public readonly extra?: Record<string, unknown>,
   ) {
     super(errorDescription);
     this.name = "OAuthError";
   }
 
-  /** The JSON error response body (RFC 6749 §5.2), with `error_reason` when there is one. */
-  body(): { error: string; error_description: string; error_reason?: OAuthErrorReason } {
+  /** The JSON error response body (RFC 6749 §5.2), with `error_reason` / extra fields when present. */
+  body(): {
+    error: string;
+    error_description: string;
+    error_reason?: OAuthErrorReason;
+    [key: string]: unknown;
+  } {
     return {
       error: this.errorCode,
       error_description: this.errorDescription,
       ...(this.reason ? { error_reason: this.reason } : {}),
+      ...(this.extra ?? {}),
     };
   }
 }

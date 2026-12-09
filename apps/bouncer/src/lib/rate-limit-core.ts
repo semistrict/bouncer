@@ -28,9 +28,12 @@ export const RATE_LIMITS = {
   oauthTokenIp: "RL_OAUTH_TOKEN_IP",
   oauthDeviceIp: "RL_OAUTH_DEVICE_IP",
   oauthUserInfoIp: "RL_OAUTH_USERINFO_IP",
+  oauthUserInfoMissIp: "RL_OAUTH_USERINFO_MISS_IP",
   oauthRevokeIp: "RL_OAUTH_REVOKE_IP",
   // Introspection KV misses (unknown or not-yet-propagated tokens) fall through to RegistryDO
   oauthIntrospectMissIp: "RL_OAUTH_INTROSPECT_MISS_IP",
+  // Failed lookups for 12-char Crockford Base32 short tokens (shared across introspect & userinfo)
+  shortTokenMissIp: "RL_SHORT_TOKEN_MISS_IP",
   oauthLogoutIp: "RL_OAUTH_LOGOUT_IP",
   oauthRegisterIp: "RL_OAUTH_REGISTER_IP",
   managementApiIp: "RL_MANAGEMENT_API_IP",

@@ -9,8 +9,12 @@ import { isValidEmail, normalizeEmail } from "./email-address";
 import { canonicalizeRolesMap, normalizeRoleSlug } from "./policy";
 import {
   DEFAULT_TEMP_ACCOUNT_TTL_SEC,
+  type TemporaryAccountPow,
   TemporaryInputError,
+  type TemporaryTokenFormat,
+  validateTemporaryAccountPow,
   validateTemporaryAccountTtl,
+  validateTemporaryTokenFormat,
 } from "./temporary-account-core";
 
 /**
@@ -63,6 +67,10 @@ export interface AppPolicy {
   temporaryAccounts: boolean;
   /** Unclaimed temporary account lifetime in seconds (300..86400, default 3600). */
   temporaryAccountTtlSec: number;
+  /** Default access token format for temporary accounts (`"default"` or `"short"`, default `"default"`). */
+  temporaryTokenFormat: TemporaryTokenFormat;
+  /** Whether PoW is required for `POST /oauth/temporary` (`"required"` or `"optional"`, default `"required"`). */
+  temporaryAccountPow: TemporaryAccountPow;
   /** Optional safe login/consent UI appearance overrides (verified public apps only). */
   appearance: AppAppearance | null;
 }
@@ -87,6 +95,8 @@ export const DEFAULT_APP_POLICY: AppPolicy = Object.freeze({
   impersonationSupported: false,
   temporaryAccounts: false,
   temporaryAccountTtlSec: DEFAULT_TEMP_ACCOUNT_TTL_SEC,
+  temporaryTokenFormat: "default",
+  temporaryAccountPow: "required",
   appearance: null,
 }) as AppPolicy;
 
@@ -381,6 +391,42 @@ export function parseAppPolicy(raw: unknown, appOrigin: string): AppPolicy {
     }
   }
 
+  const hasTempTokenFormat =
+    obj.temporary_token_format !== undefined && obj.temporary_token_format !== null;
+  if (hasTempTokenFormat && !temporaryAccounts) {
+    throw new AppPolicyError('"temporary_token_format" needs "temporary_accounts": true');
+  }
+  let temporaryTokenFormat: TemporaryTokenFormat = "default";
+  if (hasTempTokenFormat) {
+    try {
+      temporaryTokenFormat = validateTemporaryTokenFormat(obj.temporary_token_format);
+    } catch (err) {
+      throw new AppPolicyError(
+        err instanceof TemporaryInputError
+          ? err.message
+          : '"temporary_token_format" must be "default" or "short"',
+      );
+    }
+  }
+
+  const hasTempPow =
+    obj.temporary_account_pow !== undefined && obj.temporary_account_pow !== null;
+  if (hasTempPow && !temporaryAccounts) {
+    throw new AppPolicyError('"temporary_account_pow" needs "temporary_accounts": true');
+  }
+  let temporaryAccountPow: TemporaryAccountPow = "required";
+  if (hasTempPow) {
+    try {
+      temporaryAccountPow = validateTemporaryAccountPow(obj.temporary_account_pow);
+    } catch (err) {
+      throw new AppPolicyError(
+        err instanceof TemporaryInputError
+          ? err.message
+          : '"temporary_account_pow" must be "required" or "optional"',
+      );
+    }
+  }
+
   let appearance: AppAppearance | null = null;
   if (obj.appearance !== undefined && obj.appearance !== null) {
     try {
@@ -412,6 +458,8 @@ export function parseAppPolicy(raw: unknown, appOrigin: string): AppPolicy {
     impersonationSupported: optionalBoolean(obj, "impersonation_supported"),
     temporaryAccounts,
     temporaryAccountTtlSec,
+    temporaryTokenFormat,
+    temporaryAccountPow,
     appearance,
   };
 }

@@ -1079,7 +1079,7 @@ export class RegistryDO extends DurableObject<Env> {
 
   // --- Access Tokens ---
 
-  async createAccessToken(input: AccessTokenRecord): Promise<void> {
+  private pruneExpiredAccessTokens(): void {
     // Expired rows are dead weight (reads filter them out and their KV copies have expired).
     // Each insert prunes a bounded batch, which outpaces the insert rate.
     this.db
@@ -1095,7 +1095,10 @@ export class RegistryDO extends DurableObject<Env> {
         ),
       )
       .run();
+  }
 
+  async createAccessToken(input: AccessTokenRecord): Promise<void> {
+    this.pruneExpiredAccessTokens();
     this.db
       .insert(schema.accessTokens)
       .values({
@@ -1116,6 +1119,37 @@ export class RegistryDO extends DurableObject<Env> {
         createdAt: input.createdAt,
       })
       .run();
+  }
+
+  /**
+   * Inserts an access token row only if `tokenHash` is unused, returning `true` if inserted or
+   * `false` on a primary-key collision (used by short 60-bit tokens to retry cleanly).
+   */
+  async tryCreateAccessToken(input: AccessTokenRecord): Promise<boolean> {
+    this.pruneExpiredAccessTokens();
+    const inserted = this.db
+      .insert(schema.accessTokens)
+      .values({
+        tokenHash: input.tokenHash,
+        clientId: input.clientId,
+        appId: input.appId,
+        orgId: input.orgId ?? null,
+        resource: input.resource ?? null,
+        grantType: input.grantType ?? null,
+        shareName: input.shareName ? 1 : 0,
+        userId: input.userId,
+        scope: input.scope,
+        claimsJson: input.claims ? JSON.stringify(input.claims) : null,
+        impersonationId: input.impersonationId ?? null,
+        temporaryAccountId: input.temporaryAccountId ?? null,
+        expiresAt: input.expiresAt,
+        revokedAt: null,
+        createdAt: input.createdAt,
+      })
+      .onConflictDoNothing({ target: schema.accessTokens.tokenHash })
+      .returning({ tokenHash: schema.accessTokens.tokenHash })
+      .get();
+    return Boolean(inserted);
   }
 
   async getValidAccessToken(tokenHash: string): Promise<AccessTokenRecord | null> {
@@ -1757,8 +1791,8 @@ export class RegistryDO extends DurableObject<Env> {
 
   // --- Temporary Account Claim Index ---
 
-  async registerTemporaryClaimIndex(input: TemporaryClaimIndexRecord): Promise<void> {
-    this.db
+  async registerTemporaryClaimIndex(input: TemporaryClaimIndexRecord): Promise<boolean> {
+    const inserted = this.db
       .insert(schema.temporaryClaims)
       .values({
         claimTokenHash: input.claimTokenHash,
@@ -1767,15 +1801,10 @@ export class RegistryDO extends DurableObject<Env> {
         expiresAt: input.expiresAt,
         createdAt: input.createdAt,
       })
-      .onConflictDoUpdate({
-        target: schema.temporaryClaims.claimTokenHash,
-        set: {
-          tempAccountId: input.tempAccountId,
-          appId: input.appId,
-          expiresAt: input.expiresAt,
-        },
-      })
-      .run();
+      .onConflictDoNothing({ target: schema.temporaryClaims.claimTokenHash })
+      .returning({ claimTokenHash: schema.temporaryClaims.claimTokenHash })
+      .get();
+    return Boolean(inserted);
   }
 
   async getTemporaryClaimIndex(claimTokenHash: string): Promise<TemporaryClaimIndexRecord | null> {

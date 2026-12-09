@@ -1,28 +1,40 @@
-import type { AccessTokenClaims, AccessTokenFormat, AccessTokenRecord } from "@/do";
+import type { AccessTokenClaims, AccessTokenRecord } from "@/do";
 import {
   type AccessTokenBinding,
   type AccessTokenCacheEntry,
   INTROSPECTION_CACHE_TTL_SEC,
   type IntrospectionResponse,
+  type IssuedAccessTokenFormat,
   OPAQUE_ACCESS_TOKEN_BYTES,
   OPAQUE_ACCESS_TOKEN_PREFIX,
   accessTokenKvExpirationTtl,
   accessTokenKvKey,
   buildIntrospectionResponse,
   currentProtocolClaims,
+  hashAccessToken,
+  isShortAccessToken,
   parseAccessTokenCacheEntry,
 } from "./access-token-core";
 import { AppManifestError } from "./app-manifest";
 import type { AppPolicy } from "./app-policy";
 import { isAppTokenShaped } from "./app-token-core";
 import { type AppRef, getAppPolicy, isCanonicalApp } from "./apps";
-import { type PrivateJwk, randomToken, sha256Base64Url, signJwt } from "./crypto";
+import {
+  type PrivateJwk,
+  SHORT_TOKEN_LENGTH,
+  randomCrockfordBase32,
+  randomToken,
+  signJwt,
+} from "./crypto";
 import { getAppStub, getEnv, getRegistryStub } from "./db";
 import { grantManifestRequirement } from "./grant-rules";
 import { ImpersonationRefused, requireLiveImpersonation } from "./impersonation";
 import { resolvePermissionsForRoles } from "./policy";
 import { RATE_LIMITS, enforceIpRateLimit } from "./rate-limit";
+import { MAX_TEMP_ACCOUNT_TTL_SEC } from "./temporary-account-core";
 import { resolveLiveTemporaryAccount } from "./temporary-accounts";
+
+const SHORT_TOKEN_INSERT_ATTEMPTS = 5;
 
 export type { IntrospectionResponse };
 
@@ -52,36 +64,73 @@ export type AccessTokenGrant = Omit<
 >;
 
 /**
- * Mints an access token carrying `claims`: an ML-DSA-65 `at+jwt` or an opaque `bat_` string.
- * Both are recorded in RegistryDO, so either can be introspected and revoked.
+ * Mints an access token carrying `claims`: an ML-DSA-65 `at+jwt`, an opaque `bat_` string, or
+ * (strictly for bounded-TTL temporary accounts) a 12-character Crockford Base32 opaque token.
+ * All are recorded in RegistryDO, so any can be introspected and revoked.
  *
  * The KV entry is written before the token is returned, so no revocation (which writes the
  * tombstone after it) can be overtaken by it.
  */
 export async function issueAccessToken(params: {
   claims: AccessTokenClaims;
-  format: AccessTokenFormat;
+  format: IssuedAccessTokenFormat;
   /** The app the grant is bound to. */
   app: AppRef;
   grant: AccessTokenGrant;
   signingJwk: PrivateJwk;
 }): Promise<string> {
   const { claims, app, grant } = params;
-  const rawToken =
-    params.format === "jwt"
-      ? await signJwt({ ...claims }, params.signingJwk, "at+jwt")
-      : `${OPAQUE_ACCESS_TOKEN_PREFIX}${randomToken(OPAQUE_ACCESS_TOKEN_BYTES)}`;
-  const tokenHash = await sha256Base64Url(rawToken);
+  const registry = getRegistryStub();
+  let rawToken: string;
+  let tokenHash: string;
 
-  await getRegistryStub().createAccessToken({
-    ...grant,
-    appId: app.id,
-    tokenHash,
-    claims,
-    expiresAt: claims.exp * 1000,
-    revokedAt: null,
-    createdAt: Date.now(),
-  });
+  if (params.format === "short") {
+    if (!grant.temporaryAccountId) {
+      throw new Error("Short access tokens may only be issued for temporary accounts");
+    }
+    if (claims.exp - claims.iat > MAX_TEMP_ACCOUNT_TTL_SEC) {
+      throw new Error(`Short access token TTL exceeds ${MAX_TEMP_ACCOUNT_TTL_SEC}s`);
+    }
+    let allocated: { raw: string; hash: string } | null = null;
+    for (let attempt = 0; attempt < SHORT_TOKEN_INSERT_ATTEMPTS; attempt++) {
+      const candidate = randomCrockfordBase32(SHORT_TOKEN_LENGTH);
+      const candidateHash = await hashAccessToken(candidate);
+      const inserted = await registry.tryCreateAccessToken({
+        ...grant,
+        appId: app.id,
+        tokenHash: candidateHash,
+        claims,
+        expiresAt: claims.exp * 1000,
+        revokedAt: null,
+        createdAt: Date.now(),
+      });
+      if (inserted) {
+        allocated = { raw: candidate, hash: candidateHash };
+        break;
+      }
+    }
+    if (!allocated) {
+      throw new Error("Could not allocate a unique short access token");
+    }
+    rawToken = allocated.raw;
+    tokenHash = allocated.hash;
+  } else {
+    rawToken =
+      params.format === "jwt"
+        ? await signJwt({ ...claims }, params.signingJwk, "at+jwt")
+        : `${OPAQUE_ACCESS_TOKEN_PREFIX}${randomToken(OPAQUE_ACCESS_TOKEN_BYTES)}`;
+    tokenHash = await hashAccessToken(rawToken);
+
+    await registry.createAccessToken({
+      ...grant,
+      appId: app.id,
+      tokenHash,
+      claims,
+      expiresAt: claims.exp * 1000,
+      revokedAt: null,
+      createdAt: Date.now(),
+    });
+  }
 
   const kv = getKv();
   if (kv) {
@@ -208,7 +257,8 @@ export async function introspectAccessToken(params: {
 }): Promise<IntrospectionResponse> {
   // An app token authenticates apps; it is never an access token.
   if (isAppTokenShaped(params.token)) return { active: false };
-  const tokenHash = await sha256Base64Url(params.token);
+  const short = isShortAccessToken(params.token);
+  const tokenHash = await hashAccessToken(params.token);
   const kv = getKv();
   const cached = kv
     ? parseAccessTokenCacheEntry(
@@ -219,17 +269,26 @@ export async function introspectAccessToken(params: {
       )
     : null;
 
+  let chargedShortMiss = false;
   let found: { claims: AccessTokenClaims; binding: AccessTokenBinding } | null;
   if (cached) {
     found = cached.active ? cached : null;
   } else {
+    if (short) {
+      await enforceIpRateLimit(params.request, RATE_LIMITS.shortTokenMissIp);
+      chargedShortMiss = true;
+    }
     await enforceIpRateLimit(params.request, RATE_LIMITS.oauthIntrospectMissIp);
     found = await loadFromRegistry(tokenHash);
   }
 
   const response = buildIntrospectionResponse(found, params, nowSec());
-  if (!response.active || !found) return response;
-  return applyLiveBinding(response, found.claims, found.binding);
+  const finalResponse =
+    response.active && found ? await applyLiveBinding(response, found.claims, found.binding) : response;
+  if (!finalResponse.active && short && !chargedShortMiss) {
+    await enforceIpRateLimit(params.request, RATE_LIMITS.shortTokenMissIp);
+  }
+  return finalResponse;
 }
 
 /** KV allows one write per second to a key, and a token's mint may have just written it. */

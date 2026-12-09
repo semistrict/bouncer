@@ -1,10 +1,42 @@
 import type { AccessTokenClaims, AccessTokenFormat } from "@/do";
 import type { AppPolicy } from "./app-policy";
+import { isShortToken, normalizeShortToken, sha256Base64Url } from "./crypto";
 import { isPrivateClientId } from "./private-app-core";
 
 /** Prefix of opaque access tokens, so secret scanners and humans can recognize them. */
 export const OPAQUE_ACCESS_TOKEN_PREFIX = "bat_";
 export const OPAQUE_ACCESS_TOKEN_BYTES = 32;
+
+/** Domain separator for 12-character Crockford Base32 short access tokens (disjoint from `bat_` and JWTs). */
+export const SHORT_ACCESS_TOKEN_HASH_DOMAIN = "bouncer-short-token:v1:";
+
+/** Internal wire format of an issued access token (`short` is strictly for temporary accounts). */
+export type IssuedAccessTokenFormat = AccessTokenFormat | "short";
+
+const BAT_OPAQUE_ACCESS_TOKEN_RE = /^bat_[A-Za-z0-9_-]+$/;
+
+export const normalizeShortAccessToken = normalizeShortToken;
+export const isShortAccessToken = isShortToken;
+
+/** Matches both standard `bat_...` opaque access tokens and 12-char Crockford Base32 short tokens. */
+export function isOpaqueAccessToken(token: string): boolean {
+  if (typeof token !== "string") return false;
+  const trimmed = token.trim();
+  return BAT_OPAQUE_ACCESS_TOKEN_RE.test(trimmed) || isShortAccessToken(trimmed);
+}
+
+/**
+ * Hashes an access token for `RegistryDO.access_tokens` and `CONFIG_KV` lookup.
+ * Short 12-char Crockford Base32 tokens are canonicalized and hashed under a dedicated domain
+ * separator so there is zero hash-space overlap with `bat_...` tokens or JWTs.
+ */
+export async function hashAccessToken(rawToken: string): Promise<string> {
+  const canonicalShort = normalizeShortAccessToken(rawToken);
+  if (canonicalShort !== null) {
+    return sha256Base64Url(`${SHORT_ACCESS_TOKEN_HASH_DOMAIN}${canonicalShort}`);
+  }
+  return sha256Base64Url(rawToken);
+}
 
 /**
  * KV key prefix of access token cache entries. `v2` entries carry the grant's app binding and

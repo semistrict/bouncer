@@ -59,6 +59,43 @@ export function randomNumericCode(digits = 6): string {
   return out;
 }
 
+/** Crockford Base32 alphabet (32 characters = 5 bits per character; omits I, L, O, U). */
+export const CROCKFORD_BASE32_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+export const SHORT_TOKEN_LENGTH = 12;
+
+const SHORT_TOKEN_INPUT_RE = /^[0-9A-Za-z]{12}$/;
+const SHORT_TOKEN_CANONICAL_RE = /^[0-9A-HJKMNP-TV-Z]{12}$/;
+
+/**
+ * Cryptographically uniform Crockford Base32 string (60 bits of entropy at length 12).
+ * Because 32 divides 256 evenly, `byte & 31` has zero modulo bias.
+ */
+export function randomCrockfordBase32(length = SHORT_TOKEN_LENGTH): string {
+  const bytes = randomBytes(length);
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += CROCKFORD_BASE32_ALPHABET[bytes[i] & 31];
+  }
+  return out;
+}
+
+/**
+ * Normalizes a 12-character Crockford Base32 token: strips whitespace and hyphens, validates
+ * strictly ASCII alphanumeric input of length 12, uppercases, maps `I`/`L` -> `1` and `O` -> `0`,
+ * and rejects `U` or any non-Crockford character. Returns `null` when not a valid 12-char token.
+ */
+export function normalizeShortToken(token: string): string | null {
+  if (typeof token !== "string") return null;
+  const stripped = token.replace(/[\s-]+/g, "");
+  if (!SHORT_TOKEN_INPUT_RE.test(stripped)) return null;
+  const canonical = stripped.toUpperCase().replace(/[IL]/g, "1").replace(/O/g, "0");
+  return SHORT_TOKEN_CANONICAL_RE.test(canonical) ? canonical : null;
+}
+
+export function isShortToken(token: string): boolean {
+  return normalizeShortToken(token) !== null;
+}
+
 export async function sha256Base64Url(value: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", encoder.encode(value));
   return base64UrlEncode(digest);

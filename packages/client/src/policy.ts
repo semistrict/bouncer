@@ -395,6 +395,28 @@ export function policyFromConfig(config: BouncerClientConfig, origin: string): B
       policy.temporary_account_ttl_seconds = config.temporaryAccountTtlSec;
     }
   }
+  if (config.temporaryTokenFormat !== undefined) {
+    if (!config.temporaryAccounts) {
+      throw new BouncerError("invalid_config", "temporaryTokenFormat needs temporaryAccounts: true");
+    }
+    if (config.temporaryTokenFormat !== "default" && config.temporaryTokenFormat !== "short") {
+      throw new BouncerError("invalid_config", 'temporaryTokenFormat must be "default" or "short"');
+    }
+    if (config.temporaryTokenFormat !== "default") {
+      policy.temporary_token_format = config.temporaryTokenFormat;
+    }
+  }
+  if (config.temporaryAccountPow !== undefined) {
+    if (!config.temporaryAccounts) {
+      throw new BouncerError("invalid_config", "temporaryAccountPow needs temporaryAccounts: true");
+    }
+    if (config.temporaryAccountPow !== "required" && config.temporaryAccountPow !== "optional") {
+      throw new BouncerError("invalid_config", 'temporaryAccountPow must be "required" or "optional"');
+    }
+    if (config.temporaryAccountPow !== "required") {
+      policy.temporary_account_pow = config.temporaryAccountPow;
+    }
+  }
   if (config.appearance !== undefined && config.appearance !== null) {
     const normalized = normalizeAppearanceConfig(config.appearance, origin);
     if (normalized) policy.appearance = normalized;

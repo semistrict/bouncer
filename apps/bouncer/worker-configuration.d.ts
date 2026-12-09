@@ -32,6 +32,8 @@ interface __BaseEnv_Env {
 	RL_TEMP_CREATE_IP: RateLimit;
 	RL_TEMP_CREATE_ORIGIN: RateLimit;
 	RL_TEMP_CLAIM_IP: RateLimit;
+	RL_OAUTH_USERINFO_MISS_IP: RateLimit;
+	RL_SHORT_TOKEN_MISS_IP: RateLimit;
 	ISSUER_URL: "https://bouncer.semistrict.com";
 	EMAIL_FROM: "bouncer@mail.semistrict.com";
 	EMAIL_FROM_NAME: "Bouncer";

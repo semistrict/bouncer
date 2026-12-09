@@ -91,6 +91,8 @@
     { "name": "RL_TEMP_CREATE_IP",           "namespace_id": "2026120526", "simple": { "limit": 3, "period": 60 } },  // temporary account creation, per IP
     { "name": "RL_TEMP_CREATE_ORIGIN",       "namespace_id": "2026120527", "simple": { "limit": 30, "period": 60 } }, // temporary account creation, per app
     { "name": "RL_TEMP_CLAIM_IP",            "namespace_id": "2026120528", "simple": { "limit": 30, "period": 60 } }, // /claim lookups and submissions, per IP
+    { "name": "RL_OAUTH_USERINFO_MISS_IP",   "namespace_id": "2026120529", "simple": { "limit": 30, "period": 60 } }, // failed /oauth/userinfo lookups, per IP
+    { "name": "RL_SHORT_TOKEN_MISS_IP",      "namespace_id": "2026120530", "simple": { "limit": 30, "period": 60 } }, // failed short-token lookups across introspect & userinfo, per IP
   ],
   "kv_namespaces": [
     {

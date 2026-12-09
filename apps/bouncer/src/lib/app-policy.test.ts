@@ -67,6 +67,8 @@ describe("app policy (v1)", () => {
         impersonation_supported: true,
         temporary_accounts: true,
         temporary_account_ttl_seconds: 1800,
+        temporary_token_format: "short",
+        temporary_account_pow: "optional",
       }),
     ).toEqual({
       name: "Flamingo",
@@ -88,22 +90,34 @@ describe("app policy (v1)", () => {
       impersonationSupported: true,
       temporaryAccounts: true,
       temporaryAccountTtlSec: 1800,
+      temporaryTokenFormat: "short",
+      temporaryAccountPow: "optional",
       appearance: null,
     });
   });
 
-  it("validates temporary_accounts and temporary_account_ttl_seconds", () => {
+  it("validates temporary_accounts, ttl, temporary_token_format, and temporary_account_pow", () => {
     expect(parse({ v: 1 }).temporaryAccounts).toBe(false);
     expect(parse({ v: 1 }).temporaryAccountTtlSec).toBe(3600);
+    expect(parse({ v: 1 }).temporaryTokenFormat).toBe("default");
+    expect(parse({ v: 1 }).temporaryAccountPow).toBe("required");
     expect(parse({ v: 1, native_clients: true, temporary_accounts: true }).temporaryAccountTtlSec).toBe(3600);
+    expect(parse({ v: 1, native_clients: true, temporary_accounts: true }).temporaryTokenFormat).toBe("default");
+    expect(parse({ v: 1, native_clients: true, temporary_accounts: true }).temporaryAccountPow).toBe("required");
     expect(
       parse({
         v: 1,
         native_clients: true,
         temporary_accounts: true,
         temporary_account_ttl_seconds: 300,
-      }).temporaryAccountTtlSec,
-    ).toBe(300);
+        temporary_token_format: "short",
+        temporary_account_pow: "optional",
+      }),
+    ).toMatchObject({
+      temporaryAccountTtlSec: 300,
+      temporaryTokenFormat: "short",
+      temporaryAccountPow: "optional",
+    });
     expect(
       parse({
         v: 1,
@@ -122,6 +136,18 @@ describe("app policy (v1)", () => {
     expect(() => parse({ v: 1, temporary_account_ttl_seconds: 600 })).toThrow(
       '"temporary_account_ttl_seconds" needs "temporary_accounts": true',
     );
+    expect(() => parse({ v: 1, temporary_token_format: "short" })).toThrow(
+      '"temporary_token_format" needs "temporary_accounts": true',
+    );
+    expect(() => parse({ v: 1, temporary_account_pow: "optional" })).toThrow(
+      '"temporary_account_pow" needs "temporary_accounts": true',
+    );
+    expect(() =>
+      parse({ v: 1, native_clients: true, temporary_accounts: true, temporary_token_format: "tiny" }),
+    ).toThrow('"temporary_token_format" must be "default" or "short"');
+    expect(() =>
+      parse({ v: 1, native_clients: true, temporary_accounts: true, temporary_account_pow: "none" }),
+    ).toThrow('"temporary_account_pow" must be "required" or "optional"');
     expect(() =>
       parse({ v: 1, native_clients: true, temporary_accounts: true, temporary_account_ttl_seconds: 299 }),
     ).toThrow('"temporary_account_ttl_seconds" must be an integer between 300 and 86400');

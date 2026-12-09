@@ -14,6 +14,7 @@ import {
   DEFAULT_BOUNCER_ISSUER,
   type JwksDocument,
   type OidcDiscoveryDocument,
+  type ProvisionTemporaryAccountOptions,
   type TemporaryAccountResult,
   type TemporaryChallengeResponse,
 } from "./types.js";
@@ -177,7 +178,7 @@ async function postJson(
   url: string,
   payload: Record<string, unknown>,
   fallbackCode: string,
-  signal?: AbortSignal,
+  options: { signal?: AbortSignal; headers?: Record<string, string> } = {},
 ): Promise<Record<string, unknown>> {
   const res = await fetchImpl(url, {
     method: "POST",
@@ -185,14 +186,103 @@ async function postJson(
     headers: {
       "Content-Type": "application/json",
       Accept: "application/json",
+      ...options.headers,
     },
     body: JSON.stringify(payload),
-    ...(signal ? { signal } : {}),
+    ...(options.signal ? { signal: options.signal } : {}),
   });
   if (!res.ok) {
     throw await errorFromResponse(res, fallbackCode, new URL(url).pathname);
   }
   return (await res.json().catch(() => ({}))) as Record<string, unknown>;
+}
+
+async function resolveTemporaryEndpoints(params: {
+  issuer: string;
+  fetchImpl: typeof fetch;
+  loadDiscovery?: () => Promise<OidcDiscoveryDocument>;
+  signal?: AbortSignal;
+}): Promise<{ challengeEndpoint: string; temporaryEndpoint: string; jwksUri: string }> {
+  const { issuer, fetchImpl, signal } = params;
+  let challengeEndpoint = `${issuer}/oauth/temporary/challenge`;
+  let temporaryEndpoint = `${issuer}/oauth/temporary`;
+  let jwksUri = bouncerJwksUri(issuer);
+  try {
+    const discovery = params.loadDiscovery
+      ? await params.loadDiscovery()
+      : await fetchDiscovery(fetchImpl, issuer, signal);
+    if (discovery.temporary_account_challenge_endpoint) {
+      challengeEndpoint = discovery.temporary_account_challenge_endpoint;
+    }
+    if (discovery.temporary_account_endpoint) {
+      temporaryEndpoint = discovery.temporary_account_endpoint;
+    }
+    if (discovery.jwks_uri) {
+      jwksUri = discovery.jwks_uri;
+    }
+  } catch (err) {
+    if (err instanceof BouncerError && err.code === "aborted") throw err;
+    // Fall back to standard Bouncer endpoint paths if discovery wasn't served in a minimal test mock.
+  }
+  return { challengeEndpoint, temporaryEndpoint, jwksUri };
+}
+
+async function parseTemporaryAccountResponse(params: {
+  data: Record<string, unknown>;
+  issuer: string;
+  clientId: string;
+  jwksUri: string;
+  clockSkewSec?: number;
+  fetchImpl: typeof fetch;
+  loadJwks?: (forceRefresh: boolean) => Promise<JwksDocument>;
+}): Promise<TemporaryAccountResult> {
+  const { data, issuer, clientId, jwksUri, clockSkewSec, fetchImpl } = params;
+  if (
+    typeof data.access_token !== "string" ||
+    !data.access_token ||
+    data.temporary !== true ||
+    typeof data.temporary_expires_at !== "number" ||
+    typeof data.claim_url !== "string" ||
+    !data.claim_url
+  ) {
+    throw new BouncerError(
+      "invalid_token_response",
+      "Temporary account response is missing required token or claim fields",
+      undefined,
+      data,
+    );
+  }
+
+  const idToken = typeof data.id_token === "string" && data.id_token ? data.id_token : undefined;
+  let claims: BouncerIdTokenClaims | undefined;
+  if (idToken) {
+    const loadJwks =
+      params.loadJwks ??
+      ((forceRefresh: boolean) => fetchJwks(jwksUri, { fetch: fetchImpl, forceRefresh }));
+    claims = await verifyWithJwksRefresh(loadJwks, (jwks) =>
+      verifyIdTokenWithJwks(idToken, jwks, {
+        issuer,
+        audience: clientId,
+        clockSkewSec,
+      }),
+    );
+  }
+
+  return {
+    accessToken: data.access_token,
+    tokenType: "Bearer",
+    expiresIn: typeof data.expires_in === "number" ? data.expires_in : 0,
+    scope: typeof data.scope === "string" ? data.scope : "",
+    ...(idToken ? { idToken } : {}),
+    ...(typeof data.refresh_token === "string" && data.refresh_token
+      ? { refreshToken: data.refresh_token }
+      : {}),
+    ...(claims ? { claims, user: claimsToUser(claims) } : {}),
+    temporary: true,
+    temporaryExpiresAt: data.temporary_expires_at,
+    claimUrl: data.claim_url,
+    ...(typeof data.org_id === "string" && data.org_id ? { orgId: data.org_id } : {}),
+  };
 }
 
 /** @internal Shared implementation used by standalone `createTemporaryAccount`, `BouncerClient`, and `BouncerDeviceClient`. */
@@ -210,33 +300,19 @@ export async function runCreateTemporaryAccount(params: {
     throw new BouncerError("invalid_config", "createTemporaryAccount requires clientId");
   }
 
-  let challengeEndpoint = `${issuer}/oauth/temporary/challenge`;
-  let temporaryEndpoint = `${issuer}/oauth/temporary`;
-  let jwksUri = bouncerJwksUri(issuer);
-  try {
-    const discovery = params.loadDiscovery
-      ? await params.loadDiscovery()
-      : await fetchDiscovery(fetchImpl, issuer, options.signal);
-    if (discovery.temporary_account_challenge_endpoint) {
-      challengeEndpoint = discovery.temporary_account_challenge_endpoint;
-    }
-    if (discovery.temporary_account_endpoint) {
-      temporaryEndpoint = discovery.temporary_account_endpoint;
-    }
-    if (discovery.jwks_uri) {
-      jwksUri = discovery.jwks_uri;
-    }
-  } catch (err) {
-    if (err instanceof BouncerError && err.code === "aborted") throw err;
-    // Fall back to standard Bouncer endpoint paths if discovery wasn't served in a minimal test mock.
-  }
+  const { challengeEndpoint, temporaryEndpoint, jwksUri } = await resolveTemporaryEndpoints({
+    issuer,
+    fetchImpl,
+    loadDiscovery: params.loadDiscovery,
+    signal: options.signal,
+  });
 
   const rawChallenge = await postJson(
     fetchImpl,
     challengeEndpoint,
     { client_id: clientId },
     "temporary_challenge_failed",
-    options.signal,
+    { signal: options.signal },
   );
   const challenge = rawChallenge as Partial<TemporaryChallengeResponse>;
   if (
@@ -267,61 +343,79 @@ export async function runCreateTemporaryAccount(params: {
   if (options.workspaceName !== undefined) redeemPayload.workspace_name = options.workspaceName;
   if (options.agentName !== undefined) redeemPayload.agent_name = options.agentName;
   if (options.returnUri !== undefined) redeemPayload.return_uri = options.returnUri;
+  if (options.tokenFormat !== undefined) redeemPayload.token_format = options.tokenFormat;
 
   const data = await postJson(
     fetchImpl,
     temporaryEndpoint,
     redeemPayload,
     "temporary_account_failed",
-    options.signal,
+    { signal: options.signal },
   );
 
-  if (
-    typeof data.access_token !== "string" ||
-    !data.access_token ||
-    data.temporary !== true ||
-    typeof data.temporary_expires_at !== "number" ||
-    typeof data.claim_url !== "string" ||
-    !data.claim_url
-  ) {
-    throw new BouncerError(
-      "invalid_token_response",
-      "Temporary account response is missing required token or claim fields",
-      undefined,
-      data,
-    );
-  }
+  return parseTemporaryAccountResponse({
+    data,
+    issuer,
+    clientId,
+    jwksUri,
+    clockSkewSec: options.clockSkewSec,
+    fetchImpl,
+    loadJwks: params.loadJwks,
+  });
+}
 
-  const idToken = typeof data.id_token === "string" && data.id_token ? data.id_token : undefined;
-  let claims: BouncerIdTokenClaims | undefined;
-  if (idToken) {
-    const loadJwks =
-      params.loadJwks ??
-      ((forceRefresh: boolean) => fetchJwks(jwksUri, { fetch: fetchImpl, forceRefresh }));
-    claims = await verifyWithJwksRefresh(loadJwks, (jwks) =>
-      verifyIdTokenWithJwks(idToken, jwks, {
-        issuer,
-        audience: clientId,
-        clockSkewSec: options.clockSkewSec,
-      }),
-    );
-  }
+/** @internal Server-side app-proxied temporary account creation (authenticated with `bapp_...`, no PoW). */
+export async function runProvisionTemporaryAccount(params: {
+  issuer: string;
+  clientId: string;
+  appToken: string;
+  options: ProvisionTemporaryAccountOptions;
+  fetchImpl: typeof fetch;
+  loadDiscovery?: () => Promise<OidcDiscoveryDocument>;
+  loadJwks?: (forceRefresh: boolean) => Promise<JwksDocument>;
+}): Promise<TemporaryAccountResult> {
+  const issuer = normalizeIssuer(params.issuer);
+  const { clientId, appToken, options, fetchImpl } = params;
+  const { temporaryEndpoint, jwksUri } = await resolveTemporaryEndpoints({
+    issuer,
+    fetchImpl,
+    loadDiscovery: params.loadDiscovery,
+    signal: options.signal,
+  });
 
-  return {
-    accessToken: data.access_token,
-    tokenType: "Bearer",
-    expiresIn: typeof data.expires_in === "number" ? data.expires_in : 0,
-    scope: typeof data.scope === "string" ? data.scope : "",
-    ...(idToken ? { idToken } : {}),
-    ...(typeof data.refresh_token === "string" && data.refresh_token
-      ? { refreshToken: data.refresh_token }
-      : {}),
-    ...(claims ? { claims, user: claimsToUser(claims) } : {}),
-    temporary: true,
-    temporaryExpiresAt: data.temporary_expires_at,
-    claimUrl: data.claim_url,
-    ...(typeof data.org_id === "string" && data.org_id ? { orgId: data.org_id } : {}),
+  const payload: Record<string, unknown> = { client_id: clientId };
+  if (options.scope !== undefined) payload.scope = options.scope;
+  if (options.resource !== undefined) payload.resource = options.resource;
+  if (options.workspaceName !== undefined) payload.workspace_name = options.workspaceName;
+  if (options.agentName !== undefined) payload.agent_name = options.agentName;
+  if (options.returnUri !== undefined) payload.return_uri = options.returnUri;
+  if (options.tokenFormat !== undefined) payload.token_format = options.tokenFormat;
+
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${appToken}`,
   };
+  const trimmedIp = options.clientIp?.trim();
+  if (trimmedIp) {
+    headers["Bouncer-Client-IP"] = trimmedIp;
+  }
+
+  const data = await postJson(
+    fetchImpl,
+    temporaryEndpoint,
+    payload,
+    "temporary_account_failed",
+    { signal: options.signal, headers },
+  );
+
+  return parseTemporaryAccountResponse({
+    data,
+    issuer,
+    clientId,
+    jwksUri,
+    clockSkewSec: options.clockSkewSec,
+    fetchImpl,
+    loadJwks: params.loadJwks,
+  });
 }
 
 async function fetchDiscovery(

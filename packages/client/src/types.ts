@@ -182,6 +182,12 @@ export interface BouncerAccessTokenClaims {
 /** Wire format of access tokens Bouncer mints for your resources and agents (policy `access_token_format`). */
 export type AccessTokenFormat = "opaque" | "jwt";
 
+/** Access token format for temporary accounts (policy `temporary_token_format` / request `token_format`). */
+export type TemporaryTokenFormat = "default" | "short";
+
+/** Proof-of-Work requirement for temporary account creation (policy `temporary_account_pow`). */
+export type TemporaryAccountPow = "required" | "optional";
+
 /** RFC 7662 response from `POST /oauth/introspect`. Inactive tokens reveal nothing else. */
 export type BouncerIntrospectionResponse =
   | ({ active: true; token_type: "Bearer" } & BouncerAccessTokenClaims)
@@ -363,6 +369,8 @@ export interface BouncerPolicy {
   impersonation_supported?: boolean;
   temporary_accounts?: boolean;
   temporary_account_ttl_seconds?: number;
+  temporary_token_format?: TemporaryTokenFormat;
+  temporary_account_pow?: TemporaryAccountPow;
   appearance?: BouncerPolicyAppearance;
 }
 
@@ -921,6 +929,18 @@ export interface BouncerClientConfig {
    */
   temporaryAccountTtlSec?: number;
   /**
+   * Default access token format for temporary accounts: `"default"` (`bat_...` / policy format) or
+   * `"short"` (12-character Crockford Base32 opaque tokens bounded to the temporary account TTL;
+   * requires `temporaryAccounts: true`).
+   */
+  temporaryTokenFormat?: TemporaryTokenFormat;
+  /**
+   * Proof-of-Work policy for `POST /oauth/temporary`: `"required"` (default) or `"optional"` (lets
+   * pure-`curl` agents create temporary accounts in one call without solving a PoW challenge, while
+   * still requiring PoW on Tor exits; requires `temporaryAccounts: true`).
+   */
+  temporaryAccountPow?: TemporaryAccountPow;
+  /**
    * Customize how your app's sign-in and consent screens look on Bouncer (colors, surface style,
    * corner radius, allowlisted Google Fonts, and blurred same-origin icon / background image).
    * Applied only to verified public apps; Bouncer automatically enforces text contrast and keeps
@@ -1030,12 +1050,36 @@ export interface CreateTemporaryAccountOptions {
   agentName?: string;
   /** Optional post-claim return link (must be in the app's `deviceReturnUris`). */
   returnUri?: string;
+  /** Optional access token format override (`"default"` or `"short"`; defaults to policy's `temporary_token_format`). */
+  tokenFormat?: TemporaryTokenFormat;
   /** Clock skew tolerance in seconds for ID token verification (default `60`). */
   clockSkewSec?: number;
   /** Optional AbortSignal to cancel challenge, PoW solving, or redemption. */
   signal?: AbortSignal;
   /** Custom `fetch` (default: global `fetch`). */
   fetch?: typeof fetch;
+}
+
+/** Options for server-side app-proxied temporary account creation (`BouncerClient.provisionTemporaryAccount`). */
+export interface ProvisionTemporaryAccountOptions {
+  /** End-user / agent IP address forwarded via `Bouncer-Client-IP` for per-IP rate limiting. */
+  clientIp?: string;
+  /** Optional RFC 8707 resource URI on the app's own origin (public apps only; omit for private apps). */
+  resource?: string;
+  /** Space-separated scopes (default `"openid offline_access"`; omit `openid` / `offline_access` for minimal responses). */
+  scope?: string;
+  /** Optional initial temporary workspace name (1–80 chars, used when `orgs: true`). */
+  workspaceName?: string;
+  /** Optional agent/CLI label shown on `/claim` (1–64 chars). */
+  agentName?: string;
+  /** Optional post-claim return link (must be in the app's `deviceReturnUris`). */
+  returnUri?: string;
+  /** Optional access token format override (`"default"` or `"short"`; defaults to policy's `temporary_token_format`). */
+  tokenFormat?: TemporaryTokenFormat;
+  /** Clock skew tolerance in seconds for ID token verification when `id_token` is present (default `60`). */
+  clockSkewSec?: number;
+  /** Optional AbortSignal to cancel the request. */
+  signal?: AbortSignal;
 }
 
 /** Result of provisioning a temporary ("burner") account. */

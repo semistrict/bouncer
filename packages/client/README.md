@@ -318,6 +318,15 @@ const bouncer = new BouncerClient({
   nativeClients: true,
   temporaryAccounts: true,
   temporaryAccountTtlSec: 3600, // 300..86400 (default 3600)
+  temporaryTokenFormat: "short", // optional: 12-char Crockford Base32 opaque tokens
+  temporaryAccountPow: "optional", // optional: single-call curl creation without PoW
+});
+
+// Optional: app-proxied POST /auth/temporary (works identically in prod, previews, and private dev apps)
+const provisioned = await bouncer.provisionTemporaryAccount({
+  clientIp: request.headers.get("cf-connecting-ip") ?? undefined,
+  scope: "api",
+  tokenFormat: "short",
 });
 
 // Agent / CLI (also available from "@bouncer/client/device"):
@@ -436,6 +445,14 @@ A resource server without the origin key needs `accessTokenFormat: "jwt"` and ve
 - `sealPolicy({ clientId, policy, key })` seals a policy plaintext for an app (its origin, or a private app's `urn:bouncer:private:…`) to a Bouncer JWKS encryption key (`findPolicyEncryptionKey(jwks)`).
 - `signClientAssertion({ clientId, issuer, originKey })` signs one RFC 7523 client assertion (send it with `client_assertion_type = CLIENT_ASSERTION_TYPE`).
 - `derivePrivateClientId(origin, publicKey)` and `isPrivateClientId(id)` compute and recognize a private app's `client_id`.
+
+## Changes in 0.18.0
+
+- Short 12-character Crockford Base32 temporary access & claim tokens and pure-`curl` temporary sign-in:
+  - Policy options `temporaryTokenFormat` (`"default" | "short"`, sealed as `temporary_token_format`) and `temporaryAccountPow` (`"required" | "optional"`, sealed as `temporary_account_pow`), both requiring `temporaryAccounts: true`.
+  - Exported helpers `isShortAccessToken`, `normalizeShortAccessToken`, and `isOpaqueAccessToken` (matching `bat_...` and 12-char Crockford Base32), with transparent canonicalization and introspection in `verifyAccessToken`, `introspectToken`, `getUserInfo`, and `revokeToken`.
+  - Server-side `BouncerClient.provisionTemporaryAccount(options)` authenticating with the app's ML-DSA-65 app token (`bapp_...`) and forwarding `Bouncer-Client-IP` so apps can expose single-origin `POST /auth/temporary` on production, previews, and private local dev apps.
+  - Optional `tokenFormat?: "default" | "short"` on `CreateTemporaryAccountOptions`.
 
 ## Changes in 0.16.0
 

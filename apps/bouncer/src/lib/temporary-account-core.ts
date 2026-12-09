@@ -1,9 +1,20 @@
 import { type EdgeRequestSignals, MAX_POW_BITS } from "./bot-guard-core";
-import { base64UrlDecode, base64UrlEncode, timingSafeEqual } from "./crypto";
+import {
+  base64UrlDecode,
+  base64UrlEncode,
+  normalizeShortToken,
+  sha256Base64Url,
+  timingSafeEqual,
+} from "./crypto";
 
 export const DEFAULT_TEMP_ACCOUNT_TTL_SEC = 3600; // 60 minutes
 export const MIN_TEMP_ACCOUNT_TTL_SEC = 300; // 5 minutes
 export const MAX_TEMP_ACCOUNT_TTL_SEC = 86400; // 24 hours
+
+export type TemporaryTokenFormat = "default" | "short";
+export type TemporaryAccountPow = "required" | "optional";
+
+export const SHORT_CLAIM_TOKEN_HASH_DOMAIN = "bouncer-short-claim:v1:";
 
 export const TEMP_CHALLENGE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 export const TEMP_CLAIM_RETENTION_MS = 24 * 60 * 60 * 1000; // 24 hours
@@ -85,6 +96,38 @@ export function validateTemporaryAccountTtl(raw: unknown): number {
     );
   }
   return raw;
+}
+
+export function validateTemporaryTokenFormat(
+  raw: unknown,
+  field = '"temporary_token_format"',
+): TemporaryTokenFormat {
+  if (raw === undefined || raw === null) return "default";
+  if (raw !== "default" && raw !== "short") {
+    throw new TemporaryInputError(`${field} must be "default" or "short"`);
+  }
+  return raw;
+}
+
+export function validateTemporaryAccountPow(raw: unknown): TemporaryAccountPow {
+  if (raw === undefined || raw === null) return "required";
+  if (raw !== "required" && raw !== "optional") {
+    throw new TemporaryInputError('"temporary_account_pow" must be "required" or "optional"');
+  }
+  return raw;
+}
+
+/**
+ * Hashes a temporary-account `/claim` token for lookup.
+ * Short 12-character Crockford Base32 tokens are canonicalized and hashed under a dedicated
+ * domain separator; legacy 43-character base64url tokens continue using raw SHA-256.
+ */
+export async function hashTemporaryClaimToken(rawToken: string): Promise<string> {
+  const canonicalShort = normalizeShortToken(rawToken);
+  if (canonicalShort !== null) {
+    return sha256Base64Url(`${SHORT_CLAIM_TOKEN_HASH_DOMAIN}${canonicalShort}`);
+  }
+  return sha256Base64Url(rawToken.trim());
 }
 
 /**
