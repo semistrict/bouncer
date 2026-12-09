@@ -37,6 +37,13 @@ import {
   isPrivateApp,
 } from "./apps";
 import { recordAuditLog } from "./audit";
+import {
+  type AvatarClaim,
+  NO_AVATAR_CHOICE,
+  avatarClaim,
+  avatarClaims,
+  grantAvatarSubject,
+} from "./avatar";
 import { authenticateAppClient } from "./client-assertion";
 import {
   BOUNCER_SIGNING_ALG,
@@ -870,6 +877,15 @@ async function mintTokens(params: {
   // server share the same `usr_...` sub.
   const signingKey = await getSigningKey();
   const sub = await ensureAppPairwiseSub(app, user.id, signingKey.pairwiseSecret);
+  const avatar = avatarClaims(
+    issuer,
+    await avatarClaim({
+      config: policy.avatar,
+      subject: grantAvatarSubject(sub, params.clientId, app.clientId === UNBOUND_CLIENTS_ORIGIN),
+      choice: access.avatarChoice,
+      pairwiseSecret: signingKey.pairwiseSecret,
+    }),
+  );
 
   let role: string;
   let roles: string[];
@@ -942,6 +958,7 @@ async function mintTokens(params: {
     }
     if (nameClaims) Object.assign(claims, nameClaims);
     if (policy.requestUsername && username) claims.preferred_username = username;
+    Object.assign(claims, avatar);
     if (policy.minAge) {
       claims.age_verified = true;
       claims.min_age_verified = policy.minAge;
@@ -971,6 +988,7 @@ async function mintTokens(params: {
     ...nameClaims,
     ...(username ? { preferred_username: username } : {}),
     ...(params.device ? { device_id: params.device.deviceId } : {}),
+    ...avatar,
   };
 
   const shouldIssueRefresh =
@@ -1128,6 +1146,7 @@ async function mintImpersonatedTokens(
         exp,
         auth_time: params.authTime,
         ...claims,
+        ...avatarClaims(issuer, claims.avatar),
         ...(params.nonce ? { nonce: params.nonce } : {}),
       },
       signingKey.privateJwk,
@@ -1146,6 +1165,7 @@ async function mintImpersonatedTokens(
     jti: randomId("at_", 12),
     actor_type: "user",
     ...accessTokenClaimsOf(claims),
+    ...avatarClaims(issuer, claims.avatar),
   };
 
   let refresh: { raw: string; hash: string } | undefined;
@@ -2317,6 +2337,9 @@ export interface UserInfoClaims {
   min_age_verified?: number;
   temporary?: boolean;
   temporary_expires_at?: number;
+  /** The user's avatar (lib/avatar.ts). */
+  picture: string;
+  avatar: AvatarClaim;
 }
 
 export async function resolveUserInfoFromAccessToken(
@@ -2363,6 +2386,7 @@ export async function resolveUserInfoFromAccessToken(
     getAppStub(row.appId).getConfig(),
     getSigningKey(),
   ]);
+  const issuer = getIssuer(request);
   if (!user || !app) return null;
   let policy: AppPolicy;
   try {
@@ -2379,8 +2403,8 @@ export async function resolveUserInfoFromAccessToken(
     // The claims a live impersonation carries now, `act` included; none once it has ended.
     try {
       const live = await requireLiveImpersonation({ app, policy, impersonationId: row.impersonationId });
-      const { act, ...claims } = live.claims;
-      return { sub: live.sub, waitlisted: false, ...claims, act };
+      const { act, avatar, ...claims } = live.claims;
+      return { sub: live.sub, waitlisted: false, ...claims, ...avatarClaims(issuer, avatar), act };
     } catch (err) {
       if (err instanceof ImpersonationRefused) return null;
       throw err;
@@ -2397,6 +2421,15 @@ export async function resolveUserInfoFromAccessToken(
       signingKey.pairwiseSecret,
       app.clientId,
       live.account.tempUserId,
+    );
+    const avatar = avatarClaims(
+      issuer,
+      await avatarClaim({
+        config: policy.avatar,
+        subject: sub,
+        choice: NO_AVATAR_CHOICE,
+        pairwiseSecret: signingKey.pairwiseSecret,
+      }),
     );
     const roles = live.orgClaims ? [...live.orgClaims.roles] : ["member"];
     const permissions = live.orgClaims
@@ -2415,6 +2448,7 @@ export async function resolveUserInfoFromAccessToken(
       ...(live.temporary && live.temporaryExpiresAtSec !== undefined
         ? { temporary: true, temporary_expires_at: live.temporaryExpiresAtSec }
         : {}),
+      ...avatar,
     };
   }
 
@@ -2442,6 +2476,15 @@ export async function resolveUserInfoFromAccessToken(
 
   // Scoped to the grant's app, as at mint time (`mintTokens`).
   const sub = await ensureAppPairwiseSub(app, row.userId, signingKey.pairwiseSecret);
+  const avatar = avatarClaims(
+    issuer,
+    await avatarClaim({
+      config: policy.avatar,
+      subject: grantAvatarSubject(sub, row.clientId, app.clientId === UNBOUND_CLIENTS_ORIGIN),
+      choice: access.avatarChoice,
+      pairwiseSecret: signingKey.pairwiseSecret,
+    }),
+  );
 
   if (access.passthroughWaitlisted) {
     return {
@@ -2452,6 +2495,7 @@ export async function resolveUserInfoFromAccessToken(
       permissions: [],
       waitlisted: true,
       ...extraClaims,
+      ...avatar,
     };
   }
   if (row.orgId) {
@@ -2467,6 +2511,7 @@ export async function resolveUserInfoFromAccessToken(
       permissions: orgClaims.permissions,
       waitlisted: false,
       ...extraClaims,
+      ...avatar,
     };
   }
   const roles = [access.role];
@@ -2478,6 +2523,7 @@ export async function resolveUserInfoFromAccessToken(
     permissions: resolvePermissionsForRoles(roles, policy.roles),
     waitlisted: false,
     ...extraClaims,
+    ...avatar,
   };
 }
 
@@ -2592,6 +2638,8 @@ export function buildDiscoveryDocument(issuer: string): Record<string, unknown> 
       "act",
       "temporary",
       "temporary_expires_at",
+      "picture",
+      "avatar",
     ],
   };
 }

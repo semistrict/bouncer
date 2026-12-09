@@ -15,6 +15,9 @@ export default defineConfig({
   resolve: {
     alias: {
       "@": resolve(import.meta.dirname, "src"),
+      // The avatar renderer is shared with the SDK from source (no build step, live edits): Bouncer
+      // serves byte-for-byte what apps render locally.
+      "@bouncer/client/avatar": resolve(import.meta.dirname, "../../packages/client/src/avatar.ts"),
     },
   },
   plugins: [

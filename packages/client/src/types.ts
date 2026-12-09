@@ -1,3 +1,5 @@
+import type { AvatarShape, AvatarSpec, AvatarStyle, BouncerAvatar } from "./avatar.js";
+
 export const DEFAULT_BOUNCER_ISSUER = "https://bouncer.semistrict.com";
 
 /** Where an app serves its identity document (docs/app-protocol.md). */
@@ -100,7 +102,21 @@ export interface BouncerIdTokenClaims {
   temporary?: boolean;
   /** Unix timestamp (seconds) when an unclaimed temporary account expires. */
   temporary_expires_at?: number;
+  /** The user's avatar SVG on Bouncer (standard OIDC claim); absent for agents. */
+  picture?: string;
+  /** The user's avatar spec, versioned (render it with `renderAvatarSvg`); absent for agents. */
+  avatar?: BouncerAvatarClaim;
   [key: string]: unknown;
+}
+
+/**
+ * The `avatar` claim: a user's procedurally generated avatar in this app, unlinkable to their
+ * avatar in any other app. `v` is the renderer version; this SDK draws `v: 1`.
+ */
+export interface BouncerAvatarClaim extends AvatarSpec {
+  v: number;
+  /** The avatar's main color, for tinting cursors, pins and name tags. */
+  color: string;
 }
 
 /** The `act` claim of an impersonated token (RFC 8693 §4.1). */
@@ -176,6 +192,10 @@ export interface BouncerAccessTokenClaims {
   temporary?: boolean;
   /** Unix timestamp (seconds) when an unclaimed temporary account expires. */
   temporary_expires_at?: number;
+  /** The user's avatar SVG on Bouncer (standard OIDC claim); absent for agents. */
+  picture?: string;
+  /** The user's avatar spec, versioned (render it with `renderAvatarSvg`); absent for agents. */
+  avatar?: BouncerAvatarClaim;
   [key: string]: unknown;
 }
 
@@ -372,6 +392,27 @@ export interface BouncerPolicy {
   temporary_token_format?: TemporaryTokenFormat;
   temporary_account_pow?: TemporaryAccountPow;
   appearance?: BouncerPolicyAppearance;
+  avatar?: BouncerPolicyAvatar;
+}
+
+/** Policy wire representation of `avatar` in `/.well-known/bouncer.json`. */
+export interface BouncerPolicyAvatar {
+  style?: AvatarStyle;
+  styles?: AvatarStyle[];
+  palette?: string[];
+  shape?: AvatarShape;
+}
+
+/** How Bouncer generates your users' avatars (`BouncerClientConfig.avatar`). */
+export interface BouncerAvatarConfig {
+  /** The style users get until they pick another: `"critter"` (default), `"pixel"` or `"bubbles"`. */
+  style?: AvatarStyle;
+  /** The styles users may pick from on Bouncer's consent screen; must include `style` (default `[style]`). */
+  styles?: AvatarStyle[];
+  /** 2 to 8 distinct `#rrggbb` colors (default: Bouncer's pastels). */
+  palette?: string[];
+  /** The plate behind the figure: `"circle"` (default), `"squircle"`, `"square"`, or `"none"` (transparent). */
+  shape?: AvatarShape;
 }
 
 export type WaitlistMode = "bouncer" | "app";
@@ -481,6 +522,12 @@ export interface BouncerUser {
   temporary?: boolean;
   /** Unix timestamp (seconds) when an unclaimed temporary account expires. */
   temporaryExpiresAt?: number;
+  /**
+   * The user's avatar in this app (unlinkable to their avatar elsewhere): show `url` in an `<img>`,
+   * or draw it locally with `renderAvatarSvg(user.avatar)`. Plain JSON, safe to send to other
+   * users. Absent for agents, and for a claim of a newer renderer version than this SDK knows.
+   */
+  avatar?: BouncerAvatar;
 }
 
 /** An admin acting through Bouncer (`BouncerUser.act`). */
@@ -559,6 +606,10 @@ export interface UserInfoResponse {
   min_age_verified?: number;
   temporary?: boolean;
   temporary_expires_at?: number;
+  /** The user's avatar SVG on Bouncer (standard OIDC claim); absent for agents. */
+  picture?: string;
+  /** The user's avatar spec, versioned (render it with `renderAvatarSvg`); absent for agents. */
+  avatar?: BouncerAvatarClaim;
 }
 
 export interface JwksCacheEntry {
@@ -947,6 +998,11 @@ export interface BouncerClientConfig {
    * security notices unthemed.
    */
   appearance?: BouncerAppearanceConfig;
+  /**
+   * How Bouncer generates your users' avatars (style, palette, plate shape). Every user gets one,
+   * per app and unlinkable across apps, as `user.avatar` and the `picture` / `avatar` claims.
+   */
+  avatar?: BouncerAvatarConfig;
   /** Request rotating 30-day refresh tokens (`offline_access` scope) by default. */
   offlineAccess?: boolean;
   /** @internal Override issuer URL (defaults to `https://bouncer.semistrict.com`). */

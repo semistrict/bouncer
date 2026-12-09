@@ -14,6 +14,7 @@ import { type AppPolicy, AppPolicyError, parseDeviceReturnUri } from "./app-poli
 import { authenticateAppToken, isAppTokenRejection, readBearerToken } from "./app-token";
 import { appDisplayName, evaluateAccess, getAppForClient, isCanonicalApp, isPrivateApp } from "./apps";
 import { recordAuditLog } from "./audit";
+import { NO_AVATAR_CHOICE, avatarClaim, avatarClaims } from "./avatar";
 import { shouldEnforceBotHeuristics } from "./bot-guard";
 import { extractEdgeSignals, verifyPowSolution } from "./bot-guard-core";
 import {
@@ -573,6 +574,16 @@ export async function mintTemporaryGrantTokens(params: {
   const signingKey = await getSigningKey();
   const sub = await computePairwiseSub(signingKey.pairwiseSecret, app.clientId, account.tempUserId);
   const scopes = new Set(params.scope.split(/\s+/).filter(Boolean));
+  // A temporary account never sees the consent screen, so it never has a pick.
+  const avatar = avatarClaims(
+    issuer,
+    await avatarClaim({
+      config: policy.avatar,
+      subject: sub,
+      choice: NO_AVATAR_CHOICE,
+      pairwiseSecret: signingKey.pairwiseSecret,
+    }),
+  );
 
   const role = orgClaims ? orgClaims.role : "member";
   const roles = orgClaims ? [...orgClaims.roles] : ["member"];
@@ -629,6 +640,7 @@ export async function mintTemporaryGrantTokens(params: {
       ...(params.temporary && params.temporaryExpiresAtSec !== undefined
         ? { temporary: true, temporary_expires_at: params.temporaryExpiresAtSec }
         : {}),
+      ...avatar,
     };
     idToken = await signJwt(idClaims, signingKey.privateJwk, "JWT");
   }
@@ -652,6 +664,7 @@ export async function mintTemporaryGrantTokens(params: {
     ...(params.temporary && params.temporaryExpiresAtSec !== undefined
       ? { temporary: true, temporary_expires_at: params.temporaryExpiresAtSec }
       : {}),
+    ...avatar,
   };
 
   let refreshRaw: string | undefined;

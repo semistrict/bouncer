@@ -1,4 +1,5 @@
 import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
+import { AVATAR_SHAPES, AVATAR_STYLES, type AvatarStyle, isAvatarPalette, isAvatarShape, isAvatarStyle } from "./avatar.js";
 import { base64UrlDecode, base64UrlEncode } from "./pkce.js";
 import {
   type AppearanceBackgroundStyle,
@@ -8,10 +9,12 @@ import {
   type AppearanceRadius,
   type AppearanceStyle,
   type BouncerAppearanceConfig,
+  type BouncerAvatarConfig,
   BouncerError,
   type BouncerClientConfig,
   type BouncerPolicy,
   type BouncerPolicyAppearance,
+  type BouncerPolicyAvatar,
   type JwksDocument,
   type PublicJwk,
   type SealedPolicy,
@@ -316,6 +319,55 @@ export function normalizeAppearanceConfig(
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+const quotedList = (values: readonly string[]) => values.map((v) => `"${v}"`).join(", ");
+
+/**
+ * Validates and normalizes `avatar` for the policy plaintext (the rules Bouncer applies to it):
+ * only what differs from Bouncer's defaults, or undefined when nothing does.
+ */
+export function normalizeAvatarConfig(input: BouncerAvatarConfig): BouncerPolicyAvatar | undefined {
+  if (typeof input !== "object" || input === null || Array.isArray(input)) {
+    throw new BouncerError("invalid_config", "avatar must be an object");
+  }
+  const out: BouncerPolicyAvatar = {};
+  let styles: AvatarStyle[] | undefined;
+  if (input.styles !== undefined && input.styles !== null) {
+    if (!Array.isArray(input.styles) || input.styles.length === 0 || !input.styles.every(isAvatarStyle)) {
+      throw new BouncerError("invalid_config", `avatar.styles must be a non-empty array of ${quotedList(AVATAR_STYLES)}`);
+    }
+    styles = [...new Set(input.styles)];
+  }
+  if (input.style !== undefined && input.style !== null) {
+    if (!isAvatarStyle(input.style)) {
+      throw new BouncerError("invalid_config", `avatar.style must be one of ${quotedList(AVATAR_STYLES)}`);
+    }
+    if (styles && !styles.includes(input.style)) {
+      throw new BouncerError("invalid_config", "avatar.styles must include avatar.style");
+    }
+    out.style = input.style;
+  }
+  if (styles) out.styles = styles;
+  if (input.palette !== undefined && input.palette !== null) {
+    const palette = Array.isArray(input.palette)
+      ? input.palette.map((c) => (typeof c === "string" && HEX_COLOR_RE.test(c) ? c.toLowerCase() : ""))
+      : null;
+    if (!palette || !isAvatarPalette(palette)) {
+      throw new BouncerError(
+        "invalid_config",
+        'avatar.palette must be an array of 2 to 8 distinct 6-digit hex colors like "#ff8fab"',
+      );
+    }
+    out.palette = palette;
+  }
+  if (input.shape !== undefined && input.shape !== null) {
+    if (!isAvatarShape(input.shape)) {
+      throw new BouncerError("invalid_config", `avatar.shape must be one of ${quotedList(AVATAR_SHAPES)}`);
+    }
+    if (input.shape !== "circle") out.shape = input.shape;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /**
  * The version 1 policy plaintext for the config of the app at `origin` (normalized): `v` plus
  * every setting that is not its default, in the order docs/app-protocol.md lists them.
@@ -420,6 +472,10 @@ export function policyFromConfig(config: BouncerClientConfig, origin: string): B
   if (config.appearance !== undefined && config.appearance !== null) {
     const normalized = normalizeAppearanceConfig(config.appearance, origin);
     if (normalized) policy.appearance = normalized;
+  }
+  if (config.avatar !== undefined && config.avatar !== null) {
+    const normalized = normalizeAvatarConfig(config.avatar);
+    if (normalized) policy.avatar = normalized;
   }
   return policy;
 }

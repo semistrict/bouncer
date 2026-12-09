@@ -9,6 +9,22 @@ export {
 export { BouncerClient, WELL_KNOWN_BOUNCER_PATH, createBouncerClientCache } from "./server.js";
 export { createTemporaryAccount, solvePowChallenge } from "./temporary.js";
 export { claimsToUser } from "./user.js";
+export {
+  AVATAR_SHAPES,
+  AVATAR_STYLES,
+  DEFAULT_AVATAR_PALETTE,
+  avatarColor,
+  avatarPath,
+  avatarUrl,
+  parseAvatarPath,
+  parseAvatarSpec,
+  renderAvatarSvg,
+  type AvatarShape,
+  type AvatarSpec,
+  type AvatarStyle,
+  type BouncerAvatar,
+  type RenderAvatarOptions,
+} from "./avatar.js";
 export { BouncerDeviceClient, type BouncerDeviceClientOptions } from "./device-client.js";
 export {
   DEVICE_CERT_TYP,
@@ -73,6 +89,8 @@ export {
   type BouncerActor,
   type BouncerActorClaim,
   type BouncerAppearanceConfig,
+  type BouncerAvatarClaim,
+  type BouncerAvatarConfig,
   type BouncerAuthResult,
   type BouncerCacheEntry,
   type BouncerClientCache,
@@ -90,6 +108,7 @@ export {
   type BouncerOriginKeyConfig,
   type BouncerPolicy,
   type BouncerPolicyAppearance,
+  type BouncerPolicyAvatar,
   type BouncerPqPublicKeyEntry,
   type BouncerRole,
   type BouncerSessionResult,

@@ -7,6 +7,7 @@ import {
   base64UrlEncode,
   createBouncerClientCache,
 } from "../src/index.js";
+import { type AvatarSpec, avatarColor, avatarUrl } from "../src/avatar.js";
 import { WebSealer } from "../src/web-seal.js";
 import {
   type FakeRoute,
@@ -438,6 +439,69 @@ describe("sessions", () => {
     const signedOut = await handle(client, get("/auth/session"));
     expect(signedOut.status).toBe(401);
     expect(await signedOut.json()).toEqual({ user: null, actor: null });
+  });
+
+  describe("avatar", () => {
+    const spec: AvatarSpec = {
+      style: "critter",
+      shape: "circle",
+      palette: ["#ff8fab", "#ffb26b", "#ffd166", "#7fdc9b", "#5ccfe6", "#8fa8ff", "#c39bff", "#ff9ecf"],
+      seed: "AAECAwQFBgcICQoLDA0ODw",
+    };
+    const avatarClaims = {
+      avatar: { v: 1, ...spec, color: avatarColor(spec) },
+      picture: avatarUrl(ISSUER, spec),
+    };
+    const avatar = { ...spec, url: avatarUrl(ISSUER, spec), color: avatarColor(spec) };
+
+    /** The callback's session cookie for claims carrying `extra`, or the error it throws. */
+    async function callbackCookie(extra: Record<string, unknown>): Promise<string | BouncerError> {
+      const { client } = webApp({ "POST /oauth/token": () => tokens("rt_1", { ...MEMBER_CLAIMS, ...extra }) });
+      const login = await handle(client, get("/auth/login"));
+      try {
+        const res = await handle(
+          client,
+          get(`/auth/callback?code=c&state=${stateOf(login)}`, { Cookie: cookiePair(setCookies(login)[0]) }),
+        );
+        return setCookies(res)[1];
+      } catch (err) {
+        if (err instanceof BouncerError) return err;
+        throw err;
+      }
+    }
+
+    it("seals the avatar's spec only, and rebuilds its url and color", async () => {
+      const { client } = webApp({ "POST /oauth/token": () => tokens("rt_1", { ...MEMBER_CLAIMS, ...avatarClaims }) });
+      const { session } = await signIn(client);
+      expect((await client.getSession(get("/", { Cookie: session }))).user).toEqual({ ...MEMBER_USER, avatar });
+      const opened = await new WebSealer(SEED, Promise.resolve(ORIGIN)).open<{ exp: number; user: Record<string, unknown> }>(
+        "session",
+        session.split("=")[1],
+        NOW_SEC,
+      );
+      expect(opened?.user.avatar).toEqual(spec);
+    });
+
+    it("leaves out an avatar that alone would push the cookie over the limit", async () => {
+      // The longest permission a session without an avatar still fits.
+      let lo = 0;
+      let hi = 4096;
+      while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        if (typeof (await callbackCookie({ permissions: ["p".repeat(mid)] })) === "string") lo = mid;
+        else hi = mid - 1;
+      }
+      const permissions = ["p".repeat(lo)];
+      const cookie = await callbackCookie({ permissions, ...avatarClaims });
+      expect(typeof cookie).toBe("string");
+      expect((cookie as string).length).toBeLessThanOrEqual(4096);
+
+      const { client } = webApp({ "POST /oauth/token": () => tokens("rt_1", { ...MEMBER_CLAIMS, permissions, ...avatarClaims }) });
+      const { session } = await signIn(client);
+      const { user } = await client.getSession(get("/", { Cookie: session }));
+      expect(user?.permissions).toEqual(permissions);
+      expect(user?.avatar).toBeUndefined();
+    });
   });
 
   it("refuses a session cookie over the 4096-byte limit", async () => {

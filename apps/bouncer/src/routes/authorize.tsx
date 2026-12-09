@@ -19,6 +19,11 @@ import {
   XCircle,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import {
+  type AvatarPickerChoices,
+  AvatarPickerCard,
+  type AvatarPickerOption,
+} from "@/components/AvatarPicker";
 import { z } from "zod";
 import { AccountCard, AccountChooser } from "@/components/AccountChooser";
 import { AppIconBadge, AppThemeShell } from "@/components/AppThemeShell";
@@ -47,6 +52,7 @@ import { Separator } from "@/components/ui/separator";
 import { parseHostDisplay } from "@/lib/host-display";
 import {
   approveAuthorizeFn,
+  getAvatarCandidatesFn,
   checkUsernameAvailabilityFn,
   getAuthorizeContextFn,
 } from "@/lib/server-fns";
@@ -88,6 +94,14 @@ function AuthorizePage() {
   const [username, setUsername] = useState("");
   const [debouncedUsername, setDebouncedUsername] = useState("");
   const [dateOfBirth, setDateOfBirth] = useState("");
+  // The avatar the user picked here (none: keep theirs), and the choices "Shuffle" loaded: each for
+  // the account and app it was drawn for, and used only while the page still shows them.
+  const [pickedAvatar, setPickedAvatar] = useState<{ scope: string; option: AvatarPickerOption } | null>(null);
+  const [avatarChoices, setAvatarChoices] = useState<{
+    scope: string;
+    choices: AvatarPickerChoices;
+    page: number;
+  } | null>(null);
   const [blockedResult, setBlockedResult] = useState<{
     status: "waitlisted" | "denied" | "age_restricted";
     appName: string;
@@ -175,13 +189,28 @@ function AuthorizePage() {
     staleTime: 10_000,
   });
 
+  const avatarPicker = ctx?.valid && ctx.avatar && ctx.currentUser ? ctx.avatar : null;
+  // Whose avatars these are: the account shown, in the app signed in to.
+  const avatarScope =
+    avatarPicker && ctx?.valid && ctx.currentUser ? `${ctx.currentUser.id} ${ctx.client.appId}` : null;
+  const scopedChoices = avatarChoices && avatarChoices.scope === avatarScope ? avatarChoices : null;
+  const shownAvatarChoices = scopedChoices?.choices ?? avatarPicker;
+  const picked = pickedAvatar && pickedAvatar.scope === avatarScope ? pickedAvatar.option : null;
+  const shuffleAvatarMutation = useMutation({
+    mutationFn: (vars: { scope: string; account: string; page: number }) =>
+      getAvatarCandidatesFn({ data: { ...search, account: vars.account, page: vars.page } }),
+    onSuccess: (res, vars) => {
+      if (res) setAvatarChoices({ scope: vars.scope, choices: res, page: res.page });
+    },
+  });
+
   const approveMutation = useMutation({
     mutationFn: () =>
       approveAuthorizeFn({
         data: {
           ...search,
           // Exactly the account this page shows, whatever another tab chose meanwhile.
-          account: ctx?.valid ? ctx.currentUser?.id : undefined,
+          account: ctx?.valid && ctx.currentUser ? ctx.currentUser.id : "",
           // A requested organization_id (in `search`) wins; otherwise the user's pick, if any.
           ...(ctx?.valid && !ctx.requestedOrgId && selectedOrgId ? { org_choice: selectedOrgId } : {}),
           // Tells Bouncer which disclosures this page showed: approval releases no more.
@@ -198,6 +227,8 @@ function AuthorizePage() {
           ...(ctx?.valid && ctx.client.minAge && !ctx.currentUser?.hasDateOfBirth
             ? { date_of_birth: dateOfBirth.trim() }
             : {}),
+          // Saved for exactly the account shown above, whose avatars these are.
+          ...(picked ? { avatar_style: picked.style, avatar_variant: picked.variant } : {}),
         },
       }),
     onSuccess: (res) => {
@@ -224,6 +255,8 @@ function AuthorizePage() {
     setUsername("");
     setDebouncedUsername("");
     setDateOfBirth("");
+    setPickedAvatar(null);
+    setAvatarChoices(null);
     setRequestedAccount(accountId);
     setView("consent");
   };
@@ -525,12 +558,12 @@ function AuthorizePage() {
                   Your <strong>email address will NOT be shared</strong> —{" "}
                   <span className="font-mono break-all">{privacyRecipientLabel}</span>{" "}
                   {ctx.client.requestName && ctx.client.requestUsername
-                    ? "receives your first & last name, your chosen username, and an anonymous, app-specific ID"
+                    ? "receives your first & last name, your chosen username, and an anonymous, app-specific ID and avatar"
                     : ctx.client.requestName
-                      ? "receives your first & last name and an anonymous, app-specific ID"
+                      ? "receives your first & last name and an anonymous, app-specific ID and avatar"
                       : ctx.client.requestUsername
-                        ? "receives your chosen username (unique to this app) and an anonymous, app-specific ID"
-                        : "only receives an anonymous, app-specific ID"}
+                        ? "receives your chosen username (unique to this app) and an anonymous, app-specific ID and avatar"
+                        : "only receives an anonymous, app-specific ID and avatar"}
                   {ctx.client.minAge
                     ? `, plus confirmation that you are ${ctx.client.minAge}+ (your date of birth is never shared)`
                     : ""}
@@ -819,6 +852,26 @@ function AuthorizePage() {
                             </div>
                           </div>
                         ))}
+
+                      {avatarPicker && shownAvatarChoices && (
+                        <AvatarPickerCard
+                          appLabel={avatarPicker.appName}
+                          choices={shownAvatarChoices}
+                          picked={picked ?? avatarPicker.current}
+                          onPick={(option) => {
+                            if (avatarScope) setPickedAvatar({ scope: avatarScope, option });
+                          }}
+                          onShuffle={() => {
+                            if (!avatarScope || !ctx?.valid || !ctx.currentUser) return;
+                            shuffleAvatarMutation.mutate({
+                              scope: avatarScope,
+                              account: ctx.currentUser.id,
+                              page: (scopedChoices?.page ?? avatarPicker.page) + 1,
+                            });
+                          }}
+                          shuffling={shuffleAvatarMutation.isPending}
+                        />
+                      )}
 
                       {ctx.client.minAge && !ctx.currentUser.hasDateOfBirth && (
                         <div

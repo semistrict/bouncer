@@ -74,6 +74,8 @@ import {
 import { authorizeAppAdmin, authorizeAppOrgAdmin } from "./console-access";
 import type { AppRecord, AuditLogPage, SharedName } from "@/do";
 import { recordNameDecision } from "./impersonation";
+import { avatarChoiceOf } from "./avatar";
+import { avatarPicker, saveAvatarChoice } from "./avatar-picker";
 import { appAppearance, appParty, appPrivacyPolicy, requestingClientParty } from "./client-party";
 import { buildAppAssetProxyUrl } from "./app-asset-core";
 import { tryLoadAppManifest } from "./app-manifest";
@@ -665,6 +667,9 @@ const authorizeInputSchema = z.object({
   date_of_birth: z.string().optional(),
   /** The signed-in account the page uses (its user id): the one the user picked, or was shown. */
   account: z.string().max(64).optional(),
+  /** The avatar picked on the consent screen (lib/avatar-picker.ts), saved on approval. */
+  avatar_style: z.string().max(32).optional(),
+  avatar_variant: z.number().int().optional(),
 });
 
 /** An authorization request's `prompt` values (space-separated, OIDC Core 3.1.2.1). */
@@ -802,10 +807,20 @@ export const getAuthorizeContextFn = createServerFn({ method: "POST" })
       minAge && activeUser && hasDateOfBirth
         ? meetsMinAge(activeUser.dateOfBirth, minAge)
         : null;
-    const existingUsername =
-      requestUsername && activeUser
-        ? ((await getMembershipStub(client.app.id, activeUser.email).get())?.username ?? null)
-        : null;
+    // Read only, like the org preview: the membership approving creates or updates.
+    const membership = activeUser
+      ? await getMembershipStub(client.app.id, activeUser.email).get()
+      : null;
+    const existingUsername = requestUsername ? (membership?.username ?? null) : null;
+    const avatar = activeUser
+      ? await avatarPicker({
+          app: client.app,
+          policy,
+          user: activeUser,
+          choice: avatarChoiceOf(membership),
+          page: 0,
+        })
+      : null;
 
     return {
       valid: true as const,
@@ -852,6 +867,8 @@ export const getAuthorizeContextFn = createServerFn({ method: "POST" })
       requestedOrgId: effectiveRequestedOrgId,
       requestedOrgBlocked,
       userOrgs,
+      // The user's avatar in the app signed in to, and others to pick from.
+      avatar,
       currentUser: activeUser
         ? {
             id: activeUser.id,
@@ -890,8 +907,38 @@ export const checkUsernameAvailabilityFn = createServerFn({ method: "POST" })
     });
   });
 
+/**
+ * More avatars to pick from on the consent screen: for the account the page shows (required) in
+ * the app it signs in to, resolved exactly as approval resolves them.
+ */
+export const getAvatarCandidatesFn = createServerFn({ method: "POST" })
+  .validator(
+    authorizeInputSchema.extend({
+      account: z.string().min(1).max(64),
+      page: z.number().int().min(0),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const request = getRequest();
+    const params = toOidcAuthorizeRequest(data);
+    const browser = BrowserAccounts.fromRequest(request);
+    const current = await requireAppAccount(browser, params.clientId, data.account);
+    await enforceAuthorizeRateLimits(request, params);
+    const client = await resolveOidcClient(params.clientId, params.redirectUri, params.resource);
+    validateAuthorizeRequest(params, client);
+    const membership = await getMembershipStub(client.app.id, current.user.email).get();
+    return avatarPicker({
+      app: client.app,
+      policy: client.policy,
+      user: current.user,
+      choice: avatarChoiceOf(membership),
+      page: data.page,
+    });
+  });
+
 export const approveAuthorizeFn = createServerFn({ method: "POST" })
-  .validator(authorizeInputSchema)
+  // Exactly the account the page showed: never whichever one the app uses by now.
+  .validator(authorizeInputSchema.extend({ account: z.string().min(1).max(64) }))
   .handler(async ({ data }) => {
     const request = getRequest();
     const params = toOidcAuthorizeRequest(data);
@@ -973,6 +1020,18 @@ export const approveAuthorizeFn = createServerFn({ method: "POST" })
         email: current.user.email,
         userId: current.user.id,
         submittedUsername: data.username,
+      });
+    }
+    if (data.avatar_style !== undefined || data.avatar_variant !== undefined) {
+      if (data.avatar_style === undefined || data.avatar_variant === undefined) {
+        throw new Error("Choose your avatar again");
+      }
+      await saveAvatarChoice({
+        app: client.app,
+        policy,
+        user: current.user,
+        style: data.avatar_style,
+        variant: data.avatar_variant,
       });
     }
     const selectedOrgId = orgPlan ? await orgPlan.commit() : null;

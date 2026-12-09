@@ -406,6 +406,35 @@ const peer = await bouncer.verifyDeviceCert(peerCert, { expectedSub: auth.user.s
 - Users see and remove their certified devices on Bouncer's home page. Removal and `/oauth/revoke`
   stop new certificates; peers stop trusting a removed device when its last certificate expires.
 
+## Avatars
+
+Every user gets a cute avatar, generated for your app alone: nothing is uploaded, no third party
+sees it, and two apps can't link a user through it. It arrives as `user.avatar`, built from the
+`picture` and `avatar` claims.
+
+```ts
+const { user } = await bouncer.getSession(request);
+user?.avatar?.url;   // an immutable, cookie-free SVG on Bouncer: <img src={user.avatar.url}>
+user?.avatar?.color; // its main color, for cursors, pins and name tags
+
+// Or draw it locally: the same SVG, byte for byte, with no request.
+import { renderAvatarSvg } from "@bouncer/client"; // or "@bouncer/client/avatar" in a browser bundle
+const svg = renderAvatarSvg(user.avatar, { size: 32, title: user.username });
+```
+
+- `user.avatar` (`{ url, color, style, shape, palette, seed }`) is plain JSON. Send it with
+  presence or chat messages so other users see it.
+- It is unset for agents, and for an avatar of a newer renderer version than your SDK knows.
+- The web layer seals only its spec in the session cookie, and leaves it out of a cookie it
+  alone would push over 4 KB.
+- Tune the generator with the policy option `avatar`:
+  - `style`: `"critter"`, `"pixel"` or `"bubbles"`.
+  - `styles`: the styles users may pick from.
+  - `palette`: 2–8 distinct `#rrggbb` colors.
+  - `shape`: `"circle"`, `"squircle"`, `"square"` or `"none"` (transparent).
+- Users pick another avatar on Bouncer's consent screen. To offer "Change avatar", send them
+  through sign-in again; the new tokens carry it.
+
 ## Workers and Durable Objects
 
 Build a client per request if that is simplest: every `BouncerClient` in the isolate shares one cache of the discovery document, JWKS, app token, derived origin key, and sealed `bouncer.json`, so later ones skip that work. Entries are keyed by issuer URL. `client.toConfig()` is a structured-cloneable config to rebuild it from. Pass `cache: createBouncerClientCache()` to give a client its own cache, e.g. one whose `fetch` reaches a different server under the same issuer URL.
@@ -445,6 +474,15 @@ A resource server without the origin key needs `accessTokenFormat: "jwt"` and ve
 - `sealPolicy({ clientId, policy, key })` seals a policy plaintext for an app (its origin, or a private app's `urn:bouncer:private:…`) to a Bouncer JWKS encryption key (`findPolicyEncryptionKey(jwks)`).
 - `signClientAssertion({ clientId, issuer, originKey })` signs one RFC 7523 client assertion (send it with `client_assertion_type = CLIENT_ASSERTION_TYPE`).
 - `derivePrivateClientId(origin, publicKey)` and `isPrivateClientId(id)` compute and recognize a private app's `client_id`.
+
+## Changes in 0.19.0
+
+- Procedural avatars (see [Avatars](#avatars)):
+  - `BouncerUser.avatar`, plus the `picture` and `avatar` claims on the ID token, access token
+    and userinfo types.
+  - The policy option `avatar` (sealed as `avatar`).
+  - `renderAvatarSvg`, `avatarColor`, `avatarUrl`, `parseAvatarSpec` and the avatar types, from
+    `@bouncer/client` and the new subpath `@bouncer/client/avatar`.
 
 ## Changes in 0.18.0
 

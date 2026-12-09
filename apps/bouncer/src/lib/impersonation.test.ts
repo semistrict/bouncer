@@ -6,6 +6,7 @@ import { introspectAccessToken } from "./access-tokens";
 import type { AppPolicy } from "./app-policy";
 import { evaluateAccess } from "./apps";
 import { upsertUserByEmail } from "./auth";
+import { avatarClaim, avatarClaims } from "./avatar";
 import { createSession } from "./sessions";
 import { base64UrlDecode, computePairwiseSub, sha256Base64Url } from "./crypto";
 import { getAppStub, getMembershipStub, getOrgMembershipStub, getOrgStub, getUserStub } from "./db";
@@ -474,5 +475,21 @@ describe("ending an impersonation", () => {
       app_role: "member",
       act: { app_role: "admin" },
     });
+  });
+
+  it("carries the target's own avatar, their pick included", async () => {
+    const w = await world();
+    await getMembershipStub(w.app.id, w.target.email).setAvatarChoice({ userId: w.target.id, style: "critter", variant: 5 });
+    const { tokens } = await impersonate(w);
+    const expected = await avatarClaim({
+      config: w.policy.avatar,
+      subject: await subOf(w.app, w.target),
+      choice: { style: "critter", variant: 5 },
+      pairwiseSecret: (await getSigningKey()).pairwiseSecret,
+    });
+    const claims = avatarClaims(ISSUER, expected);
+    expect(payload(tokens.id_token!)).toMatchObject(claims);
+    expect(await resolveUserInfoFromAccessToken(tokens.access_token)).toMatchObject(claims);
+    expect(await introspect(w, tokens.access_token)).toMatchObject(claims);
   });
 });

@@ -239,6 +239,10 @@ describe("temporary accounts", () => {
     expect(idPayload.role).toBe("admin");
     expect(idPayload.org_id).toBe(temp.org_id);
     expect(idPayload.client_auth).toBe("none");
+    // A temporary account's avatar: the app's default, on every claim surface.
+    const avatar = idPayload.avatar as { v: number; style: string; seed: string };
+    expect(avatar).toMatchObject({ v: 1, style: "critter" });
+    expect(idPayload.picture).toContain(`/${avatar.seed}.svg`);
 
     // Introspection and UserInfo report temporary: true while unclaimed.
     const beforeIntrospect = await introspectAccessToken({
@@ -249,6 +253,8 @@ describe("temporary accounts", () => {
     });
     expect(beforeIntrospect).toMatchObject({
       active: true,
+      avatar: idPayload.avatar,
+      picture: idPayload.picture,
       temporary: true,
       temporary_expires_at: temp.temporary_expires_at,
       org_id: temp.org_id,
@@ -259,6 +265,8 @@ describe("temporary accounts", () => {
 
     const beforeUserInfo = await resolveUserInfoFromAccessToken(temp.access_token);
     expect(beforeUserInfo).toMatchObject({
+      avatar: idPayload.avatar,
+      picture: idPayload.picture,
       temporary: true,
       temporary_expires_at: temp.temporary_expires_at,
       org_id: temp.org_id,

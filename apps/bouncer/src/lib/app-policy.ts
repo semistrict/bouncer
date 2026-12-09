@@ -1,6 +1,12 @@
 import type { AccessTokenFormat } from "@/do";
 import { validateMinAge } from "./age";
 import {
+  type AppAvatarConfig,
+  AvatarConfigError,
+  DEFAULT_APP_AVATAR_CONFIG,
+  parseAppAvatarConfig,
+} from "./avatar";
+import {
   type AppAppearance,
   AppAppearanceError,
   parseAppAppearance,
@@ -73,6 +79,8 @@ export interface AppPolicy {
   temporaryAccountPow: TemporaryAccountPow;
   /** Optional safe login/consent UI appearance overrides (verified public apps only). */
   appearance: AppAppearance | null;
+  /** How users' avatars are generated in this app (lib/avatar.ts); Bouncer's defaults if unset. */
+  avatar: AppAvatarConfig;
 }
 
 export const DEFAULT_APP_POLICY: AppPolicy = Object.freeze({
@@ -98,6 +106,7 @@ export const DEFAULT_APP_POLICY: AppPolicy = Object.freeze({
   temporaryTokenFormat: "default",
   temporaryAccountPow: "required",
   appearance: null,
+  avatar: DEFAULT_APP_AVATAR_CONFIG,
 }) as AppPolicy;
 
 const MAX_ADMINS = 50;
@@ -438,6 +447,15 @@ export function parseAppPolicy(raw: unknown, appOrigin: string): AppPolicy {
     }
   }
 
+  let avatar = DEFAULT_APP_AVATAR_CONFIG;
+  if (obj.avatar !== undefined && obj.avatar !== null) {
+    try {
+      avatar = parseAppAvatarConfig(obj.avatar);
+    } catch (err) {
+      throw new AppPolicyError(err instanceof AvatarConfigError ? err.message : '"avatar" is invalid');
+    }
+  }
+
   return {
     name,
     waitlist: optionalBoolean(obj, "waitlist"),
@@ -461,6 +479,7 @@ export function parseAppPolicy(raw: unknown, appOrigin: string): AppPolicy {
     temporaryTokenFormat,
     temporaryAccountPow,
     appearance,
+    avatar,
   };
 }
 

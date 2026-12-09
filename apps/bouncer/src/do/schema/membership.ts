@@ -18,6 +18,8 @@ export const membership = sqliteTable("membership", {
   customAttributesJson: text("custom_attributes_json").notNull().default("{}"),
   note: text("note"),
   username: text("username"), // per-app unique username chosen by this user
+  avatarStyle: text("avatar_style"), // app-level row: the avatar style this user picked (lib/avatar.ts)
+  avatarVariant: integer("avatar_variant"), // app-level row: the avatar variant this user picked
   createdAt: integer("created_at").notNull(),
   updatedAt: integer("updated_at").notNull(),
 });

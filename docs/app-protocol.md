@@ -129,6 +129,7 @@ error naming the field and rule, never its value).
 | `temporary_account_ttl_seconds` | Lifetime in seconds for unclaimed temporary accounts (integer `300`–`86400`, default `3600`). Needs `temporary_accounts: true`, else a policy error. |
 | `temporary_token_format` | Default access token format for temporary accounts: `"default"` (policy/opaque `bat_...`) or `"short"` (12-character Crockford Base32 opaque tokens bounded to the temporary account TTL). Needs `temporary_accounts: true`, else a policy error. |
 | `temporary_account_pow` | Proof-of-Work requirement for `POST /oauth/temporary`: `"required"` (default) or `"optional"` (permits single-call `curl` creation without PoW while still requiring PoW on Tor exits with an inline `pow_required` challenge). Needs `temporary_accounts: true`, else a policy error. |
+| `avatar` | How users' generated avatars look in this app (see [Avatars](#avatars)): `style` (`"critter"`, `"pixel"` or `"bubbles"`; default the first of `styles`, else `"critter"`), `styles` (those users may pick from; must include `style`), `palette` (2–8 distinct `#rrggbb`), `shape` (`"circle"`, `"squircle"`, `"square"` or `"none"`). Every app may set it. |
 | `appearance` | Optional safe visual customization for verified public apps on Bouncer's sign-in and consent screens (`style`, `radius`, `color_scheme`, `background_style`, allowlisted Google `fonts`, `#rrggbb` `light`/`dark` palettes with auto-derived WCAG AA text contrast, and same-origin proxied & blurred `icon_url` / `background_image_url`). Ignored for unverified/private apps. |
 
 **Skipping the waitlist.** Apart from its `admins`, nobody skips an invite-only app's waitlist
@@ -499,8 +500,8 @@ without a resource are always opaque. Either kind carries the same claims, fixed
 app the app's own `client_id`, so the app can introspect it), `client_id`,
 `client_auth` (native clients), `scope`, `iat`, `exp`, `jti`, `actor_type` (`"user"` or
 `"agent"`), `app_role`, `role`, `roles`, `permissions`, optional `org_id`/`org_name`,
-`waitlisted`, the names only with the consent the grant carried, `preferred_username`, and
-`agent_name`/`agent_kind` for agents.
+`waitlisted`, the names only with the consent the grant carried, `preferred_username`, a user's
+`picture` and `avatar` (see [Avatars](#avatars)), and `agent_name`/`agent_kind` for agents.
 
 While an admin impersonates (below), every token also carries `act`, and `app_role` is always
 `"member"`.
@@ -838,3 +839,37 @@ private app causes are limited to 10 per minute per IP.
 Bouncer's superadmin can disable a private app in the console (Settings → Disable private app):
 its document stops resolving, so sign-in, tokens, refresh, introspection and app tokens stop,
 and no registration is taken again, whoever holds the key.
+
+## Avatars
+
+Every user has a cute, procedurally generated avatar in each app. Nothing is uploaded and no
+third party is involved, and two apps cannot link a user through it. Every user token (ID
+token, access token, introspection) and userinfo response carries it as two claims. Agents get
+neither.
+
+- `picture` (standard OIDC): `<issuer>/avatar/v1/<style>/<shape>/<palette>/<seed>.svg`, where
+  `palette` is the hex colors without `#`, joined by `.`.
+  - The SVG is immutable (`Cache-Control: public, max-age=31536000, immutable`), loadable from
+    any origin, cookie-free and inert if opened directly.
+  - Any other path under `/avatar/` is 404.
+- `avatar`: `{ "v": 1, "style", "shape", "palette": ["#rrggbb", ...], "seed", "color" }`.
+  - `color` is the avatar's main color.
+  - `@bouncer/client`'s `renderAvatarSvg` draws `v: 1` locally, byte-identical to `picture`.
+
+The seed is the canonical base64url encoding of the first 16 bytes of
+`HMAC-SHA256(Bouncer's pairwise secret, "avatar:v1:" + sub + ":" + variant)`: 22 characters, the
+last one of `A`, `Q`, `g` or `w`.
+- `sub` is the user's pairwise subject in the app, so the seed differs in every app.
+- Dynamic clients registered without a resource all sign in to one shared placeholder app, so
+  they share its `sub`. For them the key is `sub + ":" + client_id`, because avatars are shown
+  to other users and two unrelated clients must never show the same one. Users pick no avatar
+  there.
+- Neither the `sub` nor the user can be recovered from a seed or URL without Bouncer's secret.
+- `variant` is the avatar the user picked in this app on Bouncer's consent screen (0 until they
+  pick one). It is stored with their app membership and applies to the tokens of that sign-in
+  onward. A pick in one app is never visible to another.
+
+The app's policy `avatar` sets the style, the styles users may pick from, the palette and the
+plate shape. If the app later drops a style a user picked, that user gets the app's default
+style. Temporary accounts never consent, so they always have the default.
+
