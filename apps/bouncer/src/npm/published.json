@@ -1131,6 +1131,67 @@
           "test": "vitest run"
         }
       }
+    },
+    "0.19.0": {
+      "time": "2026-12-09T03:46:41.769Z",
+      "integrity": "sha512-PIKgGFO92XpVUhlcREDW6yS6I4ejkMtXfbMjUjlk38wwW1ylUZoTr2OECTT4UpJayo8sjBYSrAIzxBJlYrDrjQ==",
+      "shasum": "7fbbafce4ed27356e586d834c4dde73c0fa3a07e",
+      "manifest": {
+        "name": "@bouncer/client",
+        "version": "0.19.0",
+        "description": "Post-Quantum (ML-DSA-65) TypeScript client for Bouncer (bouncer.semistrict.com) OpenID Connect & magic-link auth",
+        "license": "BSD-3-Clause",
+        "homepage": "https://bouncer.semistrict.com/docs/typescript",
+        "repository": {
+          "type": "git",
+          "url": "git+https://github.com/semistrict/bouncer.git",
+          "directory": "packages/client"
+        },
+        "type": "module",
+        "sideEffects": false,
+        "exports": {
+          ".": {
+            "types": "./dist/index.d.ts",
+            "default": "./dist/index.js"
+          },
+          "./token": {
+            "types": "./dist/token-client.d.ts",
+            "default": "./dist/token-client.js"
+          },
+          "./device": {
+            "types": "./dist/device-entry.d.ts",
+            "default": "./dist/device-entry.js"
+          },
+          "./avatar": {
+            "types": "./dist/avatar.d.ts",
+            "default": "./dist/avatar.js"
+          }
+        },
+        "main": "./dist/index.js",
+        "types": "./dist/index.d.ts",
+        "files": [
+          "dist",
+          "src",
+          "README.md",
+          "LICENSE"
+        ],
+        "publishConfig": {
+          "registry": "https://bouncer.semistrict.com/npm/"
+        },
+        "devDependencies": {
+          "@types/node": "^22.15.0",
+          "typescript": "^5.8.3",
+          "vitest": "^4.0.0"
+        },
+        "dependencies": {
+          "@noble/post-quantum": "^0.7.1"
+        },
+        "scripts": {
+          "build": "rm -rf dist && tsc -p tsconfig.build.json",
+          "typecheck": "tsc --noEmit",
+          "test": "vitest run"
+        }
+      }
     }
   }
 }
