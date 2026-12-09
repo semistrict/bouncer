@@ -136,7 +136,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     expect((await request.get(`${BASE}/api/v1/origin/verify`)).status()).toBe(404);
   });
 
-  test("2. Magic link sign-in, session-only cookie, single-use link, and invite-only console gate", async ({
+  test("2. Magic link sign-in, session-only cookie when Remember Me is turned off (and stays off), single-use link, and invite-only console gate", async ({
     page,
     request,
     context,
@@ -148,6 +148,10 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     await page.locator('form[data-hydrated="true"]').waitFor({ state: "visible" });
     await page.getByTestId("email-input").fill(email);
     await expect(page.getByText("Remember me on this computer")).toBeVisible();
+    const rememberMe = page.getByTestId("remember-me-checkbox");
+    await expect(rememberMe).toHaveAttribute("data-state", "checked");
+    await rememberMe.click();
+    await expect(rememberMe).toHaveAttribute("data-state", "unchecked");
     await page.getByTestId("send-magic-link-button").click();
     await expect(page.getByTestId("magic-check-email")).toBeVisible();
 
@@ -168,9 +172,16 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     // Reusing the same magic link must fail
     await page.goto(link);
     await expect(page.getByText(/already been used/i)).toBeVisible();
+
+    // This browser keeps Remember Me off for its next sign-in
+    const next = await context.newPage();
+    await next.goto("/login?add=true");
+    await next.locator('form[data-hydrated="true"]').waitFor({ state: "visible" });
+    await expect(next.getByTestId("remember-me-checkbox")).toHaveAttribute("data-state", "unchecked");
+    await next.close();
   });
 
-  test("3. 6-digit code auto-submits on 6th digit (no Verify button) and sets persistent Remember Me cookie", async ({
+  test("3. 6-digit code auto-submits on 6th digit (no Verify button) and sets persistent Remember Me cookie by default", async ({
     page,
     request,
     context,
@@ -179,7 +190,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     await page.goto("/login");
     await page.locator('form[data-hydrated="true"]').waitFor({ state: "visible" });
     await page.getByTestId("email-input").fill(SUPERADMIN);
-    await page.getByTestId("remember-me-checkbox").click();
+    await expect(page.getByTestId("remember-me-checkbox")).toHaveAttribute("data-state", "checked");
     await page.getByTestId("send-magic-link-button").click();
     await expect(page.getByTestId("magic-check-email")).toBeVisible();
 
@@ -601,7 +612,8 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       await laptop.goto(`${BASE}/login`);
       await laptop.locator('form[data-hydrated="true"]').waitFor({ state: "visible" });
       await laptop.getByTestId("tab-scan-login").click();
-      await laptop.getByTestId("remember-me-checkbox").click();
+      // Remember Me is on by default
+      await expect(laptop.getByTestId("remember-me-checkbox")).toHaveAttribute("data-state", "checked");
 
       // 3) Read the code off the screen pixels with an independent QR reader, like a phone camera
       const firstUrl = await readScanQr(laptop);
