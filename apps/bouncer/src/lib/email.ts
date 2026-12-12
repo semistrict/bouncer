@@ -62,22 +62,23 @@ export async function sendMagicLinkEmail(params: {
   const safeLink = escapeHtml(params.magicLink);
   const safeCode = escapeHtml(params.code);
 
-  const subject = `Sign in to ${target} (${params.code})`;
+  const subject = `${params.code} is your ${target} verification code`;
 
   const text = [
-    `Sign in to ${target}`,
+    `Your verification code to sign in to ${target}:`,
     "",
-    `Click this link to sign in (valid for 15 minutes):`,
-    params.magicLink,
-    "",
-    `Or enter this 6-digit code in the browser where you started signing in (locked to your current network):`,
     params.code,
+    "",
+    "This one-time verification code expires in 15 minutes and is locked to your current network.",
+    "",
+    "Or click this link to sign in directly:",
+    params.magicLink,
     "",
     params.rememberMe
       ? "Remember me on this computer: enabled (30-day session)."
       : "Remember me on this computer: disabled (session ends when browser closes).",
     "",
-    "If you didn't request this email, you can safely ignore it.",
+    "If you didn't request this verification code, you can safely ignore this email.",
   ].join("\n");
 
   const html = `<!doctype html>
@@ -91,19 +92,24 @@ export async function sendMagicLinkEmail(params: {
       <tr>
         <td style="padding:28px;">
           <div style="display:inline-block;padding:3px 10px;background:#facc15;border:2px solid #0d0d0d;border-radius:4px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:#0d0d0d;margin-bottom:14px;">BOUNCER</div>
-          <h1 style="margin:0 0 12px 0;font-size:21px;line-height:1.25;font-weight:800;color:#0d0d0d;">Sign in to ${safeTarget}</h1>
-          <p style="margin:0 0 22px 0;font-size:14px;line-height:1.55;color:#3f3f46;">
-            Use the link below to sign in (valid for 15 minutes).
+          <h1 style="margin:0 0 12px 0;font-size:21px;line-height:1.25;font-weight:800;color:#0d0d0d;">Your verification code</h1>
+          <p style="margin:0 0 14px 0;font-size:14px;line-height:1.55;color:#3f3f46;">
+            Enter this one-time verification code to sign in to <strong>${safeTarget}</strong>:
           </p>
-          <a href="${safeLink}" style="display:inline-block;padding:12px 22px;background:#2563eb;color:#ffffff;text-decoration:none;font-size:14px;font-weight:700;border:2px solid #0d0d0d;border-radius:6px;box-shadow:3px 3px 0 #0d0d0d;">
-            Sign in now
-          </a>
-          <div style="margin-top:24px;padding-top:20px;border-top:2px solid #0d0d0d;">
-            <div style="font-size:12px;font-weight:600;color:#3f3f46;margin-bottom:8px;">Or enter this 6-digit code (locked to your current network):</div>
-            <div style="display:inline-block;padding:10px 16px;background:#fffdf5;border:2px solid #0d0d0d;border-radius:6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:22px;font-weight:800;letter-spacing:0.18em;color:#0d0d0d;">${safeCode}</div>
+          <div style="display:inline-block;padding:12px 18px;background:#fffdf5;border:2px solid #0d0d0d;border-radius:6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:26px;font-weight:800;letter-spacing:0.2em;color:#0d0d0d;">${safeCode}</div>
+          <p style="margin:12px 0 0 0;font-size:12px;line-height:1.5;color:#52525b;">
+            This code expires in 15 minutes and is locked to your current network.
+          </p>
+          <div style="margin-top:22px;padding-top:20px;border-top:2px solid #0d0d0d;">
+            <p style="margin:0 0 12px 0;font-size:13px;line-height:1.5;color:#3f3f46;">
+              Or sign in directly with this link:
+            </p>
+            <a href="${safeLink}" style="display:inline-block;padding:12px 22px;background:#2563eb;color:#ffffff;text-decoration:none;font-size:14px;font-weight:700;border:2px solid #0d0d0d;border-radius:6px;box-shadow:3px 3px 0 #0d0d0d;">
+              Sign in now
+            </a>
           </div>
           <p style="margin:22px 0 0 0;font-size:12px;line-height:1.5;color:#71717a;">
-            If you didn't request this email, you can ignore it.
+            If you didn&apos;t request this verification code, you can safely ignore this email.
           </p>
         </td>
       </tr>
