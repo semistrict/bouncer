@@ -384,7 +384,7 @@ function AppDetailPage() {
                   <CardTitle className="text-base">People ({members.length})</CardTitle>
                   <CardDescription>
                     Approve waitlisted users or revoke access anytime. To let people in without
-                    waiting, Bouncer&apos;s superadmin adds them to the global waitlist bypass.
+                    waiting, Bouncer&apos;s superadmin can set a signup rule or use the global waitlist bypass.
                   </CardDescription>
                 </div>
                 <div className="flex flex-wrap gap-1.5">

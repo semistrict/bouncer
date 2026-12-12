@@ -1,3 +1,6 @@
+import type { OrgCustomRoleRecord } from "@/do";
+import type { AppPolicy } from "./app-policy";
+
 /**
  * Role and permission slugs shared by app policies, organizations and OAuth clients.
  */
@@ -79,4 +82,50 @@ export function resolvePermissionsForRoles(
     }
   }
   return Array.from(perms).sort();
+}
+
+export function buildAllOrgRolesList(
+  policy: AppPolicy,
+  customRoleRecords: OrgCustomRoleRecord[],
+) {
+  const envRoleKeys = new Set<string>([
+    "admin",
+    "member",
+    policy.defaultRole,
+    ...Object.keys(policy.roles),
+  ]);
+
+  const environmentRoles = Array.from(envRoleKeys)
+    .sort()
+    .map((slug) => ({
+      object: "role" as const,
+      slug,
+      name: slug.charAt(0).toUpperCase() + slug.slice(1),
+      type: "environment" as const,
+      is_default: slug === policy.defaultRole,
+      permissions:
+        slug in policy.roles
+          ? policy.roles[slug]
+          : slug === "admin"
+            ? [...BUILTIN_ADMIN_PERMISSIONS]
+            : [],
+    }));
+
+  const organizationRoles = customRoleRecords.map((r) => ({
+    object: "role" as const,
+    slug: r.slug,
+    name: r.name,
+    description: r.description,
+    type: "organization" as const,
+    is_default: false,
+    permissions: r.permissions,
+    created_at: r.createdAt,
+    updated_at: r.updatedAt,
+  }));
+
+  return {
+    default_role: policy.defaultRole,
+    multiple_roles: policy.multipleRoles,
+    roles: [...environmentRoles, ...organizationRoles],
+  };
 }

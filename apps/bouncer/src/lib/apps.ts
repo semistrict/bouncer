@@ -208,7 +208,7 @@ export async function evaluateAccess(
     userId: user.id,
     accessMode: policy.waitlist ? "waitlist" : "open",
     isAppAdmin: isAdmin,
-    // The global waitlist bypass is the only allowlist; an admin's explicit denial still wins.
+    // Signup rules admit users only on interactive approval (signup-rules.ts).
     bypassesWaitlist: policy.waitlist && !isAdmin && (await isOnWaitlistBypass(user.email)),
   });
   return {

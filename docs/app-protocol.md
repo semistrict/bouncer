@@ -134,12 +134,30 @@ error naming the field and rule, never its value).
 | `avatar` | How users' generated avatars look in this app (see [Avatars](#avatars)): `style` (`"critter"`, `"pixel"` or `"bubbles"`; default the first of `styles`, else `"critter"`), `styles` (those users may pick from; must include `style`), `palette` (2–8 distinct `#rrggbb`), `shape` (`"circle"`, `"squircle"`, `"square"` or `"none"`). Every app may set it. |
 | `appearance` | Optional safe visual customization for verified public apps on Bouncer's sign-in and consent screens (`style`, `radius`, `color_scheme`, `background_style`, allowlisted Google `fonts`, `#rrggbb` `light`/`dark` palettes with auto-derived WCAG AA text contrast, and same-origin proxied & blurred `icon_url` / `background_image_url`). Ignored for unverified/private apps. |
 
-**Skipping the waitlist.** Apart from its `admins`, nobody skips an invite-only app's waitlist
-without an admin's approval, except people on Bouncer's **global waitlist bypass**: emails and
-email domains the superadmin keeps in the console, for every app at once. It is Bouncer's only
-allowlist; an app admin's explicit denial still wins. The retired field `allowed_domains` (a
-per-app list of domains, sent by `@bouncer/client` before 0.12.0) is ignored: a policy carrying it
-stays valid, and it grants nothing.
+**Skipping the waitlist.** An app's admins always have access. Bouncer's superadmin can
+let other users through with an organization signup rule for that app or the global waitlist
+bypass for all apps (emails and exact email domains). Neither overrides an explicit denial.
+The retired policy field `allowed_domains` is ignored.
+
+### Organization signup rules
+
+In **Superadmin → Rules**, choose an exact verified email domain, an app with `orgs` enabled,
+an existing permanent organization and one of its roles. The role may come from the app policy
+or the organization's custom roles. For example, if the app defines `viewer` with only
+`threads:read`, an ordinary user gets `app_role: "member"`, the selected `org_id`,
+`role: "viewer"`, `roles: ["viewer"]` and `permissions: ["threads:read"]`. The app enforces
+those permissions. A rule never changes who administers the app.
+
+- Sign-in previews the organization. Approval on `/authorize` or `/device` applies the rule
+  after the usual age and access checks. Only an active membership in a valid target lets the
+  rule admit a waitlisted user. Subdomains need separate rules.
+- The rule takes precedence over ordinary auto-join for that target at sign-in. It prevents
+  creation of a new work-domain organization. Existing organizations remain available in the picker.
+- Rules leave existing roles, pending and inactive memberships intact. Removing a granted
+  membership prevents the rule from granting it again. Editing or disabling a rule leaves
+  prior approvals and memberships in place.
+- Saving a rule never runs a backfill or publishes the domain to the app. It applies at the
+  next eligible sign-in, including for previously queued users.
 
 ### Privacy policy
 
@@ -250,7 +268,7 @@ organization:
 - The **first** user of an eligible domain gets a new organization, with `roles: ["admin"]`.
   Concurrent first sign-ins create exactly one. Later users of the domain join it as active members
   with `default_role`. Nothing is created when an organization of the app already lists the domain
-  in `domains` (whatever its `auto_join_domains`).
+  in `domains` (whatever its `auto_join_domains`) or a signup rule routes it to an existing org.
 - Organizations are joined and created when the user **approves** a sign-in (`/authorize` or
   `/device`) that the app's access rules (waitlist, `min_age`) let through, never when a page loads
   or for a waitlisted user. An existing membership, `inactive` included, is never changed.

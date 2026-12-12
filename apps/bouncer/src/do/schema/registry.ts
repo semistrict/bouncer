@@ -379,3 +379,17 @@ export const temporaryClaims = sqliteTable(
   },
   (table) => [index("idx_temporary_claims_expires").on(table.expiresAt)],
 );
+
+/** Console-managed sign-in rules, separate from app-visible org domains and backfills. */
+export const orgSignupRules = sqliteTable(
+  "org_signup_rules",
+  {
+    id: text("id").primaryKey(),
+    appId: text("app_id").notNull(),
+    domain: text("domain").notNull(),
+    orgId: text("org_id").notNull(),
+    role: text("role").notNull(),
+    enabled: integer("enabled", { mode: "boolean" }).notNull(),
+  },
+  (t) => [uniqueIndex("idx_signup_rule_target").on(t.appId, t.domain, t.orgId)],
+);

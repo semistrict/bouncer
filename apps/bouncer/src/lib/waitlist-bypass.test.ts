@@ -69,7 +69,7 @@ describe("global waitlist bypass", () => {
     ]);
   });
 
-  it("is the only allowlist: a policy's retired allowed_domains lets nobody in", async () => {
+  it("ignores the retired allowed_domains policy field", async () => {
     const policy = parseAppPolicy({ v: 1, waitlist: true, allowed_domains: ["acme.com"] }, ORIGIN);
     expect(await access("dev@acme.com", policy)).toMatchObject({ allowed: false, status: "waitlisted" });
 

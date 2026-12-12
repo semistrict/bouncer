@@ -164,8 +164,8 @@ export function devServerFnExport(url: string): string | null {
 }
 
 /**
- * Lists `entries` (lowercase emails or domains) on Bouncer's global waitlist bypass, its only
- * allowlist, as the superadmin in a browser context of its own. Returns a function that removes
+ * Lists `entries` (lowercase emails or domains) on Bouncer's global waitlist bypass
+ * as the superadmin in a browser context of its own. Returns a function that removes
  * them again and closes that context. Signing in clears the outbox: call it before waiting on mail.
  */
 export async function bypassWaitlist(
