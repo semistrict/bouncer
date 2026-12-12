@@ -18,6 +18,7 @@ import { DevicesCard } from "@/components/DevicesCard";
 import { MyImpersonationsCard } from "@/components/MyImpersonationsCard";
 import { HomeLandingOverview } from "@/components/DocsContent";
 import { MagicLoginCard } from "@/components/MagicLoginCard";
+import { SignupRulesCard } from "@/components/SignupRulesCard";
 import { WaitlistBypassCard } from "@/components/WaitlistBypassCard";
 import { Alert } from "@/components/ui/alert";
 import { QueryStatus, countOf, hasData } from "@/components/QueryStatus";
@@ -438,6 +439,8 @@ function DashboardView({
                   can manage every app waitlist, user, and active session.
                 </span>
               </Alert>
+
+              <SignupRulesCard apps={apps.filter((app) => !app.isSystemApp)} />
 
               <AuditLogPanel
                 scope="sign-ins"

@@ -98,11 +98,12 @@ import {
 import {
   ApiError,
   type PickerOrg,
-  buildAllOrgRolesList,
   createOrgInvitation,
   planOrgSelection,
   previewUserOrgs,
 } from "./orgs";
+import { buildAllOrgRolesList } from "./policy";
+import { canJoinByRule, listSignupTargets, planSignInAccess, saveSignupRule } from "./signup-rules";
 import { type OrgAutoJoinCheck, checkOrgAutoJoinPage } from "./org-backfill";
 import {
   checkUsernameAvailability,
@@ -244,14 +245,13 @@ async function findManagedAppsForUser(user: AuthUser): Promise<
 async function mayJoinOrgs(
   app: AppRecord,
   policy: AppPolicy,
-  user: { email: string },
+  user: { id: string; email: string },
 ): Promise<boolean> {
-  return (
-    !policy.waitlist ||
-    isAppAdmin(policy, user.email) ||
-    (await isOnWaitlistBypass(user.email)) ||
-    (await getMembershipStub(app.id, user.email).get())?.status === "approved"
-  );
+  if (isAppAdmin(policy, user.email)) return true;
+  const status = (await getMembershipStub(app.id, user.email).get())?.status;
+  if (status === "denied") return false;
+  return !policy.waitlist || status === "approved" ||
+    (await isOnWaitlistBypass(user.email)) || (await canJoinByRule(app, policy, user));
 }
 
 /** The cancel redirect for a user blocked by the app's waitlist or a denial. */
@@ -1144,7 +1144,7 @@ export const approveAuthorizeFn = createServerFn({ method: "POST" })
       };
     }
 
-    const access = await evaluateAccess(client.app, policy, current.user);
+    const access = await planSignInAccess(client.app, policy, current.user);
     if (!access.allowed && !access.passthroughWaitlisted) {
       await recordAuditLog({
         action: access.status === "denied" ? "member.access_denied" : "member.waitlisted",
@@ -1177,6 +1177,7 @@ export const approveAuthorizeFn = createServerFn({ method: "POST" })
             user: current.user,
             requestedOrgId: effectiveRequestedOrgId,
             choice: data.org_choice ?? null,
+            viaSignupRule: access.viaSignupRule,
           })
         : null;
 
@@ -1597,7 +1598,7 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
       return { status: "age_restricted" as const, minAge: policy.minAge, appName };
     }
 
-    const access = await evaluateAccess(app, policy, user);
+    const access = await planSignInAccess(app, policy, user);
     if (!access.allowed && !access.passthroughWaitlisted) {
       const nextStatus: "waitlisted" | "denied" =
         access.status === "denied" ? "denied" : "waitlisted";
@@ -1627,6 +1628,7 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
             user,
             requestedOrgId: row.orgId,
             choice: data.org_choice ?? null,
+            viaSignupRule: access.viaSignupRule,
           })
         : null;
 
@@ -2480,6 +2482,42 @@ export const getSuperadminOverviewFn = createServerFn({ method: "GET" }).handler
 
   return { users, sessions };
 });
+
+export const listSignupRulesFn = createServerFn({ method: "GET" }).handler(async () => {
+  await requireSuperadmin();
+  return getRegistryStub().listOrgSignupRules();
+});
+
+const ruleId = z.string().min(1).max(100);
+
+export const listSignupTargetsFn = createServerFn({ method: "GET" })
+  .validator(z.object({ appId: ruleId }))
+  .handler(async ({ data }) => {
+    await requireSuperadmin();
+    return listSignupTargets(data.appId);
+  });
+
+export const saveSignupRuleFn = createServerFn({ method: "POST" })
+  .validator(z.object({
+    id: ruleId.optional(),
+    domain: z.string().min(1).max(254),
+    appId: ruleId,
+    orgId: ruleId,
+    role: z.string().min(1).max(48),
+    enabled: z.boolean(),
+  }).strict())
+  .handler(async ({ data }) => {
+    await requireSuperadmin();
+    await saveSignupRule(data);
+  });
+
+// Disabling must work even if the app is offline or the role was removed.
+export const disableSignupRuleFn = createServerFn({ method: "POST" })
+  .validator(z.object({ id: ruleId }))
+  .handler(async ({ data }) => {
+    await requireSuperadmin();
+    await getRegistryStub().disableOrgSignupRule(data.id);
+  });
 
 export const listWaitlistBypassFn = createServerFn({ method: "GET" }).handler(async () => {
   await requireSuperadmin();

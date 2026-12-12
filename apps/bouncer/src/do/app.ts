@@ -1078,6 +1078,8 @@ export class AppDO extends DurableObject<Env> {
   async ensureDomainOrg(input: {
     domain: string;
     creator: { userId: string; email: string };
+    /** An explicit signup rule already routes this domain. Finish existing claims only. */
+    existingOnly?: boolean;
     org: { name: string; slug: string };
   }): Promise<{ orgId: string } | null> {
     const app = this.db.select().from(schema.appConfig).limit(1).get();
@@ -1086,6 +1088,7 @@ export class AppDO extends DurableObject<Env> {
 
     let claim = this.domainOrgClaim(input.domain);
     if (!claim) {
+      if (input.existingOnly) return null;
       if (this.orgRefRecords().some((o) => o.domains.includes(input.domain))) return null;
       claim = {
         domain: input.domain,

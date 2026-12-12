@@ -41,7 +41,7 @@ export const POLICY_FIELDS: PolicyField[] = [
     type: "boolean",
     defaultValue: "false",
     description:
-      "Invite-only access: new users wait for an admin to approve them, unless Bouncer's superadmin lists them on its global waitlist bypass (the only allowlist, for every app).",
+      "New users need approval unless covered by an organization signup rule or Bouncer’s global waitlist bypass. App admins always have access.",
   },
   {
     field: "waitlist_mode",

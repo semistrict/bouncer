@@ -1,7 +1,6 @@
 import type {
   AppRecord,
   MemberDisclosure,
-  OrgCustomRoleRecord,
   OrgInvitationRecord,
   OrgMembershipRecord,
   OrgRecord,
@@ -18,6 +17,7 @@ import { isTemporaryUserId } from "./temporary-account-core";
 import { autoDomainOrgDomain, workEmailDomain } from "./consumer-email-domains";
 import { sendOrgInvitationEmail } from "./email";
 import { emailDomain, isValidEmail, normalizeEmail, normalizeEmailDomain } from "./email-address";
+import { applySignupRules, matchingSignupRoles } from "./signup-rules";
 import { parseActSubHeader } from "./grant-rules";
 import {
   getAppStub,
@@ -27,7 +27,6 @@ import {
 } from "./db";
 import { getSigningKey } from "./issuer-keys";
 import {
-  BUILTIN_ADMIN_PERMISSIONS,
   normalizeRoleSlug,
   resolvePermissionsForRoles,
 } from "./policy";
@@ -242,24 +241,28 @@ export function eligibleAutoDomain(policy: AppPolicy, email: string): string | n
 /**
  * Grants a user the organizations they get by email domain, at the approval of a sign-in that is
  * allowed (never when a page loads): the auto domain organization of their work domain, created
- * with them as admin if they are first, and an active membership with the policy's default role in
- * every org they join automatically. Existing memberships, `inactive` included, are never changed.
+ * with them as admin if they are first, and active memberships with the signup rule's role or
+ * the ordinary auto-join default. Existing memberships, `inactive` included, are never changed.
  * Returns the id of their domain's auto domain organization, if there is one.
  */
 export async function provisionUserOrgs(
   app: AppRecord,
   policy: AppPolicy,
   user: { id: string; email: string },
+  viaSignupRule = false,
 ): Promise<{ domainOrgId: string | null }> {
   const domain = emailDomain(user.email);
+  const rules = await applySignupRules(app, policy, user, viaSignupRule);
+  if (!rules) throw new OrgSelectionError(CHOOSE_AGAIN);
   if (!domain) return { domainOrgId: null };
   const autoDomain = eligibleAutoDomain(policy, user.email);
-  const domainOrgId = autoDomain ? await ensureDomainOrg(app, autoDomain, user) : null;
+  const domainOrgId = autoDomain ? await ensureDomainOrg(app, autoDomain, user, rules.size > 0) : null;
 
-  // The app's index only finds candidates: each org's own config decides.
+  // Only one writer per target. An explicit rule takes precedence over ordinary auto-join.
   const matchingOrgs = await getAppStub(app.id).findAutoJoinOrgs(domain, autoDomain !== null);
   await Promise.all(
-    matchingOrgs.map((orgRef) => joinOrgAutomatically(app, policy, user, orgRef.orgId)),
+    matchingOrgs.filter(({ orgId }) => !rules.has(orgId))
+      .map(({ orgId }) => joinOrgAutomatically(app, policy, user, orgId)),
   );
   return { domainOrgId };
 }
@@ -338,11 +341,13 @@ async function ensureDomainOrg(
   app: AppRecord,
   domain: string,
   user: { id: string; email: string },
+  existingOnly: boolean,
 ): Promise<string | null> {
   const appStub = getAppStub(app.id);
   for (let attempt = 0; attempt < 2; attempt++) {
     const claimed = await appStub.ensureDomainOrg({
       domain,
+      existingOnly,
       creator: { userId: user.id, email: user.email },
       org: { name: AUTO_DOMAIN_ORG_NAME, slug: AUTO_DOMAIN_ORG_SLUG },
     });
@@ -383,10 +388,11 @@ export async function previewUserOrgs(
   const domain = emailDomain(user.email);
   const autoDomain = eligibleAutoDomain(policy, user.email);
   const appStub = getAppStub(app.id);
-  const [memberships, matchingOrgs, domainState] = await Promise.all([
+  const [memberships, matchingOrgs, domainState, rules] = await Promise.all([
     listUserOrgsInApp(app, policy, user.id, true),
     domain ? appStub.findAutoJoinOrgs(domain, autoDomain !== null) : Promise.resolve([]),
     autoDomain ? appStub.describeDomain(autoDomain) : Promise.resolve(null),
+    matchingSignupRoles(app.id, policy, user),
   ]);
   const claim = domainState?.claim ?? null;
   const ownDomainOf = (org: OrgRecord) =>
@@ -404,6 +410,7 @@ export async function previewUserOrgs(
   // not from the user's pointers, which an interrupted write may have left out.
   const listed = new Set(entries.map((e) => e.id));
   const candidates = new Set(matchingOrgs.map((ref) => ref.orgId));
+  for (const orgId of rules.keys()) candidates.add(orgId);
   if (claim) candidates.add(claim.orgId);
   const found = await Promise.all(
     [...candidates]
@@ -431,8 +438,8 @@ export async function previewUserOrgs(
     // The founder grant a completion still owes this user (made even if auto-join is off).
     const owedFounder = isClaim && !claim.completed && claim.creatorUserId === user.id;
     if (isClaim && deleted) {
-      // Deleted, its cleanup interrupted: approving releases the claim and creates a new org.
-      entries.push(creates());
+      // Deleted, its cleanup interrupted. A rule prevents a replacement from being created.
+      if (!rules.size) entries.push(creates());
     } else if (!org) {
       if (isClaim && !deleted) {
         // A first sign-in did not get to create it: approving finishes it, for its founder.
@@ -447,18 +454,29 @@ export async function previewUserOrgs(
       if (membership.status === "active") {
         entries.push({ id: orgId, name: org.name, roles: [...membership.roles], ownDomain: ownDomainOf(org), kind: "member" });
       }
-    } else if (owedFounder || (domain && joinsAutomatically(org, app, domain, autoDomain))) {
+    } else {
+      let role: string;
+      if (owedFounder) {
+        role = "admin";
+      } else if (rules.has(orgId)) {
+        const selected = rules.get(orgId);
+        if (!selected) continue;
+        role = selected;
+      } else {
+        if (!domain || !joinsAutomatically(org, app, domain, autoDomain)) continue;
+        role = policy.defaultRole;
+      }
       entries.push({
         id: orgId,
         name: org.name,
-        roles: owedFounder ? ["admin"] : [policy.defaultRole],
+        roles: [role],
         ownDomain: ownDomainOf(org),
         kind: "joins",
       });
     }
   }
 
-  if (autoDomain && domainState && !claim && !domainState.listedByAppOrg) {
+  if (autoDomain && domainState && !claim && !domainState.listedByAppOrg && !rules.size) {
     entries.push({
       id: AUTO_DOMAIN_ORG_CHOICE,
       name: AUTO_DOMAIN_ORG_NAME,
@@ -497,6 +515,7 @@ export async function planOrgSelection(params: {
   requestedOrgId: string | null;
   /** The picker's choice: an org id, or {@link AUTO_DOMAIN_ORG_CHOICE}. */
   choice: string | null;
+  viaSignupRule?: boolean;
 }): Promise<{ commit(): Promise<string | null> }> {
   const { app, policy, user, requestedOrgId, choice } = params;
   const preview = await previewUserOrgs(app, policy, user);
@@ -510,7 +529,7 @@ export async function planOrgSelection(params: {
 
   return {
     async commit() {
-      const { domainOrgId } = await provisionUserOrgs(app, policy, user);
+      const { domainOrgId } = await provisionUserOrgs(app, policy, user, params.viaSignupRule);
       const active = new Set(
         (await listUserOrgsInApp(app, policy, user.id, true)).map((s) => s.org.id),
       );
@@ -702,52 +721,6 @@ export function validateAndResolveRoleSlugs(params: {
   }
 
   return normalized;
-}
-
-export function buildAllOrgRolesList(
-  policy: AppPolicy,
-  customRoleRecords: OrgCustomRoleRecord[],
-) {
-  const envRoleKeys = new Set<string>([
-    "admin",
-    "member",
-    policy.defaultRole,
-    ...Object.keys(policy.roles),
-  ]);
-
-  const environmentRoles = Array.from(envRoleKeys)
-    .sort()
-    .map((slug) => ({
-      object: "role" as const,
-      slug,
-      name: slug.charAt(0).toUpperCase() + slug.slice(1),
-      type: "environment" as const,
-      is_default: slug === policy.defaultRole,
-      permissions:
-        slug in policy.roles
-          ? policy.roles[slug]
-          : slug === "admin"
-            ? [...BUILTIN_ADMIN_PERMISSIONS]
-            : [],
-    }));
-
-  const organizationRoles = customRoleRecords.map((r) => ({
-    object: "role" as const,
-    slug: r.slug,
-    name: r.name,
-    description: r.description,
-    type: "organization" as const,
-    is_default: false,
-    permissions: r.permissions,
-    created_at: r.createdAt,
-    updated_at: r.updatedAt,
-  }));
-
-  return {
-    default_role: policy.defaultRole,
-    multiple_roles: policy.multipleRoles,
-    roles: [...environmentRoles, ...organizationRoles],
-  };
 }
 
 /**

@@ -351,8 +351,7 @@ function parseTrustedClients(obj: Record<string, unknown>, appOrigin: string): s
 /**
  * Fields Bouncer no longer reads. A policy may still carry one (published by an older SDK): it is
  * ignored, never an error, so the app keeps working until it republishes.
- * `allowed_domains`: the superadmin's global waitlist bypass (`waitlist-bypass.ts`) is the only
- * allowlist.
+ * `allowed_domains`: only Bouncer's superadmin can configure domain-based admission.
  */
 const RETIRED_POLICY_FIELDS = ["allowed_domains"] as const;
 

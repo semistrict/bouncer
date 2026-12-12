@@ -689,6 +689,12 @@ export class MembershipDO extends DurableObject<Env> {
       .run();
   }
 
+  /** Would ensureOrgMembership with this one-time grant leave this user an active member? */
+  async canReceiveOrgGrant(userId: string, key: string): Promise<boolean> {
+    const row = this.db.select().from(schema.membership).limit(1).get();
+    return row ? row.userId === userId && row.status === "active" : !this.grantMade(key);
+  }
+
   private grantMade(key: string): boolean {
     return Boolean(
       this.db.select().from(schema.membershipGrants).where(eq(schema.membershipGrants.key, key)).get(),

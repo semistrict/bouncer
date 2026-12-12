@@ -58,6 +58,8 @@ import {
   type WaitlistBypassRecord,
 } from "./types";
 
+type OrgSignupRule = typeof schema.orgSignupRules.$inferSelect;
+
 function toAppRecord(row: typeof schema.appsIndex.$inferSelect): AppRecord {
   return {
     id: row.id,
@@ -768,6 +770,7 @@ export class RegistryDO extends DurableObject<Env> {
     // so even a complete AUDIT_LOG_DO namespace outage or crash resumes cleanup via RegistryDO.alarm().
     const now = Date.now();
     this.ctx.storage.transactionSync(() => {
+      this.db.delete(schema.orgSignupRules).where(eq(schema.orgSignupRules.appId, appId)).run();
       this.db.delete(schema.appsIndex).where(eq(schema.appsIndex.id, appId)).run();
       this.db.delete(schema.pendingInvites).where(eq(schema.pendingInvites.appId, appId)).run();
       this.db.delete(schema.oauthClients).where(eq(schema.oauthClients.appId, appId)).run();
@@ -1634,6 +1637,7 @@ export class RegistryDO extends DurableObject<Env> {
   }
 
   async deleteOrgIndex(orgId: string): Promise<void> {
+    this.db.delete(schema.orgSignupRules).where(eq(schema.orgSignupRules.orgId, orgId)).run();
     this.db.delete(schema.orgIndex).where(eq(schema.orgIndex.orgId, orgId)).run();
     this.db.delete(schema.invitationIndex).where(eq(schema.invitationIndex.orgId, orgId)).run();
     this.db
@@ -1641,6 +1645,51 @@ export class RegistryDO extends DurableObject<Env> {
       .where(eq(schema.pendingOrgMemberships.orgId, orgId))
       .run();
     this.db.delete(schema.oauthClients).where(eq(schema.oauthClients.orgId, orgId)).run();
+  }
+
+  async listOrgSignupRules() {
+    const rules = schema.orgSignupRules;
+    return this.db
+      .select({ rule: rules, orgName: schema.orgIndex.name })
+      .from(rules)
+      .innerJoin(schema.orgIndex, eq(schema.orgIndex.orgId, rules.orgId))
+      .orderBy(rules.domain, rules.appId, schema.orgIndex.name)
+      .all();
+  }
+
+  async matchingOrgSignupRules(appId: string, domain: string): Promise<OrgSignupRule[]> {
+    const rules = schema.orgSignupRules;
+    return this.db.select().from(rules)
+      .where(and(eq(rules.appId, appId), eq(rules.domain, domain), eq(rules.enabled, true)))
+      .all();
+  }
+
+  async saveOrgSignupRule(input: Omit<OrgSignupRule, "id"> & { id?: string }): Promise<void> {
+    const { id, ...values } = input;
+    const rules = schema.orgSignupRules;
+    // Check the indexes in the same synchronous turn as the write, in case the target was
+    // deleted while the console checked its live policy and roles.
+    const org = this.db.select().from(schema.orgIndex).where(eq(schema.orgIndex.orgId, input.orgId)).get();
+    if (org?.appId !== input.appId ||
+        !this.db.select().from(schema.appsIndex).where(eq(schema.appsIndex.id, input.appId)).get()) {
+      throw new Error("Organization not found in this app");
+    }
+    const duplicate = this.db.select().from(rules).where(and(
+      eq(rules.appId, input.appId), eq(rules.domain, input.domain), eq(rules.orgId, input.orgId),
+    )).get();
+    if (duplicate && duplicate.id !== id) throw new Error("Edit the existing rule for this domain and organization");
+    if (id) {
+      if (!this.db.update(rules).set(values).where(eq(rules.id, id)).returning().get()) {
+        throw new Error("Rule not found");
+      }
+    } else {
+      this.db.insert(rules).values({ id: randomId("rule_", 12), ...values }).run();
+    }
+  }
+
+  async disableOrgSignupRule(id: string): Promise<void> {
+    const rules = schema.orgSignupRules;
+    this.db.update(rules).set({ enabled: false }).where(eq(rules.id, id)).run();
   }
 
   async registerInvitationIndex(input: {

@@ -60,8 +60,8 @@ export function WaitlistBypassCard() {
       <CardHeader>
         <CardTitle>Global waitlist bypass ({countOf(listQuery, entries.length)})</CardTitle>
         <CardDescription>
-          These emails and email domains skip the waitlist of every app on Bouncer: it is
-          Bouncer&apos;s only allowlist. An app admin&apos;s explicit denial still wins, and removing
+          These emails and email domains skip the waitlist of every app on Bouncer.
+          An app admin&apos;s explicit denial still wins, and removing
           an entry keeps users it already let in.
         </CardDescription>
       </CardHeader>
