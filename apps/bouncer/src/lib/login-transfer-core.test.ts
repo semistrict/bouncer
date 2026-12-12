@@ -4,6 +4,7 @@ import {
   LOGIN_TRANSFER_TOKEN_BYTES,
   buildScanUrl,
   decideClaim,
+  formatConfirmCode,
   isLoginTransferToken,
   parseScanHash,
 } from "./login-transfer-core";
@@ -108,5 +109,24 @@ describe("decideClaim", () => {
         transfer: null,
       }),
     ).toBe("expired");
+  });
+
+  it("never lets a push transfer QR token be claimed twice", () => {
+    expect(
+      decideClaim({
+        now: NOW,
+        claimedBySameToken: { direction: "push", status: "scanned", expiresAt: LIVE },
+        token: null,
+        transfer: null,
+      }),
+    ).toBe("used");
+  });
+});
+
+describe("formatConfirmCode", () => {
+  it("formats 4 digits with a dash for easy visual comparison", () => {
+    expect(formatConfirmCode("4892")).toBe("48-92");
+    expect(formatConfirmCode("00-07")).toBe("00-07");
+    expect(formatConfirmCode("12")).toBe("12");
   });
 });

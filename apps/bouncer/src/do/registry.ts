@@ -30,6 +30,7 @@ import {
 import {
   type ClaimOutcome,
   LOGIN_TRANSFER_MAX_LIVE_TOKENS,
+  type LoginTransferDirection,
   type LoginTransferStatus,
   decideClaim,
 } from "@/lib/login-transfer-core";
@@ -1343,7 +1344,7 @@ export class RegistryDO extends DurableObject<Env> {
     this.db.delete(schema.devOutbox).run();
   }
 
-  // --- Scan-to-Sign-In Login Transfers (QR code on the new device, approved on a signed-in phone) ---
+  // --- Scan-to-Sign-In Login Transfers (pull: new device -> signed-in phone; push: signed-in device -> phone) ---
 
   async createLoginTransfer(
     input: LoginTransferRecord,
@@ -1358,8 +1359,13 @@ export class RegistryDO extends DurableObject<Env> {
       .insert(schema.loginTransfers)
       .values({
         id: input.id,
+        direction: input.direction,
         pollTokenHash: input.pollTokenHash,
         claimedTokenHash: input.claimedTokenHash,
+        claimerPollTokenHash: input.claimerPollTokenHash ?? null,
+        claimerIpHash: input.claimerIpHash ?? null,
+        initiatorSessionId: input.initiatorSessionId ?? null,
+        confirmCode: input.confirmCode ?? null,
         createdIpHash: input.createdIpHash ?? null,
         rememberMe: input.rememberMe ? 1 : 0,
         returnTo: input.returnTo,
@@ -1433,10 +1439,27 @@ export class RegistryDO extends DurableObject<Env> {
   }
 
   /**
-   * A phone scanned the QR code: binds the transfer to that token and retires its other tokens.
-   * Claiming again with the same token (a page reload) succeeds while the transfer is still scanned.
+   * A scanner opened the QR code: binds the transfer to that token and retires its other tokens.
+   * For `pull`, claiming again with the same token (a page reload) succeeds while still scanned.
+   * For `push`, the QR token is single-claim and attaches the claimer's private poll secret, IP
+   * binding, device metadata, and confirmation code so only this browser can receive the session.
    */
-  async claimLoginTransfer(input: { tokenHash: string; now: number }): Promise<ClaimOutcome> {
+  async claimLoginTransfer(input: {
+    tokenHash: string;
+    now: number;
+    pushClaim?: {
+      claimerPollTokenHash: string;
+      claimerIpHash: string | null;
+      confirmCode: string;
+      targetUserAgent: string | null;
+      targetCountry: string | null;
+      rememberMe: boolean;
+    };
+  }): Promise<
+    | { outcome: "claimed"; direction: "pull" }
+    | { outcome: "claimed"; direction: "push"; transferId: string; confirmCode: string }
+    | { outcome: Exclude<ClaimOutcome, "claimed"> }
+  > {
     const claimedBySameToken = this.loadLoginTransfer(
       eq(schema.loginTransfers.claimedTokenHash, input.tokenHash),
     );
@@ -1452,18 +1475,56 @@ export class RegistryDO extends DurableObject<Env> {
       : null;
 
     const outcome = decideClaim({ now: input.now, claimedBySameToken, token, transfer });
-    if (outcome === "claimed" && transfer) {
+    if (outcome !== "claimed") {
+      return { outcome };
+    }
+    if (claimedBySameToken) {
+      return { outcome: "claimed", direction: "pull" };
+    }
+    if (!transfer) {
+      return { outcome: "not_found" };
+    }
+
+    if (transfer.direction === "push") {
+      if (!input.pushClaim) {
+        return { outcome: "not_found" };
+      }
       this.db
         .update(schema.loginTransfers)
-        .set({ status: "scanned", claimedTokenHash: input.tokenHash })
+        .set({
+          status: "scanned",
+          claimedTokenHash: input.tokenHash,
+          claimerPollTokenHash: input.pushClaim.claimerPollTokenHash,
+          claimerIpHash: input.pushClaim.claimerIpHash,
+          confirmCode: input.pushClaim.confirmCode,
+          targetUserAgent: input.pushClaim.targetUserAgent,
+          targetCountry: input.pushClaim.targetCountry,
+          rememberMe: input.pushClaim.rememberMe ? 1 : 0,
+        })
         .where(eq(schema.loginTransfers.id, transfer.id))
         .run();
       this.db
         .delete(schema.loginTransferTokens)
         .where(eq(schema.loginTransferTokens.transferId, transfer.id))
         .run();
+      return {
+        outcome: "claimed",
+        direction: "push",
+        transferId: transfer.id,
+        confirmCode: input.pushClaim.confirmCode,
+      };
     }
-    return outcome;
+
+    this.db
+      .update(schema.loginTransfers)
+      .set({ status: "scanned", claimedTokenHash: input.tokenHash })
+      .where(eq(schema.loginTransfers.id, transfer.id))
+      .run();
+    this.db
+      .delete(schema.loginTransferTokens)
+      .where(eq(schema.loginTransferTokens.transferId, transfer.id))
+      .run();
+    return { outcome: "claimed", direction: "pull" };
   }
 
   async getLoginTransferById(id: string): Promise<LoginTransferRecord | null> {
@@ -1479,6 +1540,11 @@ export class RegistryDO extends DurableObject<Env> {
     if (!row) return null;
     return {
       ...row,
+      direction: (row.direction as LoginTransferDirection) || "pull",
+      claimerPollTokenHash: row.claimerPollTokenHash ?? null,
+      claimerIpHash: row.claimerIpHash ?? null,
+      initiatorSessionId: row.initiatorSessionId ?? null,
+      confirmCode: row.confirmCode ?? null,
       createdIpHash: row.createdIpHash ?? null,
       rememberMe: row.rememberMe === 1,
       status: row.status as LoginTransferStatus,
@@ -1514,12 +1580,16 @@ export class RegistryDO extends DurableObject<Env> {
     return true;
   }
 
-  async updateLoginTransferRememberMe(id: string, rememberMe: boolean): Promise<void> {
+  async updateLoginTransferRememberMe(
+    id: string,
+    rememberMe: boolean,
+    expectedStatus: LoginTransferStatus = "pending",
+  ): Promise<void> {
     this.db
       .update(schema.loginTransfers)
       .set({ rememberMe: rememberMe ? 1 : 0 })
       .where(
-        and(eq(schema.loginTransfers.id, id), eq(schema.loginTransfers.status, "pending")),
+        and(eq(schema.loginTransfers.id, id), eq(schema.loginTransfers.status, expectedStatus)),
       )
       .run();
   }

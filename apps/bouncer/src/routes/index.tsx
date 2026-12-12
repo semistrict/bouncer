@@ -13,6 +13,7 @@ import { useState } from "react";
 import { AppHeader } from "@/components/AppHeader";
 import { AuditLogPanel } from "@/components/AuditLogPanel";
 import { BouncerLogo } from "@/components/BouncerLogo";
+import { BrowserAccountsCard, SignInPhoneCard } from "@/components/BrowserAccountsCard";
 import { DevicesCard } from "@/components/DevicesCard";
 import { MyImpersonationsCard } from "@/components/MyImpersonationsCard";
 import { HomeLandingOverview } from "@/components/DocsContent";
@@ -101,7 +102,7 @@ function HomePage() {
     );
   }
 
-  return <DashboardView me={me} />;
+  return <DashboardView key={me.user.id} me={me} />;
 }
 
 function DashboardView({
@@ -113,13 +114,13 @@ function DashboardView({
   const [displayName, setDisplayName] = useState(me.user.name || "");
 
   const appsQuery = useQuery({
-    queryKey: ["apps"],
+    queryKey: ["apps", me.user.id],
     queryFn: () => listAppsFn(),
     enabled: me.hasManagedApps,
   });
 
   const superadminQuery = useQuery({
-    queryKey: ["superadmin-overview"],
+    queryKey: ["superadmin-overview", me.user.id],
     queryFn: () => getSuperadminOverviewFn(),
     enabled: me.user.isSuperadmin,
   });
@@ -182,6 +183,9 @@ function DashboardView({
               </div>
             </CardContent>
           </Card>
+
+          <SignInPhoneCard currentAccount={me.user} accounts={me.accounts} />
+          <BrowserAccountsCard currentAccount={me.user} accounts={me.accounts} />
 
           <Card>
             <CardHeader>
@@ -363,6 +367,9 @@ function DashboardView({
                 </form>
               </CardContent>
             </Card>
+
+            <SignInPhoneCard currentAccount={me.user} accounts={me.accounts} />
+            <BrowserAccountsCard currentAccount={me.user} accounts={me.accounts} />
 
             <Card>
               <CardHeader>

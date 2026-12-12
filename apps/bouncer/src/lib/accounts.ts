@@ -156,9 +156,16 @@ export class BrowserAccounts {
     const accounts = await this.all();
     const signedOut = accounts.filter((a) => leaving.has(a.user.id));
     await Promise.all(signedOut.map((a) => revokeSessionById(a.user.id, a.session.id)));
+    const sessionCookies = this.keepSessions(accounts.filter((a) => !leaving.has(a.user.id)));
+    // Forget a stale console choice so a later app sign-in as the signed-out account never jumps
+    // Bouncer's own pages back to it; app choices stay so apps still ask rather than silently switch.
+    const consoleKey = await accountContextKey(CONSOLE_CONTEXT);
+    const consoleChosen = chosenAccount(this.choices, consoleKey);
+    const choiceCookies =
+      consoleChosen && leaving.has(consoleChosen) ? await this.forget(CONSOLE_CONTEXT) : [];
     return {
       signedOut,
-      setCookies: this.keepSessions(accounts.filter((a) => !leaving.has(a.user.id))),
+      setCookies: [...sessionCookies, ...choiceCookies],
     };
   }
 

@@ -159,4 +159,26 @@ describe("BrowserAccounts", () => {
     expect((await browser.accounts().forPage(APP_A))?.user.id).toBe(bob.id);
     expect(await browser.accounts().forPage(APP_A, "u_gone")).toBeNull();
   });
+
+  it("forgets a stale console choice on sign-out without moving apps whose account signed out", async () => {
+    const browser = new Browser();
+    await browser.signIn(alice);
+    await browser.signIn(bob);
+    browser.apply(await browser.accounts().choose(APP_A, alice.id));
+    browser.apply(await browser.accounts().choose(CONSOLE_CONTEXT, alice.id));
+
+    // Signing alice out drops the console choice (now falls back to bob) while keeping APP_A's
+    // choice so APP_A asks rather than silently moving to bob.
+    const { setCookies } = await browser.accounts().signOut([alice.id]);
+    browser.apply(setCookies);
+    expect((await browser.accounts().resolve(CONSOLE_CONTEXT))?.user.id).toBe(bob.id);
+    expect(await browser.accounts().resolve(APP_A)).toBeNull();
+
+    // Signing alice back in for APP_A later must not hijack Bouncer's console away from bob.
+    await browser.signIn(alice, APP_A);
+    expect((await browser.accounts().resolve(APP_A))?.user.id).toBe(alice.id);
+    // Console had no explicit choice after alice left; both bob (created earlier) and alice (newer) exist,
+    // and crucially console:u_alice was cleared rather than lingering as a ghost choice.
+    expect(browser.jar.get("bouncer_accounts") ?? "").not.toContain("console:");
+  });
 });

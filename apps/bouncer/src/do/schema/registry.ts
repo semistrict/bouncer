@@ -220,10 +220,20 @@ export const loginTransfers = sqliteTable(
   "login_transfers",
   {
     id: text("id").primaryKey(),
+    // "pull": unauthenticated device shows QR, signed-in phone approves.
+    // "push": signed-in device shows QR, scanning device signs in once initiator approves.
+    direction: text("direction").notNull().default("pull"),
     pollTokenHash: text("poll_token_hash").notNull(),
-    // Set when a phone scans the QR code; only this token may then decide the transfer.
+    // Set when a scanner claims the QR code; only this token (pull) or claimerPollToken (push) proceeds.
     claimedTokenHash: text("claimed_token_hash").unique(),
-    // Hash of the initiating desktop browser's normalized IP binding (locks QR polling & rotation).
+    // Push-only: private poll secret returned once to the claiming browser, plus its IP binding.
+    claimerPollTokenHash: text("claimer_poll_token_hash"),
+    claimerIpHash: text("claimer_ip_hash"),
+    // Push-only: initiator's Bouncer session id (verified still live before approving).
+    initiatorSessionId: text("initiator_session_id"),
+    // Push-only: short 4-digit code shown on both devices after scan to guard against phishing.
+    confirmCode: text("confirm_code"),
+    // Hash of the initiating browser's normalized IP binding (locks QR polling & rotation).
     createdIpHash: text("created_ip_hash"),
     rememberMe: integer("remember_me").notNull().default(0),
     returnTo: text("return_to"),

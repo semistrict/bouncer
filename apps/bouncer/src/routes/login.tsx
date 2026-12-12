@@ -23,8 +23,20 @@ export const Route = createFileRoute("/login")({
   component: LoginPage,
 });
 
+function safeLocalReturnTo(raw?: string): string {
+  if (!raw || !raw.startsWith("/")) return "/";
+  try {
+    const url = new URL(raw, "https://bouncer.invalid");
+    if (url.origin !== "https://bouncer.invalid" || url.pathname.startsWith("//")) return "/";
+    return `${url.pathname}${url.search}${url.hash}`;
+  } catch {
+    return "/";
+  }
+}
+
 function LoginPage() {
   const { returnTo, logged_out, add } = Route.useSearch();
+  const safeReturnTo = safeLocalReturnTo(returnTo);
   const showLoggedOut = Boolean(logged_out && logged_out !== "0" && logged_out !== "false");
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -35,23 +47,22 @@ function LoginPage() {
   });
 
   const loginAppearanceQuery = useQuery({
-    queryKey: ["login-appearance", returnTo ?? ""],
-    queryFn: () => getLoginAppearanceFn({ data: { returnTo } }),
-    enabled: Boolean(returnTo?.startsWith("/authorize?")),
+    queryKey: ["login-appearance", safeReturnTo],
+    queryFn: () => getLoginAppearanceFn({ data: { returnTo: safeReturnTo } }),
+    enabled: safeReturnTo.startsWith("/authorize?"),
   });
 
   const appBranding = loginAppearanceQuery.data ?? null;
 
   useEffect(() => {
     if (meQuery.data?.authenticated && !add) {
-      const dest = returnTo && returnTo.startsWith("/") ? returnTo : "/";
-      if (dest.startsWith("/authorize")) {
-        window.location.assign(dest);
+      if (safeReturnTo !== "/") {
+        window.location.assign(safeReturnTo);
       } else {
         void navigate({ to: "/" });
       }
     }
-  }, [meQuery.data, navigate, returnTo, add]);
+  }, [meQuery.data, navigate, safeReturnTo, add]);
 
   return (
     <AppThemeShell
@@ -104,12 +115,13 @@ function LoginPage() {
           </CardHeader>
           <CardContent>
             <MagicLoginCard
-              returnTo={returnTo || "/"}
+              returnTo={safeReturnTo}
               onAuthenticated={async ({ returnTo: dest }) => {
                 // A new account may now be the one Bouncer's pages use: every query is refetched.
                 await queryClient.invalidateQueries();
-                if (dest.startsWith("/authorize")) {
-                  window.location.assign(dest);
+                const target = safeLocalReturnTo(dest);
+                if (target !== "/") {
+                  window.location.assign(target);
                 } else {
                   await navigate({ to: "/" });
                 }

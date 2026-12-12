@@ -1,7 +1,7 @@
 import type { AvatarClaim } from "@/lib/avatar";
 import type { PrivateJwk, PublicJwk } from "@/lib/crypto";
 import type { ImpersonationKind, SessionAuthMethod } from "@/lib/impersonation-core";
-import type { LoginTransferStatus } from "@/lib/login-transfer-core";
+import type { LoginTransferDirection, LoginTransferStatus } from "@/lib/login-transfer-core";
 
 export const REGISTRY_DO_NAME = "global";
 
@@ -441,8 +441,13 @@ export interface DevOutboxRecord {
 
 export interface LoginTransferRecord {
   id: string;
+  direction: LoginTransferDirection;
   pollTokenHash: string;
   claimedTokenHash: string | null;
+  claimerPollTokenHash: string | null;
+  claimerIpHash: string | null;
+  initiatorSessionId: string | null;
+  confirmCode: string | null;
   createdIpHash: string | null;
   rememberMe: boolean;
   returnTo: string | null;

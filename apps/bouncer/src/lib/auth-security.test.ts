@@ -4,14 +4,25 @@ import { installTestEnv } from "@/do/testing/harness";
 import { REGISTRY_DO_NAME } from "@/do/types";
 import {
   approveLoginTransferByToken,
+  cancelPushTransferByClaimer,
   claimLoginTransfer,
+  decidePushLoginTransfer,
+  lookupLoginTransferByToken,
   pollLoginTransferStatus,
   pollMagicChallengeStatus,
+  pollPushLoginTransferStatus,
+  pollPushTransferForClaimer,
   startLoginTransfer,
   startMagicLinkChallenge,
+  startPushLoginTransfer,
+  updatePushTransferClaimerRememberMe,
+  upsertUserByEmail,
   verifyMagicCode,
   verifyMagicLinkToken,
 } from "./auth";
+import { BrowserAccounts } from "./accounts";
+import { sessionCookieName } from "./accounts-core";
+import { createSession, revokeSessionById } from "./sessions";
 import {
   KNOWN_BROWSER_COOKIE_NAME,
   getTurnstileConfig,
@@ -325,6 +336,7 @@ describe("auth login security (IP-locked codes, bot detection, superseding, scan
     const phoneReq = makeRequest("198.51.100.99");
     expect(await claimLoginTransfer({ token: transfer.code.token, request: phoneReq })).toEqual({
       valid: true,
+      direction: "pull",
     });
     const user = await env.REGISTRY.getByName(REGISTRY_DO_NAME).upsertUserByEmail("phone@example.com");
     await approveLoginTransferByToken({
@@ -356,6 +368,211 @@ describe("auth login security (IP-locked codes, bot detection, superseding, scan
       request: desktopReq,
     });
     expect(polled.status).toBe("authenticated");
+  });
+
+  it("supports push QR sign-in (computer -> phone) with single-claim, IP binding, confirmation code, and multi-account preservation", async () => {
+    const alice = await upsertUserByEmail("alice@example.com");
+    const bob = await upsertUserByEmail("bob@example.com");
+    const desktopSession = await createSession({
+      user: alice,
+      rememberMe: true,
+      authMethod: "email_link",
+    });
+    const desktopCookie = `${sessionCookieName(alice.id)}=${encodeURIComponent(desktopSession.rawToken)}`;
+    const desktopReq = () => makeRequest("203.0.113.60", { cookie: desktopCookie });
+
+    // Phone is ALREADY signed in as bob before scanning alice's push QR code
+    const phoneExistingSession = await createSession({
+      user: bob,
+      rememberMe: true,
+      authMethod: "email_code",
+    });
+    const phoneCookie = `${sessionCookieName(bob.id)}=${encodeURIComponent(phoneExistingSession.rawToken)}`;
+    const phoneReq = (extra: Record<string, string> = {}) =>
+      makeRequest("198.51.100.42", {
+        cookie: phoneCookie,
+        "user-agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Safari/604.1",
+        "cf-ipcountry": "US",
+        ...extra,
+      });
+
+    // 1) Signed-in computer creates a push QR transfer
+    const push = await startPushLoginTransfer({
+      user: alice,
+      session: desktopSession.session,
+      request: desktopReq(),
+    });
+
+    // Pull endpoints reject push transfers
+    expect(
+      await pollLoginTransferStatus({
+        transferId: push.transferId,
+        pollToken: push.pollToken,
+        request: desktopReq(),
+      }),
+    ).toEqual({ status: "expired" });
+
+    // Link prefetcher cannot burn the push QR token
+    expect(
+      await claimLoginTransfer({
+        token: push.code.token,
+        request: phoneReq({ "user-agent": "Proofpoint URL Defense" }),
+      }),
+    ).toEqual({ valid: false, error: "Please open this sign-in link directly in your browser." });
+
+    // 2) Phone scans and claims once: gets private poll token + confirm code, NEVER alice's email
+    const claimed = await claimLoginTransfer({
+      token: push.code.token,
+      rememberMe: false,
+      request: phoneReq(),
+    });
+    expect(claimed.valid).toBe(true);
+    if (!claimed.valid || claimed.direction !== "push") throw new Error("Expected push claim");
+    expect(claimed.transferId).toBe(push.transferId);
+    expect(claimed.confirmCode).toMatch(/^\d{2}-\d{2}$/);
+    expect(JSON.stringify(claimed)).not.toContain("alice@example.com");
+
+    // Second scan of the exact same QR token is strictly rejected as used
+    expect(
+      await claimLoginTransfer({ token: push.code.token, request: phoneReq() }),
+    ).toEqual({ valid: false, error: "This sign-in code was already used." });
+
+    // Pull lookup cannot inspect a claimed push transfer
+    expect(
+      await lookupLoginTransferByToken({ token: push.code.token, request: phoneReq() }),
+    ).toEqual({ valid: false, error: "This sign-in code is invalid, expired, or already used." });
+
+    // Phone toggles Remember Me on while waiting
+    await updatePushTransferClaimerRememberMe({
+      transferId: claimed.transferId,
+      claimerPollToken: claimed.claimerPollToken,
+      rememberMe: true,
+      request: phoneReq(),
+    });
+
+    // 3) Computer polls and sees phone device + matching confirm code + updated rememberMe
+    const desktopPoll = await pollPushLoginTransferStatus({
+      transferId: push.transferId,
+      pollToken: push.pollToken,
+      browser: BrowserAccounts.fromRequest(desktopReq()),
+      request: desktopReq(),
+    });
+    expect(desktopPoll).toEqual({
+      status: "scanned",
+      targetDevice: "iOS · Safari",
+      targetCountry: "US",
+      confirmCode: claimed.confirmCode,
+      rememberMe: true,
+    });
+
+    // Attacker IP cannot approve on behalf of the computer
+    await expect(
+      decidePushLoginTransfer({
+        transferId: push.transferId,
+        pollToken: push.pollToken,
+        approve: true,
+        browser: BrowserAccounts.fromRequest(desktopReq()),
+        request: makeRequest("192.0.2.99", { cookie: desktopCookie }),
+      }),
+    ).rejects.toThrow(/invalid, expired, or already used/i);
+
+    // 4) Computer approves
+    const decision = await decidePushLoginTransfer({
+      transferId: push.transferId,
+      pollToken: push.pollToken,
+      approve: true,
+      browser: BrowserAccounts.fromRequest(desktopReq()),
+      request: desktopReq(),
+    });
+    expect(decision).toEqual({ status: "approved" });
+
+    // Attacker IP cannot steal the approved session by polling as the phone
+    expect(
+      await pollPushTransferForClaimer({
+        transferId: claimed.transferId,
+        claimerPollToken: claimed.claimerPollToken,
+        request: makeRequest("192.0.2.77"),
+      }),
+    ).toEqual({ status: "expired" });
+
+    // 5) Real phone polls, receives alice's session cookie AND keeps bob's session intact!
+    const phoneResult = await pollPushTransferForClaimer({
+      transferId: claimed.transferId,
+      claimerPollToken: claimed.claimerPollToken,
+      request: phoneReq(),
+    });
+    expect(phoneResult.status).toBe("authenticated");
+    if (phoneResult.status !== "authenticated") throw new Error("Expected authenticated");
+    expect(phoneResult.user.email).toBe("alice@example.com");
+    expect(phoneResult.session.authMethod).toBe("transfer");
+    expect(phoneResult.session.rememberMe).toBe(true);
+    expect(phoneResult.setCookies).toContainEqual(
+      expect.stringContaining(`${sessionCookieName(alice.id)}=`),
+    );
+    // Bob's existing cookie was NOT cleared
+    expect(phoneResult.setCookies.some((c) => c.startsWith(`${sessionCookieName(bob.id)}=;`))).toBe(false);
+    // Transfer is now consumed: computer sees consumed, replay returns consumed
+    expect(
+      await pollPushLoginTransferStatus({
+        transferId: push.transferId,
+        pollToken: push.pollToken,
+        browser: BrowserAccounts.fromRequest(desktopReq()),
+        request: desktopReq(),
+      }),
+    ).toEqual({ status: "consumed" });
+  });
+
+  it("blocks push QR approval if the initiator session is revoked and supports phone-side cancel", async () => {
+    const alice = await upsertUserByEmail("alice-revoked@example.com");
+    const desktopSession = await createSession({
+      user: alice,
+      rememberMe: false,
+      authMethod: "email_link",
+    });
+    const desktopCookie = `${sessionCookieName(alice.id)}=${encodeURIComponent(desktopSession.rawToken)}`;
+    const desktopReq = () => makeRequest("203.0.113.61", { cookie: desktopCookie });
+    const phoneReq = () => makeRequest("198.51.100.43");
+
+    // 1) Phone-side cancel transitions scanned -> denied
+    const push1 = await startPushLoginTransfer({
+      user: alice,
+      session: desktopSession.session,
+      request: desktopReq(),
+    });
+    const claim1 = await claimLoginTransfer({ token: push1.code.token, request: phoneReq() });
+    if (!claim1.valid || claim1.direction !== "push") throw new Error("Expected push claim");
+    await cancelPushTransferByClaimer({
+      transferId: claim1.transferId,
+      claimerPollToken: claim1.claimerPollToken,
+      request: phoneReq(),
+    });
+    expect(
+      await pollPushLoginTransferStatus({
+        transferId: push1.transferId,
+        pollToken: push1.pollToken,
+        browser: BrowserAccounts.fromRequest(desktopReq()),
+        request: desktopReq(),
+      }),
+    ).toEqual({ status: "denied" });
+
+    // 2) Revoking the computer's session invalidates approval
+    const push2 = await startPushLoginTransfer({
+      user: alice,
+      session: desktopSession.session,
+      request: desktopReq(),
+    });
+    await claimLoginTransfer({ token: push2.code.token, request: phoneReq() });
+    await revokeSessionById(alice.id, desktopSession.session.id);
+
+    await expect(
+      decidePushLoginTransfer({
+        transferId: push2.transferId,
+        pollToken: push2.pollToken,
+        approve: true,
+        browser: BrowserAccounts.fromRequest(desktopReq()),
+        request: desktopReq(),
+      }),
+    ).rejects.toThrow(/session ended/i);
   });
 
   it("enables Turnstile fail-closed in production while staying inert in DEV_MODE without a secret", () => {

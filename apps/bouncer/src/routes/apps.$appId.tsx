@@ -62,9 +62,10 @@ function AppDetailPage() {
     queryKey: ["me"],
     queryFn: () => getMeFn(),
   });
+  const viewerId = meQuery.data?.authenticated ? meQuery.data.user.id : null;
 
   const detailQuery = useQuery({
-    queryKey: ["app-detail", appId],
+    queryKey: ["app-detail", appId, viewerId],
     queryFn: () => getAppDetailFn({ data: { appId } }),
   });
 

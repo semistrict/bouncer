@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import { BASE, isBouncerSessionCookie, signInWithMagicLink, waitForEmail } from "./support/bouncer";
+import { BASE, isBouncerSessionCookie, readScanQr, signInWithMagicLink, waitForEmail } from "./support/bouncer";
 import { expect, test } from "./support/fixtures";
 import { type TestApp, signInToApp } from "./support/test-app";
 
@@ -146,5 +146,161 @@ test.describe("Several accounts in one browser", () => {
     expect(await consoleAccount(page)).toBe(alice);
     await page.getByTestId("account-menu-button").click();
     await expect(page.getByTestId(`switch-account-${bob}`)).toBeVisible();
+  });
+
+  test("logged-in computer shows a QR code that signs in a phone (adding to any accounts already on the phone)", async ({
+    browser,
+    request,
+  }) => {
+    const computerCtx = await browser.newContext();
+    const phoneCtx = await browser.newContext();
+    const snooperCtx = await browser.newContext();
+    try {
+      const work = `qr-work-${Date.now()}@example.com`;
+      const personal = `qr-personal-${Date.now()}@example.com`;
+      const phoneExisting = `qr-phone-${Date.now()}@example.com`;
+
+      const computer = await computerCtx.newPage();
+      const phone = await phoneCtx.newPage();
+
+      // Computer is signed in to two accounts (work + personal); phone is already signed in to phoneExisting.
+      await signInWithMagicLink(computer, request, work);
+      await signInWithMagicLink(computer, request, personal, false, { addAccount: true });
+      await signInWithMagicLink(phone, request, phoneExisting);
+
+      // Computer navigates to /scan via Account Menu's "Sign in on phone (QR)" link
+      await computer.goto(`${BASE}/`);
+      await computer.getByTestId("account-menu-button").click();
+      await expect(computer.getByTestId("account-menu-count")).toHaveText("+1");
+      await computer.getByTestId("sign-in-device-link").click();
+      await computer.waitForURL(`${BASE}/scan`);
+      await expect(computer.getByTestId("scan-push-card")).toBeVisible();
+
+      // Switch the QR code on /scan to the other signed-in account (work)
+      await computer.getByTestId("push-switch-account-button").click();
+      await computer.getByTestId(`account-option-${work}`).click();
+      await expect(computer.getByTestId("push-login-panel-code")).toContainText(work);
+
+      // Decode the QR code pixels off the computer screen, like a phone camera
+      const qrUrl = await readScanQr(computer);
+      expect(qrUrl).toMatch(new RegExp(`^${BASE}/scan#t=[A-Za-z0-9_-]{22}$`));
+
+      // Phone opens the scanned URL: hash is scrubbed, code is shown, work email is NOT leaked yet,
+      // and phone sees the multi-account reassurance note.
+      await phone.goto(qrUrl);
+      await expect(phone.getByTestId("scan-push-waiting")).toBeVisible();
+      expect(new URL(phone.url()).hash).toBe("");
+      await expect(phone.getByTestId("scan-push-waiting")).not.toContainText(work);
+      await expect(phone.getByTestId("push-multi-account-note")).toBeVisible();
+      const phoneCode = (await phone.getByTestId("push-claimer-confirm-code").textContent())?.trim();
+      expect(phoneCode).toMatch(/^\d{2}-\d{2}$/);
+
+      // A second device scanning the exact same QR URL is rejected as already used
+      const snooper = await snooperCtx.newPage();
+      await snooper.goto(qrUrl);
+      await expect(snooper.getByTestId("scan-invalid-alert")).toHaveText("This sign-in code was already used.");
+      await snooper.close();
+
+      // Computer polls, sees the exact same confirmation code, and approves
+      await expect(computer.getByTestId("push-confirm-panel")).toBeVisible({ timeout: 10_000 });
+      await expect(computer.getByTestId("push-confirm-code")).toHaveText(phoneCode!);
+      await computer.getByTestId("push-approve-button").click();
+      await expect(computer.getByTestId("push-result-approved")).toBeVisible();
+
+      // Phone automatically signs in as `work` AND keeps `phoneExisting` signed in too!
+      await phone.waitForURL((u) => u.pathname === "/", { timeout: 15_000 });
+      await expect(phone.getByTestId("account-menu-email")).toHaveText(work);
+      expect((await phoneCtx.cookies(BASE)).filter(isBouncerSessionCookie)).toHaveLength(2);
+
+      // Phone can see both accounts in the BrowserAccountsCard and switch / sign out individually
+      await expect(phone.getByTestId("browser-accounts-card")).toBeVisible();
+      await expect(phone.getByTestId(`browser-account-row-${work}`)).toBeVisible();
+      await expect(phone.getByTestId(`browser-account-row-${phoneExisting}`)).toBeVisible();
+
+      await phone.getByTestId(`accounts-card-switch-${phoneExisting}`).click();
+      await expect(phone.getByTestId("account-menu-email")).toHaveText(phoneExisting);
+
+      // Sign out `work` directly from the header menu without switching back to it
+      await phone.getByTestId("account-menu-button").click();
+      await phone.getByTestId(`sign-out-account-${work}`).click();
+      await expect(phone.getByTestId(`browser-account-row-${work}`)).toHaveCount(0);
+      await expect(phone.getByTestId("account-menu-email")).toHaveText(phoneExisting);
+      expect((await phoneCtx.cookies(BASE)).filter(isBouncerSessionCookie)).toHaveLength(1);
+    } finally {
+      await computerCtx.close();
+      await phoneCtx.close();
+      await snooperCtx.close();
+    }
+  });
+
+  test("computer declining a push QR sign-in keeps the scanning phone signed out", async ({
+    browser,
+    request,
+  }) => {
+    const computerCtx = await browser.newContext();
+    const phoneCtx = await browser.newContext();
+    try {
+      const email = `qr-decline-${Date.now()}@example.com`;
+      const computer = await computerCtx.newPage();
+      const phone = await phoneCtx.newPage();
+
+      await signInWithMagicLink(computer, request, email);
+      await computer.goto(`${BASE}/scan`);
+      const qrUrl = await readScanQr(computer);
+
+      await phone.goto(qrUrl);
+      await expect(phone.getByTestId("scan-push-waiting")).toBeVisible();
+
+      await expect(computer.getByTestId("push-confirm-panel")).toBeVisible({ timeout: 10_000 });
+      await computer.getByTestId("push-deny-button").click();
+      await expect(computer.getByTestId("push-result-denied")).toBeVisible();
+
+      await expect(phone.getByTestId("scan-push-denied-alert")).toBeVisible({ timeout: 10_000 });
+      expect((await phoneCtx.cookies(BASE)).filter(isBouncerSessionCookie)).toHaveLength(0);
+    } finally {
+      await computerCtx.close();
+      await phoneCtx.close();
+    }
+  });
+
+  test("multi-account phone can switch which account it approves on /scan for a pull QR transfer", async ({
+    browser,
+    request,
+  }) => {
+    const phoneCtx = await browser.newContext();
+    const laptopCtx = await browser.newContext();
+    try {
+      const alice = `scan-pull-a-${Date.now()}@example.com`;
+      const bob = `scan-pull-b-${Date.now()}@example.com`;
+
+      const phone = await phoneCtx.newPage();
+      const laptop = await laptopCtx.newPage();
+
+      // Phone is signed in to alice, then adds bob (so console defaults to bob)
+      await signInWithMagicLink(phone, request, alice);
+      await signInWithMagicLink(phone, request, bob, false, { addAccount: true });
+
+      // Unauthenticated laptop shows a pull QR code
+      await laptop.goto(`${BASE}/login`);
+      await laptop.locator('form[data-hydrated="true"]').waitFor({ state: "visible" });
+      await laptop.getByTestId("tab-scan-login").click();
+      const qrUrl = await readScanQr(laptop);
+
+      // Phone scans it, switches from bob to alice right on /scan, and approves
+      await phone.goto(qrUrl);
+      await expect(phone.getByTestId("scan-confirm-card")).toContainText(bob);
+      await phone.getByTestId("scan-switch-account-button").click();
+      await phone.getByTestId(`account-option-${alice}`).click();
+      await expect(phone.getByTestId("scan-confirm-card")).toContainText(alice);
+      await phone.getByTestId("scan-approve-button").click();
+      await expect(phone.getByTestId("scan-result-approved")).toBeVisible();
+
+      // Laptop signs in as alice (not bob!)
+      await laptop.waitForURL((u) => u.pathname === "/", { timeout: 15_000 });
+      await expect(laptop.getByTestId("account-menu-email")).toHaveText(alice);
+    } finally {
+      await phoneCtx.close();
+      await laptopCtx.close();
+    }
   });
 });

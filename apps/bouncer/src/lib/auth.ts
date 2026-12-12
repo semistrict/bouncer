@@ -33,6 +33,7 @@ import {
   LOGIN_TRANSFER_TOKEN_ROTATE_MS,
   LOGIN_TRANSFER_TOKEN_TTL_MS,
   LOGIN_TRANSFER_TTL_MS,
+  formatConfirmCode,
   isLoginTransferToken,
 } from "./login-transfer-core";
 import { type AuthSession, type AuthUser, authUserFromProfile, createSession } from "./sessions";
@@ -563,8 +564,13 @@ export async function startLoginTransfer(params: {
   await getRegistryStub().createLoginTransfer(
     {
       id: transferId,
+      direction: "pull",
       pollTokenHash,
       claimedTokenHash: null,
+      claimerPollTokenHash: null,
+      claimerIpHash: null,
+      initiatorSessionId: null,
+      confirmCode: null,
       createdIpHash,
       rememberMe: params.rememberMe,
       returnTo,
@@ -574,6 +580,68 @@ export async function startLoginTransfer(params: {
       status: "pending",
       approvedUserId: null,
       approvedEmail: null,
+      createdAt: now,
+      expiresAt: now + LOGIN_TRANSFER_TTL_MS,
+    },
+    { tokenHash: first.tokenHash, expiresAt: first.tokenExpiresAt },
+  );
+
+  return { transferId, pollToken, code: first.code };
+}
+
+/**
+ * Starts a push login transfer from an already signed-in browser (e.g. a computer) so another
+ * device (e.g. a phone) can scan its rotating QR code and sign in as the same account once the
+ * computer approves.
+ */
+export async function startPushLoginTransfer(params: {
+  user: AuthUser;
+  session: AuthSession;
+  request: Request;
+}): Promise<{
+  transferId: string;
+  pollToken: string;
+  code: LoginTransferCode;
+}> {
+  if (!isSameOriginRequest(params.request, getIssuer(params.request))) {
+    throw new Error("Invalid sign-in request origin.");
+  }
+
+  await enforceIpRateLimit(
+    params.request,
+    RATE_LIMITS.transferCreateIp,
+    "Too many scan sign-in codes requested. Try again shortly.",
+  );
+
+  const transferId = randomId("xfr_", 12);
+  const pollToken = randomToken(24);
+  const now = Date.now();
+
+  const [first, pollTokenHash, createdIpHash] = await Promise.all([
+    issueLoginTransferToken(now),
+    sha256Base64Url(pollToken),
+    computeIpBindingHash(params.request),
+  ]);
+
+  await getRegistryStub().createLoginTransfer(
+    {
+      id: transferId,
+      direction: "push",
+      pollTokenHash,
+      claimedTokenHash: null,
+      claimerPollTokenHash: null,
+      claimerIpHash: null,
+      initiatorSessionId: params.session.id,
+      confirmCode: null,
+      createdIpHash,
+      rememberMe: true,
+      returnTo: "/",
+      appName: null,
+      targetUserAgent: null,
+      targetCountry: null,
+      status: "pending",
+      approvedUserId: params.user.id,
+      approvedEmail: params.user.email,
       createdAt: now,
       expiresAt: now + LOGIN_TRANSFER_TTL_MS,
     },
@@ -612,8 +680,8 @@ export async function updateLoginTransferRememberMe(params: {
   request?: Request;
 }): Promise<void> {
   const transfer = await loadLoginTransferForPoller(params);
-  if (!transfer || transfer.status !== "pending") return;
-  await getRegistryStub().updateLoginTransferRememberMe(transfer.id, params.rememberMe);
+  if (!transfer || transfer.direction !== "pull" || transfer.status !== "pending") return;
+  await getRegistryStub().updateLoginTransferRememberMe(transfer.id, params.rememberMe, "pending");
 }
 
 const CLAIM_ERRORS: Record<Exclude<ClaimOutcome, "claimed">, string> = {
@@ -622,14 +690,30 @@ const CLAIM_ERRORS: Record<Exclude<ClaimOutcome, "claimed">, string> = {
   used: "This sign-in code was already used.",
 };
 
+export type ClaimLoginTransferResult =
+  | { valid: true; direction: "pull" }
+  | {
+      valid: true;
+      direction: "push";
+      transferId: string;
+      claimerPollToken: string;
+      confirmCode: string;
+    }
+  | { valid: false; error: string };
+
 /**
- * Called by the phone as soon as it opens a scanned QR code, before the user
- * is necessarily signed in there, so the code cannot go stale during sign-in.
+ * Called by the scanning device as soon as it opens `/scan#t=<token>`, so the rotating code
+ * cannot go stale. Works for both `pull` (unauthenticated device showed QR) and `push`
+ * (signed-in device showed QR). For `push`, the account's email is never revealed here.
  */
 export async function claimLoginTransfer(params: {
   token: string;
+  rememberMe?: boolean;
   request: Request;
-}): Promise<{ valid: true } | { valid: false; error: string }> {
+}): Promise<ClaimLoginTransferResult> {
+  if (isPrefetchOrScannerRequest(params.request)) {
+    return { valid: false, error: "Please open this sign-in link directly in your browser." };
+  }
   await enforceIpRateLimit(
     params.request,
     RATE_LIMITS.transferActionIp,
@@ -638,20 +722,58 @@ export async function claimLoginTransfer(params: {
   if (!isLoginTransferToken(params.token)) {
     return { valid: false, error: CLAIM_ERRORS.not_found };
   }
-  const outcome = await getRegistryStub().claimLoginTransfer({
-    tokenHash: await sha256Base64Url(params.token),
+
+  const claimerPollToken = randomToken(24);
+  const confirmCode = formatConfirmCode(randomNumericCode(4));
+  const targetCountry =
+    params.request.headers.get("cf-ipcountry") ??
+    (params.request as { cf?: { country?: string } }).cf?.country ??
+    null;
+  const [tokenHash, claimerPollTokenHash, claimerIpHash] = await Promise.all([
+    sha256Base64Url(params.token),
+    sha256Base64Url(claimerPollToken),
+    computeIpBindingHash(params.request),
+  ]);
+
+  const res = await getRegistryStub().claimLoginTransfer({
+    tokenHash,
     now: Date.now(),
+    pushClaim: {
+      claimerPollTokenHash,
+      claimerIpHash,
+      confirmCode,
+      targetUserAgent: params.request.headers.get("user-agent")?.slice(0, 240) ?? null,
+      targetCountry,
+      rememberMe: params.rememberMe ?? true,
+    },
   });
-  return outcome === "claimed" ? { valid: true } : { valid: false, error: CLAIM_ERRORS[outcome] };
+  if (res.outcome !== "claimed") {
+    return { valid: false, error: CLAIM_ERRORS[res.outcome] };
+  }
+  if (res.direction === "push") {
+    return {
+      valid: true,
+      direction: "push",
+      transferId: res.transferId,
+      claimerPollToken,
+      confirmCode: res.confirmCode,
+    };
+  }
+  return { valid: true, direction: "pull" };
 }
 
-/** The transfer a phone claimed with this token, while it still awaits the phone's decision. */
+/** The pull transfer a phone claimed with this token, while it still awaits the phone's decision. */
 async function loadClaimedLoginTransfer(token: string): Promise<LoginTransferRecord | null> {
   if (!isLoginTransferToken(token)) return null;
   const transfer = await getRegistryStub().getLoginTransferByClaimedTokenHash(
     await sha256Base64Url(token),
   );
-  if (!transfer || transfer.status !== "scanned" || transfer.expiresAt <= Date.now()) {
+  if (
+    !transfer ||
+    transfer.direction !== "pull" ||
+    transfer.status !== "scanned" ||
+    transfer.expiresAt <= Date.now()
+  ) {
     return null;
   }
   return transfer;
@@ -725,6 +847,7 @@ export async function approveLoginTransferByToken(params: {
     target: { type: "login_transfer", id: transfer.id, label: transfer.appName ?? "Bouncer" },
     request: params.request,
     metadata: {
+      direction: "pull",
       rememberMe: transfer.rememberMe,
       targetCountry: transfer.targetCountry,
     },
@@ -747,7 +870,7 @@ export async function pollLoginTransferStatus(params: {
 > {
   const registry = getRegistryStub();
   const transfer = await loadLoginTransferForPoller(params);
-  if (!transfer) {
+  if (!transfer || transfer.direction !== "pull") {
     return { status: "expired" };
   }
 
@@ -787,6 +910,7 @@ export async function pollLoginTransferStatus(params: {
       target: { type: "session", id: signedIn.session.id, label: user.email },
       request: params.request,
       metadata: {
+        direction: "pull",
         rememberMe: transfer.rememberMe,
         transferId: transfer.id,
       },
@@ -796,4 +920,228 @@ export async function pollLoginTransferStatus(params: {
   }
 
   return { status: transfer.status === "scanned" ? "scanned" : "pending" };
+}
+
+/** Verifies the push transfer still belongs to a live session in the initiator's browser. */
+async function hasLivePushInitiatorSession(
+  browser: BrowserAccounts,
+  transfer: LoginTransferRecord,
+): Promise<boolean> {
+  if (!transfer.approvedUserId || !transfer.initiatorSessionId) return false;
+  const account = await browser.get(transfer.approvedUserId);
+  return account !== null && account.session.id === transfer.initiatorSessionId;
+}
+
+/** Polled by the signed-in computer showing a push QR code. */
+export async function pollPushLoginTransferStatus(params: {
+  transferId: string;
+  pollToken: string;
+  browser: BrowserAccounts;
+  request: Request;
+}): Promise<
+  | { status: "pending" }
+  | {
+      status: "scanned";
+      targetDevice: string;
+      targetCountry: string | null;
+      confirmCode: string;
+      rememberMe: boolean;
+    }
+  | { status: "approved" }
+  | { status: "consumed" }
+  | { status: "denied" }
+  | { status: "expired" }
+> {
+  const transfer = await loadLoginTransferForPoller(params);
+  if (!transfer || transfer.direction !== "push") {
+    return { status: "expired" };
+  }
+  if (transfer.status === "consumed") return { status: "consumed" };
+  if (transfer.status === "denied") return { status: "denied" };
+  if (transfer.expiresAt <= Date.now()) return { status: "expired" };
+  if (!(await hasLivePushInitiatorSession(params.browser, transfer))) {
+    return { status: "expired" };
+  }
+  if (transfer.status === "approved") return { status: "approved" };
+  if (transfer.status === "scanned") {
+    return {
+      status: "scanned",
+      targetDevice: summarizeUserAgent(transfer.targetUserAgent),
+      targetCountry: transfer.targetCountry,
+      confirmCode: transfer.confirmCode ?? "",
+      rememberMe: transfer.rememberMe,
+    };
+  }
+  return { status: "pending" };
+}
+
+/** Called by the signed-in computer to approve or decline a scanned push transfer. */
+export async function decidePushLoginTransfer(params: {
+  transferId: string;
+  pollToken: string;
+  approve: boolean;
+  browser: BrowserAccounts;
+  request: Request;
+}): Promise<{ status: "approved" | "denied" }> {
+  if (!isSameOriginRequest(params.request, getIssuer(params.request))) {
+    throw new Error("Invalid sign-in request origin.");
+  }
+  await enforceIpRateLimit(
+    params.request,
+    RATE_LIMITS.transferActionIp,
+    "Too many scan attempts. Try again shortly.",
+  );
+
+  const transfer = await loadLoginTransferForPoller(params);
+  if (
+    !transfer ||
+    transfer.direction !== "push" ||
+    transfer.status !== "scanned" ||
+    transfer.expiresAt <= Date.now() ||
+    !transfer.approvedUserId ||
+    !transfer.approvedEmail
+  ) {
+    throw new Error("This sign-in code is invalid, expired, or already used.");
+  }
+  if (!(await hasLivePushInitiatorSession(params.browser, transfer))) {
+    throw new Error("Your session ended. Sign in again and generate a new code.");
+  }
+
+  const nextStatus = params.approve ? "approved" : "denied";
+  const ok = await getRegistryStub().transitionLoginTransfer({
+    id: transfer.id,
+    fromStatus: "scanned",
+    toStatus: nextStatus,
+  });
+  if (!ok) {
+    throw new Error("This sign-in code has already been used.");
+  }
+
+  await recordAuditLog({
+    action: params.approve ? "auth.login_transfer_approved" : "auth.login_transfer_denied",
+    category: "auth",
+    actor: {
+      type: "user",
+      id: transfer.approvedUserId,
+      email: transfer.approvedEmail,
+      label: transfer.approvedEmail,
+    },
+    target: { type: "login_transfer", id: transfer.id, label: "Bouncer" },
+    request: params.request,
+    metadata: {
+      direction: "push",
+      rememberMe: transfer.rememberMe,
+      targetCountry: transfer.targetCountry,
+    },
+  });
+
+  return { status: nextStatus };
+}
+
+async function loadPushTransferForClaimer(params: {
+  transferId: string;
+  claimerPollToken: string;
+  request: Request;
+}): Promise<LoginTransferRecord | null> {
+  const transfer = await getRegistryStub().getLoginTransferById(params.transferId);
+  if (!transfer || transfer.direction !== "push" || !transfer.claimerPollTokenHash) return null;
+  const [pollHash, requestIpHash] = await Promise.all([
+    sha256Base64Url(params.claimerPollToken),
+    computeIpBindingHash(params.request),
+  ]);
+  if (!timingSafeEqual(pollHash, transfer.claimerPollTokenHash)) return null;
+  if (!matchesIpBindingHash(transfer.claimerIpHash, requestIpHash)) return null;
+  return transfer;
+}
+
+/** Polled by the phone that scanned a push QR code; signs the phone in once approved. */
+export async function pollPushTransferForClaimer(params: {
+  transferId: string;
+  claimerPollToken: string;
+  request: Request;
+}): Promise<
+  | { status: "scanned" }
+  | { status: "denied" }
+  | { status: "expired" }
+  | { status: "consumed" }
+  | ({ status: "authenticated" } & SignedIn)
+> {
+  const registry = getRegistryStub();
+  const transfer = await loadPushTransferForClaimer(params);
+  if (!transfer) return { status: "expired" };
+  if (transfer.status === "consumed") return { status: "consumed" };
+  if (transfer.status === "denied") return { status: "denied" };
+  if (transfer.expiresAt <= Date.now()) return { status: "expired" };
+
+  if (transfer.status === "approved" && transfer.approvedEmail) {
+    const claimed = await registry.transitionLoginTransfer({
+      id: transfer.id,
+      fromStatus: "approved",
+      toStatus: "consumed",
+    });
+    if (!claimed) return { status: "consumed" };
+
+    const user = await upsertUserByEmail(transfer.approvedEmail);
+    const signedIn = await signInBrowser({
+      authMethod: "transfer",
+      user,
+      rememberMe: transfer.rememberMe,
+      returnTo: sanitizeReturnTo(transfer.returnTo),
+      request: params.request,
+    });
+
+    await recordAuditLog({
+      action: "auth.login_scan",
+      category: "auth",
+      actor: { type: "user", id: user.id, email: user.email, label: user.email },
+      target: { type: "session", id: signedIn.session.id, label: user.email },
+      request: params.request,
+      metadata: {
+        direction: "push",
+        rememberMe: transfer.rememberMe,
+        transferId: transfer.id,
+      },
+    });
+
+    return { status: "authenticated", ...signedIn };
+  }
+
+  return { status: "scanned" };
+}
+
+/** Updates the phone's "Remember me" choice while waiting for the computer to approve. */
+export async function updatePushTransferClaimerRememberMe(params: {
+  transferId: string;
+  claimerPollToken: string;
+  rememberMe: boolean;
+  request: Request;
+}): Promise<void> {
+  const transfer = await loadPushTransferForClaimer(params);
+  if (!transfer || transfer.status !== "scanned" || transfer.expiresAt <= Date.now()) return;
+  await getRegistryStub().updateLoginTransferRememberMe(transfer.id, params.rememberMe, "scanned");
+}
+
+/** Lets the scanning phone cancel a push transfer before the computer approves it. */
+export async function cancelPushTransferByClaimer(params: {
+  transferId: string;
+  claimerPollToken: string;
+  request: Request;
+}): Promise<{ ok: true }> {
+  if (!isSameOriginRequest(params.request, getIssuer(params.request))) {
+    throw new Error("Invalid sign-in request origin.");
+  }
+  await enforceIpRateLimit(
+    params.request,
+    RATE_LIMITS.transferActionIp,
+    "Too many scan attempts. Try again shortly.",
+  );
+  const transfer = await loadPushTransferForClaimer(params);
+  if (transfer && transfer.status === "scanned") {
+    await getRegistryStub().transitionLoginTransfer({
+      id: transfer.id,
+      fromStatus: "scanned",
+      toStatus: "denied",
+    });
+  }
+  return { ok: true };
 }

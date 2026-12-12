@@ -13,16 +13,22 @@ import { type ConsentForm, consentedName } from "./consent";
 import {
   type SignedIn,
   approveLoginTransferByToken,
+  cancelPushTransferByClaimer,
   claimLoginTransfer,
+  decidePushLoginTransfer,
   isValidEmail,
   lookupLoginTransferByToken,
   normalizeEmail,
   pollLoginTransferStatus,
   pollMagicChallengeStatus,
+  pollPushLoginTransferStatus,
+  pollPushTransferForClaimer,
   rotateLoginTransferToken,
   startLoginTransfer,
   startMagicLinkChallenge,
+  startPushLoginTransfer,
   updateLoginTransferRememberMe,
+  updatePushTransferClaimerRememberMe,
   verifyMagicCode,
   verifyMagicLinkToken,
 } from "./auth";
@@ -429,6 +435,20 @@ export const logoutAllFn = createServerFn({ method: "POST" }).handler(async () =
   return { ok: true, signedOut: signedOut.length };
 });
 
+/** Signs one specific signed-in account out of this browser without touching the others. */
+export const logoutAccountFn = createServerFn({ method: "POST" })
+  .validator(z.object({ userId: z.string().min(1).max(64) }))
+  .handler(async ({ data }) => {
+    const request = getRequest();
+    const browser = BrowserAccounts.fromRequest(request);
+    const { signedOut, setCookies } = await browser.signOut([data.userId]);
+    sendCookies(setCookies);
+    if (signedOut.length > 0) {
+      await recordSignOut(signedOut, request, { via: "console_account" });
+    }
+    return { ok: true, signedOut: signedOut.length };
+  });
+
 /** Switches Bouncer's own pages to another account signed in to this browser. */
 export const switchAccountFn = createServerFn({ method: "POST" })
   .validator(z.object({ userId: z.string().min(1).max(64) }))
@@ -617,9 +637,18 @@ export const pollLoginTransferFn = createServerFn({ method: "POST" })
   });
 
 export const claimLoginTransferFn = createServerFn({ method: "POST" })
-  .validator(z.object({ token: loginTransferTokenSchema }))
+  .validator(
+    z.object({
+      token: loginTransferTokenSchema,
+      rememberMe: z.boolean().optional(),
+    }),
+  )
   .handler(async ({ data }) => {
-    return claimLoginTransfer({ token: data.token, request: getRequest() });
+    return claimLoginTransfer({
+      token: data.token,
+      rememberMe: data.rememberMe,
+      request: getRequest(),
+    });
   });
 
 export const lookupLoginTransferFn = createServerFn({ method: "POST" })
@@ -634,15 +663,117 @@ export const approveLoginTransferFn = createServerFn({ method: "POST" })
     z.object({
       token: loginTransferTokenSchema,
       approve: z.boolean().default(true),
+      /** Explicit signed-in account shown on `/scan` so cross-tab switches never redirect approval. */
+      account: z.string().min(1).max(64).optional(),
     }),
   )
   .handler(async ({ data }) => {
-    const { user, request } = await requireAuth();
+    const request = getRequest();
+    const browser = BrowserAccounts.fromRequest(request);
+    const current = await browser.forPage(CONSOLE_CONTEXT, data.account);
+    if (!current) {
+      throw new Error(
+        data.account
+          ? "That account was signed out. Choose another account."
+          : "Unauthorized",
+      );
+    }
     return approveLoginTransferByToken({
       token: data.token,
       approve: data.approve,
-      user,
+      user: current.user,
       request,
+    });
+  });
+
+// --- Push Login Transfer (signed-in computer shows QR, phone scans to sign in) ---
+
+export const startPushLoginTransferFn = createServerFn({ method: "POST" })
+  .validator(z.object({ account: z.string().min(1).max(64).optional() }).optional())
+  .handler(async ({ data }) => {
+    const request = getRequest();
+    const browser = BrowserAccounts.fromRequest(request);
+    const current = await browser.forPage(CONSOLE_CONTEXT, data?.account);
+    if (!current) {
+      throw new Error(
+        data?.account ? "That account is no longer signed in here." : "Unauthorized",
+      );
+    }
+    const res = await startPushLoginTransfer({
+      user: current.user,
+      session: current.session,
+      request,
+    });
+    return {
+      ...res,
+      account: accountSummary(current),
+    };
+  });
+
+export const pollPushLoginTransferFn = createServerFn({ method: "POST" })
+  .validator(loginTransferPollerSchema)
+  .handler(async ({ data }) => {
+    const request = getRequest();
+    return pollPushLoginTransferStatus({
+      transferId: data.transferId,
+      pollToken: data.pollToken,
+      browser: BrowserAccounts.fromRequest(request),
+      request,
+    });
+  });
+
+export const decidePushLoginTransferFn = createServerFn({ method: "POST" })
+  .validator(loginTransferPollerSchema.extend({ approve: z.boolean() }))
+  .handler(async ({ data }) => {
+    const request = getRequest();
+    return decidePushLoginTransfer({
+      transferId: data.transferId,
+      pollToken: data.pollToken,
+      approve: data.approve,
+      browser: BrowserAccounts.fromRequest(request),
+      request,
+    });
+  });
+
+const pushClaimerSchema = z.object({
+  transferId: z.string().min(1),
+  claimerPollToken: z.string().min(1),
+});
+
+export const pollPushTransferClaimerFn = createServerFn({ method: "POST" })
+  .validator(pushClaimerSchema)
+  .handler(async ({ data }) => {
+    const request = getRequest();
+    const res = await pollPushTransferForClaimer({
+      transferId: data.transferId,
+      claimerPollToken: data.claimerPollToken,
+      request,
+    });
+    if (res.status === "authenticated") {
+      return { status: "authenticated" as const, ...completeSignIn(res) };
+    }
+    return { status: res.status };
+  });
+
+export const updatePushTransferClaimerRememberMeFn = createServerFn({ method: "POST" })
+  .validator(pushClaimerSchema.extend({ rememberMe: z.boolean() }))
+  .handler(async ({ data }) => {
+    await updatePushTransferClaimerRememberMe({
+      transferId: data.transferId,
+      claimerPollToken: data.claimerPollToken,
+      rememberMe: data.rememberMe,
+      request: getRequest(),
+    });
+    return { ok: true };
+  });
+
+export const cancelPushTransferClaimerFn = createServerFn({ method: "POST" })
+  .validator(pushClaimerSchema)
+  .handler(async ({ data }) => {
+    return cancelPushTransferByClaimer({
+      transferId: data.transferId,
+      claimerPollToken: data.claimerPollToken,
+      request: getRequest(),
     });
   });
 
