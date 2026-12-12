@@ -2,9 +2,9 @@ import { DurableObject } from "cloudflare:workers";
 import { and, asc, desc, eq, gte, lt, notInArray } from "drizzle-orm";
 import { type DrizzleSqliteDODatabase, drizzle } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
+import { MAX_SHARD_AUDIT_LOGS } from "@/lib/audit-core";
 import {
   AUDIT_PRUNE_INTERVAL,
-  MAX_SHARD_AUDIT_LOGS,
   auditMonthKey,
   buildAuditLogPage,
   buildAuditLogWhere,

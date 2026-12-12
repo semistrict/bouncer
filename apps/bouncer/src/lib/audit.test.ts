@@ -2,7 +2,6 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  GLOBAL_ONLY_APP_FILTER,
   appAuditIndexName,
   appAuditShardName,
   auditMonthKey,
@@ -24,6 +23,7 @@ import {
   serializeAppApiAuditLog,
   toBasinAuditEvent,
 } from "./audit";
+import { GLOBAL_ONLY_APP_FILTER } from "./audit-core";
 import { computePairwiseSub } from "./crypto";
 import { type AuditLogStream, type BouncerEnv, getEnv } from "./db";
 
@@ -117,6 +117,70 @@ describe("audit logs (time-sharded AuditLogDO + Basin cold archive)", () => {
     // Per-app logs are strictly isolated to each app
     expect((await queryAppAuditLogs("app_a")).items).toEqual([appAEntry]);
     expect((await queryAppAuditLogs("app_b")).items).toEqual([appBEntry]);
+  });
+
+  it("pages through completed browser and app sign-ins, skipping approvals and background grants", async () => {
+    const actor = { type: "user", email: "alice@example.com" } as const;
+    const alpha = { id: "app_a", name: "Alpha" };
+    const beta = { id: "app_b", name: "Beta" };
+    const token = async (app: typeof alpha, grantType: string) => {
+      vi.advanceTimersByTime(1);
+      return recordAuditLog({
+        action: "oauth.token_issued",
+        category: "oauth",
+        app,
+        actor,
+        metadata: { grantType },
+      });
+    };
+
+    vi.setSystemTime(Date.UTC(2026, 10, 30));
+    for (const action of [
+      "auth.login_magic_link",
+      "auth.login_magic_code",
+      "auth.login_magic_poll",
+      "auth.login_scan",
+      "auth.login_code_failed",
+      "auth.magic_link_requested",
+      "auth.login_transfer_approved",
+    ]) {
+      vi.advanceTimersByTime(1);
+      await recordAuditLog({ action, category: "auth", actor });
+    }
+    const web = await token(alpha, "authorization_code");
+    vi.setSystemTime(Date.UTC(2026, 11, 1));
+    const device = await token(beta, "device_code");
+    await token(beta, "refresh_token");
+    await token(beta, "token_exchange");
+    await recordAuditLog({
+      action: "oauth.token_issued",
+      category: "oauth",
+      app: alpha,
+      actor: { type: "agent" },
+      metadata: { grantType: "client_credentials" },
+    });
+    for (const action of ["oauth.authorize_approved", "oauth.device_approved", "oauth.device_denied"]) {
+      await recordAuditLog({ action, category: "oauth", app: alpha, actor });
+    }
+    await recordAuditLog({ action: "session.revoked", category: "session", actor });
+
+    const first = await queryGlobalAuditLogs({ signInsOnly: true, limit: 2 });
+    expect(first.items).toEqual([device, web]);
+    expect(first.nextCursor).not.toBeNull();
+    const rest = await queryGlobalAuditLogs({ signInsOnly: true, before: first.nextCursor });
+    expect(rest.items.map((item) => item.action)).toEqual([
+      "auth.login_scan",
+      "auth.login_magic_poll",
+      "auth.login_magic_code",
+      "auth.login_magic_link",
+    ]);
+    expect(rest.nextCursor).toBeNull();
+    const filtered = await queryGlobalAuditLogs({
+      signInsOnly: true,
+      appId: alpha.id,
+      search: "ALICE",
+    });
+    expect(filtered.items).toEqual([web]);
   });
 
   it("paginates seamlessly across monthly shards and prunes months beyond retention", async () => {

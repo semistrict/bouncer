@@ -504,6 +504,7 @@ export interface AuditLogQuery {
   before?: AuditLogCursor | null;
   category?: AuditLogCategory;
   action?: string;
+  signInsOnly?: boolean;
   /** Filter by app id on global queries; use `"__global__"` for events without an app. */
   appId?: string;
   targetType?: string;

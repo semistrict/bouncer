@@ -425,10 +425,7 @@ function DashboardView({
 
           {me.user.isSuperadmin && (
             <TabsContent value="audit" className="space-y-4">
-              <AuditLogPanel
-                scope="global"
-                apps={apps.map((a) => ({ id: a.id, name: a.name, origin: a.origin }))}
-              />
+              <AuditLogPanel scope="global" apps={apps} />
             </TabsContent>
           )}
 
@@ -441,6 +438,14 @@ function DashboardView({
                   can manage every app waitlist, user, and active session.
                 </span>
               </Alert>
+
+              <AuditLogPanel
+                scope="sign-ins"
+                title="Sign-in history"
+                description="Bouncer logins and app sign-ins appear separately, even after a session ends."
+                apps={apps.filter((app) => !app.isSystemApp)}
+                testId="sign-in-history"
+              />
 
               <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                 <Card className="min-w-0">

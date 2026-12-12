@@ -3280,11 +3280,35 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
     });
     expect(apiAsMemberRes.status()).toBe(403);
 
+    // Signing out ends the member's browser session but preserves both sign-in events.
+    await memberPage.goto(`${BASE}/oauth/logout`);
+    await expect(memberPage.getByTestId("logged-out-banner")).toBeVisible();
+
     // 6. Superadmin sees Global Audit Logs (including global auth events + both App A and App B)
     await openConsoleApp(superPage, appB.origin);
     const appBId = new URL(superPage.url()).pathname.split("/").pop()!;
 
     await superPage.goto(`${BASE}/`);
+    await superPage.getByTestId("tab-superadmin").click();
+    const history = superPage.getByTestId("sign-in-history");
+    const signIns = history.getByTestId("sign-in-row");
+    const memberSignIns = signIns.filter({ hasText: memberEmail });
+    await expect(memberSignIns).toHaveCount(2);
+    await expect(memberSignIns.first()).toContainText(appA.origin);
+    await expect(memberSignIns.last()).toContainText("Email link");
+    await expect(signIns.filter({ hasText: appB.origin })).toContainText(SUPERADMIN);
+    const appFilter = history.getByRole("combobox", { name: "Filter by app" });
+    await appFilter.selectOption({ label: "App sign-ins only" });
+    await expect(memberSignIns).toHaveCount(1);
+    await expect(memberSignIns).toContainText(appA.origin);
+    await expect(signIns.filter({ hasText: appB.origin })).toContainText(SUPERADMIN);
+    await appFilter.selectOption(appAId);
+    await expect(signIns).toHaveCount(2);
+    await expect(history).toContainText(appAdminEmail);
+    await history.getByTestId("audit-log-search").fill(memberEmail);
+    await expect(signIns).toHaveCount(1);
+    await expect(signIns).toContainText(memberEmail);
+
     await expect(superPage.getByTestId("tab-global-audit-logs")).toBeVisible();
     await superPage.getByTestId("tab-global-audit-logs").click();
 

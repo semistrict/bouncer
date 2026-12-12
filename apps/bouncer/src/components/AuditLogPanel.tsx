@@ -1,8 +1,15 @@
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { Globe, RefreshCw, ScrollText, Search, X } from "lucide-react";
+import { Globe, LogIn, RefreshCw, ScrollText, Search, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { AuditLogCategory, AuditLogCursor, AuditLogRecord } from "@/do";
+import {
+  GLOBAL_ONLY_APP_FILTER,
+  HOT_AUDIT_RETENTION_MONTHS,
+  MAX_SHARD_AUDIT_LOGS,
+  appSignInMethods,
+  browserSignInMethods,
+} from "@/lib/audit-core";
 import { getAppAuditLogsFn, getGlobalAuditLogsFn } from "@/lib/server-fns";
 import { formatRelativeTime } from "@/lib/utils";
 import { Alert } from "./ui/alert";
@@ -11,7 +18,7 @@ import { Button } from "./ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "./ui/card";
 import { Input } from "./ui/input";
 
-const GLOBAL_ONLY_FILTER = "__global__";
+const APP_SIGN_INS_FILTER = "__apps__";
 
 const CATEGORY_LABELS: Record<AuditLogCategory, string> = {
   auth: "Auth",
@@ -81,8 +88,44 @@ function formatMetadataEntries(metadata: AuditLogRecord["metadata"]): Array<[str
   return entries;
 }
 
+function SignInRow({ entry }: { entry: AuditLogRecord }) {
+  const time = new Date(entry.createdAt);
+  const method = entry.appId
+    ? appSignInMethods[String(entry.metadata.grantType)]
+    : browserSignInMethods[entry.action];
+
+  return (
+    <div
+      className="grid gap-1.5 py-3 first:pt-0 last:pb-0 text-sm sm:grid-cols-[1fr_1fr_auto] sm:items-center sm:gap-4"
+      data-testid="sign-in-row"
+      data-audit-app-id={entry.appId ?? ""}
+    >
+      <span className="font-mono text-xs break-all">
+        {entry.actorEmail || entry.actorLabel || entry.actorId}
+      </span>
+      <div className="min-w-0">
+        <div className="font-semibold break-all">
+          {entry.appId ? entry.appName || entry.appOrigin || entry.appId : "Bouncer"}
+        </div>
+        {entry.appName && entry.appOrigin && (
+          <div className="text-xs text-muted-foreground break-all">{entry.appOrigin}</div>
+        )}
+      </div>
+      <div className="flex flex-wrap items-center gap-2 sm:flex-col sm:items-end sm:gap-1">
+        <div className="flex flex-wrap gap-1">
+          {entry.metadata.waitlisted === true && <Badge variant="warning">Waitlisted</Badge>}
+          <Badge variant="outline">{method}</Badge>
+        </div>
+        <time className="text-xs text-muted-foreground tabular-nums" dateTime={time.toISOString()}>
+          {time.toLocaleString()}
+        </time>
+      </div>
+    </div>
+  );
+}
+
 export interface AuditLogPanelProps {
-  scope: "global" | "app";
+  scope: "global" | "app" | "sign-ins";
   appId?: string;
   apps?: Array<{ id: string; name: string; origin: string }>;
   title?: string;
@@ -110,29 +153,33 @@ export function AuditLogPanel({
     return () => clearTimeout(timer);
   }, [searchInput]);
 
-  const categories = scope === "global" ? GLOBAL_CATEGORIES : APP_CATEGORIES;
+  const signIns = scope === "sign-ins";
+  const isGlobal = scope !== "app";
+  const categories = isGlobal ? GLOBAL_CATEGORIES : APP_CATEGORIES;
 
-  const queryKey =
-    scope === "global"
-      ? ["global-audit-logs", category, selectedAppId, debouncedSearch]
-      : ["app-audit-logs", appId, category, debouncedSearch];
+  const queryKey = isGlobal
+    ? ["global-audit-logs", scope, category, selectedAppId, debouncedSearch]
+    : ["app-audit-logs", appId, category, debouncedSearch];
 
   const auditQuery = useInfiniteQuery({
     queryKey,
     initialPageParam: null as AuditLogCursor | null,
     queryFn: ({ pageParam }) => {
       const common = {
-        limit: 50,
+        limit: signIns ? 10 : 50,
         category: category === "all" ? undefined : category,
         search: debouncedSearch || undefined,
         beforeCreatedAt: pageParam?.createdAt,
         beforeId: pageParam?.id,
       };
-      if (scope === "global") {
+      if (isGlobal) {
+        const appsOnly = signIns && selectedAppId === APP_SIGN_INS_FILTER;
         return getGlobalAuditLogsFn({
           data: {
             ...common,
-            appId: selectedAppId || undefined,
+            category: appsOnly ? "oauth" : common.category,
+            appId: appsOnly ? undefined : selectedAppId || undefined,
+            signInsOnly: signIns,
           },
         });
       }
@@ -144,23 +191,23 @@ export function AuditLogPanel({
       });
     },
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
-    enabled: scope === "global" || Boolean(appId),
+    enabled: isGlobal || Boolean(appId),
   });
 
   const entries = auditQuery.data?.pages.flatMap((page) => page.items) ?? [];
 
   return (
-    <Card data-testid={testId ?? (scope === "global" ? "global-audit-logs-panel" : "app-audit-logs-panel")}>
+    <Card data-testid={testId ?? (isGlobal ? "global-audit-logs-panel" : "app-audit-logs-panel")}>
       <CardHeader className="pb-4 space-y-3">
         <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
           <div>
             <CardTitle className="text-base flex items-center gap-2">
-              <ScrollText className="size-4" />
-              {title ?? (scope === "global" ? "Global Audit Log" : "App Audit Log")}
+              {signIns ? <LogIn className="size-4" /> : <ScrollText className="size-4" />}
+              {title ?? (isGlobal ? "Global Audit Log" : "App Audit Log")}
             </CardTitle>
             <CardDescription>
               {description ??
-                (scope === "global"
+                (isGlobal
                   ? "Platform-wide authentication, session, app, member, OAuth, and organization events."
                   : "Activity log for this app, including access decisions, member changes, OAuth tokens, clients, and organizations.")}
             </CardDescription>
@@ -183,7 +230,8 @@ export function AuditLogPanel({
             <Input
               value={searchInput}
               onChange={(e) => setSearchInput(e.target.value)}
-              placeholder="Search action, actor email, target, app…"
+              aria-label={signIns ? "Search sign-ins" : "Search audit logs"}
+              placeholder={signIns ? "Search email or app…" : "Search action, actor email, target, app…"}
               className="pl-8 pr-8"
               data-testid="audit-log-search"
             />
@@ -202,16 +250,19 @@ export function AuditLogPanel({
             )}
           </div>
 
-          {scope === "global" && (
+          {isGlobal && (
             <select
               value={selectedAppId}
               onChange={(e) => setSelectedAppId(e.target.value)}
               aria-label="Filter by app"
               data-testid="audit-log-app-filter"
-              className="flex h-10 sm:w-60 rounded-md border-2 border-border bg-background px-3 py-1 text-sm"
+              className="flex h-10 min-w-0 sm:w-60 rounded-md border-2 border-border bg-background px-3 py-1 text-sm"
             >
-              <option value="">All apps &amp; global</option>
-              <option value={GLOBAL_ONLY_FILTER}>Global events only</option>
+              <option value="">{signIns ? "All apps & Bouncer" : "All apps & global"}</option>
+              {signIns && <option value={APP_SIGN_INS_FILTER}>App sign-ins only</option>}
+              <option value={GLOBAL_ONLY_APP_FILTER}>
+                {signIns ? "Bouncer logins only" : "Global events only"}
+              </option>
               {apps.map((app) => (
                 <option key={app.id} value={app.id}>
                   {app.name} ({app.origin})
@@ -221,27 +272,29 @@ export function AuditLogPanel({
           )}
         </div>
 
-        <div className="flex flex-wrap gap-1.5" data-testid="audit-log-category-filters">
-          <Button
-            size="sm"
-            variant={category === "all" ? "default" : "outline"}
-            onClick={() => setCategory("all")}
-            data-testid="audit-filter-all"
-          >
-            All
-          </Button>
-          {categories.map((cat) => (
+        {!signIns && (
+          <div className="flex flex-wrap gap-1.5" data-testid="audit-log-category-filters">
             <Button
-              key={cat}
               size="sm"
-              variant={category === cat ? "default" : "outline"}
-              onClick={() => setCategory(cat)}
-              data-testid={`audit-filter-${cat}`}
+              variant={category === "all" ? "default" : "outline"}
+              onClick={() => setCategory("all")}
+              data-testid="audit-filter-all"
             >
-              {CATEGORY_LABELS[cat]}
+              All
             </Button>
-          ))}
-        </div>
+            {categories.map((cat) => (
+              <Button
+                key={cat}
+                size="sm"
+                variant={category === cat ? "default" : "outline"}
+                onClick={() => setCategory(cat)}
+                data-testid={`audit-filter-${cat}`}
+              >
+                {CATEGORY_LABELS[cat]}
+              </Button>
+            ))}
+          </div>
+        )}
       </CardHeader>
 
       <CardContent className="space-y-3">
@@ -255,18 +308,23 @@ export function AuditLogPanel({
 
         {auditQuery.isPending ? (
           <div className="py-10 text-center text-sm text-muted-foreground">
-            Loading audit logs…
+            {signIns ? "Loading sign-ins…" : "Loading audit logs…"}
           </div>
         ) : entries.length === 0 ? (
-          <div
-            className="py-10 text-center text-sm text-muted-foreground"
-            data-testid="audit-log-empty"
-          >
-            No audit log entries match the current filters.
-          </div>
+          !auditQuery.isError && (
+            <div
+              className="py-10 text-center text-sm text-muted-foreground"
+              data-testid="audit-log-empty"
+            >
+              {signIns
+                ? "No sign-ins match the current filters."
+                : "No audit log entries match the current filters."}
+            </div>
+          )
         ) : (
           <div className="divide-y" data-testid="audit-log-list">
             {entries.map((entry) => {
+              if (signIns) return <SignInRow key={entry.id} entry={entry} />;
               const metaEntries = formatMetadataEntries(entry.metadata);
               const actorDisplay =
                 entry.actorEmail || entry.actorLabel || entry.actorId || entry.actorType;
@@ -374,6 +432,12 @@ export function AuditLogPanel({
               {auditQuery.isFetchingNextPage ? "Loading…" : "Load more"}
             </Button>
           </div>
+        )}
+        {signIns && (
+          <p className="text-xs text-muted-foreground">
+            History covers up to {HOT_AUDIT_RETENTION_MONTHS} calendar months. Only the latest{" "}
+            {MAX_SHARD_AUDIT_LOGS.toLocaleString()} audit events per month across all apps are available.
+          </p>
         )}
       </CardContent>
     </Card>

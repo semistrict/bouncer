@@ -9,7 +9,6 @@ import type {
   MetadataValue,
 } from "@/do";
 import {
-  HOT_AUDIT_RETENTION_MONTHS,
   appAuditIndexName,
   appAuditShardName,
   auditMonthKey,
@@ -19,6 +18,7 @@ import {
   normalizeAuditLimit,
 } from "@/do/audit-sql";
 import { getAppPairwiseSub } from "./apps";
+import { HOT_AUDIT_RETENTION_MONTHS } from "./audit-core";
 import { computePairwiseSub, randomId } from "./crypto";
 import { type BouncerEnv, getEnv } from "./db";
 import { isTemporaryUserId } from "./temporary-account-core";

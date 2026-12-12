@@ -1,4 +1,10 @@
-import { type SQL, and, eq, isNull, lt, ne, notInArray, or, sql } from "drizzle-orm";
+import { type SQL, and, eq, inArray, isNull, lt, ne, notInArray, or, sql } from "drizzle-orm";
+import {
+  GLOBAL_ONLY_APP_FILTER,
+  HOT_AUDIT_RETENTION_MONTHS,
+  appSignInMethods,
+  browserSignInMethods,
+} from "@/lib/audit-core";
 import type * as auditSchema from "./schema/audit-log";
 import type {
   AuditActorType,
@@ -9,11 +15,8 @@ import type {
   MetadataMap,
 } from "./types";
 
-export const GLOBAL_ONLY_APP_FILTER = "__global__";
 export const DEFAULT_AUDIT_LIMIT = 50;
 export const MAX_AUDIT_LIMIT = 200;
-export const MAX_SHARD_AUDIT_LOGS = 50_000;
-export const HOT_AUDIT_RETENTION_MONTHS = 12;
 export const AUDIT_PRUNE_INTERVAL = 50;
 
 /** Target types whose `targetLabel` or `targetId` may carry user emails or platform user IDs. */
@@ -143,6 +146,19 @@ export function buildAuditLogWhere(
   }
   if (query.action?.trim()) {
     conditions.push(eq(table.action, query.action.trim()));
+  }
+  if (query.signInsOnly) {
+    const grantType = sql<string>`json_extract(${table.metadataJson}, '$.grantType')`;
+    conditions.push(
+      eq(table.actorType, "user"),
+      or(
+        inArray(table.action, Object.keys(browserSignInMethods)),
+        and(
+          eq(table.action, "oauth.token_issued"),
+          inArray(grantType, Object.keys(appSignInMethods)),
+        ),
+      )!,
+    );
   }
   if (opts.allowAppFilter && query.appId) {
     if (query.appId === GLOBAL_ONLY_APP_FILTER) {

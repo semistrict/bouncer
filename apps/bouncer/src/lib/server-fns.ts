@@ -2518,6 +2518,7 @@ const globalAuditLogQuerySchema = z
   .object({
     ...auditLogQueryShape,
     appId: z.string().trim().max(120).optional(),
+    signInsOnly: z.boolean().optional(),
   })
   .refine((d) => (d.beforeCreatedAt === undefined) === (d.beforeId === undefined), {
     message: "beforeCreatedAt and beforeId must be provided together",
@@ -2573,6 +2574,7 @@ export const getGlobalAuditLogsFn = createServerFn({ method: "GET" })
       category: data.category,
       action: data.action || undefined,
       appId: data.appId || undefined,
+      signInsOnly: data.signInsOnly,
       search: data.search || undefined,
     });
     return toPlainAuditLogPage(page);
