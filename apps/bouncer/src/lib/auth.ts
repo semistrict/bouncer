@@ -29,6 +29,7 @@ import type { SessionAuthMethod } from "./impersonation-core";
 import {
   type ClaimOutcome,
   type LoginTransferCode,
+  type LoginTransferDirection,
   LOGIN_TRANSFER_TOKEN_BYTES,
   LOGIN_TRANSFER_TOKEN_ROTATE_MS,
   LOGIN_TRANSFER_TOKEN_TTL_MS,
@@ -709,6 +710,9 @@ export type ClaimLoginTransferResult =
 export async function claimLoginTransfer(params: {
   token: string;
   rememberMe?: boolean;
+  returnTo?: string | null;
+  resolveAppName?: (returnTo: string) => Promise<string | null>;
+  expectedDirection?: LoginTransferDirection;
   request: Request;
 }): Promise<ClaimLoginTransferResult> {
   if (isPrefetchOrScannerRequest(params.request)) {
@@ -723,21 +727,24 @@ export async function claimLoginTransfer(params: {
     return { valid: false, error: CLAIM_ERRORS.not_found };
   }
 
+  const returnTo = sanitizeReturnTo(params.returnTo);
   const claimerPollToken = randomToken(24);
   const confirmCode = formatConfirmCode(randomNumericCode(4));
   const targetCountry =
     params.request.headers.get("cf-ipcountry") ??
     (params.request as { cf?: { country?: string } }).cf?.country ??
     null;
-  const [tokenHash, claimerPollTokenHash, claimerIpHash] = await Promise.all([
+  const [tokenHash, claimerPollTokenHash, claimerIpHash, appName] = await Promise.all([
     sha256Base64Url(params.token),
     sha256Base64Url(claimerPollToken),
     computeIpBindingHash(params.request),
+    params.resolveAppName ? params.resolveAppName(returnTo) : Promise.resolve(null),
   ]);
 
   const res = await getRegistryStub().claimLoginTransfer({
     tokenHash,
     now: Date.now(),
+    expectedDirection: params.expectedDirection,
     pushClaim: {
       claimerPollTokenHash,
       claimerIpHash,
@@ -745,8 +752,19 @@ export async function claimLoginTransfer(params: {
       targetUserAgent: params.request.headers.get("user-agent")?.slice(0, 240) ?? null,
       targetCountry,
       rememberMe: params.rememberMe ?? true,
+      returnTo,
+      appName,
     },
   });
+  if (res.outcome === "wrong_direction") {
+    return {
+      valid: false,
+      error:
+        res.actualDirection === "pull"
+          ? "That QR code is for signing in another device. To sign in here, open Scan on a device where you are already signed in."
+          : "That QR code is for signing in this device, not approving another one.",
+    };
+  }
   if (res.outcome !== "claimed") {
     return { valid: false, error: CLAIM_ERRORS[res.outcome] };
   }
@@ -942,6 +960,7 @@ export async function pollPushLoginTransferStatus(params: {
   | { status: "pending" }
   | {
       status: "scanned";
+      appName: string | null;
       targetDevice: string;
       targetCountry: string | null;
       confirmCode: string;
@@ -966,6 +985,7 @@ export async function pollPushLoginTransferStatus(params: {
   if (transfer.status === "scanned") {
     return {
       status: "scanned",
+      appName: transfer.appName,
       targetDevice: summarizeUserAgent(transfer.targetUserAgent),
       targetCountry: transfer.targetCountry,
       confirmCode: transfer.confirmCode ?? "",

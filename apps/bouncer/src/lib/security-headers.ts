@@ -37,7 +37,8 @@ export function withSecurityHeaders(request: Request, response: Response): Respo
     headers.set("X-Frame-Options", "DENY");
   }
   if (!headers.has("Permissions-Policy")) {
-    headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+    // Same-origin pages may use the rear camera for the in-page QR sign-in scanner.
+    headers.set("Permissions-Policy", "camera=(self), microphone=(), geolocation=()");
   }
 
   const sensitive = url ? isSensitiveAuthPath(url.pathname) : false;

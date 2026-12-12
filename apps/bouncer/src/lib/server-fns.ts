@@ -641,12 +641,17 @@ export const claimLoginTransferFn = createServerFn({ method: "POST" })
     z.object({
       token: loginTransferTokenSchema,
       rememberMe: z.boolean().optional(),
+      returnTo: z.string().optional(),
+      expectedDirection: z.enum(["pull", "push"]).optional(),
     }),
   )
   .handler(async ({ data }) => {
     return claimLoginTransfer({
       token: data.token,
       rememberMe: data.rememberMe,
+      returnTo: data.returnTo,
+      resolveAppName: signInAppName,
+      expectedDirection: data.expectedDirection,
       request: getRequest(),
     });
   });

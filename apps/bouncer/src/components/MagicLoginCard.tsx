@@ -1,6 +1,7 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { ArrowLeft, Loader2, Mail, ScanLine } from "lucide-react";
+import { ArrowLeft, Camera, Loader2, Mail, QrCode } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { CameraLoginPanel } from "@/components/CameraLoginPanel";
 import { ScanLoginPanel } from "@/components/ScanLoginPanel";
 import { TurnstileWidget, type TurnstileWidgetHandle } from "@/components/TurnstileWidget";
 import { Alert } from "@/components/ui/alert";
@@ -52,7 +53,7 @@ export function MagicLoginCard({
   /** The account just signed in (its user id) and the page the sign-in continues to. */
   onAuthenticated: (signedIn: SignedIn) => void | Promise<void>;
 }) {
-  const [mode, setMode] = useState<"email" | "scan">("email");
+  const [mode, setMode] = useState<"email" | "scan" | "camera">("email");
   const [email, setEmail] = useState(defaultEmail);
   const [honeypot, setHoneypot] = useState("");
   const [hydrated, setHydrated] = useState(false);
@@ -339,7 +340,7 @@ export function MagicLoginCard({
     <div className="space-y-4">
       {allowScanTransfer && (
         <div
-          className="grid grid-cols-2 gap-1.5 rounded-md border-2 border-border bg-muted p-1"
+          className="grid grid-cols-3 gap-1 rounded-md border-2 border-border bg-muted p-1"
           role="tablist"
           aria-label="Sign-in method"
         >
@@ -349,14 +350,14 @@ export function MagicLoginCard({
             aria-selected={mode === "email"}
             data-testid="tab-email-login"
             onClick={() => setMode("email")}
-            className={`inline-flex items-center justify-center gap-1.5 rounded px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+            className={`inline-flex items-center justify-center gap-1.5 rounded px-2 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
               mode === "email"
                 ? "bg-card text-foreground border-2 border-border shadow-[2px_2px_0_0_var(--shadow-color)]"
                 : "text-muted-foreground hover:text-foreground border-2 border-transparent"
             }`}
           >
-            <Mail className="size-3.5" />
-            Email link
+            <Mail className="size-3.5 shrink-0" />
+            <span>Email</span>
           </button>
           <button
             type="button"
@@ -364,14 +365,29 @@ export function MagicLoginCard({
             aria-selected={mode === "scan"}
             data-testid="tab-scan-login"
             onClick={() => setMode("scan")}
-            className={`inline-flex items-center justify-center gap-1.5 rounded px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+            className={`inline-flex items-center justify-center gap-1.5 rounded px-2 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
               mode === "scan"
                 ? "bg-card text-foreground border-2 border-border shadow-[2px_2px_0_0_var(--shadow-color)]"
                 : "text-muted-foreground hover:text-foreground border-2 border-transparent"
             }`}
           >
-            <ScanLine className="size-3.5" />
-            Scan with phone
+            <QrCode className="size-3.5 shrink-0" />
+            <span>Show QR</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === "camera"}
+            data-testid="tab-camera-login"
+            onClick={() => setMode("camera")}
+            className={`inline-flex items-center justify-center gap-1.5 rounded px-2 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+              mode === "camera"
+                ? "bg-card text-foreground border-2 border-border shadow-[2px_2px_0_0_var(--shadow-color)]"
+                : "text-muted-foreground hover:text-foreground border-2 border-transparent"
+            }`}
+          >
+            <Camera className="size-3.5 shrink-0" />
+            <span>Scan QR</span>
           </button>
         </div>
       )}
@@ -394,6 +410,28 @@ export function MagicLoginCard({
               />
               <Label htmlFor="remember-me-scan" className="cursor-pointer font-medium text-sm">
                 Remember me on this computer
+              </Label>
+            </div>
+          )}
+        </div>
+      ) : mode === "camera" ? (
+        <div className="space-y-4" data-testid="camera-login-panel">
+          <CameraLoginPanel
+            rememberMe={allowRememberMe ? rememberMe : false}
+            returnTo={returnTo}
+            onAuthenticated={onAuthenticated}
+          />
+
+          {allowRememberMe && (
+            <div className="flex items-center gap-2.5 rounded-md border-2 border-border bg-muted px-3 py-2.5">
+              <Checkbox
+                id="remember-me-camera"
+                data-testid="remember-me-checkbox"
+                checked={rememberMe}
+                onCheckedChange={(checked) => setRememberMe(checked === true)}
+              />
+              <Label htmlFor="remember-me-camera" className="cursor-pointer font-medium text-sm">
+                Remember me on this device
               </Label>
             </div>
           )}

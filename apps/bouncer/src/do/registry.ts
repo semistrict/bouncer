@@ -1447,6 +1447,7 @@ export class RegistryDO extends DurableObject<Env> {
   async claimLoginTransfer(input: {
     tokenHash: string;
     now: number;
+    expectedDirection?: LoginTransferDirection;
     pushClaim?: {
       claimerPollTokenHash: string;
       claimerIpHash: string | null;
@@ -1454,10 +1455,13 @@ export class RegistryDO extends DurableObject<Env> {
       targetUserAgent: string | null;
       targetCountry: string | null;
       rememberMe: boolean;
+      returnTo: string;
+      appName: string | null;
     };
   }): Promise<
     | { outcome: "claimed"; direction: "pull" }
     | { outcome: "claimed"; direction: "push"; transferId: string; confirmCode: string }
+    | { outcome: "wrong_direction"; actualDirection: LoginTransferDirection }
     | { outcome: Exclude<ClaimOutcome, "claimed"> }
   > {
     const claimedBySameToken = this.loadLoginTransfer(
@@ -1478,14 +1482,18 @@ export class RegistryDO extends DurableObject<Env> {
     if (outcome !== "claimed") {
       return { outcome };
     }
+    const matched = claimedBySameToken ?? transfer;
+    if (!matched) {
+      return { outcome: "not_found" };
+    }
+    if (input.expectedDirection && matched.direction !== input.expectedDirection) {
+      return { outcome: "wrong_direction", actualDirection: matched.direction };
+    }
     if (claimedBySameToken) {
       return { outcome: "claimed", direction: "pull" };
     }
-    if (!transfer) {
-      return { outcome: "not_found" };
-    }
 
-    if (transfer.direction === "push") {
+    if (matched.direction === "push") {
       if (!input.pushClaim) {
         return { outcome: "not_found" };
       }
@@ -1500,17 +1508,19 @@ export class RegistryDO extends DurableObject<Env> {
           targetUserAgent: input.pushClaim.targetUserAgent,
           targetCountry: input.pushClaim.targetCountry,
           rememberMe: input.pushClaim.rememberMe ? 1 : 0,
+          returnTo: input.pushClaim.returnTo,
+          appName: input.pushClaim.appName,
         })
-        .where(eq(schema.loginTransfers.id, transfer.id))
+        .where(eq(schema.loginTransfers.id, matched.id))
         .run();
       this.db
         .delete(schema.loginTransferTokens)
-        .where(eq(schema.loginTransferTokens.transferId, transfer.id))
+        .where(eq(schema.loginTransferTokens.transferId, matched.id))
         .run();
       return {
         outcome: "claimed",
         direction: "push",
-        transferId: transfer.id,
+        transferId: matched.id,
         confirmCode: input.pushClaim.confirmCode,
       };
     }
@@ -1518,11 +1528,11 @@ export class RegistryDO extends DurableObject<Env> {
     this.db
       .update(schema.loginTransfers)
       .set({ status: "scanned", claimedTokenHash: input.tokenHash })
-      .where(eq(schema.loginTransfers.id, transfer.id))
+      .where(eq(schema.loginTransfers.id, matched.id))
       .run();
     this.db
       .delete(schema.loginTransferTokens)
-      .where(eq(schema.loginTransferTokens.transferId, transfer.id))
+      .where(eq(schema.loginTransferTokens.transferId, matched.id))
       .run();
     return { outcome: "claimed", direction: "pull" };
   }

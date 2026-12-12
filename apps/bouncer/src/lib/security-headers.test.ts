@@ -7,6 +7,7 @@ describe("withSecurityHeaders", () => {
     const res = withSecurityHeaders(req, new Response("ok"));
     expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
     expect(res.headers.get("X-Frame-Options")).toBe("DENY");
+    expect(res.headers.get("Permissions-Policy")).toBe("camera=(self), microphone=(), geolocation=()");
     expect(res.headers.get("Referrer-Policy")).toBe("no-referrer");
     expect(res.headers.get("Cache-Control")).toBe("no-store");
     expect(res.headers.get("Strict-Transport-Security")).toContain("max-age=31536000");

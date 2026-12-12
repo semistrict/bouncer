@@ -7,6 +7,7 @@ import {
   formatConfirmCode,
   isLoginTransferToken,
   parseScanHash,
+  parseScanUrlToken,
 } from "./login-transfer-core";
 
 const NOW = 1_000_000;
@@ -27,6 +28,16 @@ describe("scan URL", () => {
     expect(parseScanHash("#t=short")).toBeNull();
     expect(parseScanHash("#t=AbCdEfGhIjKlMnOpQrSt_+")).toBeNull();
     expect(isLoginTransferToken("AbCdEfGhIjKlMnOpQrSt_-")).toBe(true);
+  });
+
+  it("extracts a token only from a matching-origin /scan URL", () => {
+    const token = randomToken(LOGIN_TRANSFER_TOKEN_BYTES);
+    const origin = "https://bouncer.semistrict.com";
+    expect(parseScanUrlToken(buildScanUrl(origin, token), origin)).toBe(token);
+    expect(parseScanUrlToken(`  ${buildScanUrl(origin, token)}  `, origin)).toBe(token);
+    expect(parseScanUrlToken(buildScanUrl("https://evil.example", token), origin)).toBeNull();
+    expect(parseScanUrlToken(`${origin}/login#t=${token}`, origin)).toBeNull();
+    expect(parseScanUrlToken("not-a-url", origin)).toBeNull();
   });
 });
 

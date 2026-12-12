@@ -66,6 +66,23 @@ export function parseScanHash(hash: string): string | null {
   return token && isLoginTransferToken(token) ? token : null;
 }
 
+/**
+ * Extracts a login-transfer token from a scanned or pasted QR URL, requiring it to match
+ * `expectedOrigin` and `/scan#t=<token>` so external/phishing QR codes are always ignored.
+ */
+export function parseScanUrlToken(raw: string, expectedOrigin: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const url = new URL(trimmed);
+    const expected = new URL(expectedOrigin);
+    if (url.origin !== expected.origin || url.pathname !== "/scan") return null;
+    return parseScanHash(url.hash);
+  } catch {
+    return null;
+  }
+}
+
 export type ClaimOutcome = "claimed" | "not_found" | "expired" | "used";
 
 /**

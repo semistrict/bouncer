@@ -5,6 +5,7 @@ import { AccountCard, AccountChooser, type AccountOption } from "@/components/Ac
 import { CopyButton } from "@/components/CopyButton";
 import { ScanLoginQr } from "@/components/ScanLoginQr";
 import { Alert } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { type LoginTransferCode, buildScanUrl } from "@/lib/login-transfer-core";
 import {
@@ -294,6 +295,12 @@ export function PushLoginPanel({
               {scanned.targetCountry ? ` (${scanned.targetCountry})` : ""}
             </span>
           </div>
+          {scanned.appName && (
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-muted-foreground">App</span>
+              <Badge variant="secondary">{scanned.appName}</Badge>
+            </div>
+          )}
           <div className="flex items-center justify-between gap-2">
             <span className="text-muted-foreground">Session</span>
             <span className="font-medium text-foreground">

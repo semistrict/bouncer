@@ -108,9 +108,11 @@ function LoginPage() {
 
         <Card className="brutal-card-accent">
           <CardHeader className="pb-4">
-            <CardTitle className="text-base">Enter your email</CardTitle>
+            <CardTitle className="text-base">
+              {add ? "Sign in to another account" : "Sign in to Bouncer"}
+            </CardTitle>
             <CardDescription>
-              We&apos;ll send a one-time link and a 6-digit code to verify it&apos;s you.
+              Use an email link, show a QR code, or scan a QR code with this device&apos;s camera.
             </CardDescription>
           </CardHeader>
           <CardContent>

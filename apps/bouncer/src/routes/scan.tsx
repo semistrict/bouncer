@@ -15,6 +15,7 @@ import { AccountChooser, type AccountOption } from "@/components/AccountChooser"
 import { AppHeader } from "@/components/AppHeader";
 import { MagicLoginCard } from "@/components/MagicLoginCard";
 import { PushLoginPanel } from "@/components/PushLoginPanel";
+import { QrCameraScanner } from "@/components/QrCameraScanner";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -294,10 +295,26 @@ function ScanTransferPage() {
                 <PushLoginPanel currentAccount={user} accounts={accounts} />
               </CardContent>
             </Card>
-            <ScanInstructions error={null} signedIn />
+            <ScanInstructions
+              error={null}
+              signedIn
+              onScannedToken={(scannedToken) => {
+                forgetPendingPush();
+                rememberPendingToken(scannedToken);
+                setEntry({ kind: "token", token: scannedToken });
+              }}
+            />
           </>
         ) : (
-          <ScanInstructions error={null} signedIn={false} />
+          <ScanInstructions
+            error={null}
+            signedIn={false}
+            onScannedToken={(scannedToken) => {
+              forgetPendingPush();
+              rememberPendingToken(scannedToken);
+              setEntry({ kind: "token", token: scannedToken });
+            }}
+          />
         )}
       </main>
     </div>
@@ -724,7 +741,17 @@ function ScanErrorCard({
   );
 }
 
-function ScanInstructions({ error, signedIn }: { error: string | null; signedIn: boolean }) {
+function ScanInstructions({
+  error,
+  signedIn,
+  onScannedToken,
+}: {
+  error: string | null;
+  signedIn: boolean;
+  onScannedToken?: (token: string) => void;
+}) {
+  const [cameraOpen, setCameraOpen] = useState(false);
+
   return (
     <Card className={signedIn ? undefined : "brutal-card-accent"} data-testid="scan-instructions">
       <CardHeader>
@@ -732,30 +759,61 @@ function ScanInstructions({ error, signedIn }: { error: string | null; signedIn:
           <Camera className="size-5" />
           <CardTitle className={signedIn ? "text-base" : undefined}>
             {signedIn
-              ? "Signing in a computer from this phone?"
-              : "Scan to sign in across devices"}
+              ? "Scan a QR code with this device"
+              : "Scan a QR code to sign in"}
           </CardTitle>
         </div>
         <CardDescription>
           {signedIn
-            ? "On a signed-out device, choose “Scan with phone”. Then point this phone's camera at that QR code and open the link it shows."
-            : "Already signed in on another device? Open Scan there and point this phone's camera at its QR code. Or sign in here first."}
+            ? "Signing in another device? Open Show QR there and scan its code with this camera (or your phone's Camera app)."
+            : "Already signed in on another device? Open Scan there and point this camera at its QR code, or sign in with email."}
         </CardDescription>
       </CardHeader>
-      {(error || !signedIn) && (
-        <CardContent className="space-y-3">
-          {error && (
-            <Alert variant="destructive" data-testid="scan-invalid-alert">
-              {error}
-            </Alert>
-          )}
-          {!signedIn && (
-            <Link to="/login" className="block">
-              <Button className="w-full">Sign in</Button>
-            </Link>
-          )}
-        </CardContent>
-      )}
+      <CardContent className="space-y-3">
+        {error && (
+          <Alert variant="destructive" data-testid="scan-invalid-alert">
+            {error}
+          </Alert>
+        )}
+        {onScannedToken &&
+          (cameraOpen ? (
+            <div className="space-y-3">
+              <QrCameraScanner
+                onToken={(tok) => {
+                  setCameraOpen(false);
+                  onScannedToken(tok);
+                }}
+              />
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="w-full"
+                onClick={() => setCameraOpen(false)}
+              >
+                Close camera
+              </Button>
+            </div>
+          ) : (
+            <Button
+              type="button"
+              variant={signedIn ? "outline" : "default"}
+              className="w-full"
+              onClick={() => setCameraOpen(true)}
+              data-testid="scan-open-camera-button"
+            >
+              <Camera className="size-4" />
+              Open camera scanner
+            </Button>
+          ))}
+        {!signedIn && (
+          <Link to="/login" className="block">
+            <Button variant="outline" className="w-full">
+              Sign in with email
+            </Button>
+          </Link>
+        )}
+      </CardContent>
     </Card>
   );
 }

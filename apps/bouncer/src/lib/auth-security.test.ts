@@ -459,6 +459,7 @@ describe("auth login security (IP-locked codes, bot detection, superseding, scan
     });
     expect(desktopPoll).toEqual({
       status: "scanned",
+      appName: null,
       targetDevice: "iOS · Safari",
       targetCountry: "US",
       confirmCode: claimed.confirmCode,
@@ -573,6 +574,77 @@ describe("auth login security (IP-locked codes, bot detection, superseding, scan
         request: desktopReq(),
       }),
     ).rejects.toThrow(/session ended/i);
+  });
+
+  it("refuses a pull QR code when expectedDirection is push without burning it, and preserves returnTo/appName on push claim", async () => {
+    const desktopReq = makeRequest("203.0.113.70");
+    const phoneReq = makeRequest("198.51.100.70");
+
+    // 1) A pull QR code scanned by the sign-in camera tab (expectedDirection: "push") is refused cleanly without burning it
+    const pull = await startLoginTransfer({ rememberMe: true, request: desktopReq });
+    const wrongDir = await claimLoginTransfer({
+      token: pull.code.token,
+      expectedDirection: "push",
+      request: phoneReq,
+    });
+    expect(wrongDir).toEqual({
+      valid: false,
+      error:
+        "That QR code is for signing in another device. To sign in here, open Scan on a device where you are already signed in.",
+    });
+    // The pull transfer is still intact and claimable normally
+    expect(await claimLoginTransfer({ token: pull.code.token, request: phoneReq })).toEqual({
+      valid: true,
+      direction: "pull",
+    });
+
+    // 2) A push QR code claimed from an /authorize returnTo carries appName to the computer and returns returnTo on auth
+    const alice = await upsertUserByEmail("alice-app-push@example.com");
+    const ses = await createSession({ user: alice, rememberMe: true, authMethod: "email_link" });
+    const cookie = `${sessionCookieName(alice.id)}=${encodeURIComponent(ses.rawToken)}`;
+    const authDesktopReq = () => makeRequest("203.0.113.71", { cookie });
+
+    const push = await startPushLoginTransfer({
+      user: alice,
+      session: ses.session,
+      request: authDesktopReq(),
+    });
+    const returnTo = "/authorize?client_id=https%3A%2F%2Fapp.example.com&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb";
+    const claimed = await claimLoginTransfer({
+      token: push.code.token,
+      rememberMe: true,
+      returnTo,
+      resolveAppName: async () => "Acme App",
+      expectedDirection: "push",
+      request: phoneReq,
+    });
+    if (!claimed.valid || claimed.direction !== "push") throw new Error("Expected push claim");
+
+    const desktopPoll = await pollPushLoginTransferStatus({
+      transferId: push.transferId,
+      pollToken: push.pollToken,
+      browser: BrowserAccounts.fromRequest(authDesktopReq()),
+      request: authDesktopReq(),
+    });
+    expect(desktopPoll.status).toBe("scanned");
+    if (desktopPoll.status !== "scanned") throw new Error("Expected scanned");
+    expect(desktopPoll.appName).toBe("Acme App");
+
+    await decidePushLoginTransfer({
+      transferId: push.transferId,
+      pollToken: push.pollToken,
+      approve: true,
+      browser: BrowserAccounts.fromRequest(authDesktopReq()),
+      request: authDesktopReq(),
+    });
+    const authed = await pollPushTransferForClaimer({
+      transferId: claimed.transferId,
+      claimerPollToken: claimed.claimerPollToken,
+      request: phoneReq,
+    });
+    expect(authed.status).toBe("authenticated");
+    if (authed.status !== "authenticated") throw new Error("Expected authenticated");
+    expect(authed.returnTo).toBe(returnTo);
   });
 
   it("enables Turnstile fail-closed in production while staying inert in DEV_MODE without a secret", () => {

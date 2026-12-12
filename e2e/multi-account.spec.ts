@@ -303,4 +303,86 @@ test.describe("Several accounts in one browser", () => {
       await laptopCtx.close();
     }
   });
+
+  test("adding an account on /login?add=true has a Scan QR camera tab that decodes a live camera frame and signs in the phone", async ({
+    browser,
+    request,
+  }) => {
+    const computerCtx = await browser.newContext();
+    const phoneCtx = await browser.newContext();
+    try {
+      const computerAccount = `cam-computer-${Date.now()}@example.com`;
+      const phoneExisting = `cam-phone-${Date.now()}@example.com`;
+
+      const computer = await computerCtx.newPage();
+      const phone = await phoneCtx.newPage();
+
+      await signInWithMagicLink(computer, request, computerAccount);
+      await signInWithMagicLink(phone, request, phoneExisting);
+
+      // Computer opens /scan and renders the rotating push QR SVG; capture it as a PNG data URL
+      // so we can feed it through a mocked live camera MediaStream on the phone.
+      await computer.goto(`${BASE}/scan`);
+      const qrEl = computer.getByTestId("scan-login-qr");
+      await expect(qrEl).toBeVisible();
+      const qrPngBase64 = (await qrEl.screenshot({ animations: "disabled" })).toString("base64");
+
+      // Provide a live <canvas> video stream carrying the computer's QR pixels via getUserMedia
+      // (and force the jsQR decoder path by hiding BarcodeDetector so both Safari and Chrome paths work).
+      await phone.addInitScript((pngBase64: string) => {
+        Object.defineProperty(window, "BarcodeDetector", { value: undefined, configurable: true });
+        const mediaDevices = navigator.mediaDevices ?? ({} as MediaDevices);
+        Object.defineProperty(navigator, "mediaDevices", {
+          value: {
+            ...mediaDevices,
+            async getUserMedia() {
+              const img = new Image();
+              await new Promise<void>((resolve, reject) => {
+                img.onload = () => resolve();
+                img.onerror = (e) => reject(e);
+                img.src = `data:image/png;base64,${pngBase64}`;
+              });
+              const canvas = document.createElement("canvas");
+              canvas.width = Math.max(320, img.width + 64);
+              canvas.height = Math.max(320, img.height + 64);
+              const ctx = canvas.getContext("2d")!;
+              ctx.fillStyle = "#ffffff";
+              ctx.fillRect(0, 0, canvas.width, canvas.height);
+              ctx.drawImage(
+                img,
+                Math.floor((canvas.width - img.width) / 2),
+                Math.floor((canvas.height - img.height) / 2),
+              );
+              return canvas.captureStream(15);
+            },
+          },
+          configurable: true,
+        });
+      }, qrPngBase64);
+
+      // On the phone, open "Add another account" (/login?add=true) and pick the "Scan QR" camera tab
+      await phone.goto(`${BASE}/login?add=true`);
+      await phone.locator('form[data-hydrated="true"]').waitFor({ state: "visible" });
+      await phone.getByTestId("tab-camera-login").click();
+
+      // The in-page camera decodes the QR frame automatically and shows the 4-digit confirmation code
+      await expect(phone.getByTestId("camera-push-waiting")).toBeVisible({ timeout: 15_000 });
+      const phoneCode = (await phone.getByTestId("camera-confirm-code").textContent())?.trim();
+      expect(phoneCode).toMatch(/^\d{2}-\d{2}$/);
+
+      // Computer sees the exact same code and approves
+      await expect(computer.getByTestId("push-confirm-panel")).toBeVisible({ timeout: 10_000 });
+      await expect(computer.getByTestId("push-confirm-code")).toHaveText(phoneCode!);
+      await computer.getByTestId("push-approve-button").click();
+      await expect(computer.getByTestId("push-result-approved")).toBeVisible();
+
+      // Phone lands on / signed in as computerAccount while keeping phoneExisting signed in too!
+      await phone.waitForURL((u) => u.pathname === "/", { timeout: 15_000 });
+      await expect(phone.getByTestId("account-menu-email")).toHaveText(computerAccount);
+      expect((await phoneCtx.cookies(BASE)).filter(isBouncerSessionCookie)).toHaveLength(2);
+    } finally {
+      await computerCtx.close();
+      await phoneCtx.close();
+    }
+  });
 });

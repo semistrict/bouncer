@@ -68,6 +68,9 @@ importers:
       drizzle-orm:
         specifier: ^0.45.4
         version: 0.45.4
+      jsqr:
+        specifier: ^1.4.0
+        version: 1.4.0
       lucide-react:
         specifier: ^1.86.0
         version: 1.86.0(@types/react@19.3.3)(react@19.3.1)
@@ -111,9 +114,6 @@ importers:
       drizzle-kit:
         specifier: ^0.31.11
         version: 0.31.11
-      jsqr:
-        specifier: ^1.4.0
-        version: 1.4.0
       tailwindcss:
         specifier: ^4.3.5
         version: 4.3.5
