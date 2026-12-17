@@ -1165,6 +1165,9 @@ describe("cross-app delegation", () => {
     });
     for (const entry of [
       "http://loopin.example.com",
+      "http://localhost:5173",
+      "https://loopin.example.com:8443",
+      `${LOOPIN}/${"x".repeat(2048)}`,
       "https://loopin.example.com/#x",
       "https://user:pass@loopin.example.com",
       " https://loopin.example.com",
@@ -1172,8 +1175,11 @@ describe("cross-app delegation", () => {
       "loopin.example.com",
       "ftp://loopin.example.com",
     ]) {
-      await refused({ additionalResources: [entry] }, `entry ${JSON.stringify(entry)} must be an https://`);
+      await refused({ additionalResources: [entry] }, `entry ${JSON.stringify(entry)} must be an https:// URL on port 443`);
     }
+    // From a loopback app (Bouncer in development), a loopback target needs a port as well.
+    const loopback = { origin: "http://127.0.0.1:8787", privateApp: false };
+    await refused({ additionalResources: ["http://localhost/api"] }, "must be an https:// URL on port 443", loopback);
     await refused({ additionalResources: [`${ORIGIN}/api`] }, "is this app's own origin");
     await refused(
       { additionalResources: Array.from({ length: 11 }, (_, i) => `${LOOPIN}/r${i}`) },
@@ -1184,11 +1190,12 @@ describe("cross-app delegation", () => {
       "names 6 apps, over Bouncer's limit of 5",
     );
 
-    // A loopback target (a target app in development) and an empty list are fine.
-    for (const additionalResources of [["http://localhost:5173"], []]) {
-      const { client } = webApp({}, { web: { additionalResources } });
-      expect((await handle(client, get("/auth/login"))).status).toBe(302);
-    }
+    // A loopback target from a loopback app, and an empty list, are fine.
+    const { client: fromLoopback } = webApp({}, { ...loopback, web: { additionalResources: ["http://localhost:5173/api"] } });
+    const login = await handle(fromLoopback, new Request(`${loopback.origin}/auth/login`));
+    expect(new URL(login.headers.get("Location")!).searchParams.get("additional_resources")).toBe("http://localhost:5173/api");
+    const { client } = webApp({}, { web: { additionalResources: [] } });
+    expect((await handle(client, get("/auth/login"))).status).toBe(302);
   });
 });
 

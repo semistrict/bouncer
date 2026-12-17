@@ -473,6 +473,11 @@ const { accessToken, expiresIn } = await bouncer.exchangeSessionForApp(request, 
   token lasts `expiresIn` seconds, so cache it). If `getSession` refreshed the session earlier in
   the same request, the request still carries the previous refresh token, which Bouncer accepts for
   30 seconds after a rotation.
+- **Exchange only with the session a request carries now.** A session whose refresh token was
+  rotated more than 30 seconds ago (by a refresh, an org switch, or `POST /auth/refresh` elsewhere)
+  is a replay to Bouncer, which then revokes the whole sign-in, as a refresh with it would. Don't
+  hold a request and exchange later (e.g. a long-lived WebSocket's upgrade request): cache the
+  access token instead. A token-mode client sends its newest session.
 - It accepts the sessions `getSession` would: a cookie session (whatever its claims' age, since
   Bouncer judges the grant itself), or a token-mode session before its `refresh_at`.
 - It throws a `BouncerError`: `session_ended` (401) with no session, `impersonating` (409) while
@@ -480,13 +485,14 @@ const { accessToken, expiresIn } = await bouncer.exchangeSessionForApp(request, 
   session without a refresh token, and Bouncer's refusals as they come: `invalid_target` for a
   resource this sign-in did not approve or a target that no longer trusts the primary,
   `access_denied` / `interaction_required` from the target's own waitlist, age or profile rules.
-  A refusal changes nothing; a session Bouncer has ended shows at the next `getSession`.
+  The SDK clears no cookie on a refusal: a sign-in Bouncer has ended shows at the next `getSession`.
 - `web.additionalResources` needs `offlineAccess` (the default) and a public app, takes at most 10
-  `https://` (or loopback `http://`) URLs on at most 5 other apps, and is checked when the web layer
-  is first used (`invalid_config`). Sessions signed in before it was set did not approve the
+  URLs on at most 5 other public apps (`https://` on port 443; from a loopback app in development,
+  loopback `http://` with a port), and is checked when the web layer is first used
+  (`invalid_config`). Sessions signed in before it was set did not approve the
   targets: they get `invalid_target` until the user signs in again.
-- Native clients do the same with `createAuthorizationUrl({ additionalResources })` or
-  `startDeviceLogin({ additionalResources })` and then `exchangeForApp({ refreshToken, resource })`
+- Native clients do the same with `createAuthorizationUrl({ offlineAccess: true, additionalResources })`
+  or `startDeviceLogin({ additionalResources })` and then `exchangeForApp({ refreshToken, resource })`
   (also on `BouncerDeviceClient`, alongside `deviceKeys`).
 
 See [Cross-app delegation](../../docs/app-protocol.md#cross-app-delegation) in the protocol.

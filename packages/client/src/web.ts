@@ -1,6 +1,6 @@
 import { type AvatarSpec, avatarColor, avatarUrl, parseAvatarSpec } from "./avatar.js";
 import { generateRandomString } from "./pkce.js";
-import { isLoopbackHost } from "./private-app.js";
+import { MAX_DELEGATION_URL_LENGTH, isDelegationOrigin } from "./policy.js";
 import type { BouncerClient } from "./server.js";
 import { claimsToUser } from "./user.js";
 import { WebSealer } from "./web-seal.js";
@@ -218,19 +218,21 @@ function quote(value: string): string {
 }
 
 /**
- * A delegation target as Bouncer accepts one in `additional_resources`: an `https://` (or loopback
- * `http://`) URL with no credentials or fragment, and no whitespace (the list is sent space-separated).
+ * A delegation target as Bouncer accepts one in `additional_resources` from the app at `appOrigin`:
+ * a URL on a public app's origin (`isDelegationOrigin`), with no credentials or fragment, at most
+ * 2048 characters, and no whitespace (the list is sent space-separated).
  */
-function delegationTargetUrl(entry: unknown): URL | null {
-  if (typeof entry !== "string" || /\s/.test(entry) || entry.includes("#")) return null;
+function delegationTargetUrl(entry: unknown, appOrigin: string): URL | null {
+  if (typeof entry !== "string" || entry.length > MAX_DELEGATION_URL_LENGTH || /\s/.test(entry) || entry.includes("#")) {
+    return null;
+  }
   let url: URL;
   try {
     url = new URL(entry);
   } catch {
     return null;
   }
-  const scheme = url.protocol === "https:" || (url.protocol === "http:" && isLoopbackHost(url.hostname));
-  return scheme && !url.username && !url.password ? url : null;
+  return isDelegationOrigin(url, appOrigin) && !url.username && !url.password ? url : null;
 }
 
 /**
@@ -253,9 +255,11 @@ function delegationTargets(client: BouncerClient, options: BouncerWebOptions): s
   }
   const apps = new Set<string>();
   for (const entry of resources) {
-    const url = delegationTargetUrl(entry);
+    const url = delegationTargetUrl(entry, client.origin);
     if (!url) {
-      throw invalid(`entry ${JSON.stringify(entry)} must be an https:// (or loopback http://) URL without credentials or fragment`);
+      throw invalid(
+        `entry ${JSON.stringify(entry)} must be an https:// URL on port 443 (or, from a loopback app, a loopback http:// URL with a port), at most ${MAX_DELEGATION_URL_LENGTH} characters, without credentials or fragment`,
+      );
     }
     if (url.origin === client.origin) throw invalid(`entry "${entry}" is this app's own origin: name another app`);
     apps.add(url.origin);
@@ -875,7 +879,9 @@ export class BouncerWeb {
    * `getSession` does, but never refreshes it: Bouncer does not rotate the refresh token it is
    * exchanged for, so nothing changes and there is no cookie to send back. A request whose session
    * `getSession` just refreshed still carries the previous token, which Bouncer accepts for 30
-   * seconds after a rotation.
+   * seconds after a rotation. Past that, Bouncer takes a rotated token for a replay and revokes the
+   * whole sign-in, as a refresh with it would: exchange only with the session a request carries now,
+   * never one held from earlier (e.g. a long-lived WebSocket's upgrade request).
    *
    * Throws a `BouncerError`: `session_ended` (401) without a session `getSession` would accept,
    * `impersonating` (409) while the request carries an impersonation (Bouncer delegates nothing

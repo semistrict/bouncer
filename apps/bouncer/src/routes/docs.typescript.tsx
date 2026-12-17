@@ -234,7 +234,7 @@ const METHODS: OptionRow[] = [
     name: "exchangeSessionForApp(request, { resource, organizationId?, scope?, signal? })",
     type: "Promise<{ accessToken, tokenType, issuedTokenType, expiresIn, scope }>",
     description:
-      "An access token for an app in web.additionalResources, from the request's own session (cookie or token mode) by RFC 8693 token exchange. Never rotates or rewrites the session, so there is no cookie to send. Throws BouncerError session_ended, impersonating (Bouncer delegates nothing during an impersonation), or Bouncer's refusal (e.g. invalid_target).",
+      "An access token for an app in web.additionalResources, from the request's own session (cookie or token mode) by RFC 8693 token exchange. Never rotates or rewrites the session, so there is no cookie to send; only exchange the session a request carries now (Bouncer revokes a sign-in whose rotated token is replayed after 30 s). Throws BouncerError session_ended, impersonating (Bouncer delegates nothing during an impersonation), or Bouncer's refusal (e.g. invalid_target).",
   },
   {
     name: "impersonationPath({ sub?, organizationId?, returnTo? })",

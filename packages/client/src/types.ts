@@ -723,8 +723,9 @@ export interface BouncerWebOptions {
    * sign-in at `<basePath>/login` and device login at `<basePath>/device/start` also asks the user
    * to approve, so `exchangeSessionForApp` can get access tokens for them from the same session.
    * Each target app must list this app's origin in its `trustedClients`. At most 10 entries on at
-   * most 5 other apps, each an `https://` (or loopback `http://`) URL without credentials or
-   * fragment. Needs a public app and `offlineAccess` (the exchange presents the session's refresh
+   * most 5 other apps, each a URL on another public app's origin (`https://` on port 443, or from a
+   * loopback app a loopback `http://` one with a port), without credentials or fragment, at most
+   * 2048 characters. Needs a public app and `offlineAccess` (the exchange presents the session's refresh
    * token): anything else throws `invalid_config` when the web layer is first used.
    */
   additionalResources?: string[];

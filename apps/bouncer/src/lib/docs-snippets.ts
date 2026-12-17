@@ -147,7 +147,7 @@ export const POLICY_FIELDS: PolicyField[] = [
     type: "string[] (≤ 20)",
     defaultValue: "[]",
     description:
-      "Other public apps (exact https:// origins, or loopback http:// ones while your app is on loopback) whose single sign-in may also approve access to your app: they name you in additional_resources, the user approves both on one card, and they exchange their session for access tokens for you (cross-app delegation). Removing an app stops further exchanges at once and its opaque tokens soon after.",
+      "Other public apps (exact https:// origins, or loopback http:// ones while your app is on loopback) whose single sign-in may also approve access to your app: they name you in additional_resources, the user approves both on one card, and they exchange their session for access tokens for you (cross-app delegation). Removing an app stops its exchanges and opaque tokens once Bouncer re-reads your bouncer.json (it caches it for minutes).",
   },
   {
     field: "impersonation_supported",
@@ -249,12 +249,14 @@ const bouncer = new BouncerClient({
 
 // Any request of the signed-in browser (cookie) or token-mode client: a Loopin access token,
 // by token exchange of the session's refresh token. The session is not rotated or rewritten.
+// Only with the session the request carries now: a rotated one replayed after 30 s revokes the sign-in.
 const { accessToken, expiresIn } = await bouncer.exchangeSessionForApp(request, {
   resource: "https://loopin.example.com/mcp",
 });
 // BouncerError: session_ended, impersonating, or Bouncer's refusal (e.g. invalid_target).
 
-// Native clients: createAuthorizationUrl / startDeviceLogin({ additionalResources }), then
+// Native clients: createAuthorizationUrl({ offlineAccess: true, additionalResources }) or
+// startDeviceLogin({ additionalResources }), then
 const token = await cli.exchangeForApp({ refreshToken, resource: "https://loopin.example.com" });`;
 
 export const TS_GENERATE_KEY = `# Once: generate the app's ML-DSA-65 origin key and keep only its seed, as a secret
