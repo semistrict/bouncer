@@ -1,6 +1,6 @@
 import { Link } from "@tanstack/react-router";
 import { ArrowRight, ExternalLink } from "lucide-react";
-import type { ReactNode } from "react";
+import { type ReactNode, useId } from "react";
 import { CopyButton } from "@/components/CopyButton";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -115,10 +115,13 @@ export function OptionList({
   description?: ReactNode;
   rows: OptionRow[];
 }) {
+  const titleId = useId();
   return (
-    <Card className="min-w-0">
+    <Card className="min-w-0" role="region" aria-labelledby={titleId}>
       <CardHeader className="pb-3">
-        <CardTitle className="text-base font-mono break-words">{title}</CardTitle>
+        <CardTitle id={titleId} className="text-base font-mono break-words">
+          {title}
+        </CardTitle>
         {description && <CardDescription>{description}</CardDescription>}
       </CardHeader>
       <CardContent className="divide-y">
