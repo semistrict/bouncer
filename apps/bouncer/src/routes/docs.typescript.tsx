@@ -11,6 +11,7 @@ import {
 import {
   DEFAULT_DOCS_ISSUER,
   TS_AVATARS,
+  TS_CROSS_APP_DELEGATION,
   TS_GENERATE_KEY,
   TS_IMPERSONATION,
   TS_LOW_LEVEL_SIGN_IN,
@@ -165,6 +166,12 @@ const WEB_OPTIONS: OptionRow[] = [
       "Serve device/start and device/poll, so a browser, extension or native app signs in through your backend without seeing the device code (needs nativeClients: true). device/start passes return_uri and device_name from its body to Bouncer.",
   },
   {
+    name: "additionalResources",
+    type: "string[]",
+    description:
+      "Other apps (origins or resource URIs, at most 10 on 5 apps) that every sign-in at login and device/start also asks the user to approve, so exchangeSessionForApp can get their access tokens. Each must list your origin in trustedClients. Needs offlineAccess and a public app; checked up front.",
+  },
+  {
     name: "protectedResource",
     type: "{ resource, scopesSupported?, resourceName? }",
     description:
@@ -202,6 +209,12 @@ const AUTH_URL_OPTIONS: OptionRow[] = [
     type: "string",
     description: "Pre-select an organization (skips the org picker).",
   },
+  {
+    name: "additionalResources",
+    type: "string[]",
+    description:
+      "Other apps whose trustedClients list yours, for the user to approve on the same card (cross-app delegation); exchange later with exchangeForApp. Requires offlineAccess.",
+  },
 ];
 
 const METHODS: OptionRow[] = [
@@ -216,6 +229,12 @@ const METHODS: OptionRow[] = [
     type: "Promise<{ user, sessionId, ended, actor, impersonationEnded, sessionMismatch, setCookie }>",
     description:
       "The signed-in user (or null) from the session cookie or a token-mode bearer session. Refreshes with Bouncer once claims are refreshAfterSec old; append setCookie to your response. refresh: false never calls Bouncer. While an admin impersonates, user is the impersonated user (user.act set) and actor the admin; expectSessionId refuses a write rendered for another session.",
+  },
+  {
+    name: "exchangeSessionForApp(request, { resource, organizationId?, scope?, signal? })",
+    type: "Promise<{ accessToken, tokenType, issuedTokenType, expiresIn, scope }>",
+    description:
+      "An access token for an app in web.additionalResources, from the request's own session (cookie or token mode) by RFC 8693 token exchange. Never rotates or rewrites the session, so there is no cookie to send. Throws BouncerError session_ended, impersonating (Bouncer delegates nothing during an impersonation), or Bouncer's refusal (e.g. invalid_target).",
   },
   {
     name: "impersonationPath({ sub?, organizationId?, returnTo? })",
@@ -277,10 +296,16 @@ const METHODS: OptionRow[] = [
       "refresh() for grants that may carry no id_token (an unclaimed personal temporary account): same parameters, and the identity fields are present only when Bouncer issued an id_token.",
   },
   {
-    name: "startDeviceLogin({ offlineAccess?, deviceName?, returnUri?, organizationId?, deviceKeys?, signDeviceProof? })",
+    name: "startDeviceLogin({ offlineAccess?, deviceName?, returnUri?, organizationId?, deviceKeys?, signDeviceProof?, additionalResources? })",
     type: "Promise<DeviceAuthorizationResponse>",
     description:
-      "Native clients: starts RFC 8628 device login. deviceName shows on the approval page; returnUri (one of your device_return_uris) makes the approved card link back to your app; organizationId targets an org; deviceKeys with signDeviceProof asks Bouncer to certify the device (result.deviceCert). Returns { device_code, user_code, verification_uri, verification_uri_complete, expires_in, interval }.",
+      "Native clients: starts RFC 8628 device login. deviceName shows on the approval page; returnUri (one of your device_return_uris) makes the approved card link back to your app; organizationId targets an org; deviceKeys with signDeviceProof asks Bouncer to certify the device (result.deviceCert); additionalResources asks the user to approve other apps for exchangeForApp. Returns { device_code, user_code, verification_uri, verification_uri_complete, expires_in, interval }.",
+  },
+  {
+    name: "exchangeForApp({ refreshToken, resource, organizationId?, scope?, signal? })",
+    type: "Promise<{ accessToken, tokenType, issuedTokenType, expiresIn, scope }>",
+    description:
+      "Native clients (also BouncerDeviceClient): an access token for an app approved with additionalResources at sign-in, by RFC 8693 token exchange of a live refresh token. Does not rotate it.",
   },
   {
     name: "pollDeviceLogin({ deviceCode, intervalSec?, signal? })",
@@ -520,6 +545,11 @@ function DocsTypeScriptPage() {
         title="Admin impersonation"
         description="With impersonationSupported: your admins act as a user after confirming on Bouncer. Tokens carry act and app_role member; it lasts at most 60 minutes and the user sees it on Bouncer."
         code={TS_IMPERSONATION}
+      />
+      <CodeCard
+        title="Cross-app delegation"
+        description="One sign-in for two apps: the target trusts the primary, the primary names the target at sign-in, and the user approves both on one card. The primary then exchanges its session for the target's access tokens."
+        code={TS_CROSS_APP_DELEGATION}
       />
       <CodeCard
         title="Lower-level sign-in"

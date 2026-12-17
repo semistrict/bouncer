@@ -84,7 +84,7 @@ All under `web.basePath` (default `/auth`):
 
 | Route | What it does |
 |---|---|
-| `GET /login` | Redirects to Bouncer (PKCE, `offline_access`). Query: `return_to` (a path on the origin, or an https URL on `web.cookieDomain`), `organization_id`, `login_hint`, `prompt` (`login`, or `select_account` for a "Switch account" link). |
+| `GET /login` | Redirects to Bouncer (PKCE, `offline_access`, and `web.additionalResources` when set: see [Cross-app delegation](#cross-app-delegation-one-sign-in-several-apps)). Query: `return_to` (a path on the origin, or an https URL on `web.cookieDomain`), `organization_id`, `login_hint`, `prompt` (`login`, or `select_account` for a "Switch account" link). |
 | `GET /callback` | Exchanges the code with a client assertion, sets the session cookie, lands on `return_to`. A failure lands there with `?bouncer_error=<code>` (or on `web.errorPath` with `?bouncer_error=<code>&return_to=<url>`); an expired sign-in with `bouncer_error=invalid_state`. |
 | `GET\|POST /logout` | Revokes the refresh token, clears the app's cookies, and redirects to `afterLogoutPath` without signing out of Bouncer itself (`{ logged_out, logout_url }` for a token-mode session). |
 | `GET /session` | `{ user, actor }` (`actor`: the admin, while one impersonates `user`), or `401 { user: null, actor: null }`. |
@@ -440,6 +440,57 @@ const svg = renderAvatarSvg(user.avatar, { size: 32, title: user.username });
 
 Build a client per request if that is simplest: every `BouncerClient` in the isolate shares one cache of the discovery document, JWKS, app token, derived origin key, and sealed `bouncer.json`, so later ones skip that work. Entries are keyed by issuer URL. `client.toConfig()` is a structured-cloneable config to rebuild it from. Pass `cache: createBouncerClientCache()` to give a client its own cache, e.g. one whose `fetch` reaches a different server under the same issuer URL.
 
+## Cross-app delegation (one sign-in, several apps)
+
+Each app normally has its own sign-in and its own pairwise `sub`. When two public apps work
+together, one sign-in to the **primary** app can also approve a **target** app, and the primary then
+gets access tokens for the target without a second sign-in. It takes three parties: the target
+trusts the primary, the primary names the target when the user signs in, and the user approves
+both on one Bouncer card.
+
+```ts
+// Target app (https://loopin.example.com): trust the primary in the policy.
+const loopin = new BouncerClient({ origin: "https://loopin.example.com", originKey, trustedClients: ["https://browsish.example.com"] });
+
+// Primary web app: every sign-in (and web device login) also asks to approve Loopin.
+const bouncer = new BouncerClient({
+  origin: "https://browsish.example.com",
+  originKey,
+  web: { additionalResources: ["https://loopin.example.com"] },
+});
+
+// Then, on any request of the signed-in browser (cookie) or token-mode client (bearer session):
+const { accessToken, expiresIn } = await bouncer.exchangeSessionForApp(request, {
+  resource: "https://loopin.example.com", // or a URI on that origin, e.g. ".../mcp"
+});
+// Loopin verifies it like any of its own: verifyBearerRequest / verifyAccessToken, for the
+// user's pairwise sub on Loopin. client_id in its claims is the primary app's.
+```
+
+- `exchangeSessionForApp` is RFC 8693 token exchange of the refresh token the session holds.
+  Bouncer does **not** rotate it, so the session is left exactly as it was and there is no
+  `setCookie` to send. Call it as often as needed (each call is one request to Bouncer, and its
+  token lasts `expiresIn` seconds, so cache it). If `getSession` refreshed the session earlier in
+  the same request, the request still carries the previous refresh token, which Bouncer accepts for
+  30 seconds after a rotation.
+- It accepts the sessions `getSession` would: a cookie session (whatever its claims' age, since
+  Bouncer judges the grant itself), or a token-mode session before its `refresh_at`.
+- It throws a `BouncerError`: `session_ended` (401) with no session, `impersonating` (409) while
+  the request carries an impersonation (Bouncer delegates nothing then), `invalid_grant` for a
+  session without a refresh token, and Bouncer's refusals as they come: `invalid_target` for a
+  resource this sign-in did not approve or a target that no longer trusts the primary,
+  `access_denied` / `interaction_required` from the target's own waitlist, age or profile rules.
+  A refusal changes nothing; a session Bouncer has ended shows at the next `getSession`.
+- `web.additionalResources` needs `offlineAccess` (the default) and a public app, takes at most 10
+  `https://` (or loopback `http://`) URLs on at most 5 other apps, and is checked when the web layer
+  is first used (`invalid_config`). Sessions signed in before it was set did not approve the
+  targets: they get `invalid_target` until the user signs in again.
+- Native clients do the same with `createAuthorizationUrl({ additionalResources })` or
+  `startDeviceLogin({ additionalResources })` and then `exchangeForApp({ refreshToken, resource })`
+  (also on `BouncerDeviceClient`, alongside `deviceKeys`).
+
+See [Cross-app delegation](../../docs/app-protocol.md#cross-app-delegation) in the protocol.
+
 ## Resource servers (MCP) and agents
 
 ```ts
@@ -475,6 +526,25 @@ A resource server without the origin key needs `accessTokenFormat: "jwt"` and ve
 - `sealPolicy({ clientId, policy, key })` seals a policy plaintext for an app (its origin, or a private app's `urn:bouncer:private:…`) to a Bouncer JWKS encryption key (`findPolicyEncryptionKey(jwks)`).
 - `signClientAssertion({ clientId, issuer, originKey })` signs one RFC 7523 client assertion (send it with `client_assertion_type = CLIENT_ASSERTION_TYPE`).
 - `derivePrivateClientId(origin, publicKey)` and `isPrivateClientId(id)` compute and recognize a private app's `client_id`.
+
+## Changes in 0.21.0
+
+- Cross-app delegation from the web layer (see
+  [Cross-app delegation](#cross-app-delegation-one-sign-in-several-apps)):
+  - `web.additionalResources`: `<basePath>/login` and `<basePath>/device/start` ask every sign-in
+    to also approve these apps. Checked up front: it needs `offlineAccess` and a public app.
+  - `exchangeSessionForApp(request, { resource, organizationId?, scope?, signal? })` on
+    `BouncerClient`: an access token for an approved app from the request's own session, never
+    rotating or rewriting it. Refuses impersonated sessions (`impersonating`).
+  - The `ExchangeSessionForAppParams` type.
+
+## Changes in 0.20.0
+
+- Cross-app delegation for native clients: the policy option `trustedClients` (sealed as
+  `trusted_clients`), `additionalResources` on `createAuthorizationUrl` and `startDeviceLogin`, and
+  `exchangeForApp({ refreshToken, resource, organizationId?, scope?, signal? })` on `BouncerClient`
+  and `BouncerDeviceClient` (RFC 8693 token exchange, no rotation). `normalizeTrustedClientOrigin`
+  helper.
 
 ## Changes in 0.19.0
 

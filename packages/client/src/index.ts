@@ -142,6 +142,7 @@ export {
   type ExchangeCodeParams,
   type ExchangeForAppParams,
   type ExchangeForAppResult,
+  type ExchangeSessionForAppParams,
   type GetSessionOptions,
   type ImpersonationUrlResult,
   type IntrospectTokenOptions,

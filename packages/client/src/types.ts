@@ -719,6 +719,16 @@ export interface BouncerWebOptions {
    */
   offlineAccess?: boolean;
   /**
+   * Other Bouncer apps' origins or resource URIs (e.g. `["https://loopin.example.com"]`) that every
+   * sign-in at `<basePath>/login` and device login at `<basePath>/device/start` also asks the user
+   * to approve, so `exchangeSessionForApp` can get access tokens for them from the same session.
+   * Each target app must list this app's origin in its `trustedClients`. At most 10 entries on at
+   * most 5 other apps, each an `https://` (or loopback `http://`) URL without credentials or
+   * fragment. Needs a public app and `offlineAccess` (the exchange presents the session's refresh
+   * token): anything else throws `invalid_config` when the web layer is first used.
+   */
+  additionalResources?: string[];
+  /**
    * Exact origins (e.g. `"chrome-extension://<id>"`) allowed to call the routes cross-origin
    * with a token-mode session: preflights are answered and responses carry
    * `Access-Control-Allow-Origin` for them. Never credentialed, so no cookie crosses origins.
@@ -1228,6 +1238,9 @@ export interface ExchangeForAppParams {
   /** Optional AbortSignal to cancel the token exchange request. */
   signal?: AbortSignal;
 }
+
+/** `exchangeSessionForApp`'s parameters: `exchangeForApp`'s, with the refresh token the request's session holds. */
+export type ExchangeSessionForAppParams = Omit<ExchangeForAppParams, "refreshToken">;
 
 export interface ExchangeForAppResult {
   /** Access token for the target app (opaque `bat_...` or `at+jwt` per the target app's policy). */

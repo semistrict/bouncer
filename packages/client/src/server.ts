@@ -92,6 +92,7 @@ import {
   type ExchangeCodeParams,
   type ExchangeForAppParams,
   type ExchangeForAppResult,
+  type ExchangeSessionForAppParams,
   type GetSessionOptions,
   type ImpersonationUrlResult,
   type JwksDocument,
@@ -1260,6 +1261,17 @@ export class BouncerClient {
    */
   async switchOrganization(request: Request, organizationId: string): Promise<BouncerSessionResult> {
     return this.webLayer().switchOrganization(request, organizationId);
+  }
+
+  /**
+   * Gets an access token for another app named in `web.additionalResources` (whose policy lists
+   * this app in `trustedClients`) from the request's own session (cookie or token mode), with
+   * `exchangeForApp` and the refresh token the session holds. Never rotates or rewrites the
+   * session, so there is no cookie to send back. Throws a `BouncerError`: `session_ended`,
+   * `impersonating` (Bouncer delegates nothing during an impersonation), or Bouncer's refusal.
+   */
+  async exchangeSessionForApp(request: Request, params: ExchangeSessionForAppParams): Promise<ExchangeForAppResult> {
+    return this.webLayer().exchangeSessionForApp(request, params);
   }
 
   /**
