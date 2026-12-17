@@ -1018,6 +1018,186 @@ describe("token-mode client", () => {
   });
 });
 
+describe("cross-app delegation", () => {
+  const LOOPIN = "https://loopin.example.com";
+  const TOKEN_EXCHANGE = "urn:ietf:params:oauth:grant-type:token-exchange";
+  const exchanged = () =>
+    json({
+      access_token: "bat_loopin",
+      issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
+      token_type: "Bearer",
+      expires_in: 3600,
+      scope: "openid",
+    });
+  /** Bouncer's token endpoint: sign-ins issue `refreshToken`, exchanges answer `exchange`. */
+  function delegatingApp(
+    options: { refreshToken?: string | null; exchange?: () => Response; web?: BouncerClientConfig["web"] } = {},
+  ) {
+    const app = webApp(
+      {
+        "POST /oauth/token": (req) =>
+          formOf(req).grant_type === TOKEN_EXCHANGE
+            ? (options.exchange ?? exchanged)()
+            : tokens(options.refreshToken === undefined ? "rt_1" : options.refreshToken),
+        "POST /oauth/device_authorization": () =>
+          json({ device_code: "dc", user_code: "ABCD-EFGH", verification_uri: `${ISSUER}/device`, expires_in: 900, interval: 5 }),
+      },
+      { nativeClients: true, web: { additionalResources: [LOOPIN], deviceLogin: true, ...options.web } },
+    );
+    const tokenForms = () => app.requests.filter((r) => r.url === `${ISSUER}/oauth/token`).map(formOf);
+    return { ...app, tokenForms, exchanges: () => tokenForms().filter((f) => f.grant_type === TOKEN_EXCHANGE) };
+  }
+
+  it("asks every sign-in and device login to approve web.additionalResources", async () => {
+    const { client, requests } = delegatingApp({ web: { additionalResources: [LOOPIN, `${LOOPIN}/api`] } });
+    const login = await handle(client, get("/auth/login"));
+    expect(new URL(login.headers.get("Location")!).searchParams.get("additional_resources")).toBe(`${LOOPIN} ${LOOPIN}/api`);
+    expect(new URL(login.headers.get("Location")!).searchParams.get("scope")).toBe("openid offline_access");
+
+    expect((await handle(client, post("/auth/device/start", {}))).status).toBe(200);
+    expect(formOf(requests.find((r) => r.url === `${ISSUER}/oauth/device_authorization`)!)).toMatchObject({
+      scope: "openid offline_access",
+      additional_resources: `${LOOPIN} ${LOOPIN}/api`,
+    });
+  });
+
+  it("exchanges the cookie session's refresh token with a client assertion, never refreshing or rewriting it", async () => {
+    const { client, tokenForms, exchanges } = delegatingApp();
+    const { session } = await signIn(client);
+    const signal = new AbortController().signal;
+    const exchange = () =>
+      client.exchangeSessionForApp(get("/api/loopin-token", { Cookie: session }), {
+        resource: LOOPIN,
+        organizationId: "org_9",
+        scope: ["openid", "sessions:read"],
+        signal,
+      });
+
+    expect(await exchange()).toEqual({
+      accessToken: "bat_loopin",
+      tokenType: "Bearer",
+      issuedTokenType: "urn:ietf:params:oauth:token-type:access_token",
+      expiresIn: 3600,
+      scope: "openid",
+    });
+    expect(exchanges()).toEqual([
+      {
+        grant_type: TOKEN_EXCHANGE,
+        subject_token: "rt_1",
+        subject_token_type: "urn:ietf:params:oauth:token-type:refresh_token",
+        resource: LOOPIN,
+        organization_id: "org_9",
+        scope: "openid sessions:read",
+        client_id: ORIGIN,
+        client_assertion_type: "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+        client_assertion: expect.any(String),
+      },
+    ]);
+
+    // Past refreshAfterSec, and even past its claims, getSession would refresh: the exchange still
+    // presents the same token and never rotates it (Bouncer judges the grant itself).
+    vi.setSystemTime(NOW + 2 * 3600_000);
+    await exchange();
+    expect(tokenForms().map((f) => f.grant_type)).toEqual(["authorization_code", TOKEN_EXCHANGE, TOKEN_EXCHANGE]);
+    expect(exchanges()[1].subject_token).toBe("rt_1");
+  });
+
+  it("exchanges a token-mode session until its refresh_at, never one that may have been rotated", async () => {
+    const { client, exchanges } = delegatingApp();
+    const { device_token } = (await (await handle(client, post("/auth/device/start", {}))).json()) as { device_token: string };
+    const { session } = (await (
+      await handle(client, post("/auth/device/poll", { device_token, mode: "token" }))
+    ).json()) as { session: string };
+    const bearer = { Authorization: `Bearer ${session}` };
+
+    expect((await client.exchangeSessionForApp(get("/", bearer), { resource: LOOPIN })).accessToken).toBe("bat_loopin");
+    expect(exchanges()[0]).toMatchObject({ subject_token: "rt_1", resource: LOOPIN });
+
+    vi.setSystemTime(NOW + 300_000);
+    await expect(client.exchangeSessionForApp(get("/", bearer), { resource: LOOPIN })).rejects.toMatchObject({
+      code: "session_ended",
+      status: 401,
+    });
+    expect(exchanges()).toHaveLength(1);
+  });
+
+  it("refuses a request with no session, or a session with no refresh token, without calling Bouncer", async () => {
+    const signedOut = delegatingApp();
+    await expect(signedOut.client.exchangeSessionForApp(get("/"), { resource: LOOPIN })).rejects.toMatchObject({
+      code: "session_ended",
+      status: 401,
+    });
+    await expect(
+      signedOut.client.exchangeSessionForApp(get("/", { Cookie: "__Host-bouncer_session=bws1.forged" }), { resource: LOOPIN }),
+    ).rejects.toMatchObject({ code: "session_ended" });
+    expect(signedOut.exchanges()).toEqual([]);
+
+    const identityOnly = delegatingApp({ refreshToken: null, web: { additionalResources: [] } });
+    const { session } = await signIn(identityOnly.client);
+    await expect(
+      identityOnly.client.exchangeSessionForApp(get("/", { Cookie: session }), { resource: LOOPIN }),
+    ).rejects.toMatchObject({ code: "invalid_grant", status: 400 });
+    expect(identityOnly.exchanges()).toEqual([]);
+  });
+
+  it("passes Bouncer's refusal through as a BouncerError, leaving the session alone", async () => {
+    const { client } = delegatingApp({
+      exchange: () => json({ error: "invalid_target", error_description: "Resource was not authorized during sign-in" }, 400),
+    });
+    const { session } = await signIn(client);
+    const refused = client.exchangeSessionForApp(get("/", { Cookie: session }), { resource: LOOPIN });
+    await expect(refused).rejects.toBeInstanceOf(BouncerError);
+    await expect(refused).rejects.toMatchObject({ code: "invalid_target", status: 400 });
+    expect((await client.getSession(get("/", { Cookie: session }))).user).toEqual(MEMBER_USER);
+  });
+
+  it("rejects web.additionalResources Bouncer would refuse, when the web layer is first used", async () => {
+    const refused = async (web: BouncerClientConfig["web"], message: string, config: Partial<BouncerClientConfig> = {}) => {
+      const { client } = webApp({}, { ...config, web });
+      await expect(client.handleRequest(get("/auth/login"))).rejects.toMatchObject({
+        code: "invalid_config",
+        message: expect.stringContaining(message),
+      });
+    };
+    await refused({ additionalResources: [LOOPIN], offlineAccess: false }, "needs offlineAccess");
+    await refused({ additionalResources: [LOOPIN] }, "only for public apps", {
+      origin: "http://127.0.0.1:8787",
+    });
+    for (const entry of [
+      "http://loopin.example.com",
+      "http://localhost/api",
+      "https://loopin.example.com:8443",
+      `${LOOPIN}/${"x".repeat(2048)}`,
+      // Under 2048 characters as written, over it once its path is percent-encoded
+      `${LOOPIN}/${"é".repeat(700)}`,
+      "https://loopin.example.com/#x",
+      "https://user:pass@loopin.example.com",
+      " https://loopin.example.com",
+      "https://loopin.example.com https://other.example.com",
+      "loopin.example.com",
+      "ftp://loopin.example.com",
+    ]) {
+      await refused({ additionalResources: [entry] }, `entry ${JSON.stringify(entry)} must be an https:// URL on port 443`);
+    }
+    await refused({ additionalResources: [`${ORIGIN}/api`] }, "is this app's own origin");
+    await refused(
+      { additionalResources: Array.from({ length: 11 }, (_, i) => `${LOOPIN}/r${i}`) },
+      "has 11 entries, over Bouncer's limit of 10",
+    );
+    await refused(
+      { additionalResources: Array.from({ length: 6 }, (_, i) => `https://app${i}.example.com`) },
+      "names 6 apps, over Bouncer's limit of 5",
+    );
+
+    // A loopback target (a Bouncer in development), and an empty list, are fine.
+    for (const additionalResources of [["http://localhost:5173/api"], []]) {
+      const { client } = webApp({}, { web: { additionalResources } });
+      const login = await handle(client, get("/auth/login"));
+      expect(new URL(login.headers.get("Location")!).searchParams.get("additional_resources")).toBe(additionalResources[0] ?? null);
+    }
+  });
+});
+
 describe("resource servers", () => {
   const resource = `${ORIGIN}/mcp`;
   const metadataUrl = `${ORIGIN}/.well-known/oauth-protected-resource/mcp`;
@@ -1535,6 +1715,26 @@ describe("impersonation", () => {
     const write = await app.client.getSession(post("/docs", {}, { Cookie: both }));
     expect(write).toMatchObject({ user: null, impersonationEnded: true });
     expect(app.revoked()).toEqual(["rt_imp_big"]);
+  });
+
+  it("never exchanges a session for another app while it carries an impersonation, even one that ended", async () => {
+    const app = impersonationApp();
+    const { session, both } = await app.impersonate();
+    const exchanges = () =>
+      app.requests.filter((r) => r.url === `${ISSUER}/oauth/token` && formOf(r).grant_type.endsWith("token-exchange"));
+    const resource = "https://loopin.example.com";
+    await expect(app.client.exchangeSessionForApp(get("/", { Cookie: both }), { resource })).rejects.toMatchObject({
+      code: "impersonating",
+      status: 409,
+    });
+    await expect(
+      app.client.exchangeSessionForApp(get("/", { Cookie: `${session}; __Host-bouncer_impersonation=bws1.ended` }), { resource }),
+    ).rejects.toMatchObject({ code: "impersonating" });
+    expect(exchanges()).toEqual([]);
+
+    // The admin's own session, with no impersonation, exchanges its own refresh token.
+    await app.client.exchangeSessionForApp(get("/", { Cookie: session }), { resource });
+    expect(exchanges().map((r) => formOf(r).subject_token)).toEqual(["rt_admin"]);
   });
 
   it("signs out of both, and never switches organization while impersonating", async () => {

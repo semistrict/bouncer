@@ -562,6 +562,44 @@ describe("cross-app delegation (trusted_clients + RFC 8693 token exchange)", () 
     ).rejects.toMatchObject({ errorCode: "invalid_grant" });
   });
 
+  it("never rotates the subject token: exchanges leave it unspent, and a rotation's overlap covers a stale reader", async () => {
+    const { tokens } = await completeKeyedDeviceLogin({
+      email: "unrotated@example.com",
+      additionalResources: [BROWSISH],
+      seedByte: 43,
+    });
+    const exchange = (subjectToken: string) =>
+      exchangeToken({
+        request: tokenReq,
+        subjectToken,
+        subjectTokenType: REFRESH_TOKEN_TYPE,
+        resource: BROWSISH,
+        clientAuth: publicClientAuth(LOOPIN),
+      });
+    await exchange(tokens.refresh_token!);
+    await exchange(tokens.refresh_token!);
+
+    // A minute later the token still rotates as unused: an exchange that had spent it would make
+    // this refresh a replay past the 30-second overlap, revoking the family.
+    vi.useFakeTimers({ now: Date.now() + 60_000, toFake: ["Date"] });
+    try {
+      const rotated = await exchangeRefreshToken({
+        request: tokenReq,
+        refreshToken: tokens.refresh_token!,
+        clientAuth: publicClientAuth(LOOPIN),
+      });
+      // A web session read just before that rotation still presents the previous token: Bouncer
+      // accepts it within the overlap...
+      expect(decodeJwtPayload((await exchange(tokens.refresh_token!)).access_token).aud).toBe(BROWSISH);
+      // ...and past it, refuses it as a replay and revokes the family, as a refresh would.
+      vi.setSystemTime(Date.now() + 31_000);
+      await expect(exchange(tokens.refresh_token!)).rejects.toMatchObject({ errorCode: "invalid_grant" });
+      await expect(exchange(rotated.refresh_token!)).rejects.toMatchObject({ errorCode: "invalid_grant" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("supports authorization_code flow with additional_resources and requires offline_access", async () => {
     const user = await createUser("web@example.com");
     const redirectUri = "http://127.0.0.1:4321/cb";

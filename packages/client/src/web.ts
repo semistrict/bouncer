@@ -1,5 +1,6 @@
 import { type AvatarSpec, avatarColor, avatarUrl, parseAvatarSpec } from "./avatar.js";
 import { generateRandomString } from "./pkce.js";
+import { isLoopbackHost } from "./private-app.js";
 import type { BouncerClient } from "./server.js";
 import { claimsToUser } from "./user.js";
 import { WebSealer } from "./web-seal.js";
@@ -12,6 +13,8 @@ import {
   type BouncerWebOptions,
   type DevicePollResponse,
   type DeviceStartResponse,
+  type ExchangeForAppResult,
+  type ExchangeSessionForAppParams,
   type GetSessionOptions,
   type TokenLogoutResponse,
   type TokenSessionResponse,
@@ -45,6 +48,11 @@ const IMPERSONATION_REFRESH_AFTER_SEC = 60;
 const IMPERSONATION_COOKIE_GRACE_SEC = 60 * 60;
 /** Methods that change nothing: an ended impersonation hands them the admin's own session. */
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+/** Bouncer's limits on a sign-in's `additional_resources` (docs/app-protocol.md, Cross-app delegation). */
+const MAX_ADDITIONAL_RESOURCES = 10;
+const MAX_DELEGATED_APPS = 5;
+/** The longest resource URI Bouncer accepts (RFC 8707 `resource`). */
+const MAX_RESOURCE_URL_LENGTH = 2048;
 
 /**
  * OAuth errors that are Bouncer's verdict on the user's grant: they end a session. Anything
@@ -212,6 +220,65 @@ function quote(value: string): string {
 }
 
 /**
+ * A delegation target in the shape Bouncer accepts in `additional_resources`: a URL on a public
+ * app's origin (`https://` on port 443, or a loopback `http://` origin with a port, which only a
+ * Bouncer in development accepts), with no credentials or fragment, at most 2048 characters as
+ * sent and once serialized, and no whitespace (the list is sent space-separated). Whether Bouncer
+ * will fetch that origin's `bouncer.json`, and whether it trusts this app, is Bouncer's to say.
+ */
+function delegationTargetUrl(entry: unknown): URL | null {
+  if (typeof entry !== "string" || entry.length > MAX_RESOURCE_URL_LENGTH || /\s/.test(entry) || entry.includes("#")) {
+    return null;
+  }
+  let url: URL;
+  try {
+    url = new URL(entry);
+  } catch {
+    return null;
+  }
+  const publicOrigin =
+    (url.protocol === "https:" && url.port === "") ||
+    (url.protocol === "http:" && isLoopbackHost(url.hostname) && url.port !== "");
+  const serialized = `${url.origin}${url.pathname}${url.search}`;
+  return publicOrigin && !url.username && !url.password && serialized.length <= MAX_RESOURCE_URL_LENGTH ? url : null;
+}
+
+/**
+ * `web.additionalResources`, checked as Bouncer checks a sign-in's `additional_resources`, so a bad
+ * entry fails here rather than at every sign-in. Whether each target trusts this app is Bouncer's
+ * to check (at sign-in, and again at every exchange).
+ */
+function delegationTargets(client: BouncerClient, options: BouncerWebOptions): string[] {
+  const resources = options.additionalResources;
+  if (resources === undefined) return [];
+  const invalid = (why: string) => new BouncerError("invalid_config", `web.additionalResources ${why}`);
+  if (!Array.isArray(resources)) throw invalid("must be an array of URLs");
+  if (resources.length === 0) return [];
+  if (client.privateApp) throw invalid("is only for public apps: Bouncer delegates only between them");
+  if (options.offlineAccess === false) {
+    throw invalid("needs offlineAccess: exchangeSessionForApp presents the session's refresh token");
+  }
+  if (resources.length > MAX_ADDITIONAL_RESOURCES) {
+    throw invalid(`has ${resources.length} entries, over Bouncer's limit of ${MAX_ADDITIONAL_RESOURCES}`);
+  }
+  const apps = new Set<string>();
+  for (const entry of resources) {
+    const url = delegationTargetUrl(entry);
+    if (!url) {
+      throw invalid(
+        `entry ${JSON.stringify(entry)} must be an https:// URL on port 443 (or a loopback http:// URL with a port), at most ${MAX_RESOURCE_URL_LENGTH} characters, without credentials or fragment`,
+      );
+    }
+    if (url.origin === client.origin) throw invalid(`entry "${entry}" is this app's own origin: name another app`);
+    apps.add(url.origin);
+  }
+  if (apps.size > MAX_DELEGATED_APPS) {
+    throw invalid(`names ${apps.size} apps, over Bouncer's limit of ${MAX_DELEGATED_APPS}`);
+  }
+  return resources;
+}
+
+/**
  * The web layer behind `BouncerClient.handleRequest` / `getSession` / `verifyBearerRequest`:
  * sign-in routes, sealed sessions (cookie or bearer), device-login proxy, and resource-server
  * helpers, built only from the client's public API plus its origin seed.
@@ -231,6 +298,7 @@ export class BouncerWeb {
   private readonly afterLogoutPath: string;
   private readonly cookieSessions: boolean;
   private readonly offlineAccess: boolean;
+  private readonly additionalResources: string[];
   private readonly corsOrigins: ReadonlySet<string>;
 
   constructor(
@@ -282,6 +350,7 @@ export class BouncerWeb {
     this.afterLogoutPath = options.afterLogoutPath ?? "/";
     this.cookieSessions = options.cookieSessions ?? true;
     this.offlineAccess = options.offlineAccess ?? true;
+    this.additionalResources = delegationTargets(client, options);
     this.corsOrigins = new Set(options.corsOrigins ?? []);
   }
 
@@ -407,6 +476,7 @@ export class BouncerWeb {
     const auth = await this.client.createAuthorizationUrl({
       redirectUri: this.redirectUri,
       offlineAccess: this.offlineAccess,
+      additionalResources: this.additionalResources,
       ...(prompt === "login" || prompt === "select_account" ? { prompt } : {}),
       ...(params.get("login_hint") ? { loginHint: params.get("login_hint")! } : {}),
       ...(params.get("organization_id") ? { organizationId: params.get("organization_id")! } : {}),
@@ -656,6 +726,11 @@ export class BouncerWeb {
     return result;
   }
 
+  /** Whether the request carries an impersonation cookie at all, opening or not. */
+  private carriesImpersonationCookie(request: Request): boolean {
+    return this.cookieSessions && readCookie(request, this.impersonationCookieName) !== null;
+  }
+
   /** The impersonation cookie's contents (sealed, unexpired), whatever session it is bound to. */
   private async readImpersonation(request: Request): Promise<ImpersonationPayload | null> {
     const cookie = this.cookieSessions ? readCookie(request, this.impersonationCookieName) : null;
@@ -703,8 +778,7 @@ export class BouncerWeb {
     if (own.source?.mode === "token") return plain(own.setCookie);
     if (own.unverified) return unverified();
     const impersonation = await this.readImpersonation(request);
-    const hasCookie = this.cookieSessions && readCookie(request, this.impersonationCookieName) !== null;
-    if (!impersonation && !hasCookie) return plain(own.setCookie);
+    if (!impersonation && !this.carriesImpersonationCookie(request)) return plain(own.setCookie);
 
     /**
      * The impersonation is over for this browser: its cookie goes, and the request falls back to the
@@ -805,6 +879,40 @@ export class BouncerWeb {
       sessionMismatch: false,
       setCookie: [await this.sessionCookie(outcome.session)],
     };
+  }
+
+  /**
+   * Gets an access token for another app (one of `web.additionalResources`, whose policy trusts this
+   * app) from the request's own session, by RFC 8693 token exchange. It reads the session as
+   * `getSession` does, but never refreshes it: Bouncer does not rotate the refresh token it is
+   * exchanged for, so nothing changes and there is no cookie to send back. A request whose session
+   * `getSession` just refreshed still carries the previous token, which Bouncer accepts for 30
+   * seconds after a rotation. Past that, Bouncer takes a rotated token for a replay and revokes the
+   * whole sign-in, as a refresh with it would: exchange only with the session a request carries now,
+   * never one held from earlier (e.g. a long-lived WebSocket's upgrade request).
+   *
+   * Throws a `BouncerError`: `session_ended` (401) without a session `getSession` would accept,
+   * `impersonating` (409) while the request carries an impersonation (Bouncer delegates nothing
+   * then; one that ended counts until `getSession` clears its cookie), `invalid_grant` (400) for a
+   * session with no refresh token, and Bouncer's own refusal otherwise (e.g. `invalid_target` for
+   * an app this sign-in did not approve, or that no longer trusts this one).
+   */
+  async exchangeSessionForApp(request: Request, params: ExchangeSessionForAppParams): Promise<ExchangeForAppResult> {
+    this.sealerFor("exchangeSessionForApp");
+    const { source } = await this.readSession(request, {});
+    // A token-mode session past its refresh_at may already have been rotated: getSession refuses
+    // it, and presenting a rotated token past Bouncer's overlap would revoke the user's sign-in.
+    if (!source || (source.mode === "token" && !this.isFresh(source.session, nowSec()))) {
+      throw new BouncerError("session_ended", "The request carries no signed-in session to exchange", 401);
+    }
+    if (source.mode === "cookie" && this.carriesImpersonationCookie(request)) {
+      throw new BouncerError("impersonating", "Bouncer delegates nothing during an impersonation: stop it first", 409);
+    }
+    const { refreshToken } = source.session;
+    if (!refreshToken) {
+      throw new BouncerError("invalid_grant", "This session has no refresh token to exchange (signed in without offlineAccess)", 400);
+    }
+    return this.client.exchangeForApp({ ...params, refreshToken });
   }
 
   private noSession(): BouncerSessionResult {
@@ -1003,6 +1111,7 @@ export class BouncerWeb {
     try {
       device = await this.client.startDeviceLogin({
         offlineAccess: this.offlineAccess,
+        additionalResources: this.additionalResources,
         ...(fields.return_uri !== undefined ? { returnUri: fields.return_uri } : {}),
         ...(fields.device_name !== undefined ? { deviceName: fields.device_name } : {}),
       });

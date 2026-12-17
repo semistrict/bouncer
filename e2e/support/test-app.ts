@@ -2,6 +2,7 @@ import { type IncomingMessage, type Server, type ServerResponse, createServer } 
 import { type Page, expect } from "@playwright/test";
 import {
   BouncerClient,
+  BouncerError,
   type BouncerAuthResult,
   type BouncerClientConfig,
   type BouncerWellKnownDocument,
@@ -175,8 +176,10 @@ export class TestApp {
   /**
    * An app built only on the SDK's web layer (when its policy has `web` options): everything
    * Bouncer needs goes through `handleRequest`; `/me` answers `getSession`'s user (and, while an
-   * admin impersonates, `actor`) as JSON, and
-   * `/mcp` checks the bearer token with `verifyBearerRequest` for `<origin>/mcp`.
+   * admin impersonates, `actor`) as JSON,
+   * `/mcp` checks the bearer token with `verifyBearerRequest` for `<origin>/mcp`, and
+   * `/delegate?resource=<url>` answers `exchangeSessionForApp`'s access token for another app as
+   * `{ accessToken }` (or its `BouncerError` as `{ error }`).
    */
   private async serveWeb(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     const request = await toFetchRequest(req, url);
@@ -195,6 +198,18 @@ export class TestApp {
         this.client.privateApp ? {} : { resource: `${this.origin}/mcp` },
       );
       return sendFetchResponse(res, auth.ok ? Response.json({ sub: auth.user.sub }) : auth.response);
+    }
+    if (url.pathname === "/delegate") {
+      const resource = url.searchParams.get("resource") ?? "";
+      let response: Response;
+      try {
+        const { accessToken } = await this.client.exchangeSessionForApp(request, { resource });
+        response = Response.json({ accessToken });
+      } catch (err) {
+        if (!(err instanceof BouncerError)) throw err;
+        response = Response.json({ error: err.code }, { status: err.status ?? 500 });
+      }
+      return sendFetchResponse(res, response);
     }
     send(res, { body: "ok" });
   }
