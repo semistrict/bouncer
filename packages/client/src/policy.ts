@@ -127,8 +127,7 @@ function normalizeDeviceReturnUris(input: unknown, origin: string): string[] {
   return [...new Set(input.map((entry) => normalizeDeviceReturnUri(entry, origin)))];
 }
 
-/** The longest URL Bouncer accepts as a trusted client origin or delegation resource. */
-export const MAX_DELEGATION_URL_LENGTH = 2048;
+const MAX_TRUSTED_CLIENT_ORIGIN_LENGTH = 2048;
 const MAX_TRUSTED_CLIENTS = 20;
 
 function isLoopbackHost(hostname: string): boolean {
@@ -145,16 +144,6 @@ function isLoopbackHttpOrigin(origin: string): boolean {
 }
 
 /**
- * Whether `url` is on an origin Bouncer accepts for cross-app delegation (a public app's) for the
- * app at `appOrigin`: `https://` on port 443, or a loopback `http://` origin with a port, strictly
- * when `appOrigin` is one too (Bouncer in development).
- */
-export function isDelegationOrigin(url: URL, appOrigin: string): boolean {
-  if (url.protocol === "https:") return url.port === "";
-  return url.protocol === "http:" && isLoopbackHost(url.hostname) && url.port !== "" && isLoopbackHttpOrigin(appOrigin);
-}
-
-/**
  * Validates a `trustedClients` entry for the app at `origin` exactly as Bouncer does, and returns
  * it normalized (`url.origin`, lowercased ASCII/punycode host, default port 443 dropped). Must be
  * an exact `https://` origin on port 443 without path, trailing slash, query, fragment,
@@ -165,8 +154,8 @@ export function isDelegationOrigin(url: URL, appOrigin: string): boolean {
 export function normalizeTrustedClientOrigin(input: unknown, origin: string): string {
   const invalid = (rule: string) => new BouncerError("invalid_config", `trustedClients entries must ${rule}`);
   if (typeof input !== "string") throw invalid("be strings");
-  if (input.length > MAX_DELEGATION_URL_LENGTH) {
-    throw invalid(`be at most ${MAX_DELEGATION_URL_LENGTH} characters`);
+  if (input.length > MAX_TRUSTED_CLIENT_ORIGIN_LENGTH) {
+    throw invalid(`be at most ${MAX_TRUSTED_CLIENT_ORIGIN_LENGTH} characters`);
   }
   if (WHITESPACE_OR_CONTROL.test(input)) {
     throw invalid("not contain whitespace, backslashes or control characters");
@@ -186,10 +175,17 @@ export function normalizeTrustedClientOrigin(input: unknown, origin: string): st
   if (/[/?#]/.test(afterScheme)) {
     throw invalid("be exact origins without path, query, fragment or trailing slash");
   }
-  if (url.protocol === "https:" && url.port !== "") throw invalid("use default HTTPS port 443");
-  if (!isDelegationOrigin(url, origin)) throw invalid("be exact https:// origins");
-  if (url.origin.length > MAX_DELEGATION_URL_LENGTH) {
-    throw invalid(`be at most ${MAX_DELEGATION_URL_LENGTH} characters once normalized`);
+  if (url.protocol === "https:") {
+    if (url.port !== "") throw invalid("use default HTTPS port 443");
+  } else if (url.protocol === "http:") {
+    if (!(isLoopbackHttpOrigin(origin) && isLoopbackHost(url.hostname) && url.port !== "")) {
+      throw invalid("be exact https:// origins");
+    }
+  } else {
+    throw invalid("be exact https:// origins");
+  }
+  if (url.origin.length > MAX_TRUSTED_CLIENT_ORIGIN_LENGTH) {
+    throw invalid(`be at most ${MAX_TRUSTED_CLIENT_ORIGIN_LENGTH} characters once normalized`);
   }
   return url.origin;
 }

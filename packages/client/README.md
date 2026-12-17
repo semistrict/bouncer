@@ -487,9 +487,10 @@ const { accessToken, expiresIn } = await bouncer.exchangeSessionForApp(request, 
   `access_denied` / `interaction_required` from the target's own waitlist, age or profile rules.
   The SDK clears no cookie on a refusal: a sign-in Bouncer has ended shows at the next `getSession`.
 - `web.additionalResources` needs `offlineAccess` (the default) and a public app, takes at most 10
-  URLs on at most 5 other public apps (`https://` on port 443; from a loopback app in development,
-  loopback `http://` with a port), and is checked when the web layer is first used
-  (`invalid_config`). Sessions signed in before it was set did not approve the
+  URLs on at most 5 other public apps (`https://` on port 443, or loopback `http://` with a port
+  for a Bouncer in development), and its shape is checked when the web layer is first used
+  (`invalid_config`). Bouncer checks the rest at sign-in (`invalid_target`): that it can fetch each
+  target's `bouncer.json` and that the target trusts this app. Sessions signed in before it was set did not approve the
   targets: they get `invalid_target` until the user signs in again.
 - Native clients do the same with `createAuthorizationUrl({ offlineAccess: true, additionalResources })`
   or `startDeviceLogin({ additionalResources })` and then `exchangeForApp({ refreshToken, resource })`

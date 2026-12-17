@@ -1,6 +1,6 @@
 import { type AvatarSpec, avatarColor, avatarUrl, parseAvatarSpec } from "./avatar.js";
 import { generateRandomString } from "./pkce.js";
-import { MAX_DELEGATION_URL_LENGTH, isDelegationOrigin } from "./policy.js";
+import { isLoopbackHost } from "./private-app.js";
 import type { BouncerClient } from "./server.js";
 import { claimsToUser } from "./user.js";
 import { WebSealer } from "./web-seal.js";
@@ -51,6 +51,8 @@ const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 /** Bouncer's limits on a sign-in's `additional_resources` (docs/app-protocol.md, Cross-app delegation). */
 const MAX_ADDITIONAL_RESOURCES = 10;
 const MAX_DELEGATED_APPS = 5;
+/** The longest resource URI Bouncer accepts (RFC 8707 `resource`). */
+const MAX_RESOURCE_URL_LENGTH = 2048;
 
 /**
  * OAuth errors that are Bouncer's verdict on the user's grant: they end a session. Anything
@@ -218,12 +220,14 @@ function quote(value: string): string {
 }
 
 /**
- * A delegation target as Bouncer accepts one in `additional_resources` from the app at `appOrigin`:
- * a URL on a public app's origin (`isDelegationOrigin`), with no credentials or fragment, at most
- * 2048 characters, and no whitespace (the list is sent space-separated).
+ * A delegation target in the shape Bouncer accepts in `additional_resources`: a URL on a public
+ * app's origin (`https://` on port 443, or a loopback `http://` origin with a port, which only a
+ * Bouncer in development accepts), with no credentials or fragment, at most 2048 characters as
+ * sent and once serialized, and no whitespace (the list is sent space-separated). Whether Bouncer
+ * will fetch that origin's `bouncer.json`, and whether it trusts this app, is Bouncer's to say.
  */
-function delegationTargetUrl(entry: unknown, appOrigin: string): URL | null {
-  if (typeof entry !== "string" || entry.length > MAX_DELEGATION_URL_LENGTH || /\s/.test(entry) || entry.includes("#")) {
+function delegationTargetUrl(entry: unknown): URL | null {
+  if (typeof entry !== "string" || entry.length > MAX_RESOURCE_URL_LENGTH || /\s/.test(entry) || entry.includes("#")) {
     return null;
   }
   let url: URL;
@@ -232,7 +236,11 @@ function delegationTargetUrl(entry: unknown, appOrigin: string): URL | null {
   } catch {
     return null;
   }
-  return isDelegationOrigin(url, appOrigin) && !url.username && !url.password ? url : null;
+  const publicOrigin =
+    (url.protocol === "https:" && url.port === "") ||
+    (url.protocol === "http:" && isLoopbackHost(url.hostname) && url.port !== "");
+  const serialized = `${url.origin}${url.pathname}${url.search}`;
+  return publicOrigin && !url.username && !url.password && serialized.length <= MAX_RESOURCE_URL_LENGTH ? url : null;
 }
 
 /**
@@ -255,10 +263,10 @@ function delegationTargets(client: BouncerClient, options: BouncerWebOptions): s
   }
   const apps = new Set<string>();
   for (const entry of resources) {
-    const url = delegationTargetUrl(entry, client.origin);
+    const url = delegationTargetUrl(entry);
     if (!url) {
       throw invalid(
-        `entry ${JSON.stringify(entry)} must be an https:// URL on port 443 (or, from a loopback app, a loopback http:// URL with a port), at most ${MAX_DELEGATION_URL_LENGTH} characters, without credentials or fragment`,
+        `entry ${JSON.stringify(entry)} must be an https:// URL on port 443 (or a loopback http:// URL with a port), at most ${MAX_RESOURCE_URL_LENGTH} characters, without credentials or fragment`,
       );
     }
     if (url.origin === client.origin) throw invalid(`entry "${entry}" is this app's own origin: name another app`);
