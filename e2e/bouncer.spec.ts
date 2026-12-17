@@ -93,6 +93,7 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       "refresh_token",
       "client_credentials",
       DEVICE_GRANT,
+      "urn:ietf:params:oauth:grant-type:token-exchange",
     ]);
     expect(disc.registration_endpoint).toBe(`${BASE}/oauth/register`);
     // Origin apps authenticate with RFC 7523 private_key_jwt client assertions signed with ML-DSA-65.
@@ -544,10 +545,16 @@ test.describe("Bouncer end-to-end (Drizzle + Durable Objects + Workers RPC)", ()
       expect(bodyText.toLowerCase()).not.toContain("cloudflare");
     }
 
-    // TypeScript docs must not show an `issuer` option
+    // BouncerClient and the web layer take no `issuer` option (the standalone helpers may).
     await page.goto("/docs/typescript");
-    const tsOptionsText = (await page.getByTestId("options-reference").textContent()) ?? "";
-    expect(tsOptionsText).not.toMatch(/\bissuer\b/);
+    for (const [title, firstOption] of [
+      ["new BouncerClient(options)", "clientId"],
+      ["web options (handleRequest, getSession)", "basePath"],
+    ]) {
+      const optionsText = (await page.getByRole("region", { name: title, exact: true }).textContent()) ?? "";
+      expect(optionsText).toContain(firstOption);
+      expect(optionsText).not.toMatch(/\bissuer\b/);
+    }
 
     // Dark mode toggle persists across reload
     await page.getByTestId("theme-toggle").click();
