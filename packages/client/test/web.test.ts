@@ -1772,4 +1772,103 @@ describe("impersonation", () => {
     );
     expect((await client.getSession(get("/", { Cookie: `__Host-bouncer_session=${older}` }))).user).toEqual(MEMBER_USER);
   });
+
+  it("redeems GET /auth/handoff?code=bhc_..., sets the session cookie, and redirects with no-referrer", async () => {
+    let tokenBody: Record<string, string> | null = null;
+    const { client } = webApp(
+      {
+        "POST /oauth/token": (req) => {
+          tokenBody = formOf(req);
+          return tokens("rt_handoff");
+        },
+      },
+      {
+        web: { additionalResources: ["https://loopin.example.com"], errorPath: "/login" },
+      },
+    );
+
+    const res = await handle(
+      client,
+      get("/auth/handoff?code=bhc_test_code&return_to=%2Fb%2F", { "Sec-Fetch-Dest": "document" }),
+    );
+    expect(res.status).toBe(302);
+    expect(res.headers.get("Location")).toBe(`${ORIGIN}/b/`);
+    expect(res.headers.get("Referrer-Policy")).toBe("no-referrer");
+    expect(res.headers.get("Cache-Control")).toBe("no-store");
+    expect(tokenBody).toMatchObject({
+      grant_type: "urn:bouncer:grant-type:handoff_code",
+      code: "bhc_test_code",
+      client_id: ORIGIN,
+      additional_resources: "https://loopin.example.com",
+    });
+    expect(tokenBody!.client_assertion).toBeTruthy();
+
+    const sessionCookie = setCookies(res).find((c) => c.startsWith("__Host-bouncer_session="));
+    expect(sessionCookie).toBeTruthy();
+    const session = await client.getSession(get("/b/", { Cookie: cookiePair(sessionCookie!) }));
+    expect(session.user).toEqual(MEMBER_USER);
+
+    // Rejects non-document subresource requests (e.g. <img>)
+    const imgReq = await handle(
+      client,
+      get("/auth/handoff?code=bhc_test_code&return_to=%2Fb%2F", { "Sec-Fetch-Dest": "image" }),
+    );
+    expect(imgReq.status).toBe(403);
+
+    // A replayed/expired code lands cleanly on return_to if the browser already holds a session cookie
+    const replayApp = webApp(
+      {
+        "POST /oauth/token": () => json({ error: "invalid_grant", error_description: "used" }, 400),
+      },
+      { web: { errorPath: "/login" } },
+    );
+    const replayWithCookie = await handle(
+      replayApp.client,
+      get("/auth/handoff?code=bhc_used&return_to=%2Fb%2F", { Cookie: cookiePair(sessionCookie!) }),
+    );
+    expect(replayWithCookie.status).toBe(302);
+    expect(replayWithCookie.headers.get("Location")).toBe(`${ORIGIN}/b/`);
+
+    const replaySignedOut = await handle(
+      replayApp.client,
+      get("/auth/handoff?code=bhc_used&return_to=%2Fb%2F"),
+    );
+    expect(replaySignedOut.status).toBe(302);
+    expect(replaySignedOut.headers.get("Location")).toContain("/login?bouncer_error=invalid_grant");
+  });
+
+  it("mints a single-use handoff code from a session via createSessionHandoffCode", async () => {
+    let exchangeForm: Record<string, string> | null = null;
+    const { client } = webApp(
+      {
+        "POST /oauth/token": (req) => {
+          const form = formOf(req);
+          if (form.grant_type === "urn:ietf:params:oauth:grant-type:token-exchange") {
+            exchangeForm = form;
+            return json({
+              access_token: "bhc_minted",
+              issued_token_type: "urn:bouncer:token-type:handoff_code",
+              token_type: "N_A",
+              expires_in: 60,
+              scope: "openid offline_access",
+            });
+          }
+          return tokens("rt_1");
+        },
+      },
+      { web: { additionalResources: ["https://browsish.example.com"] } },
+    );
+    const { session } = await signIn(client);
+    const result = await client.createSessionHandoffCode(get("/", { Cookie: session }), {
+      resource: "https://browsish.example.com",
+    });
+    expect(result).toEqual({ code: "bhc_minted", expiresIn: 60, scope: "openid offline_access" });
+    expect(exchangeForm).toMatchObject({
+      grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
+      subject_token: "rt_1",
+      subject_token_type: "urn:ietf:params:oauth:token-type:refresh_token",
+      requested_token_type: "urn:bouncer:token-type:handoff_code",
+      resource: "https://browsish.example.com",
+    });
+  });
 });

@@ -109,6 +109,7 @@ import { mintTemporaryGrantTokens, resolveLiveTemporaryAccount } from "./tempora
 export { OAuthError, resolveRequestedOrg };
 
 export const AUTH_CODE_TTL_MS = 120 * 1000; // 2 minutes
+export const HANDOFF_CODE_TTL_MS = 60 * 1000; // 1 minute
 export const ACCESS_TOKEN_TTL_SEC = 3600; // 1 hour
 export const ID_TOKEN_TTL_SEC = 3600; // 1 hour
 export const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
@@ -118,6 +119,8 @@ export const ORG_ID_PATTERN = /^org_[a-zA-Z0-9_-]{8,64}$/;
 export const TOKEN_EXCHANGE_GRANT = "urn:ietf:params:oauth:grant-type:token-exchange";
 export const REFRESH_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:refresh_token";
 export const ACCESS_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:access_token";
+export const HANDOFF_CODE_TOKEN_TYPE = "urn:bouncer:token-type:handoff_code";
+export const HANDOFF_CODE_GRANT = "urn:bouncer:grant-type:handoff_code";
 const MAX_ADDITIONAL_RESOURCES = 10;
 const MAX_DELEGATED_TARGET_APPS = 5;
 
@@ -194,8 +197,8 @@ export interface OidcAuthorizeRequest {
 
 export interface TokenExchangeResponsePayload {
   access_token: string;
-  issued_token_type: typeof ACCESS_TOKEN_TYPE;
-  token_type: "Bearer";
+  issued_token_type: typeof ACCESS_TOKEN_TYPE | typeof HANDOFF_CODE_TOKEN_TYPE;
+  token_type: "Bearer" | "N_A";
   expires_in: number;
   scope: string;
 }
@@ -928,7 +931,7 @@ async function mintTokens(params: {
   resource?: string | null;
   /** Additional target app resources consented during login (carried across refresh rotations). */
   additionalResources?: string[];
-  grantType: "authorization_code" | "refresh_token" | "device_code" | "token_exchange";
+  grantType: "authorization_code" | "refresh_token" | "device_code" | "token_exchange" | "handoff_code";
   /** The family of the refresh token being rotated; a new grant starts its own family. */
   refreshFamilyId?: string;
   allowRefreshToken?: boolean;
@@ -1878,6 +1881,7 @@ export async function exchangeToken(params: {
   request: Request;
   subjectToken: string;
   subjectTokenType: string;
+  requestedTokenType?: string | null;
   resource: string;
   organizationId?: string | null;
   scope?: string | null;
@@ -1887,6 +1891,16 @@ export async function exchangeToken(params: {
     throw new OAuthError(
       "invalid_request",
       `Unsupported subject_token_type (expected ${REFRESH_TOKEN_TYPE})`,
+    );
+  }
+  const requestedTokenType = params.requestedTokenType?.trim() || ACCESS_TOKEN_TYPE;
+  if (
+    requestedTokenType !== ACCESS_TOKEN_TYPE &&
+    requestedTokenType !== HANDOFF_CODE_TOKEN_TYPE
+  ) {
+    throw new OAuthError(
+      "invalid_request",
+      `Unsupported requested_token_type (expected ${ACCESS_TOKEN_TYPE} or ${HANDOFF_CODE_TOKEN_TYPE})`,
     );
   }
   const normalizedResource = normalizeResourceUri(params.resource);
@@ -1998,6 +2012,118 @@ export async function exchangeToken(params: {
     );
   }
 
+  if (requestedTokenType === HANDOFF_CODE_TOKEN_TYPE) {
+    if (normalizedResource !== targetOrigin || !resourceMatchesAllowed(targetOrigin, approvedResources)) {
+      throw new OAuthError(
+        "invalid_target",
+        "Web session handoff requires resource to be the authorized target app origin",
+      );
+    }
+
+    // Validate live target policy gates up front so errors surface before opening a browser tab.
+    if (targetPolicy.minAge) {
+      if (!user.dateOfBirth) {
+        throw new OAuthError(
+          "interaction_required",
+          `Date of birth verification (${targetPolicy.minAge}+) is required — please sign in again`,
+          403,
+        );
+      }
+      if (!meetsMinAge(user.dateOfBirth, targetPolicy.minAge)) {
+        throw new OAuthError(
+          "access_denied",
+          `You must be at least ${targetPolicy.minAge} years old to access this app`,
+          403,
+        );
+      }
+    }
+    if (
+      targetPolicy.requestName &&
+      (!record.nameConsent || !user.firstName?.trim() || !user.lastName?.trim())
+    ) {
+      throw new OAuthError(
+        "interaction_required",
+        "User consent is required to share first and last name — please sign in again",
+        403,
+      );
+    }
+    if (targetPolicy.requestUsername) {
+      const mem = await getMembershipStub(targetApp.id, user.email).get();
+      if (!mem?.username?.trim()) {
+        throw new OAuthError(
+          "interaction_required",
+          "Username selection is required — please sign in again",
+          403,
+        );
+      }
+    }
+    const access = await evaluateAccess(targetApp, targetPolicy, user);
+    if (access.status === "denied") {
+      throw new OAuthError("access_denied", "Access has been denied", 403);
+    }
+    if (!access.allowed && !access.passthroughWaitlisted) {
+      throw new OAuthError("access_denied", "User is on the waitlist pending admin approval", 403);
+    }
+    if (!access.passthroughWaitlisted && requestedOrgId) {
+      const orgClaims = await resolveOrgClaimsForToken(targetApp, targetPolicy, user.email, requestedOrgId);
+      if (!orgClaims) {
+        throw new OAuthError(
+          "access_denied",
+          "User does not have an active membership in the requested organization",
+          403,
+        );
+      }
+    }
+
+    let handoffScope: string;
+    if (params.scope && params.scope.trim()) {
+      let parsed: string[];
+      try {
+        parsed = parseScopeList(params.scope);
+      } catch (err) {
+        toOAuthClientError(err);
+      }
+      const set = new Set(parsed);
+      set.add("openid");
+      handoffScope = [...set].join(" ");
+    } else {
+      handoffScope = "openid offline_access";
+    }
+
+    const code = await mintUserToken("handoff", user.id);
+    const codeHash = await sha256Base64Url(code);
+    await userStub.createHandoffCode({
+      codeHash,
+      primaryClientId: record.clientId,
+      targetClientId: targetOrigin,
+      targetAppId: targetApp.id,
+      orgId: requestedOrgId,
+      scope: handoffScope,
+      authTime,
+      shareName: record.nameConsent,
+      expiresAt: Date.now() + HANDOFF_CODE_TTL_MS,
+    });
+
+    await recordAuditLog({
+      action: "oauth.handoff_code_issued",
+      category: "oauth",
+      app: { id: targetApp.id, name: appDisplayName(targetApp, targetPolicy), origin: targetApp.origin },
+      actor: { type: "user", id: user.id, email: user.email, label: user.email },
+      target: { type: "client", id: record.clientId, label: record.clientId },
+      orgId: requestedOrgId,
+      request: params.request,
+      metadata: { scope: handoffScope, grantType: TOKEN_EXCHANGE_GRANT },
+    });
+
+    return {
+      access_token: code,
+      issued_token_type: HANDOFF_CODE_TOKEN_TYPE,
+      token_type: "N_A",
+      expires_in: Math.floor(HANDOFF_CODE_TTL_MS / 1000),
+      scope: handoffScope,
+    };
+  }
+
   let effectiveScope: string;
   if (params.scope && params.scope.trim()) {
     let parsed: string[];
@@ -2040,6 +2166,128 @@ export async function exchangeToken(params: {
     expires_in: minted.expires_in,
     scope: minted.scope,
   };
+}
+
+/**
+ * Redeems a short-lived, single-use cross-app web session handoff code (`bhc_...`) for full
+ * target-app OIDC tokens (`access_token`, `id_token`, `refresh_token`). Only the target public
+ * app's confidential backend (authenticated with `private_key_jwt`) may redeem it.
+ */
+export async function exchangeHandoffCode(params: {
+  request: Request;
+  code: string;
+  additionalResources?: string | string[] | null;
+  clientAuth: ExtractedClientAuth;
+}): Promise<TokenResponsePayload> {
+  const now = Date.now();
+  const userId = await userOfToken("handoff", params.code);
+  if (!userId) {
+    throw new OAuthError("invalid_grant", "Handoff code is invalid");
+  }
+  const userStub = getUserStub(userId);
+  const codeHash = await sha256Base64Url(params.code);
+  const handoff = await userStub.getHandoffCode(codeHash);
+  if (!handoff) {
+    throw new OAuthError("invalid_grant", "Handoff code is invalid");
+  }
+  if (handoff.consumedAt !== null) {
+    throw new OAuthError("invalid_grant", "Handoff code has already been used");
+  }
+  if (handoff.expiresAt <= now) {
+    throw new OAuthError("invalid_grant", "Handoff code has expired");
+  }
+
+  if (params.clientAuth.clientId && params.clientAuth.clientId !== handoff.targetClientId) {
+    throw new OAuthError("invalid_grant", "client_id does not match the handoff code");
+  }
+  if (!parseOriginClientId(handoff.targetClientId)) {
+    throw new OAuthError("invalid_client", "Handoff redemption is only supported for public apps", 401);
+  }
+  if (params.clientAuth.authMethod !== "private_key_jwt") {
+    throw new OAuthError(
+      "invalid_client",
+      "Handoff code redemption requires private_key_jwt client authentication",
+      401,
+    );
+  }
+  await authenticateAppClient({
+    clientId: handoff.targetClientId,
+    clientAssertion: params.clientAuth.clientAssertion,
+    issuer: getIssuer(params.request),
+  });
+
+  const [user, targetApp] = await Promise.all([
+    userStub.getProfile(),
+    requireGrantApp(handoff.targetAppId),
+  ]);
+  if (!user) {
+    throw new OAuthError("invalid_grant", "Account no longer exists");
+  }
+  const targetPolicy = await requireAppPolicy(targetApp);
+  if (!targetPolicy.trustedClients.includes(handoff.primaryClientId)) {
+    throw new OAuthError(
+      "invalid_target",
+      `Target app ${handoff.targetClientId} no longer trusts ${handoff.primaryClientId}`,
+    );
+  }
+
+  // Mutual delegation: when the target app also requests `additional_resources` back to the
+  // primary app the user just came from (and the primary app trusts the target), carry those
+  // resources onto the new refresh token without granting unconsented third apps.
+  let grantedAdditionalResources: string[] | undefined;
+  const requestedAdditional = parseAdditionalResourcesParam(params.additionalResources);
+  if (requestedAdditional.length > 0 && handoff.scope.split(/\s+/).includes("offline_access")) {
+    const backToPrimary = requestedAdditional.filter(
+      (entry: string) => new URL(entry).origin === handoff.primaryClientId,
+    );
+    if (backToPrimary.length > 0) {
+      const { policy: primaryPolicy } = await loadResourceApp(handoff.primaryClientId);
+      if (primaryPolicy.trustedClients.includes(handoff.targetClientId)) {
+        grantedAdditionalResources = backToPrimary;
+      }
+    }
+  }
+
+  const consumed = await userStub.consumeHandoffCode(codeHash);
+  if (!consumed) {
+    throw new OAuthError("invalid_grant", "Handoff code has already been used");
+  }
+
+  const tokens = await mintTokens({
+    request: params.request,
+    clientId: handoff.targetClientId,
+    app: targetApp,
+    policy: targetPolicy,
+    orgId: handoff.orgId,
+    selectSoleOrg: !handoff.orgId && targetPolicy.orgs,
+    resource: null,
+    additionalResources: grantedAdditionalResources,
+    grantType: "handoff_code",
+    allowRefreshToken: true,
+    publicClient: false,
+    shareName: handoff.shareName,
+    user,
+    scope: handoff.scope,
+    authTime: handoff.authTime,
+    device: null,
+  });
+
+  await recordAuditLog({
+    action: "oauth.handoff_code_redeemed",
+    category: "oauth",
+    app: { id: targetApp.id, name: appDisplayName(targetApp, targetPolicy), origin: targetApp.origin },
+    actor: { type: "user", id: user.id, email: user.email, label: user.email },
+    target: { type: "client", id: handoff.primaryClientId, label: handoff.primaryClientId },
+    orgId: handoff.orgId,
+    request: params.request,
+    metadata: {
+      scope: handoff.scope,
+      grantType: HANDOFF_CODE_GRANT,
+      ...(grantedAdditionalResources ? { delegatedBackTo: handoff.primaryClientId } : {}),
+    },
+  });
+
+  return tokens;
 }
 
 // --- OAuth 2.1 Client Credentials Grant ---
@@ -2946,6 +3194,7 @@ export function buildDiscoveryDocument(issuer: string): Record<string, unknown> 
       "client_credentials",
       "urn:ietf:params:oauth:grant-type:device_code",
       TOKEN_EXCHANGE_GRANT,
+      HANDOFF_CODE_GRANT,
     ],
     subject_types_supported: ["pairwise"],
     // `select_account`: choose among the accounts signed in to the browser (accounts-core.ts).

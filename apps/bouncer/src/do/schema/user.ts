@@ -158,3 +158,25 @@ export const authCodes = sqliteTable(
   },
   (table) => [index("idx_user_auth_codes_expires").on(table.expiresAt)],
 );
+
+/**
+ * Short-lived, single-use cross-app web session handoff codes (`bhc_...`). Minted via RFC 8693
+ * token exchange from a delegated primary refresh grant, and redeemable only by the target app's
+ * backend using `private_key_jwt`.
+ */
+export const handoffCodes = sqliteTable(
+  "handoff_codes",
+  {
+    codeHash: text("code_hash").primaryKey(),
+    primaryClientId: text("primary_client_id").notNull(),
+    targetClientId: text("target_client_id").notNull(),
+    targetAppId: text("target_app_id").notNull(),
+    orgId: text("org_id"),
+    scope: text("scope").notNull(),
+    authTime: integer("auth_time").notNull(),
+    shareName: integer("share_name").notNull().default(0),
+    expiresAt: integer("expires_at").notNull(),
+    consumedAt: integer("consumed_at"),
+  },
+  (table) => [index("idx_user_handoff_codes_expires").on(table.expiresAt)],
+);

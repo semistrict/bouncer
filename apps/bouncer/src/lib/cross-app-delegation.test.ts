@@ -1,4 +1,4 @@
-import { ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
+import { ml_dsa65, ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { installTestEnv } from "@/do/testing/harness";
 import { introspectAccessToken } from "./access-tokens";
@@ -9,9 +9,11 @@ import { getMembershipStub, getRegistryStub, getUserStub } from "./db";
 import { canonicalizeJson } from "./device-keys-core";
 import {
   ACCESS_TOKEN_TYPE,
+  HANDOFF_CODE_TOKEN_TYPE,
   REFRESH_TOKEN_TYPE,
   exchangeAuthorizationCode,
   exchangeDeviceCode,
+  exchangeHandoffCode,
   exchangeRefreshToken,
   exchangeToken,
   issueAuthorizationCode,
@@ -23,16 +25,27 @@ import {
 } from "./oidc";
 
 const policies = new Map<string, AppPolicy>();
+const appKeys = new Map<string, Array<{ kid: string; alg: "ML-DSA-65"; public_key: string }>>();
 
 vi.mock("./app-manifest", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./app-manifest")>();
   const load = async (clientId: string) => ({
     clientId,
     origin: clientId,
-    keys: [],
+    keys: appKeys.get(clientId) ?? [],
     policy: policies.get(clientId) ?? DEFAULT_APP_POLICY,
   });
-  return { ...actual, loadAppManifest: vi.fn(load), tryLoadAppManifest: vi.fn(load) };
+  const findKey = async (clientId: string, kid: string) => {
+    const manifest = await load(clientId);
+    const key = manifest.keys.find((k) => k.kid === kid);
+    return key ? { manifest, key } : null;
+  };
+  return {
+    ...actual,
+    loadAppManifest: vi.fn(load),
+    tryLoadAppManifest: vi.fn(load),
+    findAppKey: vi.fn(findKey),
+  };
 });
 
 const ISSUER = "https://bouncer.semistrict.com";
@@ -161,6 +174,7 @@ async function completeKeyedDeviceLogin(params: {
 beforeEach(() => {
   installTestEnv();
   policies.clear();
+  appKeys.clear();
   const id = ++seq;
   LOOPIN = `https://loopin-${id}.example.com`;
   BROWSISH = `https://browsish-${id}.example.com`;
@@ -677,5 +691,170 @@ describe("cross-app delegation (trusted_clients + RFC 8693 token exchange)", () 
       aud: BROWSISH,
       client_id: LOOPIN,
     });
+  });
+
+  it("mints a single-use web session handoff code and redeems it with private_key_jwt and mutual delegation", async () => {
+    const browsishSeed = new Uint8Array(32).fill(42);
+    const browsishKeypair = ml_dsa65.keygen(browsishSeed);
+    const browsishKid = "pq_browsish_test";
+    appKeys.set(BROWSISH, [
+      { kid: browsishKid, alg: "ML-DSA-65", public_key: base64UrlEncode(browsishKeypair.publicKey) },
+    ]);
+
+    const signClientAssertion = (clientId: string, secretKey: Uint8Array, kid: string) => {
+      const now = Math.floor(Date.now() / 1000);
+      const header = base64UrlEncode(
+        new TextEncoder().encode(JSON.stringify({ alg: "ML-DSA-65", typ: "JWT", kid })),
+      );
+      const payload = base64UrlEncode(
+        new TextEncoder().encode(
+          JSON.stringify({
+            iss: clientId,
+            sub: clientId,
+            aud: `${ISSUER}/oauth/token`,
+            iat: now,
+            exp: now + 60,
+            jti: `jti_assert_${++seq}_${Math.random().toString(36).slice(2, 12)}`,
+          }),
+        ),
+      );
+      const sig = ml_dsa65.sign(new TextEncoder().encode(`${header}.${payload}`), secretKey);
+      return `${header}.${payload}.${base64UrlEncode(sig)}`;
+    };
+
+    // Mutual trust: Browsish trusts Loopin (and requires name), Loopin trusts Browsish.
+    policies.set(LOOPIN, {
+      ...DEFAULT_APP_POLICY,
+      nativeClients: true,
+      requestName: false,
+      trustedClients: [BROWSISH],
+    });
+    policies.set(BROWSISH, {
+      ...DEFAULT_APP_POLICY,
+      nativeClients: true,
+      requestName: true,
+      trustedClients: [LOOPIN],
+    });
+
+    const user = await createUser("handoff@example.com");
+    await getUserStub(user.id).updateProfileDetails({ firstName: "Ada", lastName: "Lovelace" });
+
+    // 1. User signs in to Loopin device flow with additional_resources=[BROWSISH] and nameConsent=true
+    const { deviceKeys, deviceProof } = await createDeviceKeyBundle(LOOPIN, 51);
+    const started = await startDeviceAuthorization({
+      request: deviceReq,
+      clientAuth: publicClientAuth(LOOPIN),
+      scope: "openid offline_access",
+      deviceName: "Chrome",
+      deviceKeys,
+      deviceProof,
+      additionalResources: [BROWSISH],
+    });
+    const deviceCodeHash = await sha256Base64Url(started.device_code);
+    await getRegistryStub().updateDeviceCodeStatus({
+      deviceCodeHash,
+      fromStatus: "pending",
+      toStatus: "approved",
+      userId: user.id,
+      authTime: Math.floor(Date.now() / 1000),
+      shareName: true,
+    });
+    const loopinTokens = await exchangeDeviceCode({
+      request: tokenReq,
+      deviceCode: started.device_code,
+      clientAuth: publicClientAuth(LOOPIN),
+    });
+    // Loopin itself does not request name, so Loopin's own ID token omits name claims.
+    expect(decodeJwtPayload(loopinTokens.id_token!).given_name).toBeUndefined();
+
+    // 2. Loopin exchanges its refresh token for a short-lived Browsish web handoff code (bhc_...)
+    const handoff = await exchangeToken({
+      request: tokenReq,
+      subjectToken: loopinTokens.refresh_token!,
+      subjectTokenType: REFRESH_TOKEN_TYPE,
+      requestedTokenType: HANDOFF_CODE_TOKEN_TYPE,
+      resource: BROWSISH,
+      clientAuth: publicClientAuth(LOOPIN),
+    });
+    expect(handoff.issued_token_type).toBe(HANDOFF_CODE_TOKEN_TYPE);
+    expect(handoff.token_type).toBe("N_A");
+    expect(handoff.access_token).toMatch(/^bhc_/);
+    expect(handoff.expires_in).toBe(60);
+
+    // 3. Public client cannot redeem a handoff code (private_key_jwt is required)
+    await expect(
+      exchangeHandoffCode({
+        request: tokenReq,
+        code: handoff.access_token,
+        clientAuth: publicClientAuth(BROWSISH),
+      }),
+    ).rejects.toMatchObject({ errorCode: "invalid_client" });
+
+    // 4. Browsish redeems the handoff code with private_key_jwt and asks for mutual Loopin delegation
+    const browsishSession = await exchangeHandoffCode({
+      request: tokenReq,
+      code: handoff.access_token,
+      additionalResources: [LOOPIN, UNTRUSTED],
+      clientAuth: {
+        clientId: BROWSISH,
+        clientSecret: null,
+        authMethod: "private_key_jwt",
+        clientAssertion: signClientAssertion(BROWSISH, browsishKeypair.secretKey, browsishKid),
+      },
+    });
+    expect(browsishSession.id_token).toBeTruthy();
+    expect(browsishSession.refresh_token).toBeTruthy();
+    const browsishIdClaims = decodeJwtPayload(browsishSession.id_token!);
+    expect(browsishIdClaims).toMatchObject({
+      aud: BROWSISH,
+      given_name: "Ada",
+      family_name: "Lovelace",
+      name: "Ada Lovelace",
+    });
+
+    // 5. Handoff code is strictly single-use
+    await expect(
+      exchangeHandoffCode({
+        request: tokenReq,
+        code: handoff.access_token,
+        clientAuth: {
+          clientId: BROWSISH,
+          clientSecret: null,
+          authMethod: "private_key_jwt",
+          clientAssertion: signClientAssertion(BROWSISH, browsishKeypair.secretKey, browsishKid),
+        },
+      }),
+    ).rejects.toMatchObject({ errorCode: "invalid_grant" });
+
+    // 6. Browsish's newly minted refresh token can immediately exchange back to Loopin (mutual trust),
+    //    but NOT to UNTRUSTED!
+    const backToLoopin = await exchangeToken({
+      request: tokenReq,
+      subjectToken: browsishSession.refresh_token!,
+      subjectTokenType: REFRESH_TOKEN_TYPE,
+      resource: LOOPIN,
+      clientAuth: {
+        clientId: BROWSISH,
+        clientSecret: null,
+        authMethod: "private_key_jwt",
+        clientAssertion: signClientAssertion(BROWSISH, browsishKeypair.secretKey, browsishKid),
+      },
+    });
+    expect(backToLoopin.access_token).toBeTruthy();
+
+    await expect(
+      exchangeToken({
+        request: tokenReq,
+        subjectToken: browsishSession.refresh_token!,
+        subjectTokenType: REFRESH_TOKEN_TYPE,
+        resource: UNTRUSTED,
+        clientAuth: {
+          clientId: BROWSISH,
+          clientSecret: null,
+          authMethod: "private_key_jwt",
+          clientAssertion: signClientAssertion(BROWSISH, browsishKeypair.secretKey, browsishKid),
+        },
+      }),
+    ).rejects.toMatchObject({ errorCode: "invalid_target" });
   });
 });

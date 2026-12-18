@@ -12,7 +12,9 @@ import {
   DEVICE_CODE_GRANT,
   buildAuthResult,
   deviceAuthorizationForm,
+  handoffCodeExchangeForm,
   parseDeviceAuthorizationResponse,
+  parseHandoffCodeResponse,
   parseTokenExchangeResponse,
   pollDeviceCodeOnce,
   postBouncerForm,
@@ -25,6 +27,8 @@ import { claimsToUser } from "./user.js";
 import {
   type BouncerAuthResult,
   BouncerError,
+  type CreateHandoffCodeParams,
+  type CreateHandoffCodeResult,
   type CreateTemporaryAccountOptions,
   DEFAULT_BOUNCER_ISSUER,
   type DeviceAuthorizationResponse,
@@ -199,6 +203,18 @@ export class BouncerDeviceClient {
     body.set("client_id", this.clientId);
     const data = await this.post("/oauth/token", body, "token_exchange_failed", params.signal);
     return parseTokenExchangeResponse(data);
+  }
+
+  /**
+   * Exchanges this app's live refresh token (from a login that requested `additionalResources`)
+   * for a short-lived, single-use web session handoff code (`bhc_...`) redeemable only by the
+   * target app's backend (at `<basePath>/handoff?code=...`). Does not rotate `refreshToken`.
+   */
+  async createHandoffCode(params: CreateHandoffCodeParams): Promise<CreateHandoffCodeResult> {
+    const body = handoffCodeExchangeForm(params);
+    body.set("client_id", this.clientId);
+    const data = await this.post("/oauth/token", body, "token_exchange_failed", params.signal);
+    return parseHandoffCodeResponse(data);
   }
 
   /**

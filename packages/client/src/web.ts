@@ -11,6 +11,8 @@ import {
   type BouncerSessionResult,
   type BouncerUser,
   type BouncerWebOptions,
+  type CreateHandoffCodeResult,
+  type CreateSessionHandoffCodeParams,
   type DevicePollResponse,
   type DeviceStartResponse,
   type ExchangeForAppResult,
@@ -410,6 +412,10 @@ export class BouncerWeb {
     switch (sub) {
       case "/login":
         return this.cookieSessions ? { methods: ["GET"], run: (r) => this.login(r) } : null;
+      case "/handoff":
+        return this.cookieSessions && !this.client.privateApp && this.options.handoff !== false
+          ? { methods: ["GET"], run: (r) => this.handoff(r) }
+          : null;
       case "/logout":
         return { methods: ["GET", "POST"], run: (r) => this.logout(r) };
       case "/session":
@@ -491,6 +497,56 @@ export class BouncerWeb {
     // a return_to too long to carry lands on the default instead.
     if (cookie.length > MAX_COOKIE_BYTES) cookie = await stateCookie(this.returnTo(null));
     return redirect(auth.url, 302, [cookie]);
+  }
+
+  private async handoff(request: Request): Promise<Response> {
+    // Reject non-document subresource fetches (e.g. <img>, <script>, fetch) so embedded elements
+    // cannot silently switch or overwrite the browser's session.
+    const dest = request.headers.get("Sec-Fetch-Dest");
+    if (dest && dest !== "document") {
+      return json({ error: "forbidden", error_description: "Handoff requires a top-level document navigation" }, 403);
+    }
+    const params = new URL(request.url).searchParams;
+    const returnTo = this.returnTo(params.get("return_to"));
+    const code = params.get("code")?.trim();
+    const noRefRedirect = (location: string, cookies: string[] = []): Response => {
+      const res = redirect(location, 302, cookies);
+      res.headers.set("Referrer-Policy", "no-referrer");
+      return res;
+    };
+    if (!code) {
+      return noRefRedirect(this.withError(returnTo, "invalid_request"));
+    }
+
+    let auth: BouncerAuthResult;
+    try {
+      auth = await this.client.exchangeHandoffCode({
+        code,
+        additionalResources: this.additionalResources,
+      });
+    } catch (err) {
+      if (!(err instanceof BouncerError) && !(err instanceof TypeError)) throw err;
+      // If the browser already holds a live cookie session (e.g., user reloaded/revisited the
+      // single-use handoff URL), land cleanly on `returnTo` instead of flashing an error.
+      const existing = await this.readSession(request, {});
+      if (existing.source?.mode === "cookie") {
+        return noRefRedirect(returnTo);
+      }
+      return noRefRedirect(
+        this.withError(returnTo, err instanceof BouncerError ? err.code : "temporarily_unavailable"),
+      );
+    }
+
+    if (auth.user.act) {
+      if (auth.refreshToken) await this.revokeQuietly(auth.refreshToken);
+      return noRefRedirect(this.withError(returnTo, "unexpected_impersonation"));
+    }
+    const session = this.sessionFromAuth(auth);
+    const cookies = [await this.sessionCookie(session)];
+    if (this.carriesImpersonationCookie(request)) {
+      cookies.push(this.clearImpersonationCookie());
+    }
+    return noRefRedirect(returnTo, cookies);
   }
 
   private async callback(request: Request): Promise<Response> {
@@ -897,8 +953,8 @@ export class BouncerWeb {
    * session with no refresh token, and Bouncer's own refusal otherwise (e.g. `invalid_target` for
    * an app this sign-in did not approve, or that no longer trusts this one).
    */
-  async exchangeSessionForApp(request: Request, params: ExchangeSessionForAppParams): Promise<ExchangeForAppResult> {
-    this.sealerFor("exchangeSessionForApp");
+  private async readExchangeableRefreshToken(request: Request, operation: string): Promise<string> {
+    this.sealerFor(operation);
     const { source } = await this.readSession(request, {});
     // A token-mode session past its refresh_at may already have been rotated: getSession refuses
     // it, and presenting a rotated token past Bouncer's overlap would revoke the user's sign-in.
@@ -912,7 +968,20 @@ export class BouncerWeb {
     if (!refreshToken) {
       throw new BouncerError("invalid_grant", "This session has no refresh token to exchange (signed in without offlineAccess)", 400);
     }
+    return refreshToken;
+  }
+
+  async exchangeSessionForApp(request: Request, params: ExchangeSessionForAppParams): Promise<ExchangeForAppResult> {
+    const refreshToken = await this.readExchangeableRefreshToken(request, "exchangeSessionForApp");
     return this.client.exchangeForApp({ ...params, refreshToken });
+  }
+
+  async createSessionHandoffCode(
+    request: Request,
+    params: CreateSessionHandoffCodeParams,
+  ): Promise<CreateHandoffCodeResult> {
+    const refreshToken = await this.readExchangeableRefreshToken(request, "createSessionHandoffCode");
+    return this.client.createHandoffCode({ ...params, refreshToken });
   }
 
   private noSession(): BouncerSessionResult {

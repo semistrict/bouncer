@@ -38,10 +38,13 @@ import { verifyDeviceCertWithJwks } from "./device.js";
 import {
   DEFAULT_DEVICE_POLL_INTERVAL_SEC,
   DEVICE_CODE_GRANT,
+  HANDOFF_CODE_GRANT,
   buildAuthResult,
   deviceAuthorizationForm,
   errorFromResponse,
+  handoffCodeExchangeForm,
   parseDeviceAuthorizationResponse,
+  parseHandoffCodeResponse,
   parseTokenExchangeResponse,
   pollDeviceCodeOnce,
   postBouncerForm,
@@ -79,10 +82,13 @@ import {
   type ClientCredentialsTokenParams,
   type ClientCredentialsTokenResult,
   type CreateAuthorizationUrlOptions,
+  type CreateHandoffCodeParams,
+  type CreateHandoffCodeResult,
   type CreateImpersonationUrlOptions,
   type CreateLogoutUrlOptions,
   type CreateOrgInvitationParams,
   type CreateOrgParams,
+  type CreateSessionHandoffCodeParams,
   type CreateStaticClientParams,
   type CreateTemporaryAccountOptions,
   DEFAULT_BOUNCER_ISSUER,
@@ -92,6 +98,7 @@ import {
   type ExchangeCodeParams,
   type ExchangeForAppParams,
   type ExchangeForAppResult,
+  type ExchangeHandoffCodeParams,
   type ExchangeSessionForAppParams,
   type GetSessionOptions,
   type ImpersonationUrlResult,
@@ -819,6 +826,57 @@ export class BouncerClient {
   }
 
   /**
+   * Exchanges this app's live refresh token (from a login that requested `additionalResources`)
+   * for a short-lived, single-use web session handoff code (`bhc_...`) redeemable only by the
+   * target app's backend (at `<basePath>/handoff?code=...`). Does not rotate `refreshToken`.
+   */
+  async createHandoffCode(params: CreateHandoffCodeParams): Promise<CreateHandoffCodeResult> {
+    const body = handoffCodeExchangeForm(params);
+    const data = await this.retryUnregistered(async () => {
+      await this.authenticateClient(body);
+      return this.postForm("/oauth/token", body, "token_exchange_failed", {
+        signal: params.signal,
+      });
+    });
+    return parseHandoffCodeResponse(data);
+  }
+
+  /**
+   * Redeems a single-use cross-app web session handoff code (`bhc_...`) issued for this app,
+   * authenticating with this app's origin key (`private_key_jwt`), and verifies the returned ID
+   * token. Returns full OIDC tokens (`accessToken`, `idToken`, `refreshToken`, `user`).
+   */
+  async exchangeHandoffCode(params: ExchangeHandoffCodeParams): Promise<BouncerAuthResult> {
+    const code = params.code?.trim();
+    if (!code) {
+      throw new BouncerError("invalid_request", "exchangeHandoffCode requires a handoff code");
+    }
+    await this.originKey("exchangeHandoffCode");
+    const body = new URLSearchParams({
+      grant_type: HANDOFF_CODE_GRANT,
+      code,
+    });
+    const additionalResources = (params.additionalResources ?? []).map((r) => r.trim()).filter(Boolean);
+    if (additionalResources.length > 0) {
+      body.set("additional_resources", additionalResources.join(" "));
+    }
+    const tokenRes = (await this.retryUnregistered(async () => {
+      await this.authenticateClient(body);
+      return this.postForm("/oauth/token", body, "handoff_exchange_failed", {
+        signal: params.signal,
+      });
+    })) as unknown as TokenResponse;
+    try {
+      return await this.verifyAndBuildAuthResult(tokenRes, { clockSkewSec: params.clockSkewSec });
+    } catch (err) {
+      if (typeof tokenRes.refresh_token === "string") {
+        await this.revokeToken(tokenRes.refresh_token).catch(() => undefined);
+      }
+      throw err;
+    }
+  }
+
+  /**
    * Provisions a temporary ("burner") account for this app by requesting a PoW challenge, solving
    * it locally, and redeeming it at Bouncer. Returns OAuth 2.1 tokens and a single-use `claimUrl`.
    */
@@ -1272,6 +1330,18 @@ export class BouncerClient {
    */
   async exchangeSessionForApp(request: Request, params: ExchangeSessionForAppParams): Promise<ExchangeForAppResult> {
     return this.webLayer().exchangeSessionForApp(request, params);
+  }
+
+  /**
+   * Mints a short-lived, single-use web session handoff code (`bhc_...`) for another app named in
+   * `web.additionalResources` from the request's own session, without rotating the session's
+   * refresh token. Navigate the browser to `<targetOrigin>/auth/handoff?code=...&return_to=...`.
+   */
+  async createSessionHandoffCode(
+    request: Request,
+    params: CreateSessionHandoffCodeParams,
+  ): Promise<CreateHandoffCodeResult> {
+    return this.webLayer().createSessionHandoffCode(request, params);
   }
 
   /**

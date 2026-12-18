@@ -282,6 +282,26 @@ export interface AuthCodeRecord {
 }
 
 /**
+ * A short-lived, single-use cross-app web session handoff code, minted from a primary app's
+ * delegated refresh grant and redeemable only by the target app's confidential backend.
+ */
+export interface HandoffCodeRecord {
+  codeHash: string;
+  /** Primary app origin that exchanged its refresh token to mint this handoff code. */
+  primaryClientId: string;
+  /** Target public app origin allowed to redeem this code with `private_key_jwt`. */
+  targetClientId: string;
+  targetAppId: string;
+  orgId: string | null;
+  scope: string;
+  authTime: number;
+  /** The user agreed, at the original primary authorization, to share their name. */
+  shareName: boolean;
+  expiresAt: number;
+  consumedAt: number | null;
+}
+
+/**
  * Wire format of the access tokens minted for an app's resources (RFC 8707 and agent tokens),
  * chosen by the app in its policy (`access_token_format`). Opaque is the default.
  */

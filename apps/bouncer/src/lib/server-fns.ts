@@ -275,6 +275,60 @@ function blockedRedirect(
 }
 
 /**
+ * Merges profile-disclosure requirements (`requestName`, `minAge`) from delegated targets into
+ * the consent policy shown on a single `/authorize` or `/device` card, so cross-app token
+ * exchange or web handoff never fails later with `interaction_required` for a target that
+ * requested the user's name or minimum age.
+ */
+function effectiveConsentPolicy(
+  primary: AppPolicy,
+  delegatedTargets: readonly ResolvedDelegatedTarget[],
+): AppPolicy {
+  if (delegatedTargets.length === 0) return primary;
+  const requestName = primary.requestName || delegatedTargets.some((t) => t.policy.requestName);
+  let minAge = primary.minAge;
+  for (const target of delegatedTargets) {
+    if (target.policy.minAge && (!minAge || target.policy.minAge > minAge)) {
+      minAge = target.policy.minAge;
+    }
+  }
+  if (requestName === primary.requestName && minAge === primary.minAge) return primary;
+  return { ...primary, requestName, minAge };
+}
+
+/** Records the user's name-sharing decision for the primary app and any delegated target requesting it. */
+async function recordDelegatedNameDecisions(
+  primaryApp: AppRecord,
+  primaryPolicy: AppPolicy,
+  delegatedTargets: readonly ResolvedDelegatedTarget[],
+  user: AuthUser,
+  sharedName: SharedName | null,
+): Promise<void> {
+  await recordNameDecision(primaryApp, user, primaryPolicy.requestName ? sharedName : null);
+  for (const target of delegatedTargets) {
+    if (target.policy.requestName && sharedName) {
+      await recordNameDecision(target.app, user, sharedName);
+    }
+  }
+}
+
+/** Remembers this browser's account choice for the primary client and every approved delegated app. */
+async function rememberDelegatedAccounts(
+  browser: BrowserAccounts,
+  primaryClientId: string,
+  delegatedTargets: readonly ResolvedDelegatedTarget[],
+  userId: string,
+): Promise<void> {
+  const clientIds = [primaryClientId, ...delegatedTargets.map((t) => t.app.clientId)];
+  let choiceCookies: string[] = [];
+  for (const cid of clientIds) {
+    const updated = await browser.choose(clientContext(cid), userId);
+    if (updated.length > 0) choiceCookies = updated;
+  }
+  sendCookies(choiceCookies);
+}
+
+/**
  * Collects what an app's policy asks for (name, date of birth) from the consent form, saving it
  * on the user's profile. Returns the effective date of birth and whether the user agreed to share
  * their name, which only the disclosures the page showed can establish (lib/consent.ts).
@@ -954,9 +1008,10 @@ export const getAuthorizeContextFn = createServerFn({ method: "POST" })
       }
     }
 
-    const requestName = policy.requestName;
+    const consentPolicy = effectiveConsentPolicy(policy, client.delegatedTargets);
+    const requestName = consentPolicy.requestName;
     const requestUsername = policy.requestUsername;
-    const minAge = policy.minAge;
+    const minAge = consentPolicy.minAge;
     const hasDateOfBirth = Boolean(activeUser?.dateOfBirth);
     const ageRequirementMet =
       minAge && activeUser && hasDateOfBirth
@@ -1115,9 +1170,14 @@ export const approveAuthorizeFn = createServerFn({ method: "POST" })
     );
     const { effectiveScope } = validateAuthorizeRequest(params, client);
     const { policy } = client;
+    const consentPolicy = effectiveConsentPolicy(policy, client.delegatedTargets);
 
-    const { dob, shareName, sharedName } = await collectConsentedProfile(current.user, policy, data);
-    if (policy.minAge && !meetsMinAge(dob, policy.minAge)) {
+    const { dob, shareName, sharedName } = await collectConsentedProfile(
+      current.user,
+      consentPolicy,
+      data,
+    );
+    if (consentPolicy.minAge && !meetsMinAge(dob, consentPolicy.minAge)) {
       await recordAuditLog({
         action: "member.access_denied",
         category: "member",
@@ -1130,15 +1190,15 @@ export const approveAuthorizeFn = createServerFn({ method: "POST" })
         },
         target: { type: "client", id: client.clientId, label: client.displayName },
         request,
-        metadata: { reason: "min_age", minAge: policy.minAge },
+        metadata: { reason: "min_age", minAge: consentPolicy.minAge },
       });
       return {
         status: "age_restricted" as const,
-        minAge: policy.minAge,
+        minAge: consentPolicy.minAge,
         appName: client.displayName,
         cancelUrl: buildRedirectUrl(params.redirectUri, {
           error: "access_denied",
-          error_description: `You must be at least ${policy.minAge} years old to access this app`,
+          error_description: `You must be at least ${consentPolicy.minAge} years old to access this app`,
           state: params.state,
         }),
       };
@@ -1215,7 +1275,13 @@ export const approveAuthorizeFn = createServerFn({ method: "POST" })
       shareName,
     });
     // The user's decision, with the names as approved here (lib/impersonation.ts).
-    await recordNameDecision(client.app, current.user, sharedName);
+    await recordDelegatedNameDecisions(
+      client.app,
+      policy,
+      client.delegatedTargets,
+      current.user,
+      sharedName,
+    );
 
     await recordAuditLog({
       action: "oauth.authorize_approved",
@@ -1237,8 +1303,9 @@ export const approveAuthorizeFn = createServerFn({ method: "POST" })
       },
     });
 
-    // The app keeps using this account here until the user chooses another for it.
-    sendCookies(await browser.choose(clientContext(params.clientId), current.user.id));
+    // The app (and any delegated targets approved with it) keeps using this account here until
+    // the user chooses another.
+    await rememberDelegatedAccounts(browser, params.clientId, client.delegatedTargets, current.user.id);
 
     const redirectUrl = buildRedirectUrl(params.redirectUri, {
       code,
@@ -1427,10 +1494,11 @@ export const getDeviceCodeContextFn = createServerFn({ method: "POST" })
       throw err;
     }
 
+    const consentPolicy = effectiveConsentPolicy(policy, delegatedTargets);
     const hasDateOfBirth = Boolean(current?.user.dateOfBirth);
     const ageRequirementMet =
-      policy.minAge && current?.user && hasDateOfBirth
-        ? meetsMinAge(current.user.dateOfBirth, policy.minAge)
+      consentPolicy.minAge && current?.user && hasDateOfBirth
+        ? meetsMinAge(current.user.dateOfBirth, consentPolicy.minAge)
         : null;
     const userUsername =
       policy.requestUsername && current?.user
@@ -1466,9 +1534,9 @@ export const getDeviceCodeContextFn = createServerFn({ method: "POST" })
       accessMode: policy.waitlist ? ("waitlist" as const) : ("open" as const),
       allowRememberMe: app.allowRememberMe,
       offlineAccess: row.scope.split(/\s+/).includes("offline_access"),
-      requestName: policy.requestName,
+      requestName: consentPolicy.requestName,
       requestUsername: policy.requestUsername,
-      minAge: policy.minAge,
+      minAge: consentPolicy.minAge,
       impersonationSupported: policy.impersonationSupported,
       accounts: accounts.map(accountSummary),
       currentUser: current ? accountSummary(current) : null,
@@ -1573,17 +1641,19 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
       throw new Error("App not found");
     }
     const policy = await getAppPolicy(app);
+    let delegatedTargets: ResolvedDelegatedTarget[] = [];
     if (row.additionalResources && row.additionalResources.length > 0) {
-      await resolveDelegatedTargets({
+      delegatedTargets = await resolveDelegatedTargets({
         clientId: row.clientId,
         primaryResourceOrigin: row.resource ? new URL(row.resource).origin : null,
         additionalResources: row.additionalResources,
       });
     }
     const appName = appDisplayName(app, policy);
+    const consentPolicy = effectiveConsentPolicy(policy, delegatedTargets);
 
-    const { dob, shareName, sharedName } = await collectConsentedProfile(user, policy, data);
-    if (policy.minAge && !meetsMinAge(dob, policy.minAge)) {
+    const { dob, shareName, sharedName } = await collectConsentedProfile(user, consentPolicy, data);
+    if (consentPolicy.minAge && !meetsMinAge(dob, consentPolicy.minAge)) {
       await decide("denied");
       await recordAuditLog({
         action: "member.access_denied",
@@ -1593,9 +1663,9 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
         target: { type: "client", id: row.clientId, label: row.clientId },
         orgId: row.orgId,
         request,
-        metadata: { reason: "min_age", minAge: policy.minAge, flow: "device" },
+        metadata: { reason: "min_age", minAge: consentPolicy.minAge, flow: "device" },
       });
-      return { status: "age_restricted" as const, minAge: policy.minAge, appName };
+      return { status: "age_restricted" as const, minAge: consentPolicy.minAge, appName };
     }
 
     const access = await planSignInAccess(app, policy, user);
@@ -1655,7 +1725,7 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
         "approving",
       );
       // The user's decision, with the names as approved here (lib/impersonation.ts).
-      await recordNameDecision(app, user, sharedName);
+      await recordDelegatedNameDecisions(app, policy, delegatedTargets, user, sharedName);
     } catch (err) {
       // Back to pending unless the approval was committed after all (only an approving code moves).
       await registry.updateDeviceCodeStatus({
@@ -1677,8 +1747,9 @@ export const approveDeviceCodeFn = createServerFn({ method: "POST" })
       metadata: { scope: row.scope, resource: row.resource ?? null },
     });
 
-    // The device's client keeps using this account here until the user chooses another for it.
-    sendCookies(await browser.choose(clientContext(row.clientId), user.id));
+    // The device's client (and any delegated apps approved with it) keeps using this account here
+    // until the user chooses another.
+    await rememberDelegatedAccounts(browser, row.clientId, delegatedTargets, user.id);
 
     // Back to the device's app, at the place it named from its policy (docs/app-protocol.md,
     // "Back to the app"), presented as its approval card presented it: a private app's link is

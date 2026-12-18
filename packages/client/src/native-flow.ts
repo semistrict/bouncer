@@ -4,6 +4,8 @@ import {
   type BouncerAuthResult,
   BouncerError,
   type BouncerIdTokenClaims,
+  type CreateHandoffCodeParams,
+  type CreateHandoffCodeResult,
   type DeviceAuthorizationResponse,
   type DeviceKeys,
   type DeviceLoginPollResult,
@@ -25,8 +27,10 @@ export const DEFAULT_DEVICE_POLL_INTERVAL_SEC = 5;
 
 export const DEVICE_CODE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
 export const TOKEN_EXCHANGE_GRANT = "urn:ietf:params:oauth:grant-type:token-exchange";
+export const HANDOFF_CODE_GRANT = "urn:bouncer:grant-type:handoff_code";
 export const REFRESH_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:refresh_token";
 export const ACCESS_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:access_token";
+export const HANDOFF_CODE_TOKEN_TYPE = "urn:bouncer:token-type:handoff_code";
 
 /** Turns a failed Bouncer response's OAuth-style error body into a `BouncerError`. */
 export async function errorFromResponse(res: Response, fallbackCode: string, what: string): Promise<BouncerError> {
@@ -318,6 +322,38 @@ export function parseTokenExchangeResponse(data: Record<string, unknown>): Excha
         ? data.issued_token_type
         : ACCESS_TOKEN_TYPE,
     expiresIn: typeof data.expires_in === "number" ? data.expires_in : 3600,
+    scope: typeof data.scope === "string" ? data.scope : "",
+  };
+}
+
+/** Builds the RFC 8693 token exchange form body requesting a single-use web session handoff code. */
+export function handoffCodeExchangeForm(params: CreateHandoffCodeParams): URLSearchParams {
+  const body = tokenExchangeForm(params);
+  body.set("requested_token_type", HANDOFF_CODE_TOKEN_TYPE);
+  return body;
+}
+
+/** Parses an RFC 8693 handoff code exchange response from `/oauth/token`. */
+export function parseHandoffCodeResponse(data: Record<string, unknown>): CreateHandoffCodeResult {
+  if (typeof data.access_token !== "string" || !data.access_token) {
+    throw new BouncerError(
+      "invalid_token_response",
+      "Handoff code exchange response has no access_token",
+      undefined,
+      data,
+    );
+  }
+  if (data.issued_token_type !== HANDOFF_CODE_TOKEN_TYPE) {
+    throw new BouncerError(
+      "invalid_token_response",
+      "Handoff code exchange response had unexpected issued_token_type",
+      undefined,
+      data,
+    );
+  }
+  return {
+    code: data.access_token,
+    expiresIn: typeof data.expires_in === "number" ? data.expires_in : 60,
     scope: typeof data.scope === "string" ? data.scope : "",
   };
 }

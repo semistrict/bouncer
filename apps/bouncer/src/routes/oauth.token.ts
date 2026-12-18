@@ -2,11 +2,13 @@ import { createFileRoute } from "@tanstack/react-router";
 import { OAuthClientError, extractClientAuth } from "@/lib/oauth-clients";
 import {
   CORS_HEADERS,
+  HANDOFF_CODE_GRANT,
   OAuthError,
   TOKEN_EXCHANGE_GRANT,
   exchangeAuthorizationCode,
   exchangeClientCredentials,
   exchangeDeviceCode,
+  exchangeHandoffCode,
   exchangeRefreshToken,
   exchangeToken,
   jsonResponse,
@@ -120,6 +122,7 @@ export const Route = createFileRoute("/oauth/token")({
               request,
               subjectToken: body.subject_token,
               subjectTokenType: body.subject_token_type,
+              requestedTokenType: body.requested_token_type ?? null,
               resource: body.resource,
               organizationId: body.organization_id ?? null,
               scope: body.scope ?? null,
@@ -128,9 +131,22 @@ export const Route = createFileRoute("/oauth/token")({
             return jsonResponse(tokens, { headers: CORS_HEADERS });
           }
 
+          if (grantType === HANDOFF_CODE_GRANT) {
+            if (!body.code) {
+              throw new OAuthError("invalid_request", "Missing code");
+            }
+            const tokens = await exchangeHandoffCode({
+              request,
+              code: body.code,
+              additionalResources: body.additional_resources ?? null,
+              clientAuth,
+            });
+            return jsonResponse(tokens, { headers: CORS_HEADERS });
+          }
+
           throw new OAuthError(
             "unsupported_grant_type",
-            `Supported grant types: authorization_code, refresh_token, client_credentials, urn:ietf:params:oauth:grant-type:device_code, ${TOKEN_EXCHANGE_GRANT}`,
+            `Supported grant types: authorization_code, refresh_token, client_credentials, urn:ietf:params:oauth:grant-type:device_code, ${TOKEN_EXCHANGE_GRANT}, ${HANDOFF_CODE_GRANT}`,
           );
         } catch (err) {
           if (err instanceof RateLimitError) {

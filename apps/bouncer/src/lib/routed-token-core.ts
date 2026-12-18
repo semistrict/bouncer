@@ -19,6 +19,7 @@ import { base64UrlDecode, base64UrlEncode, randomBytes, randomToken } from "./cr
 export const ROUTED_TOKEN_PREFIXES = {
   refresh: "brt_",
   code: "bac_",
+  handoff: "bhc_",
 } as const;
 
 export type RoutedTokenKind = keyof typeof ROUTED_TOKEN_PREFIXES;

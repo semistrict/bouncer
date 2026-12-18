@@ -28,6 +28,8 @@ export {
   type BouncerAuthResult,
   type BouncerIdTokenClaims,
   type BouncerUser,
+  type CreateHandoffCodeParams,
+  type CreateHandoffCodeResult,
   type CreateTemporaryAccountOptions,
   type DeviceAuthorizationResponse,
   type DeviceKeys,

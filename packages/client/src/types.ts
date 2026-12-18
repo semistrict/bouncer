@@ -719,6 +719,13 @@ export interface BouncerWebOptions {
    */
   offlineAccess?: boolean;
   /**
+   * Serve `GET <basePath>/handoff?code=<bhc_...>&return_to=<path>` to redeem single-use
+   * cross-app web session handoff codes minted by a trusted primary app (one listed in
+   * `trustedClients`), set the session cookie, and redirect to `return_to`. Default: `true` for
+   * public apps with `cookieSessions: true`.
+   */
+  handoff?: boolean;
+  /**
    * Other Bouncer apps' origins or resource URIs (e.g. `["https://loopin.example.com"]`) that every
    * sign-in at `<basePath>/login` and device login at `<basePath>/device/start` also asks the user
    * to approve, so `exchangeSessionForApp` can get access tokens for them from the same session.
@@ -1253,6 +1260,33 @@ export interface ExchangeForAppResult {
   expiresIn: number;
   /** Granted scope string. */
   scope: string;
+}
+
+/** Parameters for `createHandoffCode`: `exchangeForApp`'s, where `resource` is the target app origin. */
+export type CreateHandoffCodeParams = ExchangeForAppParams;
+
+/** Parameters for `createSessionHandoffCode`: `createHandoffCode`'s, using the request's session. */
+export type CreateSessionHandoffCodeParams = ExchangeSessionForAppParams;
+
+export interface CreateHandoffCodeResult {
+  /** Short-lived, single-use handoff code (`bhc_...`) redeemable only by the target app's backend. */
+  code: string;
+  /** Lifetime in seconds (typically 60). */
+  expiresIn: number;
+  /** Granted scope string (includes `openid` and typically `offline_access`). */
+  scope: string;
+}
+
+export interface ExchangeHandoffCodeParams {
+  /** Single-use handoff code (`bhc_...`) issued for this app via cross-app token exchange. */
+  code: string;
+  /**
+   * Optional additional resources to request on the new refresh token (Bouncer honors entries
+   * pointing back to the primary app when both apps mutually trust each other).
+   */
+  additionalResources?: string[];
+  signal?: AbortSignal;
+  clockSkewSec?: number;
 }
 
 export interface PollDeviceLoginParams {

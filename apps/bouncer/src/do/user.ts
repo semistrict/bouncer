@@ -10,6 +10,7 @@ import * as schema from "./schema/user";
 import {
   type AuthCodeRecord,
   type DeviceBinding,
+  type HandoffCodeRecord,
   type MembershipRecord,
   type OrgMembershipRecord,
   type RefreshTokenRecord,
@@ -98,6 +99,21 @@ function toAuthCodeRecord(row: typeof schema.authCodes.$inferSelect): AuthCodeRe
     authTime: row.authTime,
     shareName: row.shareName === 1,
     impersonationId: row.impersonationId ?? null,
+    expiresAt: row.expiresAt,
+    consumedAt: row.consumedAt ?? null,
+  };
+}
+
+function toHandoffCodeRecord(row: typeof schema.handoffCodes.$inferSelect): HandoffCodeRecord {
+  return {
+    codeHash: row.codeHash,
+    primaryClientId: row.primaryClientId,
+    targetClientId: row.targetClientId,
+    targetAppId: row.targetAppId,
+    orgId: row.orgId ?? null,
+    scope: row.scope,
+    authTime: row.authTime,
+    shareName: row.shareName === 1,
     expiresAt: row.expiresAt,
     consumedAt: row.consumedAt ?? null,
   };
@@ -543,6 +559,60 @@ export class UserDO extends DurableObject<Env> {
     return true;
   }
 
+  // --- Cross-App Web Session Handoff Codes ---
+
+  /** Stores a short-lived handoff code, pruning this user's expired ones. */
+  async createHandoffCode(input: Omit<HandoffCodeRecord, "consumedAt">): Promise<void> {
+    this.db.delete(schema.handoffCodes).where(lte(schema.handoffCodes.expiresAt, Date.now())).run();
+    this.db
+      .insert(schema.handoffCodes)
+      .values({
+        codeHash: input.codeHash,
+        primaryClientId: input.primaryClientId,
+        targetClientId: input.targetClientId,
+        targetAppId: input.targetAppId,
+        orgId: input.orgId,
+        scope: input.scope,
+        authTime: input.authTime,
+        shareName: input.shareName ? 1 : 0,
+        expiresAt: input.expiresAt,
+        consumedAt: null,
+      })
+      .run();
+  }
+
+  /** The handoff code, consumed or not, expired or not. */
+  async getHandoffCode(codeHash: string): Promise<HandoffCodeRecord | null> {
+    const row = this.db
+      .select()
+      .from(schema.handoffCodes)
+      .where(eq(schema.handoffCodes.codeHash, codeHash))
+      .limit(1)
+      .get();
+    return row ? toHandoffCodeRecord(row) : null;
+  }
+
+  /** Atomically consumes a handoff code; false if unknown, expired, or already used. */
+  async consumeHandoffCode(codeHash: string): Promise<boolean> {
+    const now = Date.now();
+    const row = this.db
+      .select({
+        consumedAt: schema.handoffCodes.consumedAt,
+        expiresAt: schema.handoffCodes.expiresAt,
+      })
+      .from(schema.handoffCodes)
+      .where(eq(schema.handoffCodes.codeHash, codeHash))
+      .limit(1)
+      .get();
+    if (!row || row.consumedAt !== null || row.expiresAt <= now) return false;
+    this.db
+      .update(schema.handoffCodes)
+      .set({ consumedAt: now })
+      .where(eq(schema.handoffCodes.codeHash, codeHash))
+      .run();
+    return true;
+  }
+
   // --- Refresh Tokens ---
 
   /**
@@ -895,6 +965,7 @@ export class UserDO extends DurableObject<Env> {
     this.db.delete(schema.refreshDevices).run();
     this.db.delete(schema.deviceRemovals).run();
     this.db.delete(schema.authCodes).run();
+    this.db.delete(schema.handoffCodes).run();
     this.db.delete(schema.sessions).run();
     this.db.delete(schema.orgRefs).run();
     this.db.delete(schema.appRefs).run();
