@@ -17,6 +17,7 @@ import {
   getImpersonationContextFn,
   getImpersonationTargetFn,
 } from "@/lib/impersonation-fns";
+import { leavePage } from "@/lib/leave-page";
 
 /**
  * Where an app's admin confirms an impersonation (docs/impersonation-design.md): after a fresh
@@ -131,7 +132,7 @@ function ImpersonatePage() {
       }),
     onSuccess: async (res) => {
       if (res.status === "redirect") {
-        window.location.assign(res.redirectUrl);
+        await leavePage(res.redirectUrl);
       } else if (res.status === "reauth") {
         await queryClient.invalidateQueries({ queryKey: ["impersonate-context"] });
       } else {

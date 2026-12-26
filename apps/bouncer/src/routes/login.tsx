@@ -9,6 +9,7 @@ import { MagicLoginCard } from "@/components/MagicLoginCard";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { Alert } from "@/components/ui/alert";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { leavePage } from "@/lib/leave-page";
 import { getLoginAppearanceFn, getMeFn } from "@/lib/server-fns";
 
 const searchSchema = z.object({
@@ -123,7 +124,7 @@ function LoginPage() {
                 await queryClient.invalidateQueries();
                 const target = safeLocalReturnTo(dest);
                 if (target !== "/") {
-                  window.location.assign(target);
+                  await leavePage(target);
                 } else {
                   await navigate({ to: "/" });
                 }

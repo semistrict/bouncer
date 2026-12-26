@@ -51,6 +51,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
 import { parseHostDisplay } from "@/lib/host-display";
+import { leavePage } from "@/lib/leave-page";
 import {
   approveAuthorizeFn,
   getAvatarCandidatesFn,
@@ -234,9 +235,9 @@ function AuthorizePage() {
           ...(picked ? { avatar_style: picked.style, avatar_variant: picked.variant } : {}),
         },
       }),
-    onSuccess: (res) => {
+    onSuccess: async (res) => {
       if (res.status === "redirect") {
-        window.location.assign(res.redirectUrl);
+        await leavePage(res.redirectUrl);
       } else {
         setBlockedResult({
           status: res.status,
