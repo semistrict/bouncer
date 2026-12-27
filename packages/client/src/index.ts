@@ -1,4 +1,10 @@
 export {
+  verifyWorkloadToken,
+  type GetWorkloadTokenParams,
+  type VerifyWorkloadTokenOptions,
+  type WorkloadTokenClaims,
+} from "./workload.js";
+export {
   introspectToken,
   isJwtAccessToken,
   isOpaqueAccessToken,

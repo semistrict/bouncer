@@ -218,6 +218,25 @@ on `POST <issuer>/oauth/token`. One signature per token request; never per API c
 | `urn:ietf:params:oauth:grant-type:device_code` | Native clients only; no assertion. |
 | `urn:ietf:params:oauth:grant-type:token-exchange` | Client assertion required if the primary grant used one; no assertion for a native public grant. |
 
+## Workload identities
+
+`POST <issuer>/oauth/workload` accepts only the form fields `client_id`, `client_assertion_type`
+and `client_assertion` above (16 KiB maximum). Sign a new assertion with a single string
+`aud` equal to this endpoint, a lifetime of at most 60 seconds and two additional signed claims,
+`organization_id` and `resource`. Bouncer checks an exact issuer, public client and resource
+allowlist, reads the origin's manifest live, verifies the signature and consumes the assertion
+`jti` once. The app must support organizations and own the specified live permanent organization.
+
+The no-store response contains `access_token`, `token_type: "Bearer"` and `expires_in: 120`.
+The ML-DSA-65 JWT uses `typ: "bouncer-workload+jwt"` and an issuer signing `kid`. Require
+`iss` equal to the configured issuer, scalar `aud` equal to the exact API resource, both `sub`
+and `client_id` equal to the expected app origin, `actor_type: "workload"`, nonempty `org_id`
+and `jti`, and integer seconds with `iat <= now + 5`, `iat < exp <= iat + 120` and `now < exp`.
+Verify against the issuer JWKS, refreshing once on an unknown key. No user or refresh token
+is involved. The app can speak for each of its own organizations. It must enforce event ownership.
+The target API checks a revocable link and permissions for the verified source on each call and
+before deferred dispatch. Revoking the link cuts off access even with a live token.
+
 ## App token and the management API
 
 `grant_type=client_credentials` with a valid client assertion returns

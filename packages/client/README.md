@@ -498,6 +498,39 @@ const { accessToken, expiresIn } = await bouncer.exchangeSessionForApp(request, 
 
 See [Cross-app delegation](../../docs/app-protocol.md#cross-app-delegation) in the protocol.
 
+## Workload identity (0.23.0)
+
+A public app with an issuer-approved resource can authenticate background calls without a
+user session. Use the calling app's existing `originKey`. Take the permanent organization ID
+from the job's trusted server-side owner and check that the event belongs to that organization.
+
+```ts
+// Calling Worker
+const resource = "https://target.example/api/v1";
+const { accessToken, expiresIn } = await bouncer.getWorkloadToken({ resource, organizationId });
+// Send Authorization: Bearer <accessToken> to this API only. Never persist it in a queue.
+
+// Receiving Worker
+import { verifyWorkloadToken } from "@bouncer/client";
+const { org_id } = await verifyWorkloadToken(token, {
+  issuer: "https://bouncer.semistrict.com",
+  clientId: "https://worker.example",
+  resource,
+});
+```
+
+Configure all three expected values on the server. Verification checks the issuer signature,
+token type, exact caller and audience, organization and lifetime. The result identifies the
+source organization. Check its active link, destination and permissions separately on each call
+and again before dispatching queued work. Store the verified identity and link ID with the job.
+For retries, obtain a new proof and reuse the original operation's idempotency key.
+
+Each call requests a fresh 120-second proof. Removing an app key or deleting an organization
+stops new grants. Revoke the link at the receiving service to cut off access immediately.
+For planned key rotation, publish the next key's `wellKnownKey` in `additionalOriginPublicKeys`,
+switch `originKey` while keeping the previous public key listed, then remove it after old
+signers and manifest caches drain. Each key needs its own `kid`.
+
 ## Resource servers (MCP) and agents
 
 ```ts

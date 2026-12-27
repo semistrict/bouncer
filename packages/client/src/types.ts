@@ -892,6 +892,8 @@ export interface BouncerClientConfig {
    * must allow with `nativeClients: true`.
    */
   originKey?: BouncerOriginKeyConfig;
+  /** Public app key rotation: publish up to nine other public keys alongside the active key. */
+  additionalOriginPublicKeys?: BouncerPqPublicKeyEntry[];
   /**
    * Default callback URL: on `origin` for the web app; `http://127.0.0.1:<port>/...` or
    * `http://localhost:<port>/...` for a native client.

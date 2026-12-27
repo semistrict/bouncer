@@ -1,3 +1,4 @@
+import type { GetWorkloadTokenParams } from "./workload.js";
 import {
   introspectToken,
   isJwtAccessToken,
@@ -520,8 +521,23 @@ export class BouncerClient {
       this.policyEncryptionKey(),
       this.getClientId(),
     ]);
+    // Publish only public fields, even if the caller passed an object with extra properties.
+    // A 1952-byte ML-DSA-65 public key encodes to 2603 unpadded base64url characters.
+    const extraKeys = (this.plainConfig.additionalOriginPublicKeys ?? []).map(({ kid, alg, use, public_key }) => {
+      if (alg !== "ML-DSA-65" || use !== "sig" || !kid || kid !== kid.trim() || kid.length > 128 ||
+          !/^[A-Za-z0-9_-]{2603}$/.test(public_key)) {
+        throw new BouncerError("invalid_config", "Invalid additional origin public key");
+      }
+      return { kid, alg, use, public_key };
+    });
+    const keys = [originKey.wellKnownKey, ...extraKeys];
+    if ((this.privateApp && extraKeys.length) || keys.length > 10 ||
+        new Set(keys.map((key) => key.kid)).size !== keys.length) {
+      throw new BouncerError("invalid_config", "Expected 1–10 distinct public app keys, or one private app key");
+    }
     const cacheKey = [
       this.issuer,
+      JSON.stringify(extraKeys),
       clientId,
       originKey.kid,
       originKey.wellKnownKey.public_key,
@@ -534,7 +550,7 @@ export class BouncerClient {
       return hit;
     }
     const policy = await sealPolicy({ clientId, policy: this.policy, key: encryptionKey });
-    const document = deepFreeze({ origin: this.origin, keys: [originKey.wellKnownKey], policy });
+    const document = deepFreeze({ origin: this.origin, keys, policy });
     setBounded(this.cache.wellKnown, cacheKey, document);
     return document;
   }
@@ -576,6 +592,30 @@ export class BouncerClient {
     const [key] = await Promise.all([this.originKey("authenticateClient"), this.ensureRegistered()]);
     body.set("client_assertion_type", CLIENT_ASSERTION_TYPE);
     body.set("client_assertion", signClientAssertionWithKey(key, clientId, this.issuer));
+  }
+
+  /** Obtain a fresh, organization-bound workload identity without a user session or refresh token. */
+  async getWorkloadToken(params: GetWorkloadTokenParams): Promise<{ accessToken: string; expiresIn: number }> {
+    if (this.privateApp || !params.resource?.trim() || !params.organizationId?.trim()) {
+      throw new BouncerError("invalid_config", "Workload tokens require a public app, resource and organizationId");
+    }
+    const endpoint = "/oauth/workload";
+    const key = await this.originKey("getWorkloadToken");
+    const body = new URLSearchParams({
+      client_id: this.origin,
+      client_assertion_type: CLIENT_ASSERTION_TYPE,
+      client_assertion: signClientAssertionWithKey(key, this.origin, this.issuer, {
+        endpoint,
+        claims: { resource: params.resource, organization_id: params.organizationId },
+      }),
+    });
+    const data = await this.postForm(endpoint, body, "workload_token_failed", { signal: params.signal });
+    if (typeof data.access_token !== "string" || !data.access_token.trim() || data.token_type !== "Bearer" ||
+        typeof data.expires_in !== "number" || !Number.isSafeInteger(data.expires_in) ||
+        data.expires_in <= 0 || data.expires_in > 120) {
+      throw new BouncerError("invalid_response", "Invalid workload token response");
+    }
+    return { accessToken: data.access_token, expiresIn: data.expires_in };
   }
 
   private async appTokenCacheKey(key: OriginKeyMaterial): Promise<string> {

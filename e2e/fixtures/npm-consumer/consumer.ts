@@ -9,7 +9,7 @@
 //
 // The test picks the port: it must be one no earlier test app used (e2e/support/ports.ts).
 import { createServer } from "node:http";
-import { BouncerClient, type BouncerClientConfig, generateOriginKeyPair } from "@bouncer/client";
+import { BouncerClient, type BouncerClientConfig, BouncerError, generateOriginKeyPair, verifyWorkloadToken } from "@bouncer/client";
 import { deviceKeysFingerprint } from "@bouncer/client/device";
 
 const [issuer, portArg] = process.argv.slice(2);
@@ -46,6 +46,15 @@ try {
     admins: ["owner@consumer.example"],
   };
   bouncer = new BouncerClient(config);
+
+  // A normal app has no workload grant, even with a valid origin key.
+  if (typeof verifyWorkloadToken !== "function") throw new Error("Missing workload verifier");
+  try {
+    await bouncer.getWorkloadToken({ organizationId: "org_test", resource: "https://target.example/api" });
+    throw new Error("Unexpected workload grant");
+  } catch (err) {
+    if (!(err instanceof BouncerError && err.code === "invalid_client" && err.status === 401)) throw err;
+  }
 
   const wellKnown = await bouncer.getWellKnownBouncerJson();
   const appToken = await bouncer.getAppToken();

@@ -1,5 +1,5 @@
 import type { AppRecord } from "@/do";
-import { type AppManifest, findAppKey, loadAppManifest, manifestOAuthError } from "./app-manifest";
+import { type AppManifest, findAppKey, loadAppManifest, loadAppManifestFresh, manifestOAuthError } from "./app-manifest";
 import { getAppForClient } from "./apps";
 import {
   ClientAssertionError,
@@ -28,6 +28,8 @@ export interface AuthenticatedApp {
   kid: string;
   manifest: AppManifest;
   app: AppRecord;
+  /** Signed request parameters, available only after verification and replay protection. */
+  payload: Record<string, unknown>;
 }
 
 /**
@@ -40,6 +42,7 @@ export async function authenticateAppClient(params: {
   clientId: string;
   clientAssertion: string | null;
   issuer: string;
+  endpoint?: "/oauth/token" | "/oauth/workload";
 }): Promise<AuthenticatedApp> {
   if (!params.clientAssertion) {
     throw new OAuthError(
@@ -50,9 +53,17 @@ export async function authenticateAppClient(params: {
   }
   try {
     const parsed = parseClientAssertion(params.clientAssertion);
+    const endpoint = params.endpoint ?? "/oauth/token";
+    const audience = params.issuer + endpoint;
+    const workload = endpoint === "/oauth/workload";
+    if (workload && (parsed.claims.aud !== audience ||
+        !Number.isSafeInteger(parsed.claims.iat) || !Number.isSafeInteger(parsed.claims.exp) ||
+        parsed.claims.exp - parsed.claims.iat > 60)) {
+      throw new ClientAssertionError("Invalid workload assertion audience or lifetime");
+    }
     validateClientAssertionClaims(parsed.claims, {
       clientId: params.clientId,
-      audience: `${params.issuer}/oauth/token`,
+      audience,
       nowMs: Date.now(),
     });
     if (isPrivateClientId(params.clientId)) {
@@ -61,7 +72,9 @@ export async function authenticateAppClient(params: {
         manifestOAuthError(err, "invalid_client"),
       );
     }
-    const found = await findAppKey(params.clientId, parsed.kid);
+    const found = workload
+      ? await freshAppKey(params.clientId, parsed.kid)
+      : await findAppKey(params.clientId, parsed.kid);
     if (!found) {
       throw new ClientAssertionError(
         `No ML-DSA-65 key "${parsed.kid}" in ${keysLocation(params.clientId, "named")}`,
@@ -84,11 +97,18 @@ export async function authenticateAppClient(params: {
         "client_assertion has already been used (sign a fresh assertion with a new jti per request)",
       );
     }
-    return { clientId: params.clientId, kid: parsed.kid, manifest: found.manifest, app };
+    return { clientId: params.clientId, kid: parsed.kid, manifest: found.manifest, app, payload: parsed.payload };
   } catch (err) {
     if (err instanceof ClientAssertionError) {
       throw new OAuthError("invalid_client", err.message, 401);
     }
     throw err;
   }
+}
+
+/** Key removal must stop new workload grants even while the login cache is warm. */
+async function freshAppKey(clientId: string, kid: string) {
+  const manifest = await loadAppManifestFresh(clientId);
+  const key = manifest.keys.find((entry) => entry.kid === kid);
+  return key ? { manifest, key } : null;
 }
